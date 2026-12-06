@@ -4,11 +4,13 @@ What changed on the `live-qa-fixes` branch, what was seen in the game, what stil
 
 ## State of the Repository
 
-- Branch: `live-qa-fixes`, stacked on `phase7-contracts`. Local only: nothing is pushed and no pull request is open.
+- Branch: `live-qa-fixes`, since merged into `main` by fast-forward and pushed. `main`, `live-qa-fixes` and the four `phase*` branches are on the remote; no pull request was opened.
+- `backup/sprint-abcd` exists only on the owner's machine and is deliberately unmerged: it predates a rework of `main`, a trial merge gives 57 conflicts, and it would restore 22 files `main` removed.
 - Working tree: clean.
 - Deployed build: the release `Backlot.asi` in the game folder was built from `75f00d7` and contains every fix below.
-- Last full check run (after `75f00d7`): clippy clean, 932 tests passed with 0 failed, `conformance` passed, `physics-test` 24 of 24. The two commits after it are documentation only.
+- Last full check run (after `75f00d7`): clippy clean, 932 tests passed with 0 failed, `conformance` passed, `physics-test` 24 of 24. Every commit after it is documentation only.
 - GitHub issues were not touched.
+- **CI on `main` is red, and was before this work was merged.** The Windows job passes. The Linux job fails strict clippy in `backlot-native` with 18 unused-import and dead-code errors, because Windows-only code leaves items unused on Linux. Read for commit `3f24bc1`; the five earlier runs on `main` also failed. The docs build passes.
 
 ## What Changed
 
@@ -35,6 +37,39 @@ None of this is `live-verified` in the sense of [`docs/ROADMAP.md`](../ROADMAP.m
 
 - **Child-casting block:** deferred to a separate session at the owner's request.
 - **Legs:** reported as fine; the earlier oddity was most likely caused by starting the scene from a seated pose.
+
+## Notes for Whoever Picks This Up
+
+**Do first**
+1. Run the tonic scene in the game and look at the wrist and elbow. The deployed build already contains the fix; it is the only code change on this branch that has never been seen running.
+2. Make the Linux clippy job pass: gate the Windows-only items in `backlot-native` with `#[cfg(windows)]`, or allow dead code on other targets. Small, and it restores a working CI signal on `main`.
+3. Then the clip defects `D1` to `D4` below.
+
+**Decisions waiting on the owner**
+- Whether the written note from 2026-12-06 is enough to relabel anything live-verified, or whether evidence files must be committed first. Labels were left unchanged.
+- Soft tissue on game bodies (`F1`): bone-driven first, or straight to the renderer hook.
+- Lying postures (`F3`): tilt the game entity, or keep it upright and tilt through the root bone.
+
+**Working agreements from this session**
+- Fix a defect that any pack could hit in the engine, not in one pack's data. The first flask fix was pack-only and was replaced for that reason.
+- Third-party code is read for facts only and never copied.
+- Nothing is pushed, merged or opened as a pull request without the owner asking for it.
+- The child-casting block and the legs are out of scope until the owner raises them.
+
+**Things that are easy to get wrong**
+- The game's bone natives return the game's own pose, not Backlot's override, so they cannot measure an overridden limb. Use frame captures; an attached prop's position is a usable stand-in for its hand.
+- An earlier diagnosis in this session was wrong and was withdrawn: there is no forearm pop at the floss clip's loop seam. The loop is continuous; the dance reverses direction there.
+- `D2` and `D3` were found by reading the code and have not been reproduced.
+- The helper scripts used for close-ups and contact sheets were temporary files and are not in the repository. The method is in the [Live QA Guide](../live-qa-guide.md).
+- Source files are CRLF. Stream editors that rewrite line endings will produce whole-file diffs.
+- This machine has no git identity configured; commits were made with the repository's existing author passed on the command line.
+
+**Documentation work left**
+- Merge or scope the three architecture documents and the two roadmaps.
+- Reduce the ABI version strings scattered through the docs to one current statement.
+- `CHANGELOG.md` has two "Unreleased" sections.
+- `sdk-primitives-roadmap.md` lists field names for `[[anchor_models]]` that do not match the code.
+- Add CI checks for broken links, unindexed pages and undocumented manifest keys.
 
 ## Gaps Still Open, With Proposed Solutions
 
