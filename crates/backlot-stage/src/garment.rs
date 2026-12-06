@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use backlot_bridge::{GarmentActionKind, SkeletonMetrics, WearableFlags};
+use backlot_bridge::{GarmentActionKind, GarmentSlotId, SkeletonMetrics, WearableFlags};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -26,70 +26,69 @@ pub enum GarmentSlot {
 }
 
 impl GarmentSlot {
-    pub const fn as_str(self) -> &'static str {
+    /// The bridge-level slot this stage slot stands for. Its numeric id and name are defined
+    /// once, in [`GarmentSlotId`]; everything below derives from it.
+    pub const fn canonical(self) -> GarmentSlotId {
         match self {
-            Self::Hat => "hat",
-            Self::Eyewear => "eyewear",
-            Self::Mask => "mask",
-            Self::Outerwear => "outerwear",
-            Self::Top => "top",
-            Self::UnderTop => "under_top",
-            Self::Bottom => "bottom",
-            Self::UnderBottom => "under_bottom",
-            Self::Footwear => "footwear",
-            Self::Gloves => "gloves",
-            Self::Accessory => "accessory",
+            Self::Hat => GarmentSlotId::Hat,
+            Self::Eyewear => GarmentSlotId::Eyewear,
+            Self::Mask => GarmentSlotId::Mask,
+            Self::Outerwear => GarmentSlotId::Outerwear,
+            Self::Top => GarmentSlotId::Top,
+            Self::UnderTop => GarmentSlotId::UnderTop,
+            Self::Bottom => GarmentSlotId::Bottom,
+            Self::UnderBottom => GarmentSlotId::UnderBottom,
+            Self::Footwear => GarmentSlotId::Footwear,
+            Self::Gloves => GarmentSlotId::Gloves,
+            Self::Accessory => GarmentSlotId::Accessory,
         }
+    }
+
+    pub const fn from_canonical(id: GarmentSlotId) -> Self {
+        match id {
+            GarmentSlotId::Hat => Self::Hat,
+            GarmentSlotId::Eyewear => Self::Eyewear,
+            GarmentSlotId::Mask => Self::Mask,
+            GarmentSlotId::Outerwear => Self::Outerwear,
+            GarmentSlotId::Top => Self::Top,
+            GarmentSlotId::UnderTop => Self::UnderTop,
+            GarmentSlotId::Bottom => Self::Bottom,
+            GarmentSlotId::UnderBottom => Self::UnderBottom,
+            GarmentSlotId::Footwear => Self::Footwear,
+            GarmentSlotId::Gloves => Self::Gloves,
+            GarmentSlotId::Accessory => Self::Accessory,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        self.canonical().as_str()
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "hat" => Some(Self::Hat),
-            "eyewear" => Some(Self::Eyewear),
-            "mask" => Some(Self::Mask),
-            "outerwear" => Some(Self::Outerwear),
-            "top" => Some(Self::Top),
-            "under_top" => Some(Self::UnderTop),
-            "bottom" => Some(Self::Bottom),
-            "under_bottom" => Some(Self::UnderBottom),
-            "footwear" => Some(Self::Footwear),
-            "gloves" => Some(Self::Gloves),
-            "accessory" => Some(Self::Accessory),
-            _ => None,
-        }
+        GarmentSlotId::from_name(name).map(Self::from_canonical)
     }
 
     pub const fn as_u8(self) -> u8 {
-        match self {
-            Self::Hat => 0,
-            Self::Eyewear => 1,
-            Self::Mask => 2,
-            Self::Outerwear => 3,
-            Self::Top => 4,
-            Self::UnderTop => 5,
-            Self::Bottom => 6,
-            Self::UnderBottom => 7,
-            Self::Footwear => 8,
-            Self::Gloves => 9,
-            Self::Accessory => 10,
-        }
+        self.canonical().as_u8()
     }
 
     pub const fn from_u8(v: u8) -> Option<Self> {
-        match v {
-            0 => Some(Self::Hat),
-            1 => Some(Self::Eyewear),
-            2 => Some(Self::Mask),
-            3 => Some(Self::Outerwear),
-            4 => Some(Self::Top),
-            5 => Some(Self::UnderTop),
-            6 => Some(Self::Bottom),
-            7 => Some(Self::UnderBottom),
-            8 => Some(Self::Footwear),
-            9 => Some(Self::Gloves),
-            10 => Some(Self::Accessory),
-            _ => None,
+        match GarmentSlotId::from_u8(v) {
+            Some(id) => Some(Self::from_canonical(id)),
+            None => None,
         }
+    }
+}
+
+impl From<GarmentSlot> for GarmentSlotId {
+    fn from(slot: GarmentSlot) -> Self {
+        slot.canonical()
+    }
+}
+
+impl From<GarmentSlotId> for GarmentSlot {
+    fn from(id: GarmentSlotId) -> Self {
+        Self::from_canonical(id)
     }
 }
 
@@ -641,6 +640,18 @@ mod tests {
             assert_eq!(GarmentSlot::from_name(slot.as_str()), Some(slot));
         }
         assert_eq!(GarmentSlot::from_u8(11), None);
+
+        // The stage enum and the bridge's canonical slot agree on every id, name and variant.
+        for id in GarmentSlotId::ALL {
+            let slot = GarmentSlot::from(id);
+            assert_eq!(GarmentSlotId::from(slot), id);
+            assert_eq!(slot.as_u8(), id.as_u8());
+            assert_eq!(slot.as_str(), id.as_str());
+            assert_eq!(
+                serde_json::to_string(&slot).unwrap(),
+                serde_json::to_string(&id).unwrap()
+            );
+        }
 
         for v in 0..=3 {
             let state = GarmentState::from_u8(v).expect("valid state");

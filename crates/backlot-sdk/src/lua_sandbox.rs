@@ -9,7 +9,7 @@ use std::{
     },
 };
 
-use backlot_bridge::{hash_canonical_str, EntityHandle};
+use backlot_bridge::{hash_canonical_str, EntityHandle, GarmentSlotId};
 use backlot_menu::{
     ConsoleCommandSpec, ConsoleLine, DevConsoleState, HotkeyRegistration, HotkeyRegistry,
     KeyChord, KeyModifiers, MenuConfigValue, MenuHost, MenuItem, MenuTab, MenuValue,
@@ -92,33 +92,21 @@ fn validate_key_len(key: &str, field_name: &str) -> mlua::Result<()> {
     Ok(())
 }
 
+/// Accepts a slot name or its numeric id; both are defined by [`GarmentSlotId`].
 fn parse_garment_slot(val: &mlua::Value) -> mlua::Result<Option<u8>> {
-    match val {
-        mlua::Value::Integer(n) if (0..=10).contains(n) => Ok(Some(*n as u8)),
+    let slot = match val {
+        mlua::Value::Integer(n) => u8::try_from(*n).ok().and_then(GarmentSlotId::from_u8),
         mlua::Value::Number(f)
-            if f.is_finite() && f.fract() == 0.0 && (0.0..=10.0).contains(f) =>
+            if f.is_finite()
+                && f.fract() == 0.0
+                && (0.0..=f64::from(GarmentSlotId::MAX_ID)).contains(f) =>
         {
-            Ok(Some(*f as u8))
+            GarmentSlotId::from_u8(*f as u8)
         }
-        mlua::Value::String(s) => {
-            let name = s.to_str()?;
-            Ok(match name.trim().to_ascii_lowercase().as_str() {
-                "hat" => Some(0),
-                "eyewear" => Some(1),
-                "mask" => Some(2),
-                "outerwear" => Some(3),
-                "top" => Some(4),
-                "under_top" => Some(5),
-                "bottom" => Some(6),
-                "under_bottom" => Some(7),
-                "footwear" => Some(8),
-                "gloves" => Some(9),
-                "accessory" => Some(10),
-                _ => None,
-            })
-        }
-        _ => Ok(None),
-    }
+        mlua::Value::String(s) => GarmentSlotId::from_name(&s.to_str()?),
+        _ => None,
+    };
+    Ok(slot.map(GarmentSlotId::as_u8))
 }
 
 fn parse_garment_state(val: &mlua::Value) -> mlua::Result<Option<u8>> {

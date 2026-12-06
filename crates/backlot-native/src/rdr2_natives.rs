@@ -3,6 +3,8 @@
 //! Every hash in this module was verified against `ScriptHookRDR2` SDK `natives.h` and is meant
 //! strictly for single-player `rdr2_testbed` operation ahead of GTA VI PC launch.
 
+use backlot_bridge::GarmentSlotId;
+
 /// Compute case-folded lowercase RAGE Jenkins One-At-A-Time hash (`GAMEPLAY::GET_HASH_KEY`).
 pub const fn joaat(s: &str) -> u32 {
     let bytes = s.as_bytes();
@@ -291,36 +293,32 @@ pub fn rdr2_wardrobe_category_layer_order(category_hash: u32) -> u16 {
         .map_or(0x7FFF, |idx| idx as u16)
 }
 
-/// Map a Backlot garment `slot_id` to candidate RDR2 meta-ped category hashes for surgical
-/// `WearableState` updates (`0=head/hat, 1=outerwear/coat, 2=shirt, 3=vest, 4=pants/skirt,
-/// 5=boots, 6=gloves, 7=neckwear, 8=belt/gunbelt, 9=satchel/bag, 10=mask/eyewear`).
-pub const fn rdr2_garment_slot_categories(slot_id: u8) -> &'static [u32] {
-    match slot_id {
-        0 => &[PED_CATEGORY_HATS, PED_CATEGORY_MASKS],
-        1 => &[
+/// RDR2 meta-ped categories a canonical [`GarmentSlotId`] stands for.
+///
+/// The slot numbering lives in `backlot-bridge`; this table only says which wardrobe categories
+/// each slot owns here. An empty slice means RDR2 has no category for the slot in this table
+/// (`UnderTop`, `UnderBottom`, `Accessory`): callers must report the action as unsupported and
+/// issue no native, never fall back to another slot's categories.
+///
+/// Vests, neckwear, belts and satchels are deliberately not reachable through a slot. The stage
+/// has no slot for them, and folding them into `Top` or `Accessory` would strip gear the author
+/// did not name; address them with an explicit `RemoveCategory { category_hash }` instead.
+pub const fn rdr2_garment_slot_categories(slot: GarmentSlotId) -> &'static [u32] {
+    match slot {
+        GarmentSlotId::Hat => &[PED_CATEGORY_HATS],
+        GarmentSlotId::Eyewear => &[PED_CATEGORY_EYEWEAR],
+        GarmentSlotId::Mask => &[PED_CATEGORY_MASKS, PED_CATEGORY_MASKS_LARGE],
+        GarmentSlotId::Outerwear => &[
             PED_CATEGORY_COATS_CLOSED,
             PED_CATEGORY_COATS,
             PED_CATEGORY_PONCHOS,
             PED_CATEGORY_CLOAKS,
         ],
-        2 => &[PED_CATEGORY_SHIRTS_FULL, PED_CATEGORY_DRESSES],
-        3 => &[PED_CATEGORY_VESTS, PED_CATEGORY_SUSPENDERS],
-        4 => &[PED_CATEGORY_PANTS, PED_CATEGORY_SKIRTS, PED_CATEGORY_CHAPS],
-        5 => &[PED_CATEGORY_BOOTS, PED_CATEGORY_SPURS],
-        6 => &[PED_CATEGORY_GLOVES, PED_CATEGORY_GAUNTLETS],
-        7 => &[PED_CATEGORY_NECKWEAR, PED_CATEGORY_NECKTIES],
-        8 => &[
-            PED_CATEGORY_GUNBELTS,
-            PED_CATEGORY_BELTS,
-            PED_CATEGORY_HOLSTERS_LEFT,
-        ],
-        9 => &[PED_CATEGORY_SATCHELS, PED_CATEGORY_BANDOLIERS],
-        10 => &[
-            PED_CATEGORY_MASKS,
-            PED_CATEGORY_MASKS_LARGE,
-            PED_CATEGORY_EYEWEAR,
-        ],
-        _ => &[],
+        GarmentSlotId::Top => &[PED_CATEGORY_SHIRTS_FULL, PED_CATEGORY_DRESSES],
+        GarmentSlotId::Bottom => &[PED_CATEGORY_PANTS, PED_CATEGORY_SKIRTS, PED_CATEGORY_CHAPS],
+        GarmentSlotId::Footwear => &[PED_CATEGORY_BOOTS, PED_CATEGORY_SPURS],
+        GarmentSlotId::Gloves => &[PED_CATEGORY_GLOVES, PED_CATEGORY_GAUNTLETS],
+        GarmentSlotId::UnderTop | GarmentSlotId::UnderBottom | GarmentSlotId::Accessory => &[],
     }
 }
 
@@ -545,6 +543,53 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
+
+    #[test]
+    fn garment_slot_categories_follow_the_canonical_slot_not_a_private_numbering() {
+        let expected: [(GarmentSlotId, &[u32]); 11] = [
+            (GarmentSlotId::Hat, &[PED_CATEGORY_HATS]),
+            (GarmentSlotId::Eyewear, &[PED_CATEGORY_EYEWEAR]),
+            (GarmentSlotId::Mask, &[PED_CATEGORY_MASKS, PED_CATEGORY_MASKS_LARGE]),
+            (
+                GarmentSlotId::Outerwear,
+                &[
+                    PED_CATEGORY_COATS_CLOSED,
+                    PED_CATEGORY_COATS,
+                    PED_CATEGORY_PONCHOS,
+                    PED_CATEGORY_CLOAKS,
+                ],
+            ),
+            (GarmentSlotId::Top, &[PED_CATEGORY_SHIRTS_FULL, PED_CATEGORY_DRESSES]),
+            (GarmentSlotId::UnderTop, &[]),
+            (
+                GarmentSlotId::Bottom,
+                &[PED_CATEGORY_PANTS, PED_CATEGORY_SKIRTS, PED_CATEGORY_CHAPS],
+            ),
+            (GarmentSlotId::UnderBottom, &[]),
+            (GarmentSlotId::Footwear, &[PED_CATEGORY_BOOTS, PED_CATEGORY_SPURS]),
+            (GarmentSlotId::Gloves, &[PED_CATEGORY_GLOVES, PED_CATEGORY_GAUNTLETS]),
+            (GarmentSlotId::Accessory, &[]),
+        ];
+        let mut owner = std::collections::BTreeMap::new();
+        for (slot, (expected_slot, cats)) in GarmentSlotId::ALL.into_iter().zip(expected) {
+            assert_eq!(slot, expected_slot);
+            assert_eq!(rdr2_garment_slot_categories(slot), cats, "{slot:?}");
+            for &cat in cats {
+                assert_ne!(cat, 0);
+                assert!(
+                    RDR2_WARDROBE_LAYER_ORDER.contains(&cat),
+                    "{slot:?} names a category outside the known wardrobe layers"
+                );
+                // No category may belong to two slots: removing one garment must never
+                // strip another slot's.
+                assert_eq!(owner.insert(cat, slot), None, "category {cat:#010X} is shared");
+            }
+        }
+        // The body itself is never a garment.
+        for body in [PED_CATEGORY_BODIES_UPPER, PED_CATEGORY_BODIES_LOWER, PED_CATEGORY_HEADS] {
+            assert!(!owner.contains_key(&body));
+        }
+    }
 
     #[test]
     fn phase1_rdr2_native_catalog_has_no_duplicate_hashes_or_names() {

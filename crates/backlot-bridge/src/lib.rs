@@ -85,7 +85,8 @@ pub use trace::{diff_traces, TraceDivergence, TraceFrame, TraceRecorder};
 pub use types::{
     hash_canonical_str, joaat, quantize_mm_5, ActorSnapshot, ActorStateFlags, AnatomyIdentityKey,
     AnchorSnapshot, AnimClipHash, AnimDictHash, AttachedPropSnapshot, BodyBuild, BonePoseOverride,
-    EntityHandle, EnvironmentTelemetrySnapshot, GarmentActionKind, InternedId, LimbSlot,
+    EntityHandle, EnvironmentTelemetrySnapshot, GarmentActionKind, GarmentSlotId, InternedId,
+    LimbSlot,
     PoliceBoloSnapshot, ProbeEntityKind,
     RegionId, SceneInstanceId, SkeletonHash, SkeletonMetrics, SpatialClearance, SurfaceHit,
     TickId, TransformPod, VehicleSnapshot, WearableFlags, WitnessEvent, WorldProbeHit,

@@ -8333,6 +8333,12 @@ impl Rage9NativeOps for Win32Rage9Ops {
         use crate::rdr2_natives;
         use crate::scripthook_rdr2::{arg_bool, arg_i32};
 
+        // `slot_id` is a canonical `GarmentSlotId`. A slot RDR2 has no category for (or an id
+        // outside the enum) owns nothing: the action is reported as unsupported and no native
+        // is issued, so it can never land on another slot's garments.
+        let slot_cats: &[u32] = backlot_bridge::GarmentSlotId::from_u8(slot_id)
+            .map_or(&[], rdr2_natives::rdr2_garment_slot_categories);
+        let mut unsupported_slot = false;
         let mut needs_flush = false;
         match action {
             GarmentActionKind::RemoveCategory { category_hash, .. } => {
@@ -8349,8 +8355,10 @@ impl Rage9NativeOps for Win32Rage9Ops {
                         )
                         .is_some();
                     needs_flush = ok;
+                } else if slot_cats.is_empty() {
+                    unsupported_slot = true;
                 } else {
-                    for &cat in rdr2_natives::rdr2_garment_slot_categories(slot_id) {
+                    for &cat in slot_cats {
                         if self
                             .call_native_readonly(
                                 rdr2_natives::REMOVE_SHOP_ITEM_FROM_PED_BY_CATEGORY,
@@ -8364,14 +8372,13 @@ impl Rage9NativeOps for Win32Rage9Ops {
                 }
             }
             GarmentActionKind::WearableState { state_hash } => {
-                if state_hash != 0 {
-                    let slot_cats = rdr2_natives::rdr2_garment_slot_categories(slot_id);
+                if state_hash != 0 && slot_cats.is_empty() {
+                    unsupported_slot = true;
+                } else if state_hash != 0 {
                     let comps = self.snapshot_ped_shop_components(ped);
                     let mut matched_any = false;
                     for comp in &comps {
-                        let matches_slot = slot_cats.is_empty()
-                            || slot_cats.contains(&comp.category_hash);
-                        if matches_slot
+                        if slot_cats.contains(&comp.category_hash)
                             && self
                                 .call_native_readonly(
                                     rdr2_natives::UPDATE_SHOP_ITEM_WEARABLE_STATE,
@@ -8415,6 +8422,14 @@ impl Rage9NativeOps for Win32Rage9Ops {
             }
         }
 
+        if unsupported_slot {
+            self.record_native_trace(
+                "APPLY_GARMENT_ACTION",
+                format!("ped={ped} slot={slot_id} state={state_id} unsupported_slot=true"),
+                false,
+            );
+            return;
+        }
         let flushed = if needs_flush {
             self.flush_ped_variation(ped)
         } else {
@@ -14301,7 +14316,7 @@ mod tests {
         CALLS.lock().unwrap().clear();
         ops.apply_garment_action(
             ped,
-            1,
+            backlot_bridge::GarmentSlotId::Outerwear.as_u8(),
             2,
             GarmentActionKind::RemoveCategory {
                 category_hash: rdr2_natives::PED_CATEGORY_COATS,
@@ -14311,7 +14326,7 @@ mod tests {
         );
         ops.apply_garment_action(
             ped,
-            1, // upper slot -> shirts/vests/coats
+            backlot_bridge::GarmentSlotId::Outerwear.as_u8(), // coats: the mock ped wears COMP_COAT
             1,
             GarmentActionKind::WearableState {
                 state_hash: 0xDEAD_BEEF,

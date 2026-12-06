@@ -1165,10 +1165,104 @@ pub enum GarmentActionKind {
         texture_id: i32,
         drop_as_prop: bool,
     },
+    /// Removes a wardrobe category. A non-zero `category_hash` is an engine category hash used
+    /// as given; `0` asks the backend to remove the categories it maps to the command's
+    /// [`GarmentSlotId`], and fails without touching anything when it maps none.
     RemoveCategory {
         category_hash: u32,
         drop_as_prop: bool,
     },
+}
+
+/// The one definition of a wardrobe slot and of its numeric id.
+///
+/// The id is what travels in `SceneCommand::SetGarmentState::slot`,
+/// `SceneCommand::ApplyGarmentAction::slot_id`, the studio IPC request, the C-ABI
+/// `set_garment_state` call, the `on_garment_state_changed` payload and the numeric form of the
+/// Lua `host.set_garment_state` / `host.get_garment_state` slot argument. The stage converts its
+/// own slot enum to this type and every engine backend keys its wardrobe tables by it, so the two
+/// sides cannot number the slots differently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum GarmentSlotId {
+    Hat = 0,
+    Eyewear = 1,
+    Mask = 2,
+    Outerwear = 3,
+    Top = 4,
+    UnderTop = 5,
+    Bottom = 6,
+    UnderBottom = 7,
+    Footwear = 8,
+    Gloves = 9,
+    Accessory = 10,
+}
+
+impl GarmentSlotId {
+    /// Every slot, in numeric-id order.
+    pub const ALL: [Self; 11] = [
+        Self::Hat,
+        Self::Eyewear,
+        Self::Mask,
+        Self::Outerwear,
+        Self::Top,
+        Self::UnderTop,
+        Self::Bottom,
+        Self::UnderBottom,
+        Self::Footwear,
+        Self::Gloves,
+        Self::Accessory,
+    ];
+
+    /// Largest valid numeric id.
+    pub const MAX_ID: u8 = Self::Accessory as u8;
+
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_u8(id: u8) -> Option<Self> {
+        match id {
+            0 => Some(Self::Hat),
+            1 => Some(Self::Eyewear),
+            2 => Some(Self::Mask),
+            3 => Some(Self::Outerwear),
+            4 => Some(Self::Top),
+            5 => Some(Self::UnderTop),
+            6 => Some(Self::Bottom),
+            7 => Some(Self::UnderBottom),
+            8 => Some(Self::Footwear),
+            9 => Some(Self::Gloves),
+            10 => Some(Self::Accessory),
+            _ => None,
+        }
+    }
+
+    /// Snake-case name used in manifests and by the Lua API.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hat => "hat",
+            Self::Eyewear => "eyewear",
+            Self::Mask => "mask",
+            Self::Outerwear => "outerwear",
+            Self::Top => "top",
+            Self::UnderTop => "under_top",
+            Self::Bottom => "bottom",
+            Self::UnderBottom => "under_bottom",
+            Self::Footwear => "footwear",
+            Self::Gloves => "gloves",
+            Self::Accessory => "accessory",
+        }
+    }
+
+    /// Parses a slot name, ignoring ASCII case and surrounding whitespace. Does not allocate.
+    pub fn from_name(name: &str) -> Option<Self> {
+        let name = name.trim();
+        Self::ALL
+            .into_iter()
+            .find(|slot| slot.as_str().eq_ignore_ascii_case(name))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -1895,6 +1989,41 @@ mod tests {
         val.as_object_mut().unwrap().remove("anatomy_key");
         let legacy: ActorSnapshot = serde_json::from_value(val).unwrap();
         assert_eq!(legacy.anatomy_key, AnatomyIdentityKey::default());
+    }
+
+    #[test]
+    fn garment_slot_id_numbering_and_names_are_stable() {
+        // This numbering is public: Lua plugins, C plugins and the studio IPC all send it.
+        let expected = [
+            (0u8, "hat"),
+            (1, "eyewear"),
+            (2, "mask"),
+            (3, "outerwear"),
+            (4, "top"),
+            (5, "under_top"),
+            (6, "bottom"),
+            (7, "under_bottom"),
+            (8, "footwear"),
+            (9, "gloves"),
+            (10, "accessory"),
+        ];
+        assert_eq!(GarmentSlotId::ALL.len(), expected.len());
+        for (slot, (id, name)) in GarmentSlotId::ALL.into_iter().zip(expected) {
+            assert_eq!(slot.as_u8(), id);
+            assert_eq!(slot.as_str(), name);
+            assert_eq!(GarmentSlotId::from_u8(id), Some(slot));
+            assert_eq!(GarmentSlotId::from_name(name), Some(slot));
+            assert_eq!(
+                serde_json::to_string(&slot).unwrap(),
+                format!("\"{name}\"")
+            );
+        }
+        assert_eq!(GarmentSlotId::MAX_ID, 10);
+        assert_eq!(GarmentSlotId::from_u8(11), None);
+        assert_eq!(GarmentSlotId::from_u8(u8::MAX), None);
+        assert_eq!(GarmentSlotId::from_name("  Under_Top "), Some(GarmentSlotId::UnderTop));
+        assert_eq!(GarmentSlotId::from_name("hats"), None);
+        assert_eq!(GarmentSlotId::from_name(""), None);
     }
 
     #[test]

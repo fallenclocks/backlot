@@ -4143,8 +4143,10 @@ impl SceneRunner {
                             let (t_mm, action) = if target_state == GarmentState::Removed {
                                 (
                                     0.0,
+                                    // `0` = "the categories the backend maps to this slot".
+                                    // The stage knows slots, not engine category hashes.
                                     GarmentActionKind::RemoveCategory {
-                                        category_hash: joaat(slot.as_str()),
+                                        category_hash: 0,
                                         drop_as_prop: false,
                                     },
                                 )

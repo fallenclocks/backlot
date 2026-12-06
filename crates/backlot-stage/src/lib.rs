@@ -5651,6 +5651,118 @@ duration_sec = 2.0
     }
 
     #[test]
+    fn rule_less_garment_removal_names_the_slot_and_leaves_the_category_to_the_backend() {
+        use backlot_bridge::{
+            GarmentActionKind, GarmentSlotId, MockBridge, StampedCommand, TransformPod,
+        };
+        use glam::{Quat, Vec3};
+
+        let toml = r#"
+schema_version = 1
+
+[pack]
+id = "acme.rule-less-removal"
+name = "Rule-less Removal Test"
+version = "1.0.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_Pelvis"]
+include_children = true
+
+[[scenes]]
+id = "strip"
+display_name = "Strip"
+entry_node = "only"
+
+[[scenes.roles]]
+slot = "initiator"
+
+[[scenes.nodes]]
+id = "only"
+duration_sec = 2.0
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "dict_a"
+  anim_clip = "clip_a"
+  bone_mask = "full"
+  [[scenes.nodes.keyframes]]
+  time_sec = 0.0
+  role = "initiator"
+  kind = "garment_state"
+  garment_slot = "bottom"
+  garment_state = "removed"
+"#;
+
+        let manifest = parse_manifest_toml(toml).expect("valid manifest");
+        let mut bridge = MockBridge::new(1.0 / 60.0);
+        let actor = bridge.spawn_actor(
+            1,
+            TransformPod::from_glam(Vec3::ZERO, Quat::IDENTITY),
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+        let mut init_cmds = Vec::new();
+        let mut manager = ManifestManager::new(&[manifest], &mut init_cmds);
+        let mut runner = SceneRunner::new(4);
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".to_string(), actor);
+        runner
+            .start_scene(
+                &mut manager,
+                hash_canonical_str("acme.rule-less-removal:strip"),
+                roles,
+                None,
+                &mut init_cmds,
+            )
+            .expect("start scene");
+        let init_st: Vec<_> = init_cmds
+            .drain(..)
+            .map(|command| StampedCommand {
+                issued_tick: 0,
+                command,
+            })
+            .collect();
+        bridge.execute_commands(0, &init_st);
+
+        let mut world = WorldSnapshot::default();
+        let mut cmds = Vec::new();
+        for tick in 1..=3 {
+            bridge.capture_snapshot(tick, &mut world);
+            runner.tick(&mut manager, &world, &DummyCtx, &mut cmds);
+        }
+
+        // No garment rule covers the slot, so the stage has no engine category to name. It must
+        // send the canonical slot id with `category_hash: 0` and let the backend resolve it; a
+        // hash of the slot's own name is not a category any engine knows.
+        let actions: Vec<_> = cmds
+            .iter()
+            .filter_map(|c| match c {
+                SceneCommand::ApplyGarmentAction {
+                    actor: a,
+                    slot_id,
+                    state_id,
+                    action,
+                    ..
+                } if *a == actor => Some((*slot_id, *state_id, *action)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            actions,
+            vec![(
+                GarmentSlotId::Bottom.as_u8(),
+                GarmentState::Removed.as_u8(),
+                GarmentActionKind::RemoveCategory {
+                    category_hash: 0,
+                    drop_as_prop: false,
+                },
+            )],
+            "{cmds:?}"
+        );
+    }
+
+    #[test]
     fn phase5_mock_bridge_appearance_snapshot_and_restore_on_abort() {
         use backlot_bridge::{MockBridge, StampedCommand, TransformPod, WearableFlags};
         use glam::{Quat, Vec3};

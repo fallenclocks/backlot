@@ -178,6 +178,7 @@ pub enum SceneCommand {
         texture: i32,
     },
     /// Lifecycle garment state & drawable/texture/thickness override for a ped clothing slot.
+    /// `slot` is a [`crate::GarmentSlotId`] numeric id.
     SetGarmentState {
         actor: EntityHandle,
         slot: u8,
@@ -187,7 +188,8 @@ pub enum SceneCommand {
         thickness_mm: f32,
     },
     /// Engine-agnostic wardrobe action (wearable state, expression squash, sub-mesh mask,
-    /// component swap, or category removal) for a ped garment slot.
+    /// component swap, or category removal) for a ped garment slot. `slot_id` is a
+    /// [`crate::GarmentSlotId`] numeric id.
     ApplyGarmentAction {
         actor: EntityHandle,
         slot_id: u8,

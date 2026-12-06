@@ -12,7 +12,7 @@ use std::{
     },
 };
 
-use backlot_bridge::{hash_canonical_str, EntityHandle};
+use backlot_bridge::{hash_canonical_str, EntityHandle, GarmentSlotId};
 use backlot_menu::{
     HotkeyRegistration, HotkeyRegistry, KeyChord, KeyModifiers, MenuError, MenuHost, MenuItem,
     MenuTab, MenuValue,
@@ -629,7 +629,7 @@ extern "C" fn host_set_garment_state(
     garment_state: u8,
 ) -> i32 {
     with_trampoline_state(ctx, SdkStatus::InternalError as i32, |state| {
-        if actor_handle == 0 || slot > 10 || garment_state > 3 {
+        if actor_handle == 0 || GarmentSlotId::from_u8(slot).is_none() || garment_state > 3 {
             return SdkStatus::InvalidHandle as i32;
         }
         let (raw, gen) = unpack_opaque_handle(actor_handle);

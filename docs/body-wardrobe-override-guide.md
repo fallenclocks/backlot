@@ -93,7 +93,27 @@ removed = { drawable_id = 0, texture_id = 0, thickness_mm = 0.0, refit_mode = "n
 | `expression_squash` | `expression_id: u32`, `value: f32` | Body-expression squash/shrink morphs under tight garments without swapping meshes. |
 | `sub_mesh_mask` | `hide_chunk_bits: u32` | Mask specific drawable sub-mesh chunks cleanly when partially displaced. |
 | `component_swap` | `item_hash`, `drawable_id`, `texture_id`, `drop_as_prop` | Classic component/drawable swap with optional ground prop drop on removal. |
-| `remove_category` | `category_hash: u32`, `drop_as_prop: bool` | Remove an entire RAGE wardrobe category cleanly. |
+| `remove_category` | `category_hash: u32`, `drop_as_prop: bool` | Remove an entire RAGE wardrobe category cleanly. `category_hash = 0` removes the categories the engine backend maps to the rule's `slot` (table below). |
+
+#### Garment slot to RDR2 wardrobe category
+
+Slot names and numeric ids are defined once (`GarmentSlotId` in `backlot-bridge`) and are the same in manifests, Lua (`host.set_garment_state`), the C-ABI and the engine backend. On the RDR2 testbed, `wearable_state` and `remove_category` with `category_hash = 0` act on these MetaPed categories only:
+
+| Slot (id) | RDR2 categories |
+| :--- | :--- |
+| `hat` (0) | `hats` |
+| `eyewear` (1) | `eyewear` |
+| `mask` (2) | `masks`, `masks_large` |
+| `outerwear` (3) | `coats_closed`, `coats`, `ponchos`, `cloaks` |
+| `top` (4) | `shirts_full`, `dresses` |
+| `under_top` (5) | none — the action fails as unsupported and changes nothing |
+| `bottom` (6) | `pants`, `skirts`, `chaps` |
+| `under_bottom` (7) | none — unsupported |
+| `footwear` (8) | `boots`, `spurs` |
+| `gloves` (9) | `gloves`, `gauntlets` |
+| `accessory` (10) | none — unsupported |
+
+Vests, neckwear, belts and satchels belong to no slot; target them with `remove_category` and an explicit `category_hash`. This mapping is covered by offline tests only and has not been verified in the running game.
 
 | `GarmentRefitMode` | Radial / Anterior / Spring Behavior |
 | :--- | :--- |
