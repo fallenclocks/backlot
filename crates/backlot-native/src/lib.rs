@@ -178,6 +178,7 @@ use backlot_bridge::{
     VehicleCommand, VehicleSnapshot, WearableFlags, WorldFxCommand, WorldProbeHit, WorldProbeMask,
     WorldProbeRequest, WorldProbeShape, WorldSnapshot, RIG_CALIBRATION_SCHEMA_VERSION,
 };
+use backlot_bridge::{BridgeOp, Capability, CapabilitySet, OpOutcome, OpReport};
 pub use backlot_scan::{AddressLib, AddressLibHeader, NativeCrossmap, SignatureChain};
 pub use backlot_bridge::{GateState, SafetyGate, SessionProbe};
 pub use safety_gate::{global_safety_gate, hook_entry_guard, hooks_permitted};
@@ -611,12 +612,16 @@ pub const fn is_rage_target_supported() -> bool {
 }
 
 /// Capabilities expected once the official PC RAGE 9 backend is wired.
+///
+/// The four flags are a design target. `live` is empty: a plan supports nothing right now,
+/// so an ops implementation that does not report its own live set claims nothing.
 pub const fn planned_rage9_capabilities() -> BridgeCapabilities {
     BridgeCapabilities {
         supports_additive_bone_masks: true,
         supports_two_bone_ik: true,
         supports_continuous_euphoria: true,
         supports_scaleform_hud: true,
+        live: CapabilitySet::EMPTY,
     }
 }
 
@@ -668,7 +673,12 @@ pub struct SixDofEffectorParams {
 /// Abstraction over RAGE 9 script-fiber native calls.
 /// Implementations are safe to host inside `Rage9Bridge` and swap between `StubNativeOps`
 /// (cross-platform headless CI) and `Win32Rage9Ops` (Windows runtime).
+///
+/// The skeleton pose and garment methods return an [`OpOutcome`]: what the backend did with
+/// the request, so a request it cannot carry out is never mistaken for one it applied.
 pub trait Rage9NativeOps: Send + std::fmt::Debug + 'static {
+    /// What this backend supports. `live` must be computed from the backend's real state on
+    /// every call; the default claims no live capability.
     fn capabilities(&self) -> BridgeCapabilities {
         planned_rage9_capabilities()
     }
@@ -713,9 +723,14 @@ pub trait Rage9NativeOps: Send + std::fmt::Debug + 'static {
         target_world: [f32; 3],
         pole_world: [f32; 3],
         weight: f32,
-    );
-    fn set_six_dof_effector(&mut self, params: SixDofEffectorParams);
-    fn set_pelvis_offset(&mut self, actor: EntityHandle, delta_world: [f32; 3], weight: f32);
+    ) -> OpOutcome;
+    fn set_six_dof_effector(&mut self, params: SixDofEffectorParams) -> OpOutcome;
+    fn set_pelvis_offset(
+        &mut self,
+        actor: EntityHandle,
+        delta_world: [f32; 3],
+        weight: f32,
+    ) -> OpOutcome;
     fn set_euphoria_stiffness(
         &mut self,
         actor: EntityHandle,
@@ -739,7 +754,7 @@ pub trait Rage9NativeOps: Send + std::fmt::Debug + 'static {
         additive: bool,
         weight: f32,
         overrides: &[BonePoseOverride],
-    );
+    ) -> OpOutcome;
 
     fn attach_prop(
         &mut self,
@@ -772,7 +787,7 @@ pub trait Rage9NativeOps: Send + std::fmt::Debug + 'static {
         drawable: i32,
         texture: i32,
         thickness_mm: f32,
-    );
+    ) -> OpOutcome;
     fn apply_garment_action(
         &mut self,
         _actor: EntityHandle,
@@ -780,7 +795,8 @@ pub trait Rage9NativeOps: Send + std::fmt::Debug + 'static {
         _state_id: u8,
         _action: GarmentActionKind,
         _thickness_mm: f32,
-    ) {
+    ) -> OpOutcome {
+        OpOutcome::Unsupported
     }
     fn reset_actor_cloth(&mut self, _actor: EntityHandle) {}
     fn set_ped_ik_control(
@@ -1505,9 +1521,38 @@ pub struct StubNativeOps {
     prop_model_min_max: BTreeMap<InternedId, ([f32; 3], [f32; 3])>,
     attached_props: BTreeMap<(EntityHandle, SceneInstanceId, InternedId), StubAttachedProp>,
     attached_prop_seq: u64,
+    /// Live capability set chosen by a test; `None` reports [`Self::RECORDED_CAPABILITIES`].
+    live_caps: Option<CapabilitySet>,
 }
 
 impl StubNativeOps {
+    /// What this recording double reports as live by default: every op it records. It has no
+    /// renderer, so it never draws a custom body.
+    pub const RECORDED_CAPABILITIES: CapabilitySet =
+        CapabilitySet::ALL.without(Capability::CustomBodyDraw);
+
+    /// Test hook: switches one live capability off or on. A skeleton pose or garment op whose
+    /// capability is off is not recorded and returns [`OpOutcome::Unsupported`].
+    pub fn set_capability(&mut self, cap: Capability, on: bool) {
+        let current = self.live_caps.unwrap_or(Self::RECORDED_CAPABILITIES);
+        self.live_caps = Some(current.with_if(cap, on));
+    }
+
+    /// The live capability set this double reports. Without
+    /// [`Capability::GameCommands`] nothing is supported.
+    pub fn live_capabilities(&self) -> CapabilitySet {
+        let caps = self.live_caps.unwrap_or(Self::RECORDED_CAPABILITIES);
+        if caps.contains(Capability::GameCommands) {
+            caps
+        } else {
+            CapabilitySet::EMPTY
+        }
+    }
+
+    fn records(&self, cap: Capability) -> bool {
+        self.live_capabilities().contains(cap)
+    }
+
     /// Register synthetic prop bounding-box half-extents (in meters) for deterministic offline tests.
     pub fn set_prop_model_half_extents(
         &mut self,
@@ -1752,6 +1797,13 @@ impl StubNativeOps {
 }
 
 impl Rage9NativeOps for StubNativeOps {
+    fn capabilities(&self) -> BridgeCapabilities {
+        BridgeCapabilities {
+            live: self.live_capabilities(),
+            ..planned_rage9_capabilities()
+        }
+    }
+
     fn is_entity_valid(&self, handle: EntityHandle) -> bool {
         handle.is_valid()
             && (self
@@ -1946,7 +1998,10 @@ impl Rage9NativeOps for StubNativeOps {
         target_world: [f32; 3],
         pole_world: [f32; 3],
         weight: f32,
-    ) {
+    ) -> OpOutcome {
+        if !self.records(Capability::SkeletonPose) {
+            return OpOutcome::Unsupported;
+        }
         self.recorded_calls
             .push(RecordedNativeCall::SetTwoBoneIkPin {
                 actor,
@@ -1955,20 +2010,34 @@ impl Rage9NativeOps for StubNativeOps {
                 pole_world,
                 weight,
             });
+        OpOutcome::Applied
     }
 
-    fn set_six_dof_effector(&mut self, params: SixDofEffectorParams) {
+    fn set_six_dof_effector(&mut self, params: SixDofEffectorParams) -> OpOutcome {
+        if !self.records(Capability::SkeletonPose) {
+            return OpOutcome::Unsupported;
+        }
         self.recorded_calls
             .push(RecordedNativeCall::SetSixDofEffector(params));
+        OpOutcome::Applied
     }
 
-    fn set_pelvis_offset(&mut self, actor: EntityHandle, delta_world: [f32; 3], weight: f32) {
+    fn set_pelvis_offset(
+        &mut self,
+        actor: EntityHandle,
+        delta_world: [f32; 3],
+        weight: f32,
+    ) -> OpOutcome {
+        if !self.records(Capability::SkeletonPose) {
+            return OpOutcome::Unsupported;
+        }
         self.recorded_calls
             .push(RecordedNativeCall::SetPelvisOffset {
                 actor,
                 delta_world,
                 weight,
             });
+        OpOutcome::Applied
     }
 
     fn set_euphoria_stiffness(
@@ -2026,7 +2095,10 @@ impl Rage9NativeOps for StubNativeOps {
         additive: bool,
         weight: f32,
         overrides: &[BonePoseOverride],
-    ) {
+    ) -> OpOutcome {
+        if !self.records(Capability::SkeletonPose) {
+            return OpOutcome::Unsupported;
+        }
         self.recorded_calls
             .push(RecordedNativeCall::ApplyBonePoseOverrides {
                 actor,
@@ -2036,6 +2108,7 @@ impl Rage9NativeOps for StubNativeOps {
                 weight,
                 overrides: overrides.to_vec(),
             });
+        OpOutcome::Applied
     }
 
     fn attach_prop(
@@ -2154,7 +2227,10 @@ impl Rage9NativeOps for StubNativeOps {
         drawable: i32,
         texture: i32,
         thickness_mm: f32,
-    ) {
+    ) -> OpOutcome {
+        if !self.records(Capability::GarmentState) {
+            return OpOutcome::Unsupported;
+        }
         self.recorded_calls
             .push(RecordedNativeCall::SetGarmentState {
                 actor,
@@ -2164,6 +2240,7 @@ impl Rage9NativeOps for StubNativeOps {
                 texture,
                 thickness_mm,
             });
+        OpOutcome::Applied
     }
 
     fn apply_garment_action(
@@ -2173,7 +2250,10 @@ impl Rage9NativeOps for StubNativeOps {
         state_id: u8,
         action: GarmentActionKind,
         thickness_mm: f32,
-    ) {
+    ) -> OpOutcome {
+        if !self.records(Capability::GarmentCategory) {
+            return OpOutcome::Unsupported;
+        }
         self.recorded_calls
             .push(RecordedNativeCall::ApplyGarmentAction {
                 actor,
@@ -2182,6 +2262,7 @@ impl Rage9NativeOps for StubNativeOps {
                 action,
                 thickness_mm,
             });
+        OpOutcome::Applied
     }
 
     fn reset_actor_cloth(&mut self, actor: EntityHandle) {
@@ -2910,6 +2991,82 @@ impl Rage9NativeOps for StubNativeOps {
                 value_i32,
             });
     }
+}
+
+/// The real state [`compute_live_capabilities`] decides from, read by
+/// [`Win32Rage9Ops::live_capability_inputs`]. Every field is an observation, never a plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveCapabilityInputs {
+    /// The backend the ops are attached through.
+    pub mode: LiveBackendMode,
+    /// The backend has something to call: ScriptHook exports are connected, or the direct
+    /// native table holds at least one handler.
+    pub backend_attached: bool,
+    /// State of the bound safety gate. `None` means no gate is bound, which only happens in
+    /// unit tests and offline tools: the live entry point binds the process gate before the
+    /// ops are used.
+    pub gate: Option<GateState>,
+    /// The `crSkeleton` entity-lookup symbol is configured (non-zero address).
+    pub skeleton_symbols_configured: bool,
+    /// The `crSkeleton` struct layout in use is a verified one.
+    pub skeleton_layout_verified: bool,
+    /// The `crSkeleton::Update` detour is installed.
+    pub skeleton_hook_installed: bool,
+    /// The installed detour is allowed to write bones.
+    pub skeleton_hook_write_enabled: bool,
+    /// The clothing natives a garment category action issues can be called.
+    pub garment_natives_resolved: bool,
+    /// The shape-test natives a world probe issues can be called.
+    pub probe_natives_resolved: bool,
+    /// The prompt registration natives can be called.
+    pub prompt_natives_resolved: bool,
+    /// A present hook that draws custom-body meshes is installed (DX12 only today).
+    pub custom_mesh_renderer_ready: bool,
+}
+
+impl LiveCapabilityInputs {
+    /// A backend with nothing behind it: stub mode, nothing configured, nothing installed.
+    pub const DETACHED: Self = Self {
+        mode: LiveBackendMode::StubFallback,
+        backend_attached: false,
+        gate: None,
+        skeleton_symbols_configured: false,
+        skeleton_layout_verified: false,
+        skeleton_hook_installed: false,
+        skeleton_hook_write_enabled: false,
+        garment_natives_resolved: false,
+        probe_natives_resolved: false,
+        prompt_natives_resolved: false,
+        custom_mesh_renderer_ready: false,
+    };
+}
+
+/// The live capability set of the Windows backend for a given state.
+///
+/// Nothing is supported unless natives can reach the game: the backend is attached (not
+/// [`LiveBackendMode::StubFallback`]) and the safety gate, when bound, is
+/// [`GateState::Confirmed`]. While the gate is `Unknown` or `Tripped` the set is empty.
+/// Each further capability then needs its own piece of real state.
+/// [`Capability::GarmentState`] is never in the set: this backend has no native that takes a
+/// Backlot garment state, so the op only reaches the recording stub.
+pub const fn compute_live_capabilities(inputs: LiveCapabilityInputs) -> CapabilitySet {
+    let natives_reach_game = !matches!(inputs.mode, LiveBackendMode::StubFallback)
+        && inputs.backend_attached
+        && matches!(inputs.gate, None | Some(GateState::Confirmed));
+    if !natives_reach_game {
+        return CapabilitySet::EMPTY;
+    }
+    let skeleton_pose = inputs.skeleton_symbols_configured
+        && inputs.skeleton_layout_verified
+        && inputs.skeleton_hook_installed
+        && inputs.skeleton_hook_write_enabled;
+    CapabilitySet::EMPTY
+        .with(Capability::GameCommands)
+        .with_if(Capability::SkeletonPose, skeleton_pose)
+        .with_if(Capability::GarmentCategory, inputs.garment_natives_resolved)
+        .with_if(Capability::CustomBodyDraw, inputs.custom_mesh_renderer_ready)
+        .with_if(Capability::WorldProbe, inputs.probe_natives_resolved)
+        .with_if(Capability::NativePrompt, inputs.prompt_natives_resolved)
 }
 
 /// Execution backend selected for [`Win32Rage9Ops`].
@@ -5317,6 +5474,96 @@ impl Win32Rage9Ops {
         self.safety_gate = Some(gate);
     }
 
+    /// Whether `canonical_hash` has something to call in the current mode. ScriptHook resolves
+    /// natives itself at call time and offers no lookup, so there a connected export table is
+    /// all that can be known; the direct table is checked entry by entry.
+    fn native_resolvable(&self, canonical_hash: u64) -> bool {
+        match self.mode {
+            LiveBackendMode::StubFallback => false,
+            LiveBackendMode::ScriptHookRdr2 => self.scripthook.is_some(),
+            LiveBackendMode::DirectRage => self
+                .direct_natives
+                .resolve_handler_va(self.crossmap.as_ref(), canonical_hash)
+                .is_some(),
+        }
+    }
+
+    /// The capability inputs that cost only a few atomic loads: backend, gate and skeleton
+    /// state. The per-native lookups and the renderer state are left off, so this is what the
+    /// per-op pose path reads.
+    fn core_capability_inputs(&self) -> LiveCapabilityInputs {
+        let hook = cr_skeleton_hook_stats();
+        LiveCapabilityInputs {
+            mode: self.mode,
+            backend_attached: match self.mode {
+                LiveBackendMode::StubFallback => false,
+                LiveBackendMode::ScriptHookRdr2 => self.scripthook.is_some(),
+                LiveBackendMode::DirectRage => !self.direct_natives.is_empty(),
+            },
+            gate: self.safety_gate.map(SafetyGate::state),
+            skeleton_symbols_configured: self.handle_to_entity_va != 0,
+            skeleton_layout_verified: self.skeleton_layout.is_verified(),
+            skeleton_hook_installed: hook.installed,
+            skeleton_hook_write_enabled: hook.write_enabled,
+            ..LiveCapabilityInputs::DETACHED
+        }
+    }
+
+    /// Reads the state the live capability set is computed from. Allocates nothing.
+    pub fn live_capability_inputs(&self) -> LiveCapabilityInputs {
+        use crate::rdr2_natives;
+        LiveCapabilityInputs {
+            garment_natives_resolved: [
+                rdr2_natives::REMOVE_SHOP_ITEM_FROM_PED_BY_CATEGORY,
+                rdr2_natives::UPDATE_SHOP_ITEM_WEARABLE_STATE,
+                rdr2_natives::APPLY_SHOP_ITEM_TO_PED,
+                rdr2_natives::UPDATE_PED_VARIATION,
+            ]
+            .iter()
+            .all(|&hash| self.native_resolvable(hash)),
+            probe_natives_resolved: [
+                rdr2_natives::START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE,
+                rdr2_natives::GET_SHAPE_TEST_RESULT,
+            ]
+            .iter()
+            .all(|&hash| self.native_resolvable(hash)),
+            prompt_natives_resolved: [
+                rdr2_natives::UI_PROMPT_REGISTER_BEGIN,
+                rdr2_natives::UI_PROMPT_REGISTER_END,
+            ]
+            .iter()
+            .all(|&hash| self.native_resolvable(hash)),
+            custom_mesh_renderer_ready: active_render_backend() == ActiveRenderBackend::Dx12
+                && global_overlay_queue().is_hook_installed(),
+            ..self.core_capability_inputs()
+        }
+    }
+
+    /// What this backend can really do right now. See [`compute_live_capabilities`].
+    pub fn live_capabilities(&self) -> CapabilitySet {
+        compute_live_capabilities(self.live_capability_inputs())
+    }
+
+    /// Whether a native issued now would reach the game: attached, and the gate allows it.
+    fn natives_reach_game(&self) -> bool {
+        compute_live_capabilities(self.core_capability_inputs())
+            .contains(Capability::GameCommands)
+    }
+
+    /// Outcome of a skeleton pose request that asked for something. `resolved` says whether
+    /// the actor's live skeleton and the bones the request needs were found.
+    fn pose_outcome(&self, resolved: bool) -> OpOutcome {
+        if !compute_live_capabilities(self.core_capability_inputs())
+            .contains(Capability::SkeletonPose)
+        {
+            OpOutcome::Unsupported
+        } else if resolved {
+            OpOutcome::Applied
+        } else {
+            OpOutcome::Failed
+        }
+    }
+
     fn gate_allows_native(&self, canonical_hash: u64) -> bool {
         let Some(gate) = self.safety_gate else {
             return true;
@@ -5799,7 +6046,10 @@ fn ground_normal_from_surface_hit(hit: Option<SurfaceHit>) -> [f32; 3] {
 
 impl Rage9NativeOps for Win32Rage9Ops {
     fn capabilities(&self) -> BridgeCapabilities {
-        self.inner.capabilities()
+        BridgeCapabilities {
+            live: self.live_capabilities(),
+            ..planned_rage9_capabilities()
+        }
     }
 
     fn is_entity_valid(&self, handle: EntityHandle) -> bool {
@@ -7365,14 +7615,14 @@ impl Rage9NativeOps for Win32Rage9Ops {
         target_world: [f32; 3],
         pole_world: [f32; 3],
         weight: f32,
-    ) {
+    ) -> OpOutcome {
         if self.mode == LiveBackendMode::StubFallback {
             self.inner
                 .set_two_bone_ik_pin(actor, limb, target_world, pole_world, weight);
         }
         let slot_idx = limb as usize;
         if slot_idx >= 4 {
-            return;
+            return self.pose_outcome(false);
         }
         let active_pin = weight.is_finite()
             && weight > 1e-4
@@ -7396,7 +7646,7 @@ impl Rage9NativeOps for Win32Rage9Ops {
                     self.publish_active_skeleton_actors(tick);
                 }
             }
-            return;
+            return OpOutcome::Applied;
         }
 
         let ped = Self::resolve_entity_id(actor);
@@ -7410,12 +7660,12 @@ impl Rage9NativeOps for Win32Rage9Ops {
             None
         };
         let Some(skel) = cached_skel else {
-            return;
+            return self.pose_outcome(false);
         };
         let Some((upper_parent_idx, upper_idx, mid_idx, end_idx)) =
             skel.resolve_limb_chain(limb, &self.bone_map)
         else {
-            return;
+            return self.pose_outcome(false);
         };
         let (pelvis_bone_idx, pelvis_parent_idx) = skel
             .resolve_pelvis_offset_target(&self.bone_map)
@@ -7459,9 +7709,10 @@ impl Rage9NativeOps for Win32Rage9Ops {
             let tick = self.skeleton_tick.saturating_add(1);
             self.publish_active_skeleton_actors(tick);
         }
+        self.pose_outcome(true)
     }
 
-    fn set_six_dof_effector(&mut self, params: SixDofEffectorParams) {
+    fn set_six_dof_effector(&mut self, params: SixDofEffectorParams) -> OpOutcome {
         if self.mode == LiveBackendMode::StubFallback {
             self.inner.set_six_dof_effector(params);
         }
@@ -7472,7 +7723,7 @@ impl Rage9NativeOps for Win32Rage9Ops {
             backlot_bridge::bones::SKEL_R_FOOT => Some(LimbSlot::RightFoot),
             _ => None,
         }) else {
-            return;
+            return self.pose_outcome(false);
         };
         let slot_idx = limb as usize;
         let pos_w = if params.position_weight.is_finite() {
@@ -7506,7 +7757,7 @@ impl Rage9NativeOps for Win32Rage9Ops {
                     self.publish_active_skeleton_actors(tick);
                 }
             }
-            return;
+            return OpOutcome::Applied;
         }
 
         let ped = Self::resolve_entity_id(params.actor);
@@ -7520,12 +7771,12 @@ impl Rage9NativeOps for Win32Rage9Ops {
             None
         };
         let Some(skel) = cached_skel else {
-            return;
+            return self.pose_outcome(false);
         };
         let Some((upper_parent_idx, upper_idx, mid_idx, end_idx)) =
             skel.resolve_limb_chain(limb, &self.bone_map)
         else {
-            return;
+            return self.pose_outcome(false);
         };
         let end_live_rest_obj_rot = skel
             .canonical_bone_indices
@@ -7612,9 +7863,10 @@ impl Rage9NativeOps for Win32Rage9Ops {
             let tick = self.skeleton_tick.saturating_add(1);
             self.publish_active_skeleton_actors(tick);
         }
+        self.pose_outcome(true)
     }
 
-    fn set_pelvis_offset(&mut self, actor: EntityHandle, delta_world: [f32; 3], weight: f32) {
+    fn set_pelvis_offset(&mut self, actor: EntityHandle, delta_world: [f32; 3], weight: f32) -> OpOutcome {
         if self.mode == LiveBackendMode::StubFallback {
             self.inner.set_pelvis_offset(actor, delta_world, weight);
         }
@@ -7643,7 +7895,7 @@ impl Rage9NativeOps for Win32Rage9Ops {
                     self.publish_active_skeleton_actors(tick);
                 }
             }
-            return;
+            return OpOutcome::Applied;
         }
 
         let ped = Self::resolve_entity_id(actor);
@@ -7657,12 +7909,12 @@ impl Rage9NativeOps for Win32Rage9Ops {
             None
         };
         let Some(skel) = cached_skel else {
-            return;
+            return self.pose_outcome(false);
         };
         let Some((pelvis_bone_idx, pelvis_parent_idx)) =
             skel.resolve_pelvis_offset_target(&self.bone_map)
         else {
-            return;
+            return self.pose_outcome(false);
         };
 
         let state = self
@@ -7693,6 +7945,7 @@ impl Rage9NativeOps for Win32Rage9Ops {
             let tick = self.skeleton_tick.saturating_add(1);
             self.publish_active_skeleton_actors(tick);
         }
+        self.pose_outcome(true)
     }
 
     fn set_euphoria_stiffness(
@@ -7751,7 +8004,7 @@ impl Rage9NativeOps for Win32Rage9Ops {
         additive: bool,
         weight: f32,
         overrides: &[BonePoseOverride],
-    ) {
+    ) -> OpOutcome {
         if self.mode == LiveBackendMode::StubFallback {
             self.inner.apply_bone_pose_overrides(
                 actor,
@@ -7789,7 +8042,7 @@ impl Rage9NativeOps for Win32Rage9Ops {
                     self.publish_active_skeleton_actors(tick);
                 }
             }
-            return;
+            return OpOutcome::Applied;
         }
 
         // Pre-resolve live `crSkeleton*`, composite bone indices, and rest-pose orientations on
@@ -7806,6 +8059,9 @@ impl Rage9NativeOps for Win32Rage9Ops {
             None
         };
 
+        // Without a resolved live skeleton the layer is still queued by bone name, but the
+        // worker hook has no `crSkeleton*` to match it to: reported as failed, not applied.
+        let skeleton_resolved = cached_skel.is_some();
         let mut root_writes = Vec::new();
         let mut pre_skin_writes = Vec::new();
         let mut post_facial_writes = Vec::new();
@@ -8188,6 +8444,7 @@ impl Rage9NativeOps for Win32Rage9Ops {
             let tick = self.skeleton_tick.saturating_add(1);
             self.publish_active_skeleton_actors(tick);
         }
+        self.pose_outcome(skeleton_resolved)
     }
 
     fn attach_prop(
@@ -8349,9 +8606,13 @@ impl Rage9NativeOps for Win32Rage9Ops {
         drawable: i32,
         texture: i32,
         thickness_mm: f32,
-    ) {
-        self.inner
+    ) -> OpOutcome {
+        // Recorded for offline inspection only. No RDR2 native takes a Backlot garment state,
+        // so nothing reaches the game; clothing changes go through `apply_garment_action`.
+        let _ = self
+            .inner
             .set_garment_state(actor, slot, state, drawable, texture, thickness_mm);
+        OpOutcome::Unsupported
     }
 
     fn apply_garment_action(
@@ -8361,8 +8622,9 @@ impl Rage9NativeOps for Win32Rage9Ops {
         state_id: u8,
         action: GarmentActionKind,
         thickness_mm: f32,
-    ) {
-        self.inner
+    ) -> OpOutcome {
+        let _ = self
+            .inner
             .apply_garment_action(actor, slot_id, state_id, action, thickness_mm);
         let ped = Self::resolve_entity_id(actor);
         if ped != 0 {
@@ -8390,10 +8652,14 @@ impl Rage9NativeOps for Win32Rage9Ops {
             }
         }
         if self.mode == LiveBackendMode::StubFallback {
-            return;
+            return OpOutcome::Unsupported;
         }
         if ped == 0 {
-            return;
+            return if self.natives_reach_game() {
+                OpOutcome::Failed
+            } else {
+                OpOutcome::Unsupported
+            };
         }
         use crate::rdr2_natives;
         use crate::scripthook_rdr2::{arg_bool, arg_i32};
@@ -8405,6 +8671,11 @@ impl Rage9NativeOps for Win32Rage9Ops {
             .map_or(&[], rdr2_natives::rdr2_garment_slot_categories);
         let mut unsupported_slot = false;
         let mut needs_flush = false;
+        // A native the action needed did not go through (refused by the gate, unresolved, or
+        // faulted): the action is reported as failed rather than applied.
+        let mut native_refused = false;
+        // Stored above but read by no hook or draw filter yet: nothing changes in the game.
+        let mut stored_only = false;
         match action {
             GarmentActionKind::RemoveCategory { category_hash, .. } => {
                 if category_hash != 0 {
@@ -8420,6 +8691,7 @@ impl Rage9NativeOps for Win32Rage9Ops {
                         )
                         .is_some();
                     needs_flush = ok;
+                    native_refused |= !ok;
                 } else if slot_cats.is_empty() {
                     unsupported_slot = true;
                 } else {
@@ -8432,6 +8704,8 @@ impl Rage9NativeOps for Win32Rage9Ops {
                             .is_some()
                         {
                             needs_flush = true;
+                        } else {
+                            native_refused = true;
                         }
                     }
                 }
@@ -8443,22 +8717,26 @@ impl Rage9NativeOps for Win32Rage9Ops {
                     let comps = self.snapshot_ped_shop_components(ped);
                     let mut matched_any = false;
                     for comp in &comps {
-                        if slot_cats.contains(&comp.category_hash)
-                            && self
-                                .call_native_readonly(
-                                    rdr2_natives::UPDATE_SHOP_ITEM_WEARABLE_STATE,
-                                    &[
-                                        arg_i32(ped),
-                                        u64::from(comp.component_hash),
-                                        u64::from(state_hash),
-                                        arg_bool(true),
-                                        arg_bool(false),
-                                        arg_bool(false),
-                                    ],
-                                )
-                                .is_some()
+                        if !slot_cats.contains(&comp.category_hash) {
+                            continue;
+                        }
+                        if self
+                            .call_native_readonly(
+                                rdr2_natives::UPDATE_SHOP_ITEM_WEARABLE_STATE,
+                                &[
+                                    arg_i32(ped),
+                                    u64::from(comp.component_hash),
+                                    u64::from(state_hash),
+                                    arg_bool(true),
+                                    arg_bool(false),
+                                    arg_bool(false),
+                                ],
+                            )
+                            .is_some()
                         {
                             matched_any = true;
+                        } else {
+                            native_refused = true;
                         }
                     }
                     needs_flush = matched_any;
@@ -8479,11 +8757,13 @@ impl Rage9NativeOps for Win32Rage9Ops {
                         )
                         .is_some();
                     needs_flush = ok;
+                    native_refused |= !ok;
                 }
             }
             GarmentActionKind::ExpressionSquash { .. } | GarmentActionKind::SubMeshMask { .. } => {
-                // Applied by pre-expression `crFrame` hook / VS2 `grmModel` draw filter without
-                // reallocating CPedDrawable unless component geometry changed.
+                // Meant for the pre-expression `crFrame` hook / VS2 `grmModel` draw filter.
+                // Neither reads the stored value yet, so the action is reported unsupported.
+                stored_only = true;
             }
         }
 
@@ -8493,7 +8773,7 @@ impl Rage9NativeOps for Win32Rage9Ops {
                 format!("ped={ped} slot={slot_id} state={state_id} unsupported_slot=true"),
                 false,
             );
-            return;
+            return OpOutcome::Unsupported;
         }
         let flushed = if needs_flush {
             self.flush_ped_variation(ped)
@@ -8505,6 +8785,13 @@ impl Rage9NativeOps for Win32Rage9Ops {
             format!("ped={ped} slot={slot_id} state={state_id} flushed={flushed}"),
             flushed,
         );
+        if stored_only || !self.natives_reach_game() {
+            OpOutcome::Unsupported
+        } else if native_refused || !flushed {
+            OpOutcome::Failed
+        } else {
+            OpOutcome::Applied
+        }
     }
 
     fn reset_actor_cloth(&mut self, actor: EntityHandle) {
@@ -10216,6 +10503,11 @@ pub struct Rage9Bridge<O: Rage9NativeOps = StubNativeOps> {
     inbound_events: Vec<InterceptedGameEvent>,
     vfs_interceptor: VfsDeviceInterceptor,
     world_perception_scanner: crate::world_perception::Rage8WorldPerceptionScanner,
+    /// Ops the backend could not carry out since the last `take_op_report`.
+    op_report: OpReport,
+    /// The command being executed is a garment state that only records the garment action
+    /// after it (see [`BridgeOp::is_garment_action_record`]): its outcome is not reported.
+    garment_state_is_record: bool,
 }
 
 impl Default for Rage9Bridge<StubNativeOps> {
@@ -10243,7 +10535,36 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
             inbound_events: Vec::new(),
             vfs_interceptor: VfsDeviceInterceptor::new(),
             world_perception_scanner: crate::world_perception::Rage8WorldPerceptionScanner::new(),
+            op_report: OpReport::EMPTY,
+            garment_state_is_record: false,
         }
+    }
+
+    /// Records what the ops layer did with a command that asked for something. A command
+    /// that only clears state is never reported. Two bit sets: no allocation.
+    fn note_op_outcome(&mut self, cmd: &SceneCommand, outcome: OpOutcome) {
+        if outcome.is_applied() {
+            return;
+        }
+        let Some(mut op) = BridgeOp::of_command(cmd) else {
+            return;
+        };
+        if op == BridgeOp::GarmentState && self.garment_state_is_record {
+            return;
+        }
+        // The backend supports clothing categories but refused this action: the slot has no
+        // category in this engine. Reported apart from "clothing is not available at all".
+        if op == BridgeOp::GarmentCategoryAction
+            && outcome == OpOutcome::Unsupported
+            && self
+                .ops
+                .capabilities()
+                .live
+                .contains(Capability::GarmentCategory)
+        {
+            op = BridgeOp::GarmentUncategorizedSlot;
+        }
+        self.op_report.record(op, outcome);
     }
 
     /// Publish a new virtual mount snapshot into the bridge's read-only `fiDevice` interceptor.
@@ -10482,8 +10803,10 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
                     *dropped += 1;
                     return;
                 }
-                self.ops
+                let outcome = self
+                    .ops
                     .set_two_bone_ik_pin(*actor, *limb, *target_world, *pole_world, *weight);
+                self.note_op_outcome(cmd, outcome);
             }
             SceneCommand::SetSixDofEffector {
                 actor,
@@ -10500,7 +10823,7 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
                     *dropped += 1;
                     return;
                 }
-                self.ops.set_six_dof_effector(SixDofEffectorParams {
+                let outcome = self.ops.set_six_dof_effector(SixDofEffectorParams {
                     actor: *actor,
                     source_bone_id: *source_bone_id,
                     source_offset_local: *source_offset_local,
@@ -10511,6 +10834,7 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
                     orientation_weight: *orientation_weight,
                     align_mode: *align_mode,
                 });
+                self.note_op_outcome(cmd, outcome);
             }
             SceneCommand::SetPelvisOffset {
                 actor,
@@ -10521,7 +10845,8 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
                     *dropped += 1;
                     return;
                 }
-                self.ops.set_pelvis_offset(*actor, *delta_world, *weight);
+                let outcome = self.ops.set_pelvis_offset(*actor, *delta_world, *weight);
+                self.note_op_outcome(cmd, outcome);
             }
             SceneCommand::SetEuphoriaStiffness {
                 actor,
@@ -10582,7 +10907,7 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
                     *dropped += 1;
                     return;
                 }
-                self.ops.apply_bone_pose_overrides(
+                let outcome = self.ops.apply_bone_pose_overrides(
                     *actor,
                     *clip_hash,
                     *bone_mask,
@@ -10590,6 +10915,7 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
                     *weight,
                     overrides,
                 );
+                self.note_op_outcome(cmd, outcome);
             }
             SceneCommand::SetEuphoriaVelocityHandoff {
                 actor,
@@ -10764,7 +11090,7 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
                     *dropped += 1;
                     return;
                 }
-                self.ops.set_garment_state(
+                let outcome = self.ops.set_garment_state(
                     *actor,
                     *slot,
                     *state,
@@ -10772,6 +11098,7 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
                     *texture,
                     *thickness_mm,
                 );
+                self.note_op_outcome(cmd, outcome);
             }
             SceneCommand::ApplyGarmentAction {
                 actor,
@@ -10784,13 +11111,14 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
                     *dropped += 1;
                     return;
                 }
-                self.ops.apply_garment_action(
+                let outcome = self.ops.apply_garment_action(
                     *actor,
                     *slot_id,
                     *state_id,
                     *action,
                     *thickness_mm,
                 );
+                self.note_op_outcome(cmd, outcome);
             }
             SceneCommand::ResetActorCloth { actor } => {
                 if !self.is_valid_entity(*actor) {
@@ -11480,6 +11808,10 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
         self.ops.capabilities()
     }
 
+    fn take_op_report(&mut self) -> OpReport {
+        self.op_report.take()
+    }
+
     fn capture_snapshot(&mut self, tick: TickId, out: &mut WorldSnapshot) {
         if !self.enforce_fiber_affinity() {
             out.clear_in_place();
@@ -11518,10 +11850,11 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
         let mut dropped = 0u32;
         let mut touched_no_collision_pairs: Vec<(EntityHandle, EntityHandle)> = Vec::new();
 
-        for stamped in cmds {
+        for (index, stamped) in cmds.iter().enumerate() {
             if let SceneCommand::SetPairwiseNoCollision { a, b, .. } = &stamped.command {
                 touched_no_collision_pairs.push(Self::canonical_pair(*a, *b));
             }
+            self.garment_state_is_record = BridgeOp::is_garment_action_record(cmds, index);
             match stamped.command.domain() {
                 CommandDomain::Anim => self.exec_anim_domain(&stamped.command, &mut dropped),
                 CommandDomain::Ped => self.exec_ped_domain(&stamped.command, &mut dropped),
@@ -11545,6 +11878,7 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
         // Re-apply persistent per-frame RAGE invariants (e.g., pairwise `thisFrameOnly=true`
         // no-collision) for any active pairs not already issued in this tick's command batch.
         self.reapply_frame_invariants_excluding(&touched_no_collision_pairs);
+        self.garment_state_is_record = false;
         // Publish accumulated skeleton overrides cleanly ONCE at the end of `execute_commands`.
         self.ops.end_command_batch(tick);
 
@@ -16959,5 +17293,583 @@ mod tests {
         // Flushing ped variation invalidates `live_skeleton_cache[77]` immediately to avoid dangling crSkeleton*.
         assert!(ops.flush_ped_variation(77));
         assert!(ops.resolve_actor_native_binding(actor).is_none());
+    }
+
+    #[test]
+    fn live_capabilities_need_an_attached_backend_a_confirmed_gate_and_real_state() {
+        let base = CapabilitySet::EMPTY.with(Capability::GameCommands);
+        let attached = LiveCapabilityInputs {
+            mode: LiveBackendMode::DirectRage,
+            backend_attached: true,
+            ..LiveCapabilityInputs::DETACHED
+        };
+
+        // Stub mode supports nothing; an attached backend with nothing else known can only
+        // issue natives.
+        assert_eq!(
+            compute_live_capabilities(LiveCapabilityInputs::DETACHED),
+            CapabilitySet::EMPTY
+        );
+        assert_eq!(compute_live_capabilities(attached), base);
+
+        // The gate: unbound or confirmed lets natives through, unknown and tripped do not.
+        for (gate, expected) in [
+            (None, base),
+            (Some(GateState::Unknown), CapabilitySet::EMPTY),
+            (Some(GateState::Confirmed), base),
+            (Some(GateState::Tripped), CapabilitySet::EMPTY),
+        ] {
+            assert_eq!(
+                compute_live_capabilities(LiveCapabilityInputs { gate, ..attached }),
+                expected,
+                "gate {gate:?}"
+            );
+        }
+
+        // Skeleton pose needs the symbols, a verified layout, the detour and write permission.
+        let armed = LiveCapabilityInputs {
+            skeleton_symbols_configured: true,
+            skeleton_layout_verified: true,
+            skeleton_hook_installed: true,
+            skeleton_hook_write_enabled: true,
+            ..attached
+        };
+        assert_eq!(
+            compute_live_capabilities(armed),
+            base.with(Capability::SkeletonPose)
+        );
+        for missing in 0..4 {
+            let mut inputs = armed;
+            match missing {
+                0 => inputs.skeleton_symbols_configured = false,
+                1 => inputs.skeleton_layout_verified = false,
+                2 => inputs.skeleton_hook_installed = false,
+                _ => inputs.skeleton_hook_write_enabled = false,
+            }
+            assert_eq!(compute_live_capabilities(inputs), base, "missing {missing}");
+        }
+
+        // Each remaining capability follows exactly one observation.
+        for (cap, inputs) in [
+            (
+                Capability::GarmentCategory,
+                LiveCapabilityInputs {
+                    garment_natives_resolved: true,
+                    ..attached
+                },
+            ),
+            (
+                Capability::WorldProbe,
+                LiveCapabilityInputs {
+                    probe_natives_resolved: true,
+                    ..attached
+                },
+            ),
+            (
+                Capability::NativePrompt,
+                LiveCapabilityInputs {
+                    prompt_natives_resolved: true,
+                    ..attached
+                },
+            ),
+            (
+                Capability::CustomBodyDraw,
+                LiveCapabilityInputs {
+                    custom_mesh_renderer_ready: true,
+                    ..attached
+                },
+            ),
+        ] {
+            assert_eq!(compute_live_capabilities(inputs), base.with(cap));
+        }
+
+        // Every combination: nothing without natives reaching the game, and never a garment
+        // state, which this backend has no native for.
+        let flag = |bits: u32, i: u32| bits & (1 << i) != 0;
+        for bits in 0u32..(1 << 9) {
+            for mode in [
+                LiveBackendMode::StubFallback,
+                LiveBackendMode::ScriptHookRdr2,
+                LiveBackendMode::DirectRage,
+            ] {
+                for gate in [
+                    None,
+                    Some(GateState::Unknown),
+                    Some(GateState::Confirmed),
+                    Some(GateState::Tripped),
+                ] {
+                    let inputs = LiveCapabilityInputs {
+                        mode,
+                        backend_attached: flag(bits, 0),
+                        gate,
+                        skeleton_symbols_configured: flag(bits, 1),
+                        skeleton_layout_verified: flag(bits, 2),
+                        skeleton_hook_installed: flag(bits, 3),
+                        skeleton_hook_write_enabled: flag(bits, 4),
+                        garment_natives_resolved: flag(bits, 5),
+                        probe_natives_resolved: flag(bits, 6),
+                        prompt_natives_resolved: flag(bits, 7),
+                        custom_mesh_renderer_ready: flag(bits, 8),
+                    };
+                    let caps = compute_live_capabilities(inputs);
+                    let reach = mode != LiveBackendMode::StubFallback
+                        && inputs.backend_attached
+                        && matches!(gate, None | Some(GateState::Confirmed));
+                    assert_eq!(caps.contains(Capability::GameCommands), reach);
+                    assert!(reach || caps.is_empty(), "{inputs:?} -> {caps:?}");
+                    assert!(!caps.contains(Capability::GarmentState));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn win32_ops_compute_live_capabilities_from_their_own_state() {
+        use crate::rdr2_natives;
+
+        static GATE: SafetyGate = SafetyGate::new(1);
+        unsafe extern "C" fn answers_one(ctx: *mut ScrNativeCallContext) {
+            unsafe { &mut *ctx }.set_result_u64(1);
+        }
+        let base = CapabilitySet::EMPTY.with(Capability::GameCommands);
+
+        // Stub fallback, and a direct table with nothing in it, never reach the game.
+        let stub = Win32Rage9Ops::new_stub_fallback();
+        assert_eq!(stub.live_capability_inputs().mode, LiveBackendMode::StubFallback);
+        assert_eq!(stub.capabilities().live, CapabilitySet::EMPTY);
+        let empty =
+            Win32Rage9Ops::from_direct_natives(LiveNativeHandlerTable::new(), None, None, 0);
+        assert_eq!(empty.capabilities().live, CapabilitySet::EMPTY);
+
+        let mut table = LiveNativeHandlerTable::new();
+        table.register(rdr2_natives::GET_ENTITY_HEALTH, answers_one);
+        let mut ops = Win32Rage9Ops::from_direct_natives(table.clone(), None, None, 0);
+        ops.bind_safety_gate(&GATE);
+
+        // Gate unknown: nothing is supported, whatever else is in place.
+        assert_eq!(GATE.state(), GateState::Unknown);
+        assert_eq!(ops.live_capability_inputs().gate, Some(GateState::Unknown));
+        assert_eq!(ops.capabilities().live, CapabilitySet::EMPTY);
+
+        // Gate confirmed: natives go through, but the table has no clothing, probe or prompt
+        // natives and no skeleton symbols are configured.
+        GATE.observe(SessionProbe::SinglePlayer, false);
+        assert!(GATE.is_confirmed());
+        let inputs = ops.live_capability_inputs();
+        assert!(inputs.backend_attached);
+        assert!(!inputs.skeleton_symbols_configured);
+        assert!(!inputs.garment_natives_resolved);
+        assert!(!inputs.probe_natives_resolved);
+        assert!(!inputs.prompt_natives_resolved);
+        assert_eq!(compute_live_capabilities(inputs), base);
+        assert!(ops.capabilities().live.contains(Capability::GameCommands));
+        assert!(!ops.capabilities().live.contains(Capability::SkeletonPose));
+
+        // Skeleton symbols configured with a verified layout: pose is supported exactly when
+        // the detour is also installed and writing (process state the test does not own).
+        ops.configure_cr_skeleton(
+            0x1_4000_0000,
+            SkeletonLayoutSpec::rdr2_rage8(),
+            BoneIdMap::rdr2_rage8(),
+        );
+        let inputs = ops.live_capability_inputs();
+        assert!(inputs.skeleton_symbols_configured && inputs.skeleton_layout_verified);
+        assert!(compute_live_capabilities(LiveCapabilityInputs {
+            skeleton_hook_installed: true,
+            skeleton_hook_write_enabled: true,
+            ..inputs
+        })
+        .contains(Capability::SkeletonPose));
+        assert!(!compute_live_capabilities(LiveCapabilityInputs {
+            skeleton_hook_installed: false,
+            ..inputs
+        })
+        .contains(Capability::SkeletonPose));
+
+        // An unverified layout, or no symbol address, is reported as it is.
+        ops.configure_cr_skeleton(
+            0x1_4000_0000,
+            SkeletonLayoutSpec::gta6_rage9_unverified(),
+            BoneIdMap::rdr2_rage8(),
+        );
+        assert!(!ops.live_capability_inputs().skeleton_layout_verified);
+        assert!(!ops.capabilities().live.contains(Capability::SkeletonPose));
+        ops.configure_cr_skeleton(0, SkeletonLayoutSpec::rdr2_rage8(), BoneIdMap::rdr2_rage8());
+        assert!(!ops.live_capability_inputs().skeleton_symbols_configured);
+        assert!(!ops.capabilities().live.contains(Capability::SkeletonPose));
+
+        // Clothing, probes and prompts appear only once every native they issue resolves.
+        let mut partial = table.clone();
+        partial.register(rdr2_natives::REMOVE_SHOP_ITEM_FROM_PED_BY_CATEGORY, answers_one);
+        partial.register(rdr2_natives::GET_SHAPE_TEST_RESULT, answers_one);
+        partial.register(rdr2_natives::UI_PROMPT_REGISTER_BEGIN, answers_one);
+        let mut partial_ops = Win32Rage9Ops::from_direct_natives(partial, None, None, 0);
+        partial_ops.bind_safety_gate(&GATE);
+        assert_eq!(partial_ops.capabilities().live, base);
+
+        let mut full = table;
+        for hash in [
+            rdr2_natives::REMOVE_SHOP_ITEM_FROM_PED_BY_CATEGORY,
+            rdr2_natives::UPDATE_SHOP_ITEM_WEARABLE_STATE,
+            rdr2_natives::APPLY_SHOP_ITEM_TO_PED,
+            rdr2_natives::UPDATE_PED_VARIATION,
+            rdr2_natives::START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE,
+            rdr2_natives::GET_SHAPE_TEST_RESULT,
+            rdr2_natives::UI_PROMPT_REGISTER_BEGIN,
+            rdr2_natives::UI_PROMPT_REGISTER_END,
+        ] {
+            full.register(hash, answers_one);
+        }
+        let mut full_ops = Win32Rage9Ops::from_direct_natives(full, None, None, 0);
+        full_ops.bind_safety_gate(&GATE);
+        let live = full_ops.capabilities().live;
+        assert!(live.contains(Capability::GarmentCategory));
+        assert!(live.contains(Capability::WorldProbe));
+        assert!(live.contains(Capability::NativePrompt));
+        assert!(!live.contains(Capability::GarmentState));
+        // The design-tier flags are separate from the live set and stay as planned.
+        assert!(full_ops.capabilities().supports_two_bone_ik);
+
+        // Gate tripped: nothing is supported any more, on any of them.
+        GATE.trip();
+        assert_eq!(ops.capabilities().live, CapabilitySet::EMPTY);
+        assert_eq!(partial_ops.capabilities().live, CapabilitySet::EMPTY);
+        assert_eq!(full_ops.capabilities().live, CapabilitySet::EMPTY);
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn win32_ops_report_unsupported_and_failed_ops_instead_of_silent_success() {
+        use crate::rdr2_natives;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        static GATE: SafetyGate = SafetyGate::new(1);
+        unsafe extern "C" fn counted(ctx: *mut ScrNativeCallContext) {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            unsafe { &mut *ctx }.set_result_u64(1);
+        }
+
+        let actor = EntityHandle::new(77, 1);
+        let pose = [BonePoseOverride {
+            bone_id: backlot_bridge::bones::SKEL_L_HAND,
+            local_translation: None,
+            local_rotation: Some([0.0, 0.0, 0.0, 1.0]),
+            local_scale: None,
+            weight: 1.0,
+        }];
+        let effector = SixDofEffectorParams {
+            actor,
+            source_bone_id: backlot_bridge::bones::SKEL_L_HAND,
+            source_offset_local: [0.0; 3],
+            source_rot_local: [0.0, 0.0, 0.0, 1.0],
+            target_world: [0.1, 0.2, 0.3],
+            target_rot: None,
+            position_weight: 1.0,
+            orientation_weight: 0.0,
+            align_mode: 0,
+        };
+        let outerwear = backlot_bridge::GarmentSlotId::Outerwear.as_u8();
+        let remove_coat = GarmentActionKind::RemoveCategory {
+            category_hash: rdr2_natives::PED_CATEGORY_COATS,
+            drop_as_prop: false,
+        };
+
+        // Stub fallback: every request that asks for something is unsupported; a request
+        // that only clears state always succeeds.
+        let mut stub = Win32Rage9Ops::new_stub_fallback();
+        assert_eq!(
+            stub.set_garment_state(actor, outerwear, 1, 0, 0, 2.0),
+            OpOutcome::Unsupported
+        );
+        assert_eq!(
+            stub.apply_bone_pose_overrides(actor, 1, 2, false, 1.0, &pose),
+            OpOutcome::Unsupported
+        );
+        assert_eq!(
+            stub.apply_bone_pose_overrides(actor, 1, 2, false, 0.0, &pose),
+            OpOutcome::Applied
+        );
+        assert_eq!(
+            stub.set_two_bone_ik_pin(actor, LimbSlot::LeftHand, [0.1; 3], [0.0, 1.0, 0.0], 1.0),
+            OpOutcome::Unsupported
+        );
+        assert_eq!(
+            stub.set_two_bone_ik_pin(actor, LimbSlot::LeftHand, [0.1; 3], [0.0, 1.0, 0.0], 0.0),
+            OpOutcome::Applied
+        );
+        assert_eq!(stub.set_six_dof_effector(effector), OpOutcome::Unsupported);
+        assert_eq!(
+            stub.set_pelvis_offset(actor, [0.0, 0.0, 0.05], 1.0),
+            OpOutcome::Unsupported
+        );
+        assert_eq!(
+            stub.apply_garment_action(actor, outerwear, 2, remove_coat, 0.0),
+            OpOutcome::Unsupported
+        );
+
+        // Attached, with the two natives a category removal issues.
+        let mut table = LiveNativeHandlerTable::new();
+        table.register(rdr2_natives::REMOVE_SHOP_ITEM_FROM_PED_BY_CATEGORY, counted);
+        table.register(rdr2_natives::UPDATE_PED_VARIATION, counted);
+        let mut ops = Win32Rage9Ops::from_direct_natives(table, None, None, 0);
+
+        // No native takes a garment state, and no skeleton symbols are configured.
+        assert_eq!(
+            ops.set_garment_state(actor, outerwear, 1, 0, 0, 2.0),
+            OpOutcome::Unsupported
+        );
+        assert_eq!(
+            ops.apply_bone_pose_overrides(actor, 1, 2, false, 1.0, &pose),
+            OpOutcome::Unsupported
+        );
+        assert_eq!(ops.set_six_dof_effector(effector), OpOutcome::Unsupported);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 0);
+
+        // A category removal goes through: the removal plus one variation flush.
+        assert_eq!(
+            ops.apply_garment_action(actor, outerwear, 2, remove_coat, 0.0),
+            OpOutcome::Applied
+        );
+        assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+
+        // A slot the engine has no category for, and the two stored-only actions, issue
+        // nothing and say so.
+        assert_eq!(
+            ops.apply_garment_action(
+                actor,
+                backlot_bridge::GarmentSlotId::UnderTop.as_u8(),
+                2,
+                GarmentActionKind::RemoveCategory {
+                    category_hash: 0,
+                    drop_as_prop: false,
+                },
+                0.0,
+            ),
+            OpOutcome::Unsupported
+        );
+        assert_eq!(
+            ops.apply_garment_action(
+                actor,
+                outerwear,
+                2,
+                GarmentActionKind::ExpressionSquash {
+                    expression_id: 0xCAFE_0001,
+                    value: -0.5,
+                },
+                0.0,
+            ),
+            OpOutcome::Unsupported
+        );
+        assert_eq!(
+            ops.apply_garment_action(
+                actor,
+                outerwear,
+                2,
+                GarmentActionKind::SubMeshMask {
+                    hide_chunk_bits: 0x0F,
+                },
+                0.0,
+            ),
+            OpOutcome::Unsupported
+        );
+        assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+
+        // A native the table cannot resolve, or an actor that is not an entity: failed.
+        assert_eq!(
+            ops.apply_garment_action(
+                actor,
+                outerwear,
+                0,
+                GarmentActionKind::ComponentSwap {
+                    item_hash: 0x5555_1234,
+                    drawable_id: 0,
+                    texture_id: 0,
+                    drop_as_prop: false,
+                },
+                0.0,
+            ),
+            OpOutcome::Failed
+        );
+        assert_eq!(
+            ops.apply_garment_action(EntityHandle::new(0, 0), outerwear, 2, remove_coat, 0.0),
+            OpOutcome::Failed
+        );
+        assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+
+        // Gate bound and not confirmed: unsupported, and nothing reaches the game.
+        ops.bind_safety_gate(&GATE);
+        assert_eq!(
+            ops.apply_garment_action(actor, outerwear, 2, remove_coat, 0.0),
+            OpOutcome::Unsupported
+        );
+        assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+        GATE.trip();
+        assert_eq!(
+            ops.apply_garment_action(actor, outerwear, 2, remove_coat, 0.0),
+            OpOutcome::Unsupported
+        );
+        assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn rage9_bridge_collects_refused_ops_into_one_report_per_drain() {
+        let mut ops = StubNativeOps::default();
+        let actor = ops.spawn_actor(1, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+        assert_eq!(ops.capabilities().live, StubNativeOps::RECORDED_CAPABILITIES);
+        ops.set_capability(Capability::GarmentState, false);
+        assert!(!ops.capabilities().live.contains(Capability::GarmentState));
+
+        let mut bridge = Rage9Bridge::new(ops);
+        bridge.bind_current_thread_as_script_fiber();
+        let mut snap = WorldSnapshot::with_capacity(4, 32, 0, 0);
+        bridge.capture_snapshot(1, &mut snap);
+
+        let garment_state = StampedCommand {
+            issued_tick: 1,
+            command: SceneCommand::SetGarmentState {
+                actor,
+                slot: 3,
+                state: 1,
+                drawable: 0,
+                texture: 0,
+                thickness_mm: 2.0,
+            },
+        };
+        let category = SceneCommand::ApplyGarmentAction {
+            actor,
+            slot_id: 3,
+            state_id: 2,
+            action: GarmentActionKind::RemoveCategory {
+                category_hash: 0,
+                drop_as_prop: false,
+            },
+            thickness_mm: 0.0,
+        };
+        let pose = |weight| SceneCommand::ApplyBonePoseOverrides {
+            actor,
+            clip_hash: 1,
+            bone_mask: 2,
+            additive: false,
+            weight,
+            overrides: vec![BonePoseOverride {
+                bone_id: backlot_bridge::bones::SKEL_L_HAND,
+                local_translation: None,
+                local_rotation: Some([0.0, 0.0, 0.0, 1.0]),
+                local_scale: None,
+                weight: 1.0,
+            }],
+        };
+
+        // The refused op is not recorded by the stub, the supported ones are, and the report
+        // names the refused op once however many commands asked for it.
+        bridge.execute_commands(
+            1,
+            &[
+                garment_state.clone(),
+                garment_state,
+                StampedCommand {
+                    issued_tick: 1,
+                    command: category.clone(),
+                },
+                StampedCommand {
+                    issued_tick: 1,
+                    command: pose(1.0),
+                },
+            ],
+        );
+        let recorded = bridge.ops().recorded_calls();
+        assert!(!recorded
+            .iter()
+            .any(|c| matches!(c, RecordedNativeCall::SetGarmentState { .. })));
+        assert!(recorded
+            .iter()
+            .any(|c| matches!(c, RecordedNativeCall::ApplyGarmentAction { .. })));
+        assert!(recorded
+            .iter()
+            .any(|c| matches!(c, RecordedNativeCall::ApplyBonePoseOverrides { .. })));
+        let report = GameBridge::take_op_report(&mut bridge);
+        assert_eq!(
+            report.unsupported_ops().collect::<Vec<_>>(),
+            vec![BridgeOp::GarmentState]
+        );
+        assert_eq!(report.failed_ops().count(), 0);
+        assert!(GameBridge::take_op_report(&mut bridge).is_empty());
+
+        // A refused category action on a backend that does support categories means the
+        // slot has none; with categories off it is the category action itself.
+        bridge.note_op_outcome(&category, OpOutcome::Unsupported);
+        assert_eq!(
+            GameBridge::take_op_report(&mut bridge)
+                .unsupported_ops()
+                .collect::<Vec<_>>(),
+            vec![BridgeOp::GarmentUncategorizedSlot]
+        );
+        bridge
+            .ops_mut()
+            .set_capability(Capability::GarmentCategory, false);
+        bridge.execute_commands(
+            2,
+            &[StampedCommand {
+                issued_tick: 2,
+                command: category,
+            }],
+        );
+        assert_eq!(
+            GameBridge::take_op_report(&mut bridge)
+                .unsupported_ops()
+                .collect::<Vec<_>>(),
+            vec![BridgeOp::GarmentCategoryAction]
+        );
+
+        // A garment state that only records the action right after it is not reported: the
+        // action is what changes the game. On its own it is.
+        bridge.ops_mut().set_capability(Capability::GarmentCategory, true);
+        let paired_action = SceneCommand::ApplyGarmentAction {
+            actor,
+            slot_id: 3,
+            state_id: 1,
+            action: GarmentActionKind::WearableState { state_hash: 7 },
+            thickness_mm: 2.0,
+        };
+        let state_cmd = || StampedCommand {
+            issued_tick: 3,
+            command: SceneCommand::SetGarmentState {
+                actor,
+                slot: 3,
+                state: 1,
+                drawable: 0,
+                texture: 0,
+                thickness_mm: 2.0,
+            },
+        };
+        bridge.execute_commands(
+            3,
+            &[
+                state_cmd(),
+                StampedCommand {
+                    issued_tick: 3,
+                    command: paired_action,
+                },
+            ],
+        );
+        assert!(GameBridge::take_op_report(&mut bridge).is_empty());
+        bridge.execute_commands(3, &[state_cmd()]);
+        assert!(GameBridge::take_op_report(&mut bridge).is_unsupported(BridgeOp::GarmentState));
+
+        // Failures are kept apart from refusals, and a command that only clears state is
+        // never reported whatever the backend says.
+        bridge.note_op_outcome(&pose(1.0), OpOutcome::Failed);
+        bridge.note_op_outcome(&pose(0.0), OpOutcome::Unsupported);
+        let report = GameBridge::take_op_report(&mut bridge);
+        assert!(report.is_failed(BridgeOp::BonePoseOverrides));
+        assert_eq!(report.unsupported_ops().count(), 0);
+
+        // Switching the base capability off switches everything off.
+        bridge
+            .ops_mut()
+            .set_capability(Capability::GameCommands, false);
+        assert_eq!(bridge.capabilities().live, CapabilitySet::EMPTY);
     }
 }

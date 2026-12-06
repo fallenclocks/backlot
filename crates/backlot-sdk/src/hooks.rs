@@ -4,7 +4,9 @@ use std::{
     sync::Arc,
 };
 
-use backlot_bridge::{EntityHandle, SceneInstanceId};
+use backlot_bridge::{
+    BridgeOp, Capability, CapabilitySet, EntityHandle, OpOutcome, OpReport, SceneInstanceId,
+};
 
 use crate::abi::{
     ActorQuerySnapshot, HookEvent, HookKind, HookResult, HookVerdict, MutableHookEvent, SdkStatus,
@@ -476,6 +478,44 @@ pub struct HookQueryState {
     pub text_prompt_results: BTreeMap<u64, String>,
     pub environment: EnvironmentQuerySnapshot,
     pub world_reputation: i32,
+    /// What the live backend can do right now, published by the host before each dispatch.
+    /// `None` means the host never published a capability set (an offline harness that does
+    /// not model a backend): every capability then counts as supported, so a plugin under
+    /// test runs its full path.
+    pub live_capabilities: Option<CapabilitySet>,
+}
+
+impl HookQueryState {
+    /// The state a plugin sees outside a hook (while it loads, in `plugin_init`). No hook is
+    /// running, so nothing it asks for can be carried out and no capability is supported.
+    pub fn outside_hooks() -> Self {
+        Self {
+            live_capabilities: Some(CapabilitySet::EMPTY),
+            ..Self::default()
+        }
+    }
+
+    /// Returns `true` if the live backend supports `cap` right now.
+    /// See [`HookQueryState::live_capabilities`].
+    pub fn supports(&self, cap: Capability) -> bool {
+        self.live_capabilities
+            .is_none_or(|caps| caps.contains(cap))
+    }
+}
+
+/// The capability `play_clip` needs for `clip_ref`.
+///
+/// A reference without a `dict|clip` (or `dict:clip`) separator can only name a `.bclip`,
+/// which is played by writing bones: [`Capability::SkeletonPose`]. A reference with a
+/// separator may be a native animation or a pack-qualified `.bclip`; which one is only
+/// known once the host resolves it, so it needs [`Capability::GameCommands`], the least
+/// either kind requires.
+pub fn clip_ref_capability(clip_ref: &str) -> Capability {
+    if clip_ref.contains('|') || clip_ref.contains(':') {
+        Capability::GameCommands
+    } else {
+        Capability::SkeletonPose
+    }
 }
 
 /// Host staging buffer passed to hooks during dispatch.
@@ -485,6 +525,8 @@ pub struct HookDispatchContext {
     valid_scenes: Vec<SceneInstanceId>,
     pub query: Arc<HookQueryState>,
     last_callback_error: Option<String>,
+    /// Ops a host function refused at call time because the backend cannot do them.
+    refused: OpReport,
 }
 
 impl HookDispatchContext {
@@ -494,6 +536,7 @@ impl HookDispatchContext {
             valid_scenes,
             query: Arc::new(HookQueryState::default()),
             last_callback_error: None,
+            refused: OpReport::EMPTY,
         }
     }
 
@@ -510,7 +553,25 @@ impl HookDispatchContext {
             valid_scenes,
             query,
             last_callback_error: None,
+            refused: OpReport::EMPTY,
         }
+    }
+
+    /// Records that a host function refused `op` at call time: the caller was told
+    /// (`SdkStatus::Unsupported`, or `false` from Lua) and nothing was staged. The host
+    /// drains these with [`HookDispatchContext::take_refused_ops`] to log each op once.
+    pub fn note_refused_op(&mut self, op: BridgeOp) {
+        self.refused.record(op, OpOutcome::Unsupported);
+    }
+
+    /// Adds a whole report of refused ops (see [`HookDispatchContext::note_refused_op`]).
+    pub fn note_refused_ops(&mut self, report: OpReport) {
+        self.refused.merge(report);
+    }
+
+    /// Takes the ops refused at call time since the last call.
+    pub fn take_refused_ops(&mut self) -> OpReport {
+        self.refused.take()
     }
 
     /// Record a rich error/traceback detail for the currently executing hook callback.

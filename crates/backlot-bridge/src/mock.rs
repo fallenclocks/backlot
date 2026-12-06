@@ -10,6 +10,7 @@ use crate::{
         CalibratedBone, CalibratedPropSocket, CalibratedSubSkeleton, PropGeometry, RigCalibration,
         SemanticLandmark, RIG_CALIBRATION_SCHEMA_VERSION,
     },
+    capability::{BridgeOp, Capability, CapabilitySet, OpOutcome, OpReport},
     command_queue::{SceneCommand, StampedCommand},
     commands::{
         AnimCommand, CameraInputCommand, CommandDomain, EconomyCommand, EntityCommand,
@@ -292,6 +293,10 @@ pub struct MockBridge {
     instructed_reactions: Vec<(EntityHandle, InternedId, Option<EntityHandle>)>,
     native_bindings: BTreeMap<u32, (u64, u64)>,
     world_reputation: i32,
+    /// What this mock claims to support. Tests switch entries off with `set_capability`.
+    live_caps: CapabilitySet,
+    /// Ops refused since the last `take_op_report` because their capability was off.
+    op_report: OpReport,
 }
 
 impl Default for MockBridge {
@@ -374,7 +379,34 @@ impl MockBridge {
             instructed_reactions: Vec::new(),
             native_bindings: BTreeMap::new(),
             world_reputation: 0,
+            live_caps: Self::SIMULATED_CAPABILITIES,
+            op_report: OpReport::EMPTY,
         }
+    }
+
+    /// What the mock really simulates: everything except drawing a custom body, for which it
+    /// has no renderer.
+    pub const SIMULATED_CAPABILITIES: CapabilitySet =
+        CapabilitySet::ALL.without(Capability::CustomBodyDraw);
+
+    /// Test hook: switches one capability on or off.
+    ///
+    /// While a capability is off the mock behaves like a backend that lacks it: the matching
+    /// commands are not simulated and are reported as [`OpOutcome::Unsupported`], probes miss
+    /// and native prompts are not shown. [`Capability::GameCommands`] is the base every other
+    /// capability stands on, so switching it off switches everything off, like a backend that
+    /// is not attached to a game.
+    pub fn set_capability(&mut self, cap: Capability, on: bool) {
+        self.live_caps = if cap == Capability::GameCommands && !on {
+            CapabilitySet::EMPTY
+        } else {
+            self.live_caps.with_if(cap, on)
+        };
+    }
+
+    /// The capabilities the mock currently claims.
+    pub fn live_capabilities(&self) -> CapabilitySet {
+        self.live_caps
     }
 
     pub fn world_reputation(&self) -> i32 {
@@ -2225,6 +2257,9 @@ impl MockBridge {
                     *dropped += 1;
                     return;
                 }
+                if !self.live_caps.contains(Capability::NativePrompt) {
+                    return;
+                }
                 self.active_native_prompts.insert(
                     *prompt_id,
                     (label.clone(), *visible, *enabled, *target_entity),
@@ -2315,7 +2350,12 @@ impl GameBridge for MockBridge {
             supports_two_bone_ik: true,
             supports_continuous_euphoria: true,
             supports_scaleform_hud: false,
+            live: self.live_caps,
         }
+    }
+
+    fn take_op_report(&mut self) -> OpReport {
+        self.op_report.take()
     }
 
     fn capture_snapshot(&mut self, tick: TickId, out: &mut WorldSnapshot) {
@@ -2467,7 +2507,21 @@ impl GameBridge for MockBridge {
             .executed_command_total
             .saturating_add(cmds.len() as u64);
 
-        for stamped in cmds {
+        for (index, stamped) in cmds.iter().enumerate() {
+            // A switched-off capability makes the mock refuse the op the way a real backend
+            // would: nothing is simulated and the refusal is reported. A garment state that
+            // only records the garment action after it is not a request of its own.
+            if let Some(op) = BridgeOp::of_command(&stamped.command) {
+                if !self.live_caps.contains(op.capability()) {
+                    if !BridgeOp::is_garment_action_record(cmds, index) {
+                        self.op_report.record(op, OpOutcome::Unsupported);
+                    }
+                    continue;
+                }
+            }
+            if !self.live_caps.contains(Capability::GameCommands) {
+                continue;
+            }
             match stamped.command.domain() {
                 CommandDomain::Anim => self.exec_anim_domain(tick, &stamped.command, &mut dropped_stale),
                 CommandDomain::Ped => self.exec_ped_domain(&stamped.command, &mut dropped_stale),
@@ -2541,6 +2595,9 @@ impl GameBridge for MockBridge {
         max_dist: f32,
         ignore: &[EntityHandle],
     ) -> Option<SurfaceHit> {
+        if !self.live_caps.contains(Capability::WorldProbe) {
+            return None;
+        }
         let start = glam::Vec3::from_array(origin);
         let dir_v = glam::Vec3::from_array(dir);
         if !start.is_finite() || !dir_v.is_finite() || !max_dist.is_finite() || max_dist < 0.0 {
@@ -2570,6 +2627,9 @@ impl GameBridge for MockBridge {
     }
 
     fn probe_world_batch(&self, requests: &[WorldProbeRequest]) -> Vec<Option<WorldProbeHit>> {
+        if !self.live_caps.contains(Capability::WorldProbe) {
+            return vec![None; requests.len()];
+        }
         requests.iter().map(|req| self.eval_world_probe(req)).collect()
     }
 
@@ -4062,5 +4122,122 @@ mod tests {
         // Unknown actor fails; raw 0 picks the first/player actor.
         assert!(bridge.export_rig_calibration(9999, &[]).is_err());
         assert_eq!(bridge.export_rig_calibration(0, &[]).unwrap().actor_handle, actor.raw);
+    }
+
+    #[test]
+    fn mock_reports_what_it_simulates_and_refuses_what_a_test_switches_off() {
+        let mut bridge = MockBridge::new(1.0 / 60.0);
+        let actor = bridge.spawn_actor(
+            7,
+            TransformPod::IDENTITY,
+            SkeletonMetrics::preset_average(),
+            true,
+        );
+
+        // Everything the mock simulates is supported; it has no renderer for custom bodies.
+        let live = bridge.capabilities().live;
+        assert_eq!(live, MockBridge::SIMULATED_CAPABILITIES);
+        assert!(live.contains(Capability::GarmentState));
+        assert!(live.contains(Capability::SkeletonPose));
+        assert!(!live.contains(Capability::CustomBodyDraw));
+
+        let garment = |state| StampedCommand {
+            issued_tick: 1,
+            command: SceneCommand::SetGarmentState {
+                actor,
+                slot: 3,
+                state,
+                drawable: 4,
+                texture: 1,
+                thickness_mm: 2.0,
+            },
+        };
+        let pose = |weight| StampedCommand {
+            issued_tick: 1,
+            command: SceneCommand::ApplyBonePoseOverrides {
+                actor,
+                clip_hash: 10,
+                bone_mask: 20,
+                additive: false,
+                weight,
+                overrides: vec![BonePoseOverride {
+                    bone_id: 57005,
+                    local_translation: None,
+                    local_rotation: Some([0.0, 0.0, 0.0, 1.0]),
+                    local_scale: None,
+                    weight: 1.0,
+                }],
+            },
+        };
+
+        // Supported: simulated, and nothing to report.
+        bridge.execute_commands(1, &[garment(1), pose(1.0)]);
+        assert_eq!(bridge.actor_garment_state(actor, 3).map(|g| g.0), Some(1));
+        assert_eq!(bridge.pose_override_apply_count(), 1);
+        assert!(bridge.take_op_report().is_empty());
+
+        // Garment state off: the command changes nothing and the refusal is reported once
+        // per drain, however many commands were refused.
+        bridge.set_capability(Capability::GarmentState, false);
+        assert!(!bridge.capabilities().live.contains(Capability::GarmentState));
+        bridge.execute_commands(2, &[garment(3), garment(3), pose(1.0)]);
+        assert_eq!(bridge.actor_garment_state(actor, 3).map(|g| g.0), Some(1));
+        assert_eq!(bridge.pose_override_apply_count(), 2);
+        let report = bridge.take_op_report();
+        assert_eq!(
+            report.unsupported_ops().collect::<Vec<_>>(),
+            vec![BridgeOp::GarmentState]
+        );
+        assert!(bridge.take_op_report().is_empty());
+
+        // Skeleton pose off: a pose layer is refused, but clearing one is never reported.
+        bridge.set_capability(Capability::SkeletonPose, false);
+        bridge.execute_commands(3, &[pose(1.0), pose(0.0)]);
+        assert_eq!(bridge.pose_override_apply_count(), 2);
+        let report = bridge.take_op_report();
+        assert_eq!(
+            report.unsupported_ops().collect::<Vec<_>>(),
+            vec![BridgeOp::BonePoseOverrides]
+        );
+
+        // Probes miss while world probes are off, and hit again once they are back.
+        assert!(bridge
+            .raycast_surface([0.0, 0.0, 1.0], [0.0, 0.0, -1.0], 3.0, &[])
+            .is_some());
+        bridge.set_capability(Capability::WorldProbe, false);
+        assert!(bridge
+            .raycast_surface([0.0, 0.0, 1.0], [0.0, 0.0, -1.0], 3.0, &[])
+            .is_none());
+        let reqs = [WorldProbeRequest {
+            start: [0.0, 0.0, 1.0],
+            end: [0.0, 0.0, -1.0],
+            shape: WorldProbeShape::Ray,
+            mask: WorldProbeMask::GROUND_DEFAULT,
+            ignore: Vec::new(),
+        }];
+        assert_eq!(bridge.probe_world_batch(&reqs), vec![None]);
+        bridge.set_capability(Capability::WorldProbe, true);
+        assert!(bridge.probe_world_batch(&reqs)[0].is_some());
+
+        // Switching the base off switches everything off: no command is simulated at all.
+        bridge.set_capability(Capability::GarmentState, true);
+        bridge.set_capability(Capability::GameCommands, false);
+        assert_eq!(bridge.capabilities().live, CapabilitySet::EMPTY);
+        bridge.execute_commands(
+            4,
+            &[
+                garment(2),
+                StampedCommand {
+                    issued_tick: 4,
+                    command: SceneCommand::SetAmbientAiLock {
+                        actor,
+                        locked: true,
+                    },
+                },
+            ],
+        );
+        assert_eq!(bridge.actor_garment_state(actor, 3).map(|g| g.0), Some(1));
+        assert_eq!(bridge.ai_locked_count(), 0);
+        assert!(bridge.take_op_report().is_unsupported(BridgeOp::GarmentState));
     }
 }

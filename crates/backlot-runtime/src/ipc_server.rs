@@ -131,6 +131,9 @@ pub struct LiveIpcState {
     pub pending_jumps: Vec<(u64, String, u8)>,
     pub pending_hot_reload: bool,
     pub pending_garments: Vec<(u64, u8, u8)>,
+    /// What the live backend can do right now, published by the runtime. `None` until the
+    /// runtime has published once; requests are then queued without a capability check.
+    pub live_capabilities: Option<backlot_bridge::CapabilitySet>,
     pub pending_native_calls: Vec<PendingNativeCall>,
     pub pending_skeleton_inspects: Vec<PendingSkeletonInspect>,
     pub pending_rig_calibrations: Vec<PendingRigCalibration>,
@@ -330,6 +333,20 @@ fn process_request(req: StudioIpcRequest, state: &Arc<Mutex<LiveIpcState>>) -> S
             slot,
             state: garment_state,
         } => {
+            // The synchronous answer for a queued op is the capability check at enqueue time.
+            if guard
+                .live_capabilities
+                .is_some_and(|caps| !caps.contains(backlot_bridge::Capability::GarmentState))
+            {
+                return StudioIpcResponse::ActionAck {
+                    ok: false,
+                    message: format!(
+                        "unsupported: the live backend has no '{}' capability right now; \
+                         nothing was queued",
+                        backlot_bridge::Capability::GarmentState.name()
+                    ),
+                };
+            }
             guard.pending_garments.push((actor_raw, slot, garment_state));
             StudioIpcResponse::ActionAck {
                 ok: true,
@@ -1273,5 +1290,51 @@ mod tests {
             }
             other => panic!("unexpected response: {other:?}"),
         }
+    }
+
+    #[test]
+    fn garment_state_request_is_refused_when_the_backend_cannot_do_it() {
+        use backlot_bridge::{Capability, CapabilitySet};
+
+        let state = Arc::new(Mutex::new(LiveIpcState::default()));
+        let line = String::from_utf8(
+            encode_ipc_line(&StudioIpcRequest::SetGarmentState {
+                actor_raw: 5,
+                slot: 2,
+                state: 1,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let send = || -> StudioIpcResponse {
+            decode_ipc_line(&dispatch_ipc_line(&line, &state)).unwrap()
+        };
+
+        // Nothing published yet: queued without a capability check, as before.
+        assert!(matches!(
+            send(),
+            StudioIpcResponse::ActionAck { ok: true, .. }
+        ));
+        assert_eq!(state.lock().unwrap().pending_garments.len(), 1);
+
+        // The runtime published a backend without garment state: refused, nothing queued.
+        state.lock().unwrap().live_capabilities =
+            Some(CapabilitySet::ALL.without(Capability::GarmentState));
+        match send() {
+            StudioIpcResponse::ActionAck { ok: false, message } => {
+                assert!(message.contains("garment_state"), "{message}");
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+        assert_eq!(state.lock().unwrap().pending_garments.len(), 1);
+
+        // The capability is there: queued.
+        state.lock().unwrap().live_capabilities =
+            Some(CapabilitySet::EMPTY.with(Capability::GarmentState));
+        assert!(matches!(
+            send(),
+            StudioIpcResponse::ActionAck { ok: true, .. }
+        ));
+        assert_eq!(state.lock().unwrap().pending_garments.len(), 2);
     }
 }

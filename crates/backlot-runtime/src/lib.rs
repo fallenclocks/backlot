@@ -41,6 +41,7 @@ pub use safe_mode::{
 
 #[cfg(feature = "menu")]
 use backlot_bridge::MenuUiCommand;
+use backlot_bridge::{BridgeOp, Capability, CapabilitySet, OpReport};
 use backlot_audio::{
     AudioAttachment, AudioBus, AudioClipBuffer, AudioEngine, AudioOverrideRegistry,
     AudioPlayRequest, FoleyBedKind, LipsyncAnalyzer, LipsyncWindow, OutputBackendKind,
@@ -1403,6 +1404,10 @@ pub struct RuntimeHost<B: GameBridge> {
     sim_tick_hz: f32,
     sim_tick_accum_sec: f64,
     cached_hook_query_state: Arc<HookQueryState>,
+    /// Every op the backend refused or failed so far this session; each is logged once.
+    reported_ops: OpReport,
+    /// How many op-report lines were logged (one per distinct op and outcome).
+    op_report_lines_logged: u32,
     garment_states: BTreeMap<(EntityHandle, u8), u8>,
     hook_query_initialized: bool,
     hook_query_cold_dirty: bool,
@@ -1519,6 +1524,8 @@ impl<B: GameBridge> RuntimeHost<B> {
         let (snapshot_writer, snapshot_reader) = triple_buffered_snapshot(64, 512, 32, 32);
         let (cmd_producer, cast_cmd_consumer) = command_queue_pair(256, 256);
         let initial_view = Arc::new(CastReadView::default());
+        // Hooks dispatched before the first tick must already see the backend's real state.
+        let initial_live_caps = bridge.capabilities().live;
 
         let worker_shared = Arc::new(CastWorkerShared {
             control: Mutex::new(WorkerControl {
@@ -1650,7 +1657,12 @@ impl<B: GameBridge> RuntimeHost<B> {
             last_frame_sim_time_sec: None,
             sim_tick_hz: DEFAULT_SIM_TICK_HZ,
             sim_tick_accum_sec: 0.0,
-            cached_hook_query_state: Arc::new(HookQueryState::default()),
+            cached_hook_query_state: Arc::new(HookQueryState {
+                live_capabilities: Some(initial_live_caps),
+                ..HookQueryState::default()
+            }),
+            reported_ops: OpReport::EMPTY,
+            op_report_lines_logged: 0,
             garment_states: BTreeMap::new(),
             hook_query_initialized: false,
             hook_query_cold_dirty: true,
@@ -2030,6 +2042,20 @@ impl<B: GameBridge> RuntimeHost<B> {
             };
             backlot_native::should_draw_post_present_actor(policy, flags)
         });
+        // A bound body that nothing will draw: no renderer that can (anything but the DX12
+        // overlay), or a policy that draws none of the bound bodies. Checked only until it
+        // has been reported, so a session with drawable bodies pays one comparison a tick.
+        if !self.active_custom_bodies.is_empty()
+            && !self.reported_ops.is_unsupported(BridgeOp::CustomBodyDraw)
+            && !(any_permitted
+                && self
+                    .bridge
+                    .capabilities()
+                    .live
+                    .contains(Capability::CustomBodyDraw))
+        {
+            self.note_op_report(OpReport::unsupported(BridgeOp::CustomBodyDraw));
+        }
 
         if self.active_custom_bodies.is_empty() || !any_permitted {
             if self.last_custom_mesh_nonempty {
@@ -2515,6 +2541,72 @@ impl<B: GameBridge> RuntimeHost<B> {
     fn log_msg(&self, level: &str, target: &str, msg: &str) {
         if let Some(logger) = &self.logger {
             let _ = logger.log(level, target, msg);
+        }
+    }
+
+    /// What the bridge can really do right now. Computed by the bridge from its own state on
+    /// every call (see [`Capability`]); nothing here is cached.
+    pub fn live_capabilities(&self) -> CapabilitySet {
+        self.bridge.capabilities().live
+    }
+
+    /// Every op the backend has refused or failed so far in this session.
+    pub fn reported_ops(&self) -> OpReport {
+        self.reported_ops
+    }
+
+    /// How many op-report lines have been logged: one per distinct op and outcome, however
+    /// many ticks the op was asked for.
+    pub fn op_report_lines_logged(&self) -> u32 {
+        self.op_report_lines_logged
+    }
+
+    /// Reports each op the backend refused or failed the first time it happens in a session.
+    ///
+    /// Called every tick with the bridge's report. The usual case, nothing new, is a pair of
+    /// integer operations: no allocation, no lock, no log line.
+    fn note_op_report(&mut self, report: OpReport) {
+        let fresh = report.minus(self.reported_ops);
+        if fresh.is_empty() {
+            return;
+        }
+        self.reported_ops.merge(fresh);
+        self.log_fresh_op_report(fresh);
+    }
+
+    /// Cold path of [`Self::note_op_report`]: runs at most twice per [`BridgeOp`] per session.
+    #[cold]
+    fn log_fresh_op_report(&mut self, fresh: OpReport) {
+        for op in fresh.unsupported_ops() {
+            self.op_report_lines_logged = self.op_report_lines_logged.saturating_add(1);
+            warn!(
+                op = op.name(),
+                capability = op.capability().name(),
+                "op is not supported by the live backend"
+            );
+            self.log_msg(
+                "WARN",
+                "bridge",
+                &format!(
+                    "'{}' is not supported by the live backend right now and had no effect \
+                     (capability '{}'). Reported once per session.",
+                    op.name(),
+                    op.capability().name()
+                ),
+            );
+        }
+        for op in fresh.failed_ops() {
+            self.op_report_lines_logged = self.op_report_lines_logged.saturating_add(1);
+            warn!(op = op.name(), "op failed in the live backend");
+            self.log_msg(
+                "WARN",
+                "bridge",
+                &format!(
+                    "'{}' is supported but did not take effect (target not resolved, or the \
+                     game refused the call). Reported once per session.",
+                    op.name()
+                ),
+            );
         }
     }
 
@@ -7400,8 +7492,10 @@ impl<B: GameBridge> RuntimeHost<B> {
         active_payload: u64,
         tick: TickId,
         delta_sec: f32,
+        live_capabilities: CapabilitySet,
         qs: &mut HookQueryState,
     ) {
+        qs.live_capabilities = Some(live_capabilities);
         qs.world_tick = tick;
         qs.game_clock_sec = snap.game_clock_sec;
         qs.delta_sec = delta_sec;
@@ -7454,6 +7548,7 @@ impl<B: GameBridge> RuntimeHost<B> {
         self.hook_query_full_rebuilds = self.hook_query_full_rebuilds.saturating_add(1);
         let snap = self.manifests.current();
         let active_direct = self.direct_clips.active_clip_refs();
+        let live_capabilities = self.bridge.capabilities().live;
         let qs = Arc::make_mut(&mut self.cached_hook_query_state);
 
         Self::write_common_query_fields(
@@ -7462,6 +7557,7 @@ impl<B: GameBridge> RuntimeHost<B> {
             self.active_custom_event_payload_hash,
             tick,
             delta_sec,
+            live_capabilities,
             qs,
         );
 
@@ -7595,6 +7691,7 @@ impl<B: GameBridge> RuntimeHost<B> {
         self.hook_query_hot_refreshes = self.hook_query_hot_refreshes.saturating_add(1);
         let active_direct = self.direct_clips.active_clip_refs();
         let active_payload = self.active_custom_event_payload_hash;
+        let live_capabilities = self.bridge.capabilities().live;
         let qs = Arc::make_mut(&mut self.cached_hook_query_state);
         Self::write_common_query_fields(
             &self.main_snapshot,
@@ -7602,6 +7699,7 @@ impl<B: GameBridge> RuntimeHost<B> {
             active_payload,
             tick,
             delta_sec,
+            live_capabilities,
             qs,
         );
 
@@ -7866,7 +7964,9 @@ impl<B: GameBridge> RuntimeHost<B> {
             .hooks
             .dispatch_preferred_owner(event, &mut hctx, preferred_owner);
         let actions = hctx.drain_actions();
+        let refused = hctx.take_refused_ops();
         drop(hctx);
+        self.note_op_report(refused);
         self.flush_plugin_diagnostics();
         self.drain_plugin_ui();
         self.apply_deferred_actions_into_depth(actions, event.tick, in_tick, depth);
@@ -7895,7 +7995,9 @@ impl<B: GameBridge> RuntimeHost<B> {
         record_veh_breadcrumb(event.tick, "mutable_hook_dispatch", "backlot-sdk");
         let res = self.hooks.dispatch_mutable(event, &mut hctx);
         let actions = hctx.drain_actions();
+        let refused = hctx.take_refused_ops();
         drop(hctx);
+        self.note_op_report(refused);
         self.flush_plugin_diagnostics();
         self.drain_plugin_ui();
         self.apply_deferred_actions_into_depth(actions, event.tick, in_tick, 0);
@@ -8059,7 +8161,9 @@ impl<B: GameBridge> RuntimeHost<B> {
         let ev = HookEvent::new(HookKind::OnSceneEnd, tick, scene_id, 0, 0);
         let _ = self.hooks.dispatch(&ev, &mut hctx);
         let actions = hctx.drain_actions();
+        let refused = hctx.take_refused_ops();
         drop(hctx);
+        self.note_op_report(refused);
         self.flush_plugin_diagnostics();
         self.apply_deferred_actions_into(actions, tick, in_tick);
         self.drain_plugin_ui();
@@ -10123,6 +10227,8 @@ impl<B: GameBridge> RuntimeHost<B> {
                 });
             }
             self.bridge.execute_commands(tick, &self.stamped_scratch);
+            let op_report = self.bridge.take_op_report();
+            self.note_op_report(op_report);
             timing.bridge_us = timing
                 .bridge_us
                 .saturating_add(t_brg_exec.elapsed().as_micros() as u64);
@@ -11589,6 +11695,7 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                 let perf_summary = host.perf_summary();
                 let recent_logs = host.build_ipc_recent_logs();
                 let streaming_stats = host.streaming_snapshot();
+                let live_capabilities = host.live_capabilities();
                 if let Ok(mut guard) = server.state().lock() {
                     guard.status = backlot_bridge::LiveSessionStatus {
                         attached: true,
@@ -11601,6 +11708,7 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                         loaded_plugins: host.loaded_plugin_count(),
                     };
                     guard.boot_selftest = boot_report.to_ipc_summary();
+                    guard.live_capabilities = Some(live_capabilities);
                     guard.snapshot = summary;
                     guard.native_traces = traces;
                     guard.profiler = profiler;
@@ -12412,7 +12520,9 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             let loaded_packs = self.host.loaded_pack_count();
             let loaded_plugins = self.host.loaded_plugin_count();
 
+            let live_capabilities = self.host.live_capabilities();
             let drained = if let Ok(mut guard) = server.state().try_lock() {
+                guard.live_capabilities = Some(live_capabilities);
                 guard.status.tick = self.tick;
                 guard.status.active_scenes = active_scenes;
                 guard.status.loaded_packs = loaded_packs;
@@ -12910,6 +13020,7 @@ mod tests {
                     supports_two_bone_ik: false,
                     supports_continuous_euphoria: false,
                     supports_scaleform_hud: false,
+                    live: backlot_bridge::CapabilitySet::EMPTY,
                 }
             }
 
@@ -13245,6 +13356,7 @@ mod tests {
                     supports_two_bone_ik: false,
                     supports_continuous_euphoria: false,
                     supports_scaleform_hud: false,
+                    live: backlot_bridge::CapabilitySet::EMPTY,
                 }
             }
 
@@ -20368,6 +20480,106 @@ end
         // Clean up inspector refresh action toast + verify refresh action works.
         host.handle_builtin_system_action(hash_canonical_str("backlot.sys.action.refresh_inspector"));
         assert!(!host.toasts.is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn unsupported_op_is_reported_once_per_session_not_every_tick() {
+        use backlot_bridge::{BridgeOp, Capability, OpReport};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "backlot_op_report_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let logger = Arc::new(StructuredFileLogger::new(&tmp, 65_536).unwrap());
+        let bridge_lines = |needle: &str| {
+            logger
+                .recent_entries(0, None, 0)
+                .0
+                .iter()
+                .filter(|e| e.target == "bridge" && e.msg.contains(needle))
+                .count()
+        };
+
+        let mut bridge = MockBridge::default();
+        let actor = bridge.spawn_actor(
+            42,
+            TransformPod::IDENTITY,
+            SkeletonMetrics::preset_average(),
+            true,
+        );
+        bridge.set_capability(Capability::GarmentState, false);
+
+        let mut host = RuntimeHost::new(bridge, &[]);
+        host.set_logger(Arc::clone(&logger));
+
+        // The runtime reports what the bridge reports, from before the first tick.
+        assert!(!host.live_capabilities().contains(Capability::GarmentState));
+        assert!(host.live_capabilities().contains(Capability::SkeletonPose));
+        assert_eq!(
+            host.cached_hook_query_state.live_capabilities,
+            Some(host.live_capabilities())
+        );
+
+        let garment = |state: u8| SceneCommand::SetGarmentState {
+            actor,
+            slot: 3,
+            state,
+            drawable: 0,
+            texture: 0,
+            thickness_mm: 1.0,
+        };
+
+        // A tick that asks for nothing unsupported reports nothing.
+        assert!(host.guarded_tick(1));
+        assert_eq!(host.op_report_lines_logged(), 0);
+        assert!(host.reported_ops().is_empty());
+
+        // The same unsupported op on every one of a hundred ticks: one line, on the first.
+        for tick in 2..=101 {
+            host.pending_init_cmds.push(garment((tick % 3) as u8));
+            assert!(host.guarded_tick(tick));
+            assert_eq!(host.op_report_lines_logged(), 1, "tick {tick}");
+        }
+        assert!(host.reported_ops().is_unsupported(BridgeOp::GarmentState));
+        assert_eq!(bridge_lines("'garment_state'"), 1);
+        assert_eq!(host.bridge.actor_garment_state(actor, 3), None);
+
+        // A second op the backend cannot do gets its own single line; the first stays at one.
+        host.bridge.set_capability(Capability::SkeletonPose, false);
+        for tick in 102..=120 {
+            host.pending_init_cmds.push(SceneCommand::SetPelvisOffset {
+                actor,
+                delta_world: [0.0, 0.0, -0.05],
+                weight: 1.0,
+            });
+            host.pending_init_cmds.push(garment(1));
+            assert!(host.guarded_tick(tick));
+        }
+        assert_eq!(host.op_report_lines_logged(), 2);
+        assert_eq!(bridge_lines("'pelvis_offset'"), 1);
+        assert_eq!(bridge_lines("'garment_state'"), 1);
+
+        // Ops a host function refused at call time go through the same once-only report.
+        host.note_op_report(OpReport::unsupported(BridgeOp::GarmentState));
+        host.note_op_report(OpReport::unsupported(BridgeOp::BonePoseOverrides));
+        host.note_op_report(OpReport::unsupported(BridgeOp::BonePoseOverrides));
+        assert_eq!(host.op_report_lines_logged(), 3);
+        assert_eq!(bridge_lines("'bone_pose_overrides'"), 1);
+
+        // What plugins are told follows the bridge on the next dispatch.
+        host.refresh_full_hook_query_state(121, 0.0);
+        assert_eq!(
+            host.cached_hook_query_state.live_capabilities,
+            Some(host.live_capabilities())
+        );
+        assert!(!host.cached_hook_query_state.supports(Capability::SkeletonPose));
+        assert!(host.cached_hook_query_state.supports(Capability::WorldProbe));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

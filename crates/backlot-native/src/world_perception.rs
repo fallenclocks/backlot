@@ -1823,6 +1823,7 @@ mod tests {
                     supports_two_bone_ik: false,
                     supports_continuous_euphoria: false,
                     supports_scaleform_hud: false,
+                    live: backlot_bridge::CapabilitySet::EMPTY,
                 }
             }
             fn capture_snapshot(&mut self, _tick: TickId, _out: &mut WorldSnapshot) {}

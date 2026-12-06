@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     calibration::RigCalibration,
+    capability::{CapabilitySet, OpReport},
     command_queue::StampedCommand,
     intercept::InterceptedGameEvent,
     ipc::{LiveNativeArg, LiveNativeCallResult, LiveNativeTraceEntry, LiveSkeletonInspectResult},
@@ -13,12 +14,21 @@ use crate::{
     },
 };
 
+/// What a backend is, and what it can do right now.
+///
+/// The four `supports_*` flags describe the backend's design tier. They are fixed for the life
+/// of the bridge and only feed the boot self-test. `live` is the part that answers "can this
+/// backend do X at this moment": it is recomputed on every call from real state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BridgeCapabilities {
     pub supports_additive_bone_masks: bool,
     pub supports_two_bone_ik: bool,
     pub supports_continuous_euphoria: bool,
     pub supports_scaleform_hud: bool,
+    /// The named capabilities the backend supports right now. Empty while the backend is not
+    /// attached to a game or its safety gate is not confirmed.
+    #[serde(default)]
+    pub live: CapabilitySet,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,7 +42,15 @@ pub enum AnimDictStatus {
 /// Engine-agnostic contract implemented by `MockBridge` (headless CI/macOS)
 /// and `backlot-native` (Windows RAGE 8/9 script fiber).
 pub trait GameBridge: Send + 'static {
+    /// The backend's design tier and what it can do right now. Cheap: called every tick.
     fn capabilities(&self) -> BridgeCapabilities;
+
+    /// The ops that were unsupported or failed since the last call, then forgets them.
+    ///
+    /// A backend that cannot tell reports nothing. Never allocates.
+    fn take_op_report(&mut self) -> OpReport {
+        OpReport::EMPTY
+    }
 
     /// Populate `out` in-place (reusing existing Vec capacities).
     /// Must be called strictly on the host simulation tick.
@@ -244,6 +262,7 @@ mod tests {
                 supports_two_bone_ik: false,
                 supports_continuous_euphoria: false,
                 supports_scaleform_hud: false,
+                live: CapabilitySet::EMPTY,
             }
         }
 

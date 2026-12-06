@@ -4,6 +4,7 @@
 pub mod bones;
 pub mod bridge;
 pub mod calibration;
+pub mod capability;
 pub mod command_queue;
 pub mod commands;
 pub mod fs_util;
@@ -39,6 +40,7 @@ pub use bones::{
     SKEL_R_FINGER41, SKEL_R_FINGER42, SKEL_R_FINGER43,
 };
 pub use bridge::{AnimDictStatus, BridgeCapabilities, GameBridge};
+pub use capability::{BridgeOp, Capability, CapabilitySet, OpOutcome, OpReport};
 pub use safety_gate::{GateState, SafetyGate, SessionProbe};
 pub use calibration::{
     CalibratedBone, CalibratedPropSocket, CalibratedSubSkeleton, GraspArchetype, PropGeometry,
