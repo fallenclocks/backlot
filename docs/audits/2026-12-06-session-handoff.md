@@ -36,27 +36,57 @@ None of this is `live-verified` in the sense of [`docs/ROADMAP.md`](../ROADMAP.m
 - **Child-casting block:** deferred to a separate session at the owner's request.
 - **Legs:** reported as fine; the earlier oddity was most likely caused by starting the scene from a seated pose.
 
-## Gaps Still Open
+## Gaps Still Open, With Proposed Solutions
 
-Ordered as the audit suggests tackling them. Identifiers refer to the audit's findings.
+Ordered as the audit suggests tackling them. Identifiers refer to the audit's findings, which hold the file references. Each proposal is a starting design, not a decided one; none has been prototyped. Size is a rough guess: **S** is days, **M** is one to two weeks, **L** is more.
 
-**Defects that hurt correctly authored clips (small, affect everything)**
-- D1. Finger and face tracks are dropped by the default bone mask. The tonic initiator clip loses 11 of its 31 tracks this way; they happen to be static.
-- D2. Root motion is applied per tick with no time scaling, so speed depends on frame rate.
-- D3. The pose dips to the game's own pose between non-looping stages.
-- D4. A pack that omits `clips_dir` plays nothing, with no error.
+### 1. Defects that hurt correctly authored clips
 
-**Missing capabilities**
-- F2. Staging works for two actors only. Contact state is keyed by socket name, so a third actor, or two partners with the same socket, overwrite each other.
-- F3. Only standing is supported. No lying or all-fours posture, no support through back, buttocks or hands, and furniture height is never read.
-- F4. One actor cannot be attached to or carried by another.
-- F5. Live IK reaches hands and feet only: head, pelvis and spine targets the scene emits do nothing in game, and `align_mode` is not read live.
-- F6. Overlapping bodies are detected but not pushed apart.
-- F8–F10. Penetration is a straight-line solve with authored sizes; no double contact; fingers and tongue cannot act as probes.
-- F1. Soft-tissue deformation is computed but nothing in the live game reads it, so only bones move on the game's own bodies. This is the largest single piece and needs a decision between helper bones and a renderer hook.
-- F7. Seven actor controls end in the recording stub when run live.
-- F11–F14. Thin scene flow (no cross-fade, exit stage or branching), authoring for one actor's body bones only, clothing never affects contact, and fluids, wetness and friction are not modelled.
+| Gap | Proposed solution | Size |
+| :--- | :--- | :--- |
+| **D1.** A bone mask drops finger and face tracks. Naming a finger in the mask does not keep it. | Add an "animation bone" test that covers the 22 body bones, the finger bones in the extended bone table and the facial prefixes (`FB_`, `FACIAL_`, `FACE_`), and use it in the mask filter in place of the 22-bone test. `preserve_cloth_hair` then strips only cloth, hair and physics helper bones, which is what its name says. Honour a finger named in `bones` the same way a body bone is. Test: a finger track and a jaw track survive the default full-body mask and a hand mask that names them. | S |
+| **D2.** Root motion speed depends on frame rate. | Stop adding the per-frame delta once per tick. Each tick, take the root pose at the clip time before and after the tick and apply the difference, so distance follows clip time and playback rate. Test: the same clip covers the same distance at 30 and at 60 ticks a second. | S |
+| **D3.** The pose dips between non-looping stages. | Hold a non-looping node's last frame at full weight until its successor has faded in, and blend from one to the other over the transition window, so the two weights always sum to one. Test: no tick in a two-node sequence has a combined clip weight below one. | S to M |
+| **D4.** A pack without `clips_dir` plays nothing, silently. | Default `clips_dir` to `"clips"` in the runtime, as the offline audit already does. Log each missing clip file once. Make `lint` fail when a `bclip_path` does not resolve to a file. | S |
 
-**Process gaps**
-- No automated live check exists for any fix in this branch; every sighting was manual.
-- The audit's P3 list names features that are wired and only need an in-game run: other corridor scenes besides prop-to-mouth, kneeling terrain adaptation, direct touch, tethers and Pose Composer capture.
+### 2. Staging
+
+| Gap | Proposed solution | Size |
+| :--- | :--- | :--- |
+| **F2.** Two actors only; contact state keyed by socket name. | Key corridor smoothing, depth history, telemetry and ownership by source actor, target actor and socket together. Stage approach and alignment for every role against the scene anchor instead of reading roles one and two. Let a role name its gaze target. Size the live foot-probe and bone budgets from the scene's actors. Add a three-actor showcase pack and runner tests with three and four actors. | M to L |
+| **F3.** Standing only. | Add lying (face up, face down, side) and all-fours postures. Give each posture a set of support points (back, buttocks, knees, hands) that are planted on the surface the way feet are planted now. Read `surface_height_m` and wire the existing affordance scanner into staging. Build the collision rig from the posture. Decide whether the game entity is tilted, or stays upright while the root bone carries the tilt; the second avoids fighting the game's physics and is the recommended first try. | L |
+| **F4.** No actor-to-actor attachment. | Add a bridge command that attaches one actor to a bone of another with an offset, and its release, backed by the game's entity-attach native, with teardown guaranteed on scene end like props. Author it per node in the manifest. Where the native misbehaves for two peds, fall back to a per-tick relative root constraint. | M |
+| **F11.** Thin scene flow. | After D3: an exit node kind that plays on any scene end, weighted and random edges, re-alignment when a node with a contact anchor is entered, and honour `posture_out` through the existing transition path. | M |
+
+### 3. Contact and IK
+
+| Gap | Proposed solution | Size |
+| :--- | :--- | :--- |
+| **F5.** Live IK reaches hands and feet only. | Accept head, pelvis and spine effectors in the live backend: the pelvis as a root offset, the head and spine as an orientation spread along the spine chain. Read `align_mode` so a symmetric prop is aimed by its axis only. Configure the game's own IK-disable flags for real (they are set in a test only) so the two solvers do not fight. | M |
+| **F6.** Overlap is detected but not separated. | Call the existing push-out each tick as a capped correction to the root and the offending limb. Add body parts for the neck, hands, breasts and glutes. Extend self-collision beyond arm against torso. | M |
+| **F8.** Straight-line solve with authored sizes; no "missed" state. | Measure depth and centring along the corridor spline. Add a capture radius, with missed and disengaged states outside it. Take probe and opening sizes from the body profile or the model's bounds, and keep authored numbers as an override. | M |
+| **F9.** No double contact. | Needs F2 first. Combine two probes in one corridor into an effective radius, add probe-to-probe contact, and couple adjacent corridors through a shared wall that respects the septum minimums in the body kit. | M to L |
+| **F10.** Fingers and tongue cannot be probes. | Add a three-joint finger chain to the solver, reusing the grasp solver's joint limits, with the fingertip as the probe tip. Treat the tongue as a short flexible probe driven by its bones. Run the finger grasp for any held prop, not only inside a corridor anchor. | M |
+| **F13.** Clothing never affects contact. | Needs garment state live (F7). Let a garment slot's state gate a corridor: blocked while covered, open when moved aside or removed. | S to M |
+
+### 4. Visible results in the game
+
+| Gap | Proposed solution | Size |
+| :--- | :--- | :--- |
+| **F1.** Soft tissue is computed but never shown on the game's own bodies. | Two routes, not exclusive. **Bone-driven:** fill the helper-bone allow-list, which is always empty today, and drive the game's existing physics and helper bones from the deformation field. Coarse, but it works on vanilla bodies and is weeks rather than months. **Renderer hook:** read the deformation queue in a skinning hook, which is the `VS2` epic and gives full fidelity. Recommended: bone-driven first for a visible result, renderer hook as the long-term path. | L |
+| **F7.** Seven actor controls end in the recording stub. | Take them one at a time: implement each with a native where the game has one, and otherwise report `Unsupported` through the capability table so a pack can branch. Playback rate and facial expression first, because animation packs need them. | S each |
+
+### 5. Authoring
+
+| Gap | Proposed solution | Size |
+| :--- | :--- | :--- |
+| **F12.** Authoring covers one actor's body bones. | Carry finger and face tracks through `import-motion`. Accept several actors in one import. Add a glTF importer. Have the Blender exporter write sockets, contact anchors and IK pins from markers, and the Pose Composer export the props it records. | M to L |
+| **F14.** Fluids, wetness, friction, non-circular objects. | Leave until the items above land. One small piece can go early: make the stretch limit authorable in place of the fixed 1.45 times entry radius. | S for the limit |
+
+### 6. Process
+
+| Gap | Proposed solution | Size |
+| :--- | :--- | :--- |
+| No automated live check for any fix on this branch. | Add a `live` subcommand that runs a named showcase scene and asserts on the native trace: prop attached, actors settled on their anchors, no repeated re-pinning, scene released at the end. Run it from `live cycle`. | S to M |
+| No committed evidence, so nothing can be labelled live-verified. | Commit the `live cycle` JSON report and a trimmed trace for each verified item under `docs/evidence/`, cite it in the roadmap row, and only then change the label. Decide whether screenshots of the game belong in the repository. | S |
+| Features that are wired and only need an in-game run. | Work through the audit's P3 list in one session: the wrist fix, a corridor scene other than prop-to-mouth, kneeling, direct touch, tethers and Pose Composer capture. | S |
