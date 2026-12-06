@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 #define GTA_SCENE_ABI_MAJOR 0
-#define GTA_SCENE_ABI_MINOR 10
+#define GTA_SCENE_ABI_MINOR 11
 
 #if defined(_WIN32)
 #define GTA_PLUGIN_EXPORT __declspec(dllexport)
@@ -27,8 +27,21 @@ enum {
     GTA_SDK_BUDGET_EXCEEDED = 5,
     GTA_SDK_INTERNAL_ERROR = 6,
     GTA_SDK_NOT_FOUND = 7,
-    GTA_SDK_BUSY = 8
+    GTA_SDK_BUSY = 8,
+    /* v0.11: the live backend cannot do what was asked right now; nothing was queued. */
+    GTA_SDK_UNSUPPORTED = 9
 };
+
+/* Live backend capability ids for GtaHostApiVTable::query_capability (v0.11).
+ * Ids are stable: a new capability takes a new id, an existing one is never renumbered.
+ * The quoted names are what Lua `host.supports(name)` takes. */
+#define GTA_CAPABILITY_GAME_COMMANDS 1u    /* "game_commands": game natives can be issued at all */
+#define GTA_CAPABILITY_SKELETON_POSE 2u    /* "skeleton_pose": bone pose writes reach the game */
+#define GTA_CAPABILITY_GARMENT_CATEGORY 3u /* "garment_category": clothing categories can change */
+#define GTA_CAPABILITY_GARMENT_STATE 4u    /* "garment_state": a bare slot state changes the game */
+#define GTA_CAPABILITY_CUSTOM_BODY_DRAW 5u /* "custom_body_draw": a bound custom-body mesh draws */
+#define GTA_CAPABILITY_WORLD_PROBE 6u      /* "world_probe": world ray and sweep probes answer */
+#define GTA_CAPABILITY_NATIVE_PROMPT 7u    /* "native_prompt": native game prompts can register */
 
 typedef uint32_t GtaHookResult;
 enum {
@@ -377,6 +390,11 @@ typedef struct GtaHostApiVTable {
     uint32_t (*direct_touch_impulse)(void* ctx, const GtaDirectTouchImpulseDesc* desc);
     uint32_t (*upsert_xpbd_tether)(void* ctx, const GtaXpbdTetherDesc* desc);
     uint32_t (*remove_xpbd_tether)(void* ctx, uint64_t scene_handle, uint64_t tether_id);
+    /* v0.11 addition */
+    /* GTA_SDK_OK if the live backend supports `capability_id` (a GTA_CAPABILITY_* id) right
+     * now; GTA_SDK_UNSUPPORTED if it does not or the id is unknown. The answer follows the
+     * game's state, so ask from a hook: outside a hook (in plugin_init) nothing is supported. */
+    uint32_t (*query_capability)(void* ctx, uint32_t capability_id);
 } GtaHostApiVTable;
 
 /* Required plugin exports */

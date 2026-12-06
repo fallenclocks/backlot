@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://gta-modding.local/schemas/plugin.schema.json",
   "title": "Backlot Plugin Manifest",
-  "description": "Schema for Backlot plugin.toml manifests (Lua 5.4 and native C-ABI v0.9 plugins).",
+  "description": "Schema for Backlot plugin.toml manifests (Lua 5.4 and native C-ABI v0.11 plugins).",
   "type": "object",
   "additionalProperties": false,
   "required": ["id", "name", "entry"],

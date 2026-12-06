@@ -6,7 +6,7 @@ Backlot (`backlot-sdk`) provides a versioned C-ABI (`include/plugin_sdk.h`) for 
 
 ## 1. Versioned C-ABI Overview (`include/plugin_sdk.h` & `backlot-plugin-abi`)
 
-The C-ABI contract in `include/plugin_sdk.h` and `crates/backlot-plugin-abi/src/lib.rs` (re-exported by `crates/backlot-sdk/src/abi.rs`) is **v0.10** (`GTA_SCENE_ABI_MAJOR = 0`, `GTA_SCENE_ABI_MINOR = 10`; `ABI_MAJOR = 0`, `ABI_MINOR = 10`), maintaining full backward compatibility with compiled `v0.1`–`v0.9` native plugins.
+The C-ABI contract in `include/plugin_sdk.h` and `crates/backlot-plugin-abi/src/lib.rs` (re-exported by `crates/backlot-sdk/src/abi.rs`) is **v0.11** (`GTA_SCENE_ABI_MAJOR = 0`, `GTA_SCENE_ABI_MINOR = 11`; `ABI_MAJOR = 0`, `ABI_MINOR = 11`), maintaining full backward compatibility with compiled `v0.1`–`v0.10` native plugins.
 
 Ergonomic language wrappers are provided out of the box (C# / .NET bindings are deferred until post-Phase 2; see [`docs/ARCHITECTURE.md`](ARCHITECTURE.md)):
 - **C++17:** `include/backlot_sdk.hpp` (`backlot::HostApi`)
@@ -38,7 +38,7 @@ GTA_PLUGIN_EXPORT void plugin_shutdown(void); /* optional (v0.3+) */
    - Plugins must check `host->abi_major == GTA_SCENE_ABI_MAJOR` and `host->struct_size >= sizeof(GtaHostApiVTable)` (returning `GTA_SDK_ABI_MISMATCH` = `3` on mismatch).
    - Trailing function pointers in `GtaHostApiVTable` (`register_prompt`, `register_radial_entry`, `set_hud_meter`) were appended at the end of the vtable in v0.2 while keeping `abi_major = 0` and checking `abi_minor <= ABI_MINOR`, so existing compiled v0.1 plugins remain binary-compatible.
 
-### Host API Functions (`GtaHostApiVTable` v0.10 — 35 Functions)
+### Host API Functions (`GtaHostApiVTable` v0.11 — 36 Functions)
 
 | Field | Signature (C / Rust `unsafe extern "C" fn`) | Purpose |
 | :--- | :--- | :--- |
@@ -63,13 +63,13 @@ GTA_PLUGIN_EXPORT void plugin_shutdown(void); /* optional (v0.3+) */
 | `register_hotkey` | `uint32_t (*)(void* ctx, const GtaHotkeyDesc* desc)` | Registers a conflict-aware `HotkeyRegistry` binding (`GtaHotkeyDesc`) (v0.6+). |
 | `set_scene_phase_warp` | `int32_t (*)(void* ctx, uint64_t scene_handle, uint8_t profile)` | Sets the active scene phase-warp cadence profile (`0..=3`: linear, snap_apex, heavy_impact, beat_synced) (v0.8+). |
 | `set_spring_bone_scale` | `int32_t (*)(void* ctx, uint64_t scene_handle, float scale)` | Scales spring-bone secondary motion amplitude (`>= 0.0`) for an active scene (v0.8+). |
-| `set_garment_state` | `int32_t (*)(void* ctx, uint64_t actor_handle, uint8_t slot, uint8_t state)` | Stages a semantic garment transition (`slot 0..=10`, `state 0..=3`) (v0.8+). |
+| `set_garment_state` | `int32_t (*)(void* ctx, uint64_t actor_handle, uint8_t slot, uint8_t state)` | Stages a semantic garment transition (`slot 0..=10`, `state 0..=3`) (v0.8+). Since v0.11 returns `GTA_SDK_UNSUPPORTED` (`9`) and stages nothing when the live backend lacks `garment_state`. |
 | `get_contact_telemetry` | `int32_t (*)(void* ctx, uint64_t scene_handle, uint64_t corridor_hash, float* out_6_floats)` | Writes 6 floats (`depth_m`, `normalized_depth`, `radial_x`, `radial_z`, `radial_strain`, `axial_velocity_mps`) for an active corridor socket (v0.8+). |
 | `register_mutable_hook` | `uint32_t (*)(void* ctx, uint32_t kind, int32_t priority, GtaNativeMutableHookFn callback, void* user_ctx)` | Registers a priority-ordered pre-resolution mutable hook callback receiving `GtaMutableHookEvent*` (v0.9+). |
 | `export_rpc` | `uint32_t (*)(void* ctx, uint64_t fn_hash, GtaNativeRpcFn callback, void* user_ctx)` | Exports a host-mediated synchronous RPC endpoint keyed by `(plugin_id_hash, fn_hash)` (v0.9+). |
 | `call_export` | `uint32_t (*)(void* ctx, uint64_t plugin_hash, uint64_t fn_hash, const uint8_t* req_utf8, size_t req_len, uint8_t* out_buf, size_t out_cap, size_t* out_written)` | Synchronously invokes another plugin's RPC export without passing raw foreign DLL pointers; returns `GTA_SDK_BUSY` on cycles (v0.9+). |
 | `has_export` | `uint32_t (*)(void* ctx, uint64_t plugin_hash, uint64_t fn_hash)` | Returns `GTA_SDK_OK` if the target RPC export is registered, else `GTA_SDK_NOT_FOUND` (v0.9+). |
-| `play_clip` | `uint32_t (*)(void* ctx, const GtaPlayClipDesc* desc)` | Stages a 1-line direct `.bclip` or `dict:clip` playback request with optional mask, rate, looping, and fade settings (v0.9+). |
+| `play_clip` | `uint32_t (*)(void* ctx, const GtaPlayClipDesc* desc)` | Stages a 1-line direct `.bclip` or `dict:clip` playback request with optional mask, rate, looping, and fade settings (v0.9+). Since v0.11 returns `GTA_SDK_UNSUPPORTED` (`9`) and stages nothing when the live backend lacks the capability the clip needs (`skeleton_pose` for a bare `.bclip` name, `game_commands` for a `dict:clip` or `pack|clip` reference). |
 | `stop_clip` | `uint32_t (*)(void* ctx, uint64_t actor_handle, float blend_out_sec)` | Stops the active direct clip on `actor_handle` (`< 0.0` uses default fade-out, `0.0` = immediate) (v0.9+). |
 | `is_playing_clip` | `uint32_t (*)(void* ctx, uint64_t actor_handle, const uint8_t* clip_filter_utf8, size_t clip_filter_len)` | Returns `GTA_SDK_OK` if `actor_handle` is playing a direct clip (matching `clip_filter_utf8` if non-empty), else `GTA_SDK_NOT_FOUND` (v0.9+). |
 | `get_event_payload_hash` | `uint64_t (*)(void* ctx)` | Returns the 64-bit `payload_hash` associated with the currently dispatching `OnCustomEvent` or intercepted game event (v0.9+). |
@@ -78,6 +78,7 @@ GTA_PLUGIN_EXPORT void plugin_shutdown(void); /* optional (v0.3+) */
 | `direct_touch_impulse` | `uint32_t (*)(void* ctx, const GtaDirectTouchImpulseDesc* desc)` | Injects a bounded linear impulse (`<= 120 N*s`) onto a scene actor bone through the Direct Touch admittance solver and opposing-actor momentum transfer (v0.10+). |
 | `upsert_xpbd_tether` | `uint32_t (*)(void* ctx, const GtaXpbdTetherDesc* desc)` | Creates or updates an XPBD distance tether (`GTA_XPBD_TETHER_FLAG_UNILATERAL_SLACK` / optional `visual_rope_slot`) between an actor bone and a world anchor (v0.10+). |
 | `remove_xpbd_tether` | `uint32_t (*)(void* ctx, uint64_t scene_handle, uint64_t tether_id)` | Removes an active XPBD tether constraint by `tether_id` (v0.10+). |
+| `query_capability` | `uint32_t (*)(void* ctx, uint32_t capability_id)` | Returns `GTA_SDK_OK` if the live backend supports `capability_id` (a `GTA_CAPABILITY_*` id) right now, `GTA_SDK_UNSUPPORTED` if it does not or the id is unknown (v0.11+). |
 
 ### Fixed-Width Status Codes (`GtaSdkStatus` / `SdkStatus`)
 
@@ -94,6 +95,27 @@ All FFI calls return `uint32_t` (`#[repr(u32)]`) rather than bare C enums:
 | `GTA_SDK_INTERNAL_ERROR` | `SdkStatus::InternalError` | `6` |
 | `GTA_SDK_NOT_FOUND` | `SdkStatus::NotFound` | `7` |
 | `GTA_SDK_BUSY` | `SdkStatus::Busy` | `8` |
+| `GTA_SDK_UNSUPPORTED` | `SdkStatus::Unsupported` | `9` *(v0.11+: the live backend cannot do this right now; nothing was queued)* |
+
+### Live Backend Capabilities (`query_capability`, v0.11+)
+
+A request the live backend cannot perform used to succeed and do nothing. Since v0.11 the host reports it: `query_capability` answers before you ask, and the host functions listed below return `GTA_SDK_UNSUPPORTED` instead of `GTA_SDK_OK`.
+
+| Id | C constant | Rust constant | Name (Lua `host.supports`) | Supported when |
+| :--- | :--- | :--- | :--- | :--- |
+| `1` | `GTA_CAPABILITY_GAME_COMMANDS` | `CAPABILITY_GAME_COMMANDS` | `game_commands` | The host is attached to the game and the single-player safety gate is confirmed. Every other capability also needs this one. |
+| `2` | `GTA_CAPABILITY_SKELETON_POSE` | `CAPABILITY_SKELETON_POSE` | `skeleton_pose` | Skeleton symbols are configured for this game build and the skeleton hook is installed and armed for writes: `.bclip` playback, IK pins and 6-DoF effectors reach the game. |
+| `3` | `GTA_CAPABILITY_GARMENT_CATEGORY` | `CAPABILITY_GARMENT_CATEGORY` | `garment_category` | The clothing-category natives resolve. A slot that maps to no engine category is still refused per request. |
+| `4` | `GTA_CAPABILITY_GARMENT_STATE` | `CAPABILITY_GARMENT_STATE` | `garment_state` | A bare slot state change reaches the game. The live game backend has no such path yet, so this is unsupported in-game; the offline mock supports it. |
+| `5` | `GTA_CAPABILITY_CUSTOM_BODY_DRAW` | `CAPABILITY_CUSTOM_BODY_DRAW` | `custom_body_draw` | The renderer can draw a bound custom-body mesh (today: the DX12 overlay hook is installed). |
+| `6` | `GTA_CAPABILITY_WORLD_PROBE` | `CAPABILITY_WORLD_PROBE` | `world_probe` | World ray and sweep probe natives resolve. |
+| `7` | `GTA_CAPABILITY_NATIVE_PROMPT` | `CAPABILITY_NATIVE_PROMPT` | `native_prompt` | Native game prompt natives resolve. |
+
+- **Ids and names are stable.** A new capability takes a new id; an existing one is never renumbered or renamed. An id this host does not know answers `GTA_SDK_UNSUPPORTED`.
+- **The answer is live.** It follows the game's state and can change between hooks (the safety gate confirms after load; after a safety trip nothing is supported again). Ask from a hook. In `plugin_init`, and anywhere outside a hook, nothing is supported yet.
+- **Offline harnesses.** `backlot-cli conformance` and unit harnesses that publish no backend state answer `GTA_SDK_OK` for every known id, so a plugin's happy path stays testable offline.
+- **Functions that return `GTA_SDK_UNSUPPORTED` since v0.11:** `set_garment_state` (needs `garment_state`) and `play_clip` (needs `skeleton_pose` or `game_commands`, see its row above). A plugin built before v0.11 sees a non-zero status it has no name for, which it already treats as a failure. Other queued operations whose pose output cannot reach the game (Direct Touch, XPBD tethers, spring-bone scale) still return `GTA_SDK_OK` because they also change simulation state; the host logs each such operation once per session instead.
+- **C++ / Rust wrappers:** `backlot::HostApi::supports(GTA_CAPABILITY_SKELETON_POSE)` and `HostApi::supports(CAPABILITY_SKELETON_POSE)` return a `bool` and answer `false` on a host older than v0.11.
 
 ### Mutable Hook Verdicts (`GtaHookVerdict` / `HookVerdict`, v0.9+)
 

@@ -13,7 +13,7 @@
 
 # For Plugin & Framework Developers
 - [Your First Mod in 5 Minutes](quickstart-first-mod.md)
-- [Plugin & SDK Guide (Lua 5.4 & C-ABI v0.9)](plugin-sdk-guide.md)
+- [Plugin & SDK Guide (Lua 5.4 & C-ABI v0.11)](plugin-sdk-guide.md)
 - [Lua 5.4 API Reference & Cookbook](lua-api-reference.md)
 - [SDK Primitives Expansion Plan](sdk-primitives-roadmap.md)
 

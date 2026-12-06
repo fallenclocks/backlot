@@ -10,7 +10,7 @@
   1. **Virtual Asset Mounting & Load-Time Delta Patching (`backlot-vfs`):** Replace destructive `.rpf` edits and last-file-wins `dlclist.xml` / `.ymt` / `.meta` surgery with zero-alloc `BacklotFiDevice`, lazy open-time tree-preserving XML delta patching, and automatic pool scaling (`PoolAdjustmentPlan`).
   2. **Open-Source Self-Healing Single-Fiber Bridge (`backlot-scan` + `backlot-native`):** Eliminate ScriptHook Title-Update cliffs and fiber wars (`SHV` vs `RPH` vs `SHVDN`) via `AddressLib` (`BLAL`), `NativeCrossmap` (`BLCM`), `dump-anchors`, `auto-sig`, SEH/VEH fail-closed guards, and `Backlot.asi` owning the single script fiber.
   3. **1-Click Modpacks & Split Storage:** Canonical split paths (`<GAME_ROOT>/Backlot/{packs,plugins}` for portable packs/mods; `%LOCALAPPDATA%\Backlot\{user,saves,logs}` for persistent saves/logs/settings with zero OneDrive locks), USVFS/MO2/Vortex clean load ordering, conflict linting, and VEH crash-blame attribution.
-  4. **Native-Grade Creative & World Primitives:** Compact `.bclip` + Multi-Chain 6-DoF IK + `.bsdf` corridors, live F4/F9 creator tools, persistent `QuestGraph` & `WorldChronicle`, 3D `.ogg`/`.wav` spatial audio & lip-sync, and composable world/Euphoria primitives (`host.*` Lua 5.4 + C-ABI v0.10).
+  4. **Native-Grade Creative & World Primitives:** Compact `.bclip` + Multi-Chain 6-DoF IK + `.bsdf` corridors, live F4/F9 creator tools, persistent `QuestGraph` & `WorldChronicle`, 3D `.ogg`/`.wav` spatial audio & lip-sync, and composable world/Euphoria primitives (`host.*` Lua 5.4 + C-ABI v0.11).
 
 ## 2. Project Context & Engineering Scope
 - **Backlot** (`c:\dev\backlot`) is a local, consensual **adult** 3D animation, soft-tissue biomechanics, corridor SDF, and custom-body modding engine (`z_up_rh` coordinates: `-Y` forward, `+Z` up, `+X` character left, meters).
@@ -23,7 +23,7 @@ Keep the workspace DAG strictly acyclic across all 15 Rust crates:
 | :---: | :--- | :--- |
 | **Layer 0 — Discovery & Native Hooks** | `backlot-loader`, `backlot-scan`, `backlot-native` | Proxy DLL bootstrap, PE/RTTI/SIMD/xref scanner, x64 detours, `scrNativeCallContext`, `crSkeleton` / `crFrame` hooks, `dx12_overlay` / `vulkan_overlay` |
 | **Layer 1 — Bridge, VFS, Audio & Runtime** | `backlot-bridge`, `backlot-vfs`, `backlot-audio`, `backlot-runtime` | Engine-agnostic `WorldSnapshot` & typed domain commands, `BacklotFiDevice` lazy XML VFS, 3D audio/lipsync, `RuntimeHost` tick loop, cosave & IPC server |
-| **Layer 2 — Plugin ABI & Sandbox SDK** | `backlot-plugin-abi`, `backlot-sdk` | Zero-dependency `#[repr(C)]` **C-ABI v0.10** (`ABI_MAJOR = 0`, `ABI_MINOR = 10`), sandboxed Lua 5.4 `host.*` (zero-I/O by default, strict `docs_parity`) |
+| **Layer 2 — Plugin ABI & Sandbox SDK** | `backlot-plugin-abi`, `backlot-sdk` | Zero-dependency `#[repr(C)]` **C-ABI v0.11** (`ABI_MAJOR = 0`, `ABI_MINOR = 11`), sandboxed Lua 5.4 `host.*` (zero-I/O by default, strict `docs_parity`) |
 | **Layer 3 — Frameworks & UI** | `backlot-stage`, `backlot-cast`, `backlot-menu`, `backlot-menu-asi` | Animation/scene runner, IK, soft-tissue/corridor physics, body meshes; Living World sim & quests; standalone `serde`-only `backlot-menu` + `BacklotMenu.asi` |
 | **Entrypoints & Tooling** | `backlot-asi`, `backlot-cli` | Live `Backlot.asi` Win32 entrypoint (`win32_entry.rs`) + `backlot-cli` (`audit`, `calibrate-mesh`, `import-motion`, `physics-test`, `conformance`, `package`, `studio`, `live smoke`, `live screenshot`) |
 

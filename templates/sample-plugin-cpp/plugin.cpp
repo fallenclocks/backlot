@@ -1,4 +1,4 @@
-// Starter C++17 plugin targeting `include/backlot_sdk.hpp` + `include/plugin_sdk.h` (C-ABI v0.9).
+// Starter C++17 plugin targeting `include/backlot_sdk.hpp` + `include/plugin_sdk.h` (C-ABI v0.11).
 // Build on Windows (MSVC): cl /LD /std:c++17 /I../../include plugin.cpp
 
 #include "backlot_sdk.hpp"

@@ -1,4 +1,4 @@
-//! Stable C-ABI contract for Backlot native plugins (ABI v0.10).
+//! Stable C-ABI contract for Backlot native plugins (ABI v0.11).
 //!
 //! This crate intentionally has zero external dependencies and contains no `unsafe`
 //! implementation blocks—it defines only `#[repr(C)]` descriptors, fixed-width
@@ -7,7 +7,7 @@
 use std::ffi::c_void;
 
 pub const ABI_MAJOR: u16 = 0;
-pub const ABI_MINOR: u16 = 10;
+pub const ABI_MINOR: u16 = 11;
 
 const FNV1A_OFFSET_BASIS_64: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_PRIME_64: u64 = 0x0000_0100_0000_01b3;
@@ -38,6 +38,10 @@ pub enum SdkStatus {
     InternalError = 6,
     NotFound = 7,
     Busy = 8,
+    /// The live backend cannot do what was asked right now, so nothing was queued (v0.11).
+    /// A plugin built before v0.11 sees an unknown non-zero status, which is already a
+    /// failure to it.
+    Unsupported = 9,
 }
 
 impl SdkStatus {
@@ -52,10 +56,42 @@ impl SdkStatus {
             6 => Some(Self::InternalError),
             7 => Some(Self::NotFound),
             8 => Some(Self::Busy),
+            9 => Some(Self::Unsupported),
             _ => None,
         }
     }
 }
+
+/// Live backend capability ids for [`HostApiVTable::query_capability`] (v0.11).
+///
+/// Ids are stable: a new capability takes a new id and an existing one is never renumbered.
+/// The names in [`CAPABILITY_TABLE`] are what Lua `host.supports(name)` takes.
+///
+/// The host can issue game natives at all (attached, single-player confirmed).
+pub const CAPABILITY_GAME_COMMANDS: u32 = 1;
+/// Bone pose writes reach the game: `.bclip` playback, IK pins, 6-DoF effectors.
+pub const CAPABILITY_SKELETON_POSE: u32 = 2;
+/// Clothing categories can be removed, re-stated or swapped.
+pub const CAPABILITY_GARMENT_CATEGORY: u32 = 3;
+/// A bare garment slot state (`set_garment_state`) changes the game.
+pub const CAPABILITY_GARMENT_STATE: u32 = 4;
+/// A bound custom-body mesh can be drawn.
+pub const CAPABILITY_CUSTOM_BODY_DRAW: u32 = 5;
+/// World ray and sweep probes answer.
+pub const CAPABILITY_WORLD_PROBE: u32 = 6;
+/// Native game prompts can be registered.
+pub const CAPABILITY_NATIVE_PROMPT: u32 = 7;
+
+/// Every capability id with its stable snake_case name, in id order.
+pub const CAPABILITY_TABLE: [(u32, &str); 7] = [
+    (CAPABILITY_GAME_COMMANDS, "game_commands"),
+    (CAPABILITY_SKELETON_POSE, "skeleton_pose"),
+    (CAPABILITY_GARMENT_CATEGORY, "garment_category"),
+    (CAPABILITY_GARMENT_STATE, "garment_state"),
+    (CAPABILITY_CUSTOM_BODY_DRAW, "custom_body_draw"),
+    (CAPABILITY_WORLD_PROBE, "world_probe"),
+    (CAPABILITY_NATIVE_PROMPT, "native_prompt"),
+];
 
 /// Priority hook chain propagation result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -626,6 +662,13 @@ pub struct HostApiVTable {
         Option<unsafe extern "C" fn(ctx: *mut c_void, desc: *const XpbdTetherDesc) -> u32>,
     pub remove_xpbd_tether:
         Option<unsafe extern "C" fn(ctx: *mut c_void, scene_handle: u64, tether_id: u64) -> u32>,
+    // v0.11 addition
+    /// Returns [`SdkStatus::Ok`] if the live backend supports `capability_id` (a
+    /// `CAPABILITY_*` id) right now, and [`SdkStatus::Unsupported`] if it does not or the id
+    /// is unknown. The answer follows the game's state and can change between hooks: ask
+    /// from a hook. Outside a hook (in `plugin_init`) nothing is supported yet.
+    pub query_capability:
+        Option<unsafe extern "C" fn(ctx: *mut c_void, capability_id: u32) -> u32>,
 }
 
 /// Validate a plugin's reported ABI version and struct size before initializing it.
@@ -687,11 +730,14 @@ mod tests {
 
     #[test]
     fn status_and_hook_round_trips() {
-        for raw in 0..=8 {
+        for raw in 0..=9 {
             let status = SdkStatus::from_u32(raw).expect("valid SdkStatus");
             assert_eq!(status as u32, raw);
         }
-        assert_eq!(SdkStatus::from_u32(9), None);
+        assert_eq!(SdkStatus::from_u32(10), None);
+        // v0.11 appended a status; the nine before it keep their numbers.
+        assert_eq!(SdkStatus::Busy as u32, 8);
+        assert_eq!(SdkStatus::Unsupported as u32, 9);
 
         assert_eq!(HookResult::from_u32(0), Some(HookResult::PassThrough));
         assert_eq!(HookResult::from_u32(1), Some(HookResult::Handled));
@@ -798,5 +844,103 @@ mod tests {
             }),
             Err(SdkStatus::InvalidHandle)
         );
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn host_vtable_keeps_the_v0_10_layout_and_appends_v0_11_at_the_end() {
+        use std::mem::{offset_of, size_of};
+
+        const HEADER: usize = 16;
+        const PTR: usize = 8;
+        assert_eq!(offset_of!(HostApiVTable, abi_major), 0);
+        assert_eq!(offset_of!(HostApiVTable, abi_minor), 2);
+        assert_eq!(offset_of!(HostApiVTable, struct_size), 4);
+        assert_eq!(offset_of!(HostApiVTable, host_ctx), 8);
+
+        // The 35 functions of the v0.10 vtable, in the order a v0.10 plugin compiled them.
+        // A plugin built then reads each one at exactly this offset.
+        let v0_10 = [
+            ("intern_str", offset_of!(HostApiVTable, intern_str)),
+            ("get_core_meter", offset_of!(HostApiVTable, get_core_meter)),
+            ("queue_abort_scene", offset_of!(HostApiVTable, queue_abort_scene)),
+            ("free_bytes", offset_of!(HostApiVTable, free_bytes)),
+            ("register_prompt", offset_of!(HostApiVTable, register_prompt)),
+            ("register_radial_entry", offset_of!(HostApiVTable, register_radial_entry)),
+            ("set_hud_meter", offset_of!(HostApiVTable, set_hud_meter)),
+            ("register_hook", offset_of!(HostApiVTable, register_hook)),
+            ("queue_trigger_scene", offset_of!(HostApiVTable, queue_trigger_scene)),
+            ("query_actor", offset_of!(HostApiVTable, query_actor)),
+            ("get_custom_meter", offset_of!(HostApiVTable, get_custom_meter)),
+            ("get_world_tick", offset_of!(HostApiVTable, get_world_tick)),
+            ("register_menu_tab", offset_of!(HostApiVTable, register_menu_tab)),
+            ("register_menu_item", offset_of!(HostApiVTable, register_menu_item)),
+            ("get_config_str", offset_of!(HostApiVTable, get_config_str)),
+            ("resolve_address_id", offset_of!(HostApiVTable, resolve_address_id)),
+            ("resolve_native_hash", offset_of!(HostApiVTable, resolve_native_hash)),
+            ("register_hotkey", offset_of!(HostApiVTable, register_hotkey)),
+            ("set_scene_phase_warp", offset_of!(HostApiVTable, set_scene_phase_warp)),
+            ("set_spring_bone_scale", offset_of!(HostApiVTable, set_spring_bone_scale)),
+            ("set_garment_state", offset_of!(HostApiVTable, set_garment_state)),
+            ("get_contact_telemetry", offset_of!(HostApiVTable, get_contact_telemetry)),
+            ("register_mutable_hook", offset_of!(HostApiVTable, register_mutable_hook)),
+            ("export_rpc", offset_of!(HostApiVTable, export_rpc)),
+            ("call_export", offset_of!(HostApiVTable, call_export)),
+            ("has_export", offset_of!(HostApiVTable, has_export)),
+            ("play_clip", offset_of!(HostApiVTable, play_clip)),
+            ("stop_clip", offset_of!(HostApiVTable, stop_clip)),
+            ("is_playing_clip", offset_of!(HostApiVTable, is_playing_clip)),
+            ("get_event_payload_hash", offset_of!(HostApiVTable, get_event_payload_hash)),
+            ("direct_touch_grab", offset_of!(HostApiVTable, direct_touch_grab)),
+            ("direct_touch_release", offset_of!(HostApiVTable, direct_touch_release)),
+            ("direct_touch_impulse", offset_of!(HostApiVTable, direct_touch_impulse)),
+            ("upsert_xpbd_tether", offset_of!(HostApiVTable, upsert_xpbd_tether)),
+            ("remove_xpbd_tether", offset_of!(HostApiVTable, remove_xpbd_tether)),
+        ];
+        assert_eq!(v0_10.len(), 35);
+        for (index, (name, offset)) in v0_10.iter().enumerate() {
+            assert_eq!(*offset, HEADER + index * PTR, "{name} moved");
+        }
+
+        // v0.11 appended exactly one function, after everything a v0.10 plugin can see.
+        let v0_10_size = HEADER + 35 * PTR;
+        assert_eq!(offset_of!(HostApiVTable, query_capability), v0_10_size);
+        assert_eq!(size_of::<HostApiVTable>(), v0_10_size + PTR);
+        assert_eq!((size_of::<HostApiVTable>() - HEADER) / PTR, 36);
+
+        // `PluginInfo` did not change, and a v0.10 plugin's version still validates.
+        assert_eq!(size_of::<PluginInfo>(), 32);
+        let v0_10_plugin = PluginInfo {
+            abi_major: 0,
+            abi_minor: 10,
+            struct_size: 32,
+            plugin_id_hash: hash_canonical_str("acme.built-against-v0.10"),
+            name_utf8: std::ptr::null(),
+            name_len: 0,
+        };
+        assert_eq!(validate_plugin_abi(&v0_10_plugin), Ok(()));
+        assert_eq!(ABI_MAJOR, 0);
+        assert_eq!(ABI_MINOR, 11);
+    }
+
+    #[test]
+    fn capability_ids_are_stable_and_named() {
+        let expected = [
+            (1, "game_commands"),
+            (2, "skeleton_pose"),
+            (3, "garment_category"),
+            (4, "garment_state"),
+            (5, "custom_body_draw"),
+            (6, "world_probe"),
+            (7, "native_prompt"),
+        ];
+        assert_eq!(CAPABILITY_TABLE, expected);
+        assert_eq!(CAPABILITY_GAME_COMMANDS, 1);
+        assert_eq!(CAPABILITY_SKELETON_POSE, 2);
+        assert_eq!(CAPABILITY_GARMENT_CATEGORY, 3);
+        assert_eq!(CAPABILITY_GARMENT_STATE, 4);
+        assert_eq!(CAPABILITY_CUSTOM_BODY_DRAW, 5);
+        assert_eq!(CAPABILITY_WORLD_PROBE, 6);
+        assert_eq!(CAPABILITY_NATIVE_PROMPT, 7);
     }
 }

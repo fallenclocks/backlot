@@ -1,6 +1,6 @@
 # Backlot RAGE World, Physics & Event Primitives SDK (`VS4`)
 
-> **Architecture Rule — Platform, Not Hardcoded Behaviors:** Backlot core exposes safe, low-level RAGE engine primitives over C-ABI `v0.10` and Lua 5.4 (`host.*`). Game-specific rules (law escalation, fleeing/investigating reactions, wet-ground slip physics, camera shake) live in third-party Lua/native plugins—never hardcoded into `Backlot.asi`.
+> **Architecture Rule — Platform, Not Hardcoded Behaviors:** Backlot core exposes safe, low-level RAGE engine primitives over C-ABI `v0.11` and Lua 5.4 (`host.*`). Game-specific rules (law escalation, fleeing/investigating reactions, wet-ground slip physics, camera shake) live in third-party Lua/native plugins—never hardcoded into `Backlot.asi`.
 
 ---
 

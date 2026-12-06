@@ -30,7 +30,7 @@ flowchart TD
 
 | Crate | Role | Key Features / Notes |
 | :--- | :--- | :--- |
-| `backlot-plugin-abi` | Pure `#[repr(C)]` C-ABI `v0.8` contract | Zero external dependencies |
+| `backlot-plugin-abi` | Pure `#[repr(C)]` C-ABI `v0.11` contract | Zero external dependencies |
 | `backlot-menu` | `MenuHost`, `HotkeyRegistry`, `InputArbiter`, `NativeDatabindingMenuBackend`, `CreatorOverlayState` | `serde`-only |
 | `backlot-menu-asi` | Standalone `BacklotMenu.asi` (`cdylib`) | Exports `include/backlot_menu.h` (`get`/`set` items + `drain_action`) |
 | `backlot-loader` | Proxy DLL loader (`version.dll` / `dinput8.dll`) | Fail-closed single-player gate |
@@ -39,6 +39,6 @@ flowchart TD
 | `backlot-native` | `Rage9Bridge`, `GameTargetProfile` (`gta6_default` + dev `rdr2_testbed`), `iced-x86` relocatable detours + W^X trampolines, `ScrNativeCallContext`, `BoneIdMap`, RAGE↔Backlot `basis`, `EventInterceptionPipeline`, `RuntimeSnifferLog`, dumpers | GTA VI (`rage9`) primary + isolated dev `rdr2_testbed` (zero RDR2 assumptions in core crates) |
 | `backlot-stage` | `manifest.toml`, `.bclip`, `.bsdf`, `SceneRunner`, inertialization, Multi-Chain 6-DoF IK, `[garment_states]`, `[[distributions]]`, `[[anim_layers]]`, `audit`, leases & consequences | Deterministic, zero-unsafe |
 | `backlot-cast` | 1Hz `ActorSim`, 3-tier VIP identity, `GameClockTimer`, `WorldChronicle`, custom meters, status tags, `GTASIM1` sidecars | Off-thread simulation |
-| `backlot-sdk` | C-ABI `v0.8` loader (`22` vtable functions, `19` hooks), hardened Lua 5.4 sandbox (`58` `host.*` APIs), latency profiler, `menu.toml`, `UiRegistry` | Circuit breaker & epoch guard |
+| `backlot-sdk` | C-ABI `v0.11` loader (`36` vtable functions, `27` hooks), hardened Lua 5.4 sandbox (`58` `host.*` APIs), latency profiler, `menu.toml`, `UiRegistry` | Circuit breaker & epoch guard |
 | `backlot-asi` | Production `.asi` `RuntimeHost`, lock-free VEH ring, Studio IPC (`:7879`) + struct-diff probe + domain dumps, auto-saved `menu_settings.json`, Windows `DllMain` | `default = ["menu"]` |
 | `backlot-cli` | Developer & creator CLI (`18` subcommands + Live Studio `:7878`) | `--format json` on all commands |

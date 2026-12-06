@@ -9,12 +9,12 @@ It eliminates the four walls that held back legacy GTA V / RDR2 modding:
 1. **Virtual Asset Mounting & Lazy XML Patching (`backlot-vfs`):** `BacklotFiDevice` + tree-preserving `.ymt`/`.meta` deltas + `PoolAdjustmentPlan` (zero `.rpf` / `dlclist.xml` surgery).
 2. **Self-Healing Single Script-Fiber Bridge (`backlot-scan` + `backlot-native`):** `AddressLib` (`BLAL`), `NativeCrossmap` (`BLCM`), `dump-anchors`, `auto-sig`, SEH/VEH guards, single script-fiber ownership.
 3. **1-Click Modpacks & Split Storage:** `<GAME_ROOT>/Backlot/{packs,plugins}` + `%LOCALAPPDATA%\Backlot\{user,saves,logs}`, USVFS/MO2/Vortex clean load order, and VEH crash-blame attribution.
-4. **Composable Creative & World Primitives:** `.bclip` + 6-DoF IK + `.bsdf` corridors, live F4/F9 HUD & Pose Composer, `QuestGraph` & `WorldChronicle`, 3D audio/lip-sync, and **C-ABI v0.10** + Lua 5.4 `host.*`.
+4. **Composable Creative & World Primitives:** `.bclip` + 6-DoF IK + `.bsdf` corridors, live F4/F9 HUD & Pose Composer, `QuestGraph` & `WorldChronicle`, 3D audio/lip-sync, and **C-ABI v0.11** + Lua 5.4 `host.*`.
 
 ## 4-Layer Architecture (15 Acyclic Crates)
 - **Layer 0:** `backlot-loader`, `backlot-scan`, `backlot-native` (detours, `scrNativeCallContext`, `crSkeleton`/`crFrame` hooks, DX12/Vulkan overlay).
 - **Layer 1:** `backlot-bridge`, `backlot-vfs`, `backlot-audio`, `backlot-runtime` (`WorldSnapshot`, `BacklotFiDevice`, 3D audio, `RuntimeHost`, cosaves, IPC).
-- **Layer 2:** `backlot-plugin-abi` (zero-dep `#[repr(C)]`, `ABI_MAJOR=0`, `ABI_MINOR=10`), `backlot-sdk` (sandboxed Lua 5.4 `host.*`, strict `docs_parity`).
+- **Layer 2:** `backlot-plugin-abi` (zero-dep `#[repr(C)]`, `ABI_MAJOR=0`, `ABI_MINOR=11`), `backlot-sdk` (sandboxed Lua 5.4 `host.*`, strict `docs_parity`).
 - **Layer 3:** `backlot-stage`, `backlot-cast`, `backlot-menu` (`serde`-only standalone), `backlot-menu-asi` (`BacklotMenu.asi`).
 - **Entrypoints & CLI:** `backlot-asi` (`Backlot.asi`), `backlot-cli` (`audit`, `calibrate-mesh`, `import-motion`, `physics-test`, `conformance`, `package`, `studio`, `live smoke`, `live screenshot`).
 

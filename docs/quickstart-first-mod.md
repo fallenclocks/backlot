@@ -27,7 +27,7 @@ cargo run -p backlot-cli -- new anim-pack acme.starter-anims --dir ./mods
 # Conditional override / wardrobe pack
 cargo run -p backlot-cli -- new override-pack acme.starter-overrides --dir ./mods
 
-# Native C++17 or Rust cdylib plugin (C-ABI v0.10)
+# Native C++17 or Rust cdylib plugin (C-ABI v0.11)
 cargo run -p backlot-cli -- new cpp-plugin acme.native-cpp --dir ./mods
 cargo run -p backlot-cli -- new rust-plugin acme.native-rust --dir ./mods
 ```

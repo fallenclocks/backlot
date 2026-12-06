@@ -8,7 +8,7 @@ use backlot_plugin_abi::{
     XPBD_TETHER_FLAG_HAS_ROPE_SLOT, XPBD_TETHER_FLAG_UNILATERAL_SLACK,
 };
 
-/// Safe idiomatic Rust wrapper over `HostApiVTable` v0.10 for native `.dll` plugins.
+/// Safe idiomatic Rust wrapper over `HostApiVTable` v0.11 for native `.dll` plugins.
 pub struct HostApi<'a> {
     vt: &'a HostApiVTable,
 }
@@ -395,5 +395,18 @@ impl<'a> HostApi<'a> {
         };
         let raw = unsafe { f(self.vt.host_ctx, scene_handle, tether_id) };
         SdkStatus::from_u32(raw).unwrap_or(SdkStatus::InternalError)
+    }
+
+    /// True if the live backend supports `capability_id` (a `backlot_plugin_abi::CAPABILITY_*`
+    /// id) right now. Ask from a hook: the answer follows the game's state, and nothing is
+    /// supported in `plugin_init`. A host older than v0.11 cannot answer, so this is `false`.
+    pub fn supports(&self, capability_id: u32) -> bool {
+        if self.vt.abi_minor < 11 {
+            return false;
+        }
+        let Some(f) = self.vt.query_capability else {
+            return false;
+        };
+        unsafe { f(self.vt.host_ctx, capability_id) == SdkStatus::Ok as u32 }
     }
 }

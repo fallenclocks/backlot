@@ -2,7 +2,7 @@
 
 > **SDK Version:** `v0.9` (67 `host.*` APIs · 25 hooks) · **Runtime:** Hardened Lua 5.4 (`mlua`) · **IDE Autocomplete:** [`types/backlot.lua`](../types/backlot.lua)
 >
-> Looking for C-ABI v0.9 / C++17 / Rust bindings or sandbox security details? See [`plugin-sdk-guide.md`](plugin-sdk-guide.md).  
+> Looking for C-ABI v0.11 / C++17 / Rust bindings or sandbox security details? See [`plugin-sdk-guide.md`](plugin-sdk-guide.md).  
 > Looking for zero-code body/wardrobe override packs & `.bsdf` baking? See [`body-wardrobe-override-guide.md`](body-wardrobe-override-guide.md).
 
 ---

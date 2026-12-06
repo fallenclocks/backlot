@@ -446,6 +446,15 @@ public:
         return vt_->remove_xpbd_tether(vt_->host_ctx, scene_handle, tether_id);
     }
 
+    // v0.11 additions
+    // True if the live backend supports `capability_id` (a GTA_CAPABILITY_* id) right now.
+    // Ask from a hook: the answer follows the game's state, and nothing is supported in
+    // plugin_init. A host older than v0.11 cannot answer, so this returns false there.
+    bool supports(uint32_t capability_id) const noexcept {
+        if (!vt_ || vt_->abi_minor < 11 || !vt_->query_capability) return false;
+        return vt_->query_capability(vt_->host_ctx, capability_id) == GTA_SDK_OK;
+    }
+
 private:
     const GtaHostApiVTable* vt_;
 };

@@ -46,7 +46,7 @@ For **every** open GitHub issue (`#2`, `#4`, `#5`, `#6`, `#7`, `#8`, `#11`, `#12
 
 ### Dimension D — ABI, Lua 5.4, Schemas & Docs Parity
 Cross-check:
-- `crates/backlot-plugin-abi/src/lib.rs` (`ABI_MAJOR = 0`, `ABI_MINOR = 10`, `HookKind`, `DeferredPluginAction` / vtable parity) and `include/` C headers (`backlot_menu.h`, `backlot_plugin_abi.h` if present — check if C headers lagged behind C-ABI v0.9/v0.10!)
+- `crates/backlot-plugin-abi/src/lib.rs` (`ABI_MAJOR = 0`, `ABI_MINOR = 11`, `HookKind`, `DeferredPluginAction` / vtable parity) and `include/` C headers (`backlot_menu.h`, `backlot_plugin_abi.h` if present — check if C headers lagged behind C-ABI v0.10/v0.11!)
 - `crates/backlot-sdk/src/{hooks.rs,lua_sandbox.rs}`, `types/backlot.lua`, `docs/lua-api-reference.md`, `docs/llms-full.txt`
 - `schemas/*.json` vs `crates/backlot-stage` / `crates/backlot-cli`
 
@@ -74,7 +74,7 @@ Produce a concise, structured report with these exact sections:
 3. **Open Issue Audit Matrix (`#2`–`#27`):** Table mapping each issue -> `DONE_OFFLINE`, `MISSING_CODE_OR_WIRING`, and `NEEDS_LIVE_RDR2_QA` items.
 4. **Severity-Ranked Findings (`P0`–`P3`):**
    - `P0`: Broken invariants, compile/test/conformance failures, unsafe memory/lock bugs, or Online gate holes.
-   - `P1`: Mock-only implementations, trait-default no-ops (`Win32Rage9Ops`), unwired HLSL/RAGE hooks, stale C headers vs C-ABI v0.10, or missing offline deliverables (`#8`, `#12`, etc.).
+   - `P1`: Mock-only implementations, trait-default no-ops (`Win32Rage9Ops`), unwired HLSL/RAGE hooks, stale C headers vs C-ABI v0.11, or missing offline deliverables (`#8`, `#12`, etc.).
    - `P2`: Missing tests, doc/schema drift, minor UI/UX edge cases.
    - `P3`: Strictly live retail `RDR2.exe` Story Mode verification items.
    Every `P0`–`P2` finding MUST include exact `path:line` evidence and concrete remediation scope.

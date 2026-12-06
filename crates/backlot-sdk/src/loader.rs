@@ -7,12 +7,14 @@ use std::{
     panic::{catch_unwind, AssertUnwindSafe},
     path::Path,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Arc, Mutex,
     },
 };
 
-use backlot_bridge::{hash_canonical_str, EntityHandle, GarmentSlotId};
+use backlot_bridge::{
+    hash_canonical_str, BridgeOp, Capability, EntityHandle, GarmentSlotId, OpReport,
+};
 use backlot_menu::{
     HotkeyRegistration, HotkeyRegistry, KeyChord, KeyModifiers, MenuError, MenuHost, MenuItem,
     MenuTab, MenuValue,
@@ -32,8 +34,8 @@ use crate::{
         XPBD_TETHER_FLAG_UNILATERAL_SLACK,
     },
     hooks::{
-        AddressLookupTable, DeferredPluginAction, HookDispatchContext, HookDispatcher,
-        HookQueryState, MAX_TRIGGER_SCENE_ACTORS,
+        clip_ref_capability, AddressLookupTable, DeferredPluginAction, HookDispatchContext,
+        HookDispatcher, HookQueryState, MAX_TRIGGER_SCENE_ACTORS,
     },
     rpc::{RpcRegistry, MAX_RPC_PAYLOAD_BYTES},
     ui::{HudMeterEntry, InteractionPrompt, RadialMenuEntry, UiRegistry, MAX_UI_LABEL_LEN},
@@ -86,6 +88,9 @@ struct HostTrampolineState {
     empty_query_state: Arc<HookQueryState>,
     query_state: Mutex<Arc<HookQueryState>>,
     deferred_actions: Mutex<Vec<DeferredPluginAction>>,
+    /// Ops refused at call time during the current hook ([`OpReport::unsupported_bits`]),
+    /// handed to the dispatch context when the hook returns.
+    refused_ops: AtomicU32,
     address_table: Mutex<Arc<AddressLookupTable>>,
     hotkeys: Mutex<HotkeyRegistry>,
     config: BTreeMap<String, String>,
@@ -118,6 +123,19 @@ unsafe fn read_c_utf8_bounded(
 
 unsafe fn read_c_utf8(ptr: *const u8, len: usize, allow_empty: bool) -> Result<String, SdkStatus> {
     read_c_utf8_bounded(ptr, len, MAX_UI_LABEL_LEN, allow_empty)
+}
+
+/// Whether the live backend supports `cap` for the hook that is running. Outside a hook
+/// the plugin sees `empty_query_state`, where nothing is supported.
+fn live_backend_supports(state: &HostTrampolineState, cap: Capability) -> Option<bool> {
+    state.query_state.lock().ok().map(|qs| qs.supports(cap))
+}
+
+/// Records that a host function refused `op` at call time. Lock-free: one atomic OR.
+fn note_refused_op(state: &HostTrampolineState, op: BridgeOp) {
+    state
+        .refused_ops
+        .fetch_or(OpReport::unsupported(op).unsupported_bits(), Ordering::Relaxed);
 }
 
 fn with_trampoline_state<R: Copy>(
@@ -632,6 +650,15 @@ extern "C" fn host_set_garment_state(
         if actor_handle == 0 || GarmentSlotId::from_u8(slot).is_none() || garment_state > 3 {
             return SdkStatus::InvalidHandle as i32;
         }
+        // The synchronous answer for a queued op is the capability check at enqueue time.
+        match live_backend_supports(state, Capability::GarmentState) {
+            Some(true) => {}
+            Some(false) => {
+                note_refused_op(state, BridgeOp::GarmentState);
+                return SdkStatus::Unsupported as i32;
+            }
+            None => return SdkStatus::InternalError as i32,
+        }
         let (raw, gen) = unpack_opaque_handle(actor_handle);
         let Ok(mut deferred) = state.deferred_actions.lock() else {
             return SdkStatus::InternalError as i32;
@@ -848,6 +875,19 @@ unsafe extern "C" fn host_play_clip(ctx: *mut c_void, desc: *const PlayClipDesc)
             || d.duration_sec < 0.0
         {
             return SdkStatus::InvalidHandle as u32;
+        }
+        // A `.bclip` is played by writing bones; a native clip needs natives to reach the
+        // game. Refused here, at enqueue time, when the backend cannot do it.
+        let needed = clip_ref_capability(&clip_ref);
+        match live_backend_supports(state, needed) {
+            Some(true) => {}
+            Some(false) => {
+                if needed == Capability::SkeletonPose {
+                    note_refused_op(state, BridgeOp::BonePoseOverrides);
+                }
+                return SdkStatus::Unsupported as u32;
+            }
+            None => return SdkStatus::InternalError as u32,
         }
         let looping = if (d.flags & PLAY_CLIP_FLAG_LOOP_SET) != 0 {
             Some((d.flags & PLAY_CLIP_FLAG_LOOP_VAL) != 0)
@@ -1141,6 +1181,68 @@ unsafe extern "C" fn host_remove_xpbd_tether(
     })
 }
 
+/// v0.11 `query_capability`: `Ok` if the live backend supports `capability_id` right now,
+/// `Unsupported` if it does not or the id is not one this host knows.
+extern "C" fn host_query_capability(ctx: *mut c_void, capability_id: u32) -> u32 {
+    with_trampoline_state(ctx, SdkStatus::InternalError as u32, |state| {
+        let Some(cap) = Capability::from_id(capability_id) else {
+            return SdkStatus::Unsupported as u32;
+        };
+        match live_backend_supports(state, cap) {
+            Some(true) => SdkStatus::Ok as u32,
+            Some(false) => SdkStatus::Unsupported as u32,
+            None => SdkStatus::InternalError as u32,
+        }
+    })
+}
+
+/// Builds the host vtable handed to `plugin_init`. Fields are only ever appended: a plugin
+/// built against an older minor version reads the prefix it knows and never looks further.
+fn build_host_vtable(host_ctx: *mut c_void) -> HostApiVTable {
+    HostApiVTable {
+        abi_major: ABI_MAJOR,
+        abi_minor: ABI_MINOR,
+        struct_size: std::mem::size_of::<HostApiVTable>() as u32,
+        host_ctx,
+        intern_str: host_intern_str,
+        get_core_meter: host_get_core_meter,
+        queue_abort_scene: host_queue_abort_scene,
+        free_bytes: host_free_bytes,
+        register_prompt: host_register_prompt,
+        register_radial_entry: host_register_radial_entry,
+        set_hud_meter: host_set_hud_meter,
+        register_hook: host_register_hook,
+        queue_trigger_scene: host_queue_trigger_scene,
+        query_actor: host_query_actor,
+        get_custom_meter: host_get_custom_meter,
+        get_world_tick: host_get_world_tick,
+        register_menu_tab: host_register_menu_tab,
+        register_menu_item: host_register_menu_item,
+        get_config_str: host_get_config_str,
+        resolve_address_id: host_resolve_address_id,
+        resolve_native_hash: host_resolve_native_hash,
+        register_hotkey: host_register_hotkey,
+        set_scene_phase_warp: Some(host_set_scene_phase_warp),
+        set_spring_bone_scale: Some(host_set_spring_bone_scale),
+        set_garment_state: Some(host_set_garment_state),
+        get_contact_telemetry: Some(host_get_contact_telemetry),
+        register_mutable_hook: Some(host_register_mutable_hook),
+        export_rpc: Some(host_export_rpc),
+        call_export: Some(host_call_export),
+        has_export: Some(host_has_export),
+        play_clip: Some(host_play_clip),
+        stop_clip: Some(host_stop_clip),
+        is_playing_clip: Some(host_is_playing_clip),
+        get_event_payload_hash: Some(host_get_event_payload_hash),
+        direct_touch_grab: Some(host_direct_touch_grab),
+        direct_touch_release: Some(host_direct_touch_release),
+        direct_touch_impulse: Some(host_direct_touch_impulse),
+        upsert_xpbd_tether: Some(host_upsert_xpbd_tether),
+        remove_xpbd_tether: Some(host_remove_xpbd_tether),
+        query_capability: Some(host_query_capability),
+    }
+}
+
 /// Executes a native hook closure with scoped `query_state`, `deferred_actions`, and RPC re-entrancy guard.
 fn run_native_trampoline_scope<R>(
     hook_alive: &AtomicBool,
@@ -1162,12 +1264,16 @@ fn run_native_trampoline_scope<R>(
     if let Ok(mut da) = st.deferred_actions.lock() {
         da.clear();
     }
+    st.refused_ops.store(0, Ordering::Relaxed);
 
     let out = f();
 
     if let Ok(mut qs) = st.query_state.lock() {
         *qs = Arc::clone(&st.empty_query_state);
     }
+    ctx.note_refused_ops(OpReport::from_unsupported_bits(
+        st.refused_ops.swap(0, Ordering::Relaxed),
+    ));
     if let Ok(mut da) = st.deferred_actions.lock() {
         for action in da.drain(..) {
             let _ = ctx.queue_deferred_action(action);
@@ -1378,7 +1484,7 @@ pub fn load_native_plugin_with_env_and_rpc(
 
     let empty_query_state = Arc::new(HookQueryState {
         config: config.clone(),
-        ..HookQueryState::default()
+        ..HookQueryState::outside_hooks()
     });
     let state_ptr = Box::into_raw(Box::new(HostTrampolineState {
         intern_calls: AtomicU64::new(0),
@@ -1393,52 +1499,13 @@ pub fn load_native_plugin_with_env_and_rpc(
         query_state: Mutex::new(Arc::clone(&empty_query_state)),
         empty_query_state,
         deferred_actions: Mutex::new(Vec::new()),
+        refused_ops: AtomicU32::new(0),
         address_table: Mutex::new(address_table),
         hotkeys: Mutex::new(HotkeyRegistry::new()),
         config,
     }));
 
-    let vtable = Box::new(HostApiVTable {
-        abi_major: ABI_MAJOR,
-        abi_minor: ABI_MINOR,
-        struct_size: std::mem::size_of::<HostApiVTable>() as u32,
-        host_ctx: state_ptr as *mut c_void,
-        intern_str: host_intern_str,
-        get_core_meter: host_get_core_meter,
-        queue_abort_scene: host_queue_abort_scene,
-        free_bytes: host_free_bytes,
-        register_prompt: host_register_prompt,
-        register_radial_entry: host_register_radial_entry,
-        set_hud_meter: host_set_hud_meter,
-        register_hook: host_register_hook,
-        queue_trigger_scene: host_queue_trigger_scene,
-        query_actor: host_query_actor,
-        get_custom_meter: host_get_custom_meter,
-        get_world_tick: host_get_world_tick,
-        register_menu_tab: host_register_menu_tab,
-        register_menu_item: host_register_menu_item,
-        get_config_str: host_get_config_str,
-        resolve_address_id: host_resolve_address_id,
-        resolve_native_hash: host_resolve_native_hash,
-        register_hotkey: host_register_hotkey,
-        set_scene_phase_warp: Some(host_set_scene_phase_warp),
-        set_spring_bone_scale: Some(host_set_spring_bone_scale),
-        set_garment_state: Some(host_set_garment_state),
-        get_contact_telemetry: Some(host_get_contact_telemetry),
-        register_mutable_hook: Some(host_register_mutable_hook),
-        export_rpc: Some(host_export_rpc),
-        call_export: Some(host_call_export),
-        has_export: Some(host_has_export),
-        play_clip: Some(host_play_clip),
-        stop_clip: Some(host_stop_clip),
-        is_playing_clip: Some(host_is_playing_clip),
-        get_event_payload_hash: Some(host_get_event_payload_hash),
-        direct_touch_grab: Some(host_direct_touch_grab),
-        direct_touch_release: Some(host_direct_touch_release),
-        direct_touch_impulse: Some(host_direct_touch_impulse),
-        upsert_xpbd_tether: Some(host_upsert_xpbd_tether),
-        remove_xpbd_tether: Some(host_remove_xpbd_tether),
-    });
+    let vtable = Box::new(build_host_vtable(state_ptr as *mut c_void));
 
     let guard = LoadedLibGuard {
         lib: ManuallyDrop::new(lib),
@@ -1681,6 +1748,7 @@ mod tests {
             empty_query_state: Arc::new(HookQueryState::default()),
             query_state: Mutex::new(Arc::new(qs)),
             deferred_actions: Mutex::new(Vec::new()),
+            refused_ops: AtomicU32::new(0),
             address_table: Mutex::new(Arc::new(AddressLookupTable {
                 image_base: 0x7FF6_0000_0000,
                 rvas: BTreeMap::from([(1001, 0x12_3400)]),
@@ -1845,6 +1913,7 @@ mod tests {
             empty_query_state: Arc::new(HookQueryState::default()),
             query_state: Mutex::new(Arc::new(qs)),
             deferred_actions: Mutex::new(Vec::new()),
+            refused_ops: AtomicU32::new(0),
             address_table: Mutex::new(Arc::new(AddressLookupTable::default())),
             hotkeys: Mutex::new(HotkeyRegistry::new()),
             config: BTreeMap::new(),
@@ -1933,6 +2002,7 @@ mod tests {
             empty_query_state: Arc::new(HookQueryState::default()),
             query_state: Mutex::new(Arc::new(qs)),
             deferred_actions: Mutex::new(Vec::new()),
+            refused_ops: AtomicU32::new(0),
             address_table: Mutex::new(Arc::new(AddressLookupTable::default())),
             hotkeys: Mutex::new(HotkeyRegistry::new()),
             config: BTreeMap::new(),
@@ -2024,6 +2094,7 @@ mod tests {
             empty_query_state: Arc::new(HookQueryState::default()),
             query_state: Mutex::new(Arc::new(qs)),
             deferred_actions: Mutex::new(Vec::new()),
+            refused_ops: AtomicU32::new(0),
             address_table: Mutex::new(Arc::new(AddressLookupTable::default())),
             hotkeys: Mutex::new(HotkeyRegistry::new()),
             config: BTreeMap::new(),
@@ -2205,5 +2276,302 @@ mod tests {
             let actions = state.deferred_actions.lock().unwrap();
             assert_eq!(actions.len(), 7);
         }
+    }
+
+    fn trampoline_state_with_query(
+        alive: &Arc<AtomicBool>,
+        qs: HookQueryState,
+    ) -> Box<HostTrampolineState> {
+        Box::new(HostTrampolineState {
+            intern_calls: AtomicU64::new(0),
+            abort_calls: AtomicU64::new(0),
+            plugin_id_hash: AtomicU64::new(0xC0DE),
+            alive: Arc::clone(alive),
+            rpc: Arc::new(RpcRegistry::new()),
+            ui: Mutex::new(UiRegistry::default()),
+            menu: Mutex::new(MenuHost::new()),
+            hooks: Mutex::new(Vec::new()),
+            mutable_hooks: Mutex::new(Vec::new()),
+            empty_query_state: Arc::new(HookQueryState::outside_hooks()),
+            query_state: Mutex::new(Arc::new(qs)),
+            deferred_actions: Mutex::new(Vec::new()),
+            refused_ops: AtomicU32::new(0),
+            address_table: Mutex::new(Arc::new(AddressLookupTable::default())),
+            hotkeys: Mutex::new(HotkeyRegistry::new()),
+            config: BTreeMap::new(),
+        })
+    }
+
+    fn play_clip_desc(actor: u64, clip_ref: &str) -> PlayClipDesc {
+        PlayClipDesc {
+            struct_size: std::mem::size_of::<PlayClipDesc>() as u32,
+            flags: 0,
+            actor_handle: actor,
+            clip_ref_utf8: clip_ref.as_ptr(),
+            clip_ref_len: clip_ref.len(),
+            rate: 1.0,
+            blend_in_sec: 0.1,
+            blend_out_sec: 0.1,
+            duration_sec: 0.0,
+            bone_mask_hash: 0,
+        }
+    }
+
+    /// The host vtable exactly as a plugin compiled against ABI v0.10 declared it: the
+    /// 16-byte header and 35 function slots. Frozen here; never edit it to match the host.
+    #[repr(C)]
+    struct HostApiVTableV0_10 {
+        abi_major: u16,
+        abi_minor: u16,
+        struct_size: u32,
+        host_ctx: *mut c_void,
+        slots: [usize; 35],
+    }
+    const V0_10_SLOT_GET_WORLD_TICK: usize = 11;
+    const V0_10_SLOT_SET_GARMENT_STATE: usize = 20;
+    const V0_10_SLOT_PLAY_CLIP: usize = 26;
+    const V0_10_SLOT_REMOVE_XPBD_TETHER: usize = 34;
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn a_plugin_built_against_v0_10_still_loads_and_calls_through_the_v0_11_vtable() {
+        use backlot_bridge::CapabilitySet;
+
+        let alive = Arc::new(AtomicBool::new(true));
+        let actor = crate::abi::pack_opaque_handle(9, 3);
+        let state = trampoline_state_with_query(
+            &alive,
+            HookQueryState {
+                world_tick: 4242,
+                live_capabilities: Some(CapabilitySet::ALL),
+                ..HookQueryState::default()
+            },
+        );
+        let ctx = (&*state as *const HostTrampolineState) as *mut c_void;
+        let vtable = build_host_vtable(ctx);
+
+        // What the plugin does in `plugin_query_info` and `plugin_init`: report its own
+        // version, then require the host's major version and a struct at least as large as
+        // the one it was built with. Both hold against the larger v0.11 vtable.
+        assert_eq!(
+            validate_plugin_abi(&PluginInfo {
+                abi_major: 0,
+                abi_minor: 10,
+                struct_size: std::mem::size_of::<PluginInfo>() as u32,
+                plugin_id_hash: hash_canonical_str("acme.built-against-v0.10"),
+                name_utf8: std::ptr::null(),
+                name_len: 0,
+            }),
+            Ok(())
+        );
+        assert_eq!(std::mem::size_of::<HostApiVTableV0_10>(), 16 + 35 * 8);
+        assert_eq!(
+            std::mem::size_of::<HostApiVTable>(),
+            std::mem::size_of::<HostApiVTableV0_10>() + 8
+        );
+        // SAFETY: `HostApiVTable` is `repr(C)` and starts with the v0.10 layout (asserted
+        // field by field in `backlot-plugin-abi`), so its prefix is a valid v0.10 vtable.
+        let seen = unsafe { &*((&vtable as *const HostApiVTable).cast::<HostApiVTableV0_10>()) };
+        assert_eq!(seen.abi_major, 0);
+        assert_eq!(seen.abi_minor, 11);
+        assert!(seen.struct_size as usize >= std::mem::size_of::<HostApiVTableV0_10>());
+        assert_eq!(seen.host_ctx, ctx);
+        assert!(seen.slots.iter().all(|slot| *slot != 0));
+
+        // Calls through the slots the plugin knows land on the same functions as before.
+        type GetWorldTick = unsafe extern "C" fn(*mut c_void) -> u64;
+        type SetGarmentState = extern "C" fn(*mut c_void, u64, u8, u8) -> i32;
+        type PlayClip = unsafe extern "C" fn(*mut c_void, *const PlayClipDesc) -> u32;
+        type RemoveXpbdTether = unsafe extern "C" fn(*mut c_void, u64, u64) -> u32;
+        // SAFETY: each slot holds a non-null function pointer of the type the v0.10 header
+        // declares for it; the offsets are frozen by the layout test.
+        unsafe {
+            let get_world_tick: GetWorldTick =
+                std::mem::transmute(seen.slots[V0_10_SLOT_GET_WORLD_TICK]);
+            assert_eq!(get_world_tick(seen.host_ctx), 4242);
+
+            let set_garment_state: SetGarmentState =
+                std::mem::transmute(seen.slots[V0_10_SLOT_SET_GARMENT_STATE]);
+            assert_eq!(
+                set_garment_state(seen.host_ctx, actor, 3, 2),
+                SdkStatus::Ok as i32
+            );
+
+            let play_clip: PlayClip = std::mem::transmute(seen.slots[V0_10_SLOT_PLAY_CLIP]);
+            let desc = play_clip_desc(actor, "clips/wave.bclip");
+            assert_eq!(play_clip(seen.host_ctx, &desc), SdkStatus::Ok as u32);
+
+            let remove_tether: RemoveXpbdTether =
+                std::mem::transmute(seen.slots[V0_10_SLOT_REMOVE_XPBD_TETHER]);
+            assert_eq!(remove_tether(seen.host_ctx, 77, 5), SdkStatus::Ok as u32);
+        }
+        assert_eq!(state.deferred_actions.lock().unwrap().len(), 3);
+
+        // On a backend that cannot do the op, the old plugin gets a status it does not know
+        // by name. It is non-zero, which every version treats as "did not work".
+        *state.query_state.lock().unwrap() = Arc::new(HookQueryState {
+            live_capabilities: Some(CapabilitySet::EMPTY),
+            ..HookQueryState::default()
+        });
+        let set_garment_state: SetGarmentState =
+            unsafe { std::mem::transmute(seen.slots[V0_10_SLOT_SET_GARMENT_STATE]) };
+        let status = set_garment_state(seen.host_ctx, actor, 3, 2);
+        assert_ne!(status, SdkStatus::Ok as i32);
+        assert_eq!(status, SdkStatus::Unsupported as i32);
+        assert_eq!(state.deferred_actions.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn query_capability_answers_from_the_live_backend_and_refuses_unsupported_ops() {
+        use backlot_bridge::{BridgeOp, Capability, CapabilitySet};
+
+        let alive = Arc::new(AtomicBool::new(true));
+        let actor = crate::abi::pack_opaque_handle(9, 3);
+        let live = CapabilitySet::EMPTY
+            .with(Capability::GameCommands)
+            .with(Capability::WorldProbe);
+        let state = trampoline_state_with_query(
+            &alive,
+            HookQueryState {
+                live_capabilities: Some(live),
+                ..HookQueryState::default()
+            },
+        );
+        let ctx = (&*state as *const HostTrampolineState) as *mut c_void;
+        let vtable = build_host_vtable(ctx);
+        let query = vtable.query_capability.expect("v0.11 host provides query_capability");
+        let ok = SdkStatus::Ok as u32;
+        let unsupported = SdkStatus::Unsupported as u32;
+
+        // Every capability id answers for itself; an id this host does not know is
+        // unsupported rather than an error, so a newer plugin can ask an older host.
+        unsafe {
+            for cap in Capability::ALL {
+                let expected = if live.contains(cap) { ok } else { unsupported };
+                assert_eq!(query(ctx, cap.id()), expected, "{}", cap.name());
+            }
+            assert_eq!(query(ctx, crate::abi::CAPABILITY_WORLD_PROBE), ok);
+            assert_eq!(query(ctx, crate::abi::CAPABILITY_GARMENT_STATE), unsupported);
+            assert_eq!(query(ctx, 0), unsupported);
+            assert_eq!(query(ctx, 9999), unsupported);
+            assert_eq!(query(std::ptr::null_mut(), 1), SdkStatus::InternalError as u32);
+        }
+
+        // A garment state and a `.bclip` are refused at enqueue time: `Unsupported`, nothing
+        // staged. Bad arguments are still reported as bad arguments first.
+        assert_eq!(
+            host_set_garment_state(ctx, actor, 3, 2),
+            SdkStatus::Unsupported as i32
+        );
+        assert_eq!(
+            host_set_garment_state(ctx, actor, 99, 2),
+            SdkStatus::InvalidHandle as i32
+        );
+        let bclip = play_clip_desc(actor, "clips/wave.bclip");
+        let native = play_clip_desc(actor, "amb_misc@dance|idle_a");
+        let no_actor = play_clip_desc(0, "clips/wave.bclip");
+        unsafe {
+            assert_eq!(host_play_clip(ctx, &bclip), unsupported);
+            assert_eq!(host_play_clip(ctx, &no_actor), SdkStatus::InvalidHandle as u32);
+            // A native clip only needs natives to reach the game, which this backend has.
+            assert_eq!(host_play_clip(ctx, &native), ok);
+        }
+        assert_eq!(state.deferred_actions.lock().unwrap().len(), 1);
+        let refused = OpReport::from_unsupported_bits(state.refused_ops.load(Ordering::Relaxed));
+        assert_eq!(
+            refused.unsupported_ops().collect::<Vec<_>>(),
+            vec![BridgeOp::BonePoseOverrides, BridgeOp::GarmentState]
+        );
+
+        // Without natives nothing can be played at all.
+        *state.query_state.lock().unwrap() = Arc::new(HookQueryState {
+            live_capabilities: Some(CapabilitySet::EMPTY),
+            ..HookQueryState::default()
+        });
+        unsafe {
+            assert_eq!(host_play_clip(ctx, &native), unsupported);
+            assert_eq!(query(ctx, crate::abi::CAPABILITY_GAME_COMMANDS), unsupported);
+        }
+
+        // A host that never published capabilities (an offline harness) refuses nothing.
+        *state.query_state.lock().unwrap() = Arc::new(HookQueryState::default());
+        unsafe {
+            assert_eq!(query(ctx, crate::abi::CAPABILITY_GARMENT_STATE), ok);
+            assert_eq!(host_play_clip(ctx, &bclip), ok);
+        }
+        assert_eq!(host_set_garment_state(ctx, actor, 3, 2), SdkStatus::Ok as i32);
+
+        // After unload the context is dead: an error, never a capability answer.
+        alive.store(false, Ordering::Release);
+        assert_eq!(
+            unsafe { query(ctx, crate::abi::CAPABILITY_WORLD_PROBE) },
+            SdkStatus::InternalError as u32
+        );
+    }
+
+    #[test]
+    fn refused_ops_reach_the_dispatch_context_and_nothing_is_supported_outside_a_hook() {
+        use backlot_bridge::{BridgeOp, Capability, CapabilitySet};
+
+        let alive = Arc::new(AtomicBool::new(true));
+        let actor = crate::abi::pack_opaque_handle(9, 3);
+        // Outside a hook the plugin sees the empty state: nothing is supported.
+        let state = trampoline_state_with_query(&alive, HookQueryState::outside_hooks());
+        let ctx_ptr = (&*state as *const HostTrampolineState) as *mut c_void;
+        let state_addr = ctx_ptr as usize;
+        assert_eq!(
+            host_query_capability(ctx_ptr, crate::abi::CAPABILITY_WORLD_PROBE),
+            SdkStatus::Unsupported as u32
+        );
+
+        // Inside a hook the host's published set applies, and what was refused there is
+        // handed to the dispatch context when the hook returns.
+        let mut hctx = HookDispatchContext::with_query_state(
+            vec![77],
+            HookQueryState {
+                live_capabilities: Some(
+                    CapabilitySet::ALL.without(Capability::GarmentState),
+                ),
+                ..HookQueryState::default()
+            },
+        );
+        let statuses = run_native_trampoline_scope(&alive, state_addr, &mut hctx, || {
+            (
+                host_query_capability(ctx_ptr, crate::abi::CAPABILITY_WORLD_PROBE),
+                host_set_garment_state(ctx_ptr, actor, 3, 2),
+                host_set_spring_bone_scale(ctx_ptr, 77, 1.5),
+            )
+        })
+        .unwrap();
+        assert_eq!(
+            statuses,
+            (
+                SdkStatus::Ok as u32,
+                SdkStatus::Unsupported as i32,
+                SdkStatus::Ok as i32
+            )
+        );
+        let refused = hctx.take_refused_ops();
+        assert_eq!(
+            refused.unsupported_ops().collect::<Vec<_>>(),
+            vec![BridgeOp::GarmentState]
+        );
+        assert!(hctx.take_refused_ops().is_empty());
+        assert_eq!(
+            hctx.drain_actions(),
+            vec![DeferredPluginAction::SetSpringBoneScale {
+                scene: 77,
+                scale: 1.5,
+            }]
+        );
+
+        // Back outside the hook: unsupported again, and nothing left over for the next one.
+        assert_eq!(
+            host_query_capability(ctx_ptr, crate::abi::CAPABILITY_WORLD_PROBE),
+            SdkStatus::Unsupported as u32
+        );
+        let mut next = HookDispatchContext::with_query_state(Vec::new(), HookQueryState::default());
+        run_native_trampoline_scope(&alive, state_addr, &mut next, || ()).unwrap();
+        assert!(next.take_refused_ops().is_empty());
     }
 }

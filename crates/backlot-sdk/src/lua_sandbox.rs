@@ -559,6 +559,7 @@ fn rpc_status_str(status: SdkStatus) -> &'static str {
         SdkStatus::InternalError => "internal_error",
         SdkStatus::NotFound => "not_found",
         SdkStatus::Busy => "busy",
+        SdkStatus::Unsupported => "unsupported",
     }
 }
 
