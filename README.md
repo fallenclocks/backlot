@@ -139,6 +139,9 @@ On Windows, compile the C++ template with `cl /nologo /LD /std:c++17 /Iinclude t
 - [Lua 5.4 API Reference & Cookbook](docs/lua-api-reference.md) · [LuaLS Types (`types/backlot.lua`)](types/backlot.lua): per-function parameter/return-table reference, `11` genre recipes, and IDE autocomplete
 - [SDK Primitives Expansion Plan](docs/sdk-primitives-roadmap.md): Stage 10C primitives, RAGE 9 Native Partner architecture, and dual Human/AI docs strategy
 - [RAGE 8 / RAGE 9 Discovery & Interception Playbook](docs/DISCOVERY_PLAYBOOK.md): `dump-anchors`, `auto-sig`, 10-domain hook map, live Studio IPC struct-diff probe, and RAGE 8 → RAGE 9 invariants
+- [Live QA Guide](docs/live-qa-guide.md): running a build in RDR2 Story Mode, the `live` commands, and reading the native trace
+- [Troubleshooting](docs/troubleshooting.md) · [Glossary](docs/glossary.md): symptoms with causes and fixes, and the terms the guides use
+- [Contributing](CONTRIBUTING.md): ground rules, checks, and how to state what was verified
 - [Blender Rig & Export Spec](docs/BLENDER_RIG_SPEC.md): `rage9_biped_v1` 22 canonical bones, coordinate contract, timeline markers, IK pin conventions
 - [AI Agent Index (`llms.txt`)](docs/llms.txt) · [Full AI Bundle (`llms-full.txt`)](docs/llms-full.txt): compact & single-file machine-readable references for coding agents (`schemas/*.schema.json`)
 

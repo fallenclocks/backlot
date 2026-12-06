@@ -83,6 +83,8 @@ cargo run -p backlot-cli -- studio --packs-dir ./mods
 
 ## 6. Fast Triage (`logs`, `doctor --bundle`, `safe-mode`)
 
+For symptoms and their fixes see [Troubleshooting](troubleshooting.md). To run a build in the game and read what it did, see the [Live QA Guide](live-qa-guide.md).
+
 ```bash
 # Tail live IPC logs or offline backlot.log / BacklotLoader.log
 cargo run -p backlot-cli -- logs --game-root "<GAME_DIR>" --level WARN

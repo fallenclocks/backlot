@@ -2,6 +2,8 @@
 
 This guide walks animators and pack creators through authoring, exporting, overriding, and testing drop-in animation packs for **Backlot** (`schema_version = 1`), from Blender 4.x/5.x authoring through local verification in **Backlot Live Studio** and `backlot-cli`.
 
+Related pages: [Troubleshooting](troubleshooting.md) for symptoms and fixes, the [Glossary](glossary.md) for terms, and the [Live QA Guide](live-qa-guide.md) for running a pack in the game.
+
 ---
 
 ## What Works in the Game Today
@@ -28,7 +30,7 @@ The manifest accepts all of the following, and `backlot-cli lint` passes them, b
 - **Postures other than standing and kneeling have no support behind them.** `seated`, `prone` and `elevated` only switch foot locking off. Nothing holds the back, buttocks or hands on a surface, the collision rig is built standing, furniture height is not applied, and the game entity can only turn about the vertical axis (`F3`).
 - **Staging uses the first two roles.** Approach and alignment read roles one and two. Contact state is stored per socket name, so two roles that both own a socket called `mouth_entry`, or two probes in one corridor, overwrite each other (`F2`).
 - **Live IK moves hands and feet only.** A pin or contact that needs IK to move the head, pelvis or spine has no effect in the game (`F5`).
-- **Consecutive non-looping nodes show a dip.** A non-looping node fades out at its end and the next fades in from zero; there is no cross-fade between the two clips, so the game's own pose shows through briefly (`D3`). Looping nodes are not affected.
+- **Consecutive non-looping nodes may show a dip.** A non-looping node fades its weight out at its end and the next fades in from zero. The transition is smoothed by decaying the pose offset, not by blending the two clips, so the game's own pose can show through briefly (`D3`). This was found by reading the code and has not been reproduced in the game. Looping nodes are not affected.
 - **Root motion speed depends on frame rate.** The per-frame root delta is applied once per game tick (`D2`). No exporter writes root motion yet; do not rely on it.
 - **A prop belongs to one actor and one hand.** Two-handed holds and hand-overs cannot be authored (`F12`).
 
@@ -241,6 +243,64 @@ See `templates/sample-anim-pack/manifest.toml` for a complete 2-scene reference 
 
 ---
 
+### More Scene, Socket & Contact Keys
+
+These keys are accepted by the manifest and read by the scene runner. `showcase/phase1-pocs/corridor-qa` uses most of them and is the reference example.
+
+**Pair placement, in `[scenes.approach]`**
+
+| Key | Type | Default | Effect |
+| :--- | :--- | :--- | :--- |
+| `pair_align_facing` | bool | `false` | When the scene starts playing, turns the two actors to face each other at the resolved separation and blends both into place over `warp_duration_sec` (default `0.35` s). |
+| `pair_separation_m` | float, metres | derived from the capture radius | Nominal horizontal distance between the pair, adjusted for torso depth. It also sets how close the approach walk ends, whether or not `pair_align_facing` is set. Lint `E0209` outside `0.25`..`3.0`. |
+
+**Playback speed, in `[[scenes]]` or `[[scenes.nodes]]`**
+
+| Key | Type | Default | Effect |
+| :--- | :--- | :--- | :--- |
+| `intensity_rate_range` | `[min, max]` | `[0.70, 1.50]` | Clip playback rate at scene intensity `0.0` and `1.0`. When the range spans `1.0`, intensity `0.5` plays at normal speed. Equal bounds lock the rate, as the floss showcase does with `[1.0, 1.0]`. A node's value overrides the scene's. Must satisfy `0.1 <= min <= max <= 4.0`, or the manifest fails to parse. |
+
+**Corridor and probe sockets, in `[sockets.<name>]`**
+
+| Key | On | Type | Default | Effect |
+| :--- | :--- | :--- | :--- | :--- |
+| `approach_angle_deg` | corridor socket | degrees, `0`..`180` | `120` for candidate selection | A probe whose base lies further than this off the corridor's outward direction is not accepted as a candidate. When the key is set, the solver also fades its pull out over a 15 degree band beyond the angle. |
+| `segment_lengths_m` | probe socket with `chain_bones` | list of metres, base to tip | none | Lengths of the probe's flexible segments. Giving them switches the chain to depth-aware bending, and their sum becomes the probe length. A short list repeats its last entry. |
+| `bend_cone_range_deg` | probe socket with `chain_bones` | degrees, `0`..`180` | `0` | Extra bend allowed per joint, growing from none at the base to this value at the tip, on top of `max_bend_per_joint_deg`. |
+| `stroke_drag` | probe or corridor socket | `0`..`1` | `0.5` if only the other key is set | How far the grip lags the stroke while the entry is in contact. |
+| `stroke_follow_through` | probe or corridor socket | `0`..`1` | `0.35` if only the other key is set | Size of the damped overshoot when the stroke reverses. |
+
+With neither stroke key set, both take their values from the socket's `biomechanics` preset, and have no effect without one. The probe socket's values win over the corridor socket's.
+
+**Contact anchors, in `[scenes.nodes.contact_anchor]`**
+
+| Key | Type | Default | Effect |
+| :--- | :--- | :--- | :--- |
+| `candidate_target_bones` | list of socket or bone names | none | For `kind = "corridor_align"` only. The runner picks the best-aligned corridor from this list each tick and tends to stay with its previous choice. With candidates listed, `target_bone` may be omitted. If none qualifies on a tick, the anchor does nothing that tick. Lint `E0229` for an unknown name. |
+| `max_cone_deg` | degrees, `0`..`180` | `25` | For `corridor_align` only. The largest angle between the probe and the corridor at which alignment is applied. |
+
+A node may also carry several anchors at once with `[[scenes.nodes.contact_anchors]]`, an array of the same table. They are evaluated together with the single `contact_anchor`. No showcase pack uses the array yet, and contact state is stored per socket name, so two anchors that share a socket name interfere ([What Works in the Game Today](#what-works-in-the-game-today)).
+
+**Garment keyframes, in `[[scenes.nodes.keyframes]]`**
+
+A keyframe with `kind = "garment_state"` needs `garment_slot`, one of `hat`, `eyewear`, `mask`, `outerwear`, `top`, `under_top`, `bottom`, `under_bottom`, `footwear`, `gloves`, `accessory`, and a `garment_state` (lint `E0219` when either is missing). Changing a garment's state does not reach the game yet; the keyframe works in `sim` and Studio only.
+
+### Pack-Level World Tables
+
+These top-level arrays are parsed and linted. Their field lists are in [`schemas/manifest.schema.json`](../schemas/manifest.schema.json); none has a showcase example, and none has been run in the game.
+
+| Table | Purpose | Reaches the runtime? |
+| :--- | :--- | :--- |
+| `[[anchor_models]]` | Marks a world model as an anchor a scene can be staged on, with an offset, facing and surface height. | Parsed only. Nothing reads it at run time yet. |
+| `[[vfs_mounts]]` | Mounts a pack file at a virtual game path. | Mounted in Backlot's own file table; no game hook installs it yet. |
+| `[[mlo_carve_outs]]` | Declares an interior's bounds and map files. | Stored; only counted. |
+| `[[world_swaps]]` | Replaces a world model with others by chance and region. | Loaded; nothing resolves a swap outside tests. |
+| `[[pool_hints]]` | Asks for larger game pools. | Feeds the pool adjustment plan. |
+| `[[audio_overrides]]` | Replaces a named game sound. | Resolved when Backlot plays audio. |
+| `[[radio_stations]]` | Adds a radio station and its tracks. | Registered with Backlot's audio layer. |
+
+---
+
 ## 3. Blender 4.x / 5.x V2.1 WYSIWYG Pipeline
 
 Instead of hand-writing `[[scenes.nodes]]`, `ik_pins`, and `windows`, author scenes in **Blender 4.x / 5.x** (tested on **Blender 5.3.0**) using `tools/blender/backlot_export.py` and the **calibrated 62-bone `rage9_biped_v1` rig** documented in [`BLENDER_RIG_SPEC.md`](BLENDER_RIG_SPEC.md).
@@ -368,6 +428,20 @@ cargo run --offline -p backlot-cli -- studio --packs-dir templates --port 7878 -
 # 7. Inspect an exported .bclip keyframe file (header, canonical + extra keyed bones, and sampled pose)
 cargo run --offline -p backlot-cli -- inspect-clip /tmp/backlot-blender-demo/clips/pin_enter_initiator.bclip --time 0.5 --format json
 ```
+
+### Re-Fitting an Up-Sampled Clip (`smooth-clip`)
+
+Motion that was captured or exported at a low rate and then doubled by straight-line blending (30 fps to 60 fps, for example) changes speed abruptly at every original pose. It reads as stepped motion even though no frame is repeated.
+
+```bash
+# Detects the key spacing, re-fits the frames between keys with a smooth curve, keeps a backup when writing in place
+cargo run --offline -p backlot-cli -- smooth-clip pack/clips/dance_initiator.bclip --out pack/clips/dance_initiator.bclip
+
+# Name the spacing yourself to re-fit regardless of detection: every 2nd frame is a key
+cargo run --offline -p backlot-cli -- smooth-clip in.bclip --out out.bclip --key-stride 2
+```
+
+The original key poses keep their exact values, and a looping clip is fitted around its seam. A clip that is not a straight-line up-sample is refused with `E0711` and nothing is written. The floss showcase clip was re-fitted this way.
 
 ### Dual-Path `.bclip` + Native `.ycd` Clips, `BoneMaskSpec`, 3D Live Studio & `backlot-cli audit`
 

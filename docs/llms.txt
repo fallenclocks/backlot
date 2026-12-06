@@ -21,6 +21,11 @@
   - `docs/llms-full.txt` — Self-contained single-file AI context bundle covering manifests, contact profiles, Blender markers, `audit`, all `93` Lua APIs, `27` hooks, and C-ABI `v0.11` (`36` vtable functions).
   - `types/backlot.lua` — LuaLS `---@meta` type definitions for IDE autocomplete & AI type accuracy.
   - `docs/PUBLISHING.md` — Phase 1 (`0.1.0-preview` private/Pages/artifacts) & Phase 2 (`1.0.0` Nexus Mods + GitHub launch).
+  - `docs/live-qa-guide.md` — Manual in-game loop: build, deploy, wait for the safety gate, `backlot-cli live` commands, reading the native trace (`PROP_ATTACH`, `PROP_REATTACH`, `HOLD_SETTLE`, `HOLD_REPIN`), and how to record a result.
+  - `docs/troubleshooting.md` — Symptom, cause and fix tables for packs, props and hands, scene actors, and running in the game.
+  - `docs/glossary.md` — Short definitions of content, staging, runtime and project terms.
+  - `docs/audits/` — Dated audits and handoffs: `2026-12-06-animation-and-contact-audit.md` (what the engine can and cannot stage, findings `D1`–`D4`, `F1`–`F14`) and `2026-12-06-session-handoff.md` (changes, open gaps and proposed solutions).
+  - `CONTRIBUTING.md` — Ground rules, build and check commands, what the tests enforce, and how to state what was verified.
   - `docs/ROADMAP.md` — Stage tracker, the three status labels (**offline-only**, **wired-but-unverified**, **live-verified**; no row is labelled live-verified; one manual session on 2026-12-06 is noted under `docs/audits/`), per-feature status tables and the Known Gaps list (Phase 0–4 checklists are in `docs/ARCHITECTURE.md`).
 - **Machine-Readable Schemas:**
   - `schemas/manifest.schema.json` (`manifest.toml`)
