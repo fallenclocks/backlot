@@ -2,7 +2,7 @@
 
 > **Master Spec:** See [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) for the updated 4-layer Universal Game Bridge architecture, adversarial guardrails, 18-archetype mod coverage, and Phase 0–4 execution checklist.
 
-**Baseline Commit:** `bfc2858` + **Phase 3.5, Phases A–F & Epic #17 implemented and tested offline; Epic #18 (V2.1 Universal Anatomy & Blender 1:1 WYSIWYG) In Progress**. Nothing is live-verified: see [Status Labels](#status-labels). (Specs: [`ARCHITECTURE_V2_ALGORITHMS.md`](ARCHITECTURE_V2_ALGORITHMS.md), [`ARCHITECTURE_V2_1_UNIVERSAL_ANATOMY.md`](ARCHITECTURE_V2_1_UNIVERSAL_ANATOMY.md), and [`ARCHITECTURE.md`](ARCHITECTURE.md))
+**Baseline Commit:** `bfc2858` + **Phase 3.5, Phases A–F & Epic #17 implemented and tested offline; Epic #18 (V2.1 Universal Anatomy & Blender 1:1 WYSIWYG) In Progress**. No row is labelled live-verified: see [Status Labels](#status-labels). (Specs: [`ARCHITECTURE_V2_ALGORITHMS.md`](ARCHITECTURE_V2_ALGORITHMS.md), [`ARCHITECTURE_V2_1_UNIVERSAL_ANATOMY.md`](ARCHITECTURE_V2_1_UNIVERSAL_ANATOMY.md), and [`ARCHITECTURE.md`](ARCHITECTURE.md))
 **Master Spec:** See [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) for current Phase 0–4 checklists, CI baselines, and Phase 1 PoCs ([`showcase/phase1-pocs/`](../showcase/phase1-pocs/README.md)).
 **Checkbox Legend:** `[x]` Implemented, offline tests pass (says nothing about the running game) · `[-]` In Progress · `[ ]` Planned  
 
@@ -20,9 +20,9 @@ This is the single definition. `ARCHITECTURE.md`, `README.md`, `AGENTS.md`, `CLA
 | **wired-but-unverified** | A code path to the live game exists (a native call, a hook, or code that runs inside the injected process), but the repository holds no recorded in-game verification. |
 | **live-verified** | An in-game verification is recorded in the repository: a dated log, screenshot or QA note that can be cited. |
 
-- **Nothing is live-verified today.** The repository contains no in-game log, screenshot or QA report. A commit subject that mentions a live run (`ced86cb`, "8/8 live QA") left no such record in the tree, so it does not count. `backlot-cli qa evaluate-live-report` checks a report file against thresholds; no report is committed.
+- **No row is labelled live-verified today.** The repository holds one written record of an in-game run: a manual RDR2 Story Mode session on 2026-12-06, noted in [`audits/2026-12-06-animation-and-contact-audit.md`](audits/2026-12-06-animation-and-contact-audit.md#seen-in-the-game-on-2026-12-06) and in the *Fixed* entries of [`CHANGELOG.md`](../CHANGELOG.md) (Unreleased). The note quotes native trace lines; the trace, captures and close-ups themselves are not committed, and no automated live check produced them. No row has been relabelled on that note alone. The repository contains no other in-game log, screenshot or QA report. A commit subject that mentions a live run (`ced86cb`, "8/8 live QA") left no such record in the tree, so it does not count. `backlot-cli qa evaluate-live-report` checks a report file against thresholds; no report is committed.
 - **Labels come from the code, not from this prose.** A row was labelled by reading the live backend (`Win32Rage9Ops` in `crates/backlot-native/src/lib.rs`), the entrypoint (`crates/backlot-asi/src/win32_entry.rs`) and the callers of each function. Where a row mixes parts, each part gets its own label. Where the evidence was unclear the weaker label was chosen.
-- **None of the December 2026 hardening work has run in the game:** the three-state safety gate with staged arming, the guarded hook entries and thread-suspended patching, the skeleton hook in ScriptHookRDR2 mode, the canonical garment slot table, `hide_vanilla` tracking, the per-actor ground-normal probe, the C-ABI v0.11 capability table, and `backlot-cli live cycle` (see [`CHANGELOG.md`](../CHANGELOG.md), Unreleased).
+- **Most of the December 2026 hardening work has not run in the game.** Seen once, in the 2026-12-06 session on the DirectRage DX12 path: the safety gate going `Unknown` -> `Confirmed` with staged arming, the graphics and skeleton hooks installing after it, and `live smoke` and `live screenshot` passing. Not run: a gate trip, the skeleton hook in ScriptHookRDR2 mode, hook uninstall, the canonical garment slot table, `hide_vanilla` tracking, the C-ABI v0.11 capability table, and `backlot-cli live cycle`. The guarded hook entries, thread-suspended patching and the per-actor ground-normal probe have no in-game observation of their own (see [`CHANGELOG.md`](../CHANGELOG.md), Unreleased).
 - **To promote a row to live-verified:** run it in RDR2 Story Mode, commit the dated evidence (for example a `live cycle` JSON report plus screenshot under `docs/`), cite it in the row, and only then change the label. GitHub issues that need live verification stay open until that happens.
 
 ---
@@ -268,13 +268,13 @@ Status table at the end of this section.
 | Struct probe, IPC dumps, native prompt lifecycle, `InputArbiter`, menu value getters | wired-but-unverified | Runs in the live session. |
 | `EventInterceptionPipeline` | offline-only for game events; wired-but-unverified for plugin-injected events | Nothing reads events out of the game (`push_inbound_event` is called only by tests). An event a plugin injects is filtered and echoed to other plugins' hooks, but the injection into the game itself ends in the recording stub. |
 | `NativeDatabindingMenuBackend` | wired-but-unverified | The runtime renders the menu into databinding operations, which the live backend sends as RDR2 `DATABINDING` natives. |
-| Phase 1 live `rdr2_testbed` implementation | wired-but-unverified | The row above; none of it has a recorded in-game run. |
+| Phase 1 live `rdr2_testbed` implementation | wired-but-unverified | The row above; none of it is labelled live-verified (see [Status Labels](#status-labels)). |
 
 ---
 
 ## Epic #17: Backlot V2 Core Algorithms & Live RAGE 8/9 Parity *(Implemented offline — `dbc8ba9`; wired-but-unverified)*
 
-The title's "Live RAGE 8/9 Parity" names the goal. The code is wired to the game through the pose path, and no in-game run is recorded.
+The title's "Live RAGE 8/9 Parity" names the goal. The code is wired to the game through the pose path, and none of it is labelled live-verified (see [Status Labels](#status-labels)).
 
 - [x] **Bijective `rig_calibration.json` & 62-Bone Registry (`ARCHITECTURE_V2_ALGORITHMS.md`):** Unified virtual T-pose Write -> Read -> 6-DoF Inverse identity (`< 0.1 mm` / `< 0.05 deg`), `PH_{L,R}_Hand` prop-socket basis & pivot compensation, and 62-bone `RAGE9_BIPED_V1_EXTENDED_BONES` (22 core + 2 prop sockets + 38 fingers) shared across Rust and Blender.
 - [x] **General 5-Finger Grasp Synthesis (`backlot-stage::grasp`):** Hybrid synergy prior + analytic SDF bisection wrap (`CylinderWrap`, `PinchNeck`, `HandleGrip`, `PalmCup`, `< 0.04 ms/hand`, zero ML assets).

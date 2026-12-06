@@ -4,6 +4,36 @@ This guide walks animators and pack creators through authoring, exporting, overr
 
 ---
 
+## What Works in the Game Today
+
+The rest of this guide describes the manifest format in full. Not all of it reaches the running game yet. Everything here can be linted, audited and simulated offline; this section says what to expect when the pack runs in RDR2 Story Mode. It is the short version of the [2026-12-06 animation and contact audit](audits/2026-12-06-animation-and-contact-audit.md), whose finding numbers (`D1`, `F3`, ...) are cited below. Nothing is labelled live-verified ([`ROADMAP.md` — Status Labels](ROADMAP.md#status-labels)): "seen once" means one manual session on 2026-12-06.
+
+| What you author | In the game today |
+| :--- | :--- |
+| Solo standing clip, looping | Works; seen once (floss showcase) |
+| Two actors standing, a held prop brought to the mouth | Works; seen once (tonic-care showcase): approach, alignment, prop attach, hand IK |
+| Other corridor contact (oral, vaginal, anal) | Solver and offline tests exist; never run in the game. Sizes are authored, not measured (`F8`) |
+| Kneeling | Knee planting passes `physics-test`; never run in the game |
+| Seated, lying, on furniture | Not supported (`F3`) |
+| Three or more roles | Not supported in practice (`F2`) |
+| Carrying or attaching one actor to another | Not supported (`F4`) |
+| Soft-tissue deformation on the game's own bodies | Computed, never shown (`F1`) |
+
+### Known Limits That Lint Does Not Catch
+
+The manifest accepts all of the following, and `backlot-cli lint` passes them, but they do not behave as an author would expect:
+
+- **A missing `clips_dir` plays nothing.** The game session loads `.bclip` files only when `[assets] clips_dir` is set. Without it every `bclip_path` is skipped with no message (`D4`). The offline audit assumes `"clips"`, so a pack can pass offline and play nothing in the game.
+- **A bone mask can drop finger and face tracks.** See the warning under [`[bone_masks.<name>]`](#bone_masksname--pack-namespaced-references) (`D1`).
+- **Postures other than standing and kneeling have no support behind them.** `seated`, `prone` and `elevated` only switch foot locking off. Nothing holds the back, buttocks or hands on a surface, the collision rig is built standing, furniture height is not applied, and the game entity can only turn about the vertical axis (`F3`).
+- **Staging uses the first two roles.** Approach and alignment read roles one and two. Contact state is stored per socket name, so two roles that both own a socket called `mouth_entry`, or two probes in one corridor, overwrite each other (`F2`).
+- **Live IK moves hands and feet only.** A pin or contact that needs IK to move the head, pelvis or spine has no effect in the game (`F5`).
+- **Consecutive non-looping nodes show a dip.** A non-looping node fades out at its end and the next fades in from zero; there is no cross-fade between the two clips, so the game's own pose shows through briefly (`D3`). Looping nodes are not affected.
+- **Root motion speed depends on frame rate.** The per-frame root delta is applied once per game tick (`D2`). No exporter writes root motion yet; do not rely on it.
+- **A prop belongs to one actor and one hand.** Two-handed holds and hand-overs cannot be authored (`F12`).
+
+---
+
 ## 1. Pack Folder Structure & Metadata
 
 Backlot discovers packs from `<GTA6_ROOT>/Backlot/packs/` (or any `--packs-dir` passed to `backlot-cli`) where each pack lives in its own subdirectory containing a `manifest.toml`:
@@ -74,6 +104,8 @@ audio_banks = ["ACME_CQC_IMPACTS"]
 props = ["prop_cs_bottle_01"]
 ```
 
+> **Set `clips_dir` whenever a clip uses `bclip_path`.** It is optional in the schema, but the game session loads `.bclip` files only when it is set; without it the clips are skipped with no message.
+
 ### `[bone_masks.<name>]` & Pack-Namespaced References
 
 Reusable bone masks referenced by `[[scenes.nodes.clips]]` and `[[overrides.clip_replacements]]`:
@@ -90,6 +122,8 @@ mode = "additive"
 bones = ["SKEL_Spine1", "SKEL_Spine2", "SKEL_Spine3", "SKEL_L_UpperArm", "SKEL_R_UpperArm"]
 preserve_cloth_hair = true
 ```
+
+> **Finger and face tracks:** the mask filter treats only the 22 body bones of `rage9_biped_v1` as body animation. When a clip names a mask with `preserve_cloth_hair = true` (the default), every other track in the `.bclip` is dropped, and that includes fingers and facial bones as well as cloth and hair. A facial or custom bone named in `bones` is kept, but naming a finger bone (`SKEL_L_Finger00`, ...) does not keep it, in any mask. To keep finger and face animation today, either leave `bone_mask` off the clip, or use a full-body mask (`bones = ["SKEL_ROOT"]`, `include_children = true`) with `preserve_cloth_hair = false`; that setting also lets cloth and hair tracks in the clip through. This is a known defect (`D1` in the [audit](audits/2026-12-06-animation-and-contact-audit.md)), not intended behaviour.
 
 * **Pack-Namespaced Keys (`<pack.id>:<mask_name>`):** Reference masks unambiguously across packs using `bone_mask = "acme.shared-masks:upper_body_additive"`.
 * **Bare Name Collisions (`W0206`):** Bare mask names (e.g., `bone_mask = "upper_body_additive"`) resolve within the current pack or unambiguously across dependencies, but if multiple loaded packs define the same bare mask name, `backlot-cli lint` and the multi-pack loader emit warning `W0206` recommending `<pack.id>:<mask_name>` qualification.
@@ -125,6 +159,7 @@ preserve_cloth_hair = true
   * `clearance_radius_m`: float `0.25..=3.0` (default `0.65`).
 * **`[[scenes.roles]]`**: Declares `slot` (e.g., `"initiator"`, `"target"`), `required`, `skeleton_tags`, `archetype_tags`, `allow_pelvis_compensation` (default `true`), and `max_knee_flex_deg` (`0.0..=90.0`, default `45.0`).
 * **`[[scenes.nodes]]`**: Defines `id`, `duration_sec` (> 0), `looping`, optional `posture_in` / `posture_out` (`"standing"` | `"kneeling"` | `"seated"` | `"prone"` | `"wall"` | `"elevated"`), `euphoria_stiffness` map (`{ initiator = 0.85, target = 0.40 }`), `clips`, `ik_pins`, `windows` (`"hit"` | `"parry"` | `"branch_input"`), `keyframes` (`"audio_cue"` | `"prop_attach"` | `"variation_swap"` | `"euphoria_pulse"`), optional `[scenes.nodes.contact_anchor]`, optional `contact_profile`, and optional `[[scenes.nodes.contact_rules]]`.
+* **Posture support in the game:** only `"standing"` is exercised by a showcase scene. `"kneeling"` has knee planting that passes offline tests. `"seated"`, `"prone"` and `"elevated"` are accepted but only switch foot locking off; see [What Works in the Game Today](#what-works-in-the-game-today).
 * **`[[scenes.edges]]`**: Connects `from` -> `to` with `trigger` (`"on_complete"` | `"on_input"` | `"on_window"` | `"on_meter"`), `crossfade_sec` (default `0.15`), and `conditions` (`"meter_gte"`, `"meter_lte"`, `"has_tag"`, `"lacks_tag"`, `"rel_gte"`, `"rel_lte"`).
 
 ### Author Once for Any Body Size: Regional Retargeting, Contact Anchors & Contact Profiles
@@ -336,7 +371,7 @@ cargo run --offline -p backlot-cli -- inspect-clip /tmp/backlot-blender-demo/cli
 
 ### Dual-Path `.bclip` + Native `.ycd` Clips, `BoneMaskSpec`, 3D Live Studio & `backlot-cli audit`
 
-- **Dual-Path Custom Animations & 256-Track Passthrough:** Set `bclip_path = "clips/<node>_<role>.bclip"` on `[[scenes.nodes.clips]]` alongside `anim_dict` / `anim_clip` (and `[assets] clips_dir = "clips"`). Core humanoid spine/head/limb/finger chains export rotations only so 5'0"–6'5" rigs keep native limb lengths; `SKEL_ROOT`, `SKEL_Pelvis` (proportionally height-scaled via `BclipHeader::source_pelvis_height_mm`), facial (`FB_*`/`FACIAL_*`/`FACE_*`), and custom `AUX_*` bones preserve local translations. Up to **256** tracks per `.bclip` are supported (**62** canonical `rage9_biped_v1` core + prop-socket + finger bones plus deterministic `u16` IDs for extra keyed bones), `BoneMaskSpec` is enforced on `ApplyBonePoseOverrides`, and looping `.bclip`s smoothly slerp across `frame[N-1] -> frame[0]` with an angular-velocity dead-blend guard (`<= 10.0 rad/s`).
+- **Dual-Path Custom Animations & 256-Track Passthrough:** Set `bclip_path = "clips/<node>_<role>.bclip"` on `[[scenes.nodes.clips]]` alongside `anim_dict` / `anim_clip` (and `[assets] clips_dir = "clips"`). Core humanoid spine/head/limb/finger chains export rotations only so 5'0"–6'5" rigs keep native limb lengths; `SKEL_ROOT`, `SKEL_Pelvis` (proportionally height-scaled via `BclipHeader::source_pelvis_height_mm`), facial (`FB_*`/`FACIAL_*`/`FACE_*`), and custom `AUX_*` bones preserve local translations. Up to **256** tracks per `.bclip` are supported (**62** canonical `rage9_biped_v1` core + prop-socket + finger bones plus deterministic `u16` IDs for extra keyed bones), `BoneMaskSpec` is enforced on `ApplyBonePoseOverrides` (a mask with `preserve_cloth_hair = true` drops finger and face tracks; see Section 2), and looping `.bclip`s smoothly slerp across `frame[N-1] -> frame[0]` with an angular-velocity dead-blend guard (`<= 10.0 rad/s`).
 - **True 3D Bone-Space IK & `PropAttach`:** `RoleBone` IK pins resolve `target_bone` and optional `pole_hint_bone` from live 3D bone transforms (with asymmetric regional `SkeletonMetrics` surface fallback). `kind = "prop_attach"` with `params = { prop = "prop_bottle_01", bone = "SKEL_R_Hand" }` guarantees `DetachProp` teardown on node completion or abort.
 - **3D Body-Size Audit (`backlot-cli audit`):** Sweeps scenes across **5 canonical builds** (`5'0" Skinny`, `5'10" Average`, `6'2" Muscular`, `5'11" Heavy`, `6'5" Average`) in `--matrix fast` (7 extreme pairs) or `--matrix full` (25 pairs) using 22-bone 3D FK/IK + 16-volume watertight body proxies (3 torso ellipsoids + 13 limb/head capsules). Pass `--render-sheet <dir>` to export dark-themed 4-panel vector SVGs (Side, Front, Top-Down, 3/4 Isometric) with penetration witness arrows.
 - **3D Backlot Live Studio (`backlot-cli studio`):** 100% offline interactive 3D viewport (Orbit, Side, Front, Top-Down, Split 3D+Top) with real 22-bone rigs, translucent body volumes, red clipping markers, IK error vectors, 1-click **Body-Size Stress Matrix** tab (`POST /api/audit`), clickable SVG Scene State Graph, Parry/Branch triggers, Stamina/Tags/Wearables toggles, frame-exact `.bclip` stepper, compact AI JSON export, and persistent/live-game dX/dY/dZ/Yaw nudges (`.backlot_studio_nudges.json` & Studio IPC).

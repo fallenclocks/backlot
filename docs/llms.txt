@@ -21,7 +21,7 @@
   - `docs/llms-full.txt` — Self-contained single-file AI context bundle covering manifests, contact profiles, Blender markers, `audit`, all `93` Lua APIs, `27` hooks, and C-ABI `v0.11` (`36` vtable functions).
   - `types/backlot.lua` — LuaLS `---@meta` type definitions for IDE autocomplete & AI type accuracy.
   - `docs/PUBLISHING.md` — Phase 1 (`0.1.0-preview` private/Pages/artifacts) & Phase 2 (`1.0.0` Nexus Mods + GitHub launch).
-  - `docs/ROADMAP.md` — Stage tracker, the three status labels (**offline-only**, **wired-but-unverified**, **live-verified**; nothing is live-verified yet), per-feature status tables and the Known Gaps list (Phase 0–4 checklists are in `docs/ARCHITECTURE.md`).
+  - `docs/ROADMAP.md` — Stage tracker, the three status labels (**offline-only**, **wired-but-unverified**, **live-verified**; no row is labelled live-verified; one manual session on 2026-12-06 is noted under `docs/audits/`), per-feature status tables and the Known Gaps list (Phase 0–4 checklists are in `docs/ARCHITECTURE.md`).
 - **Machine-Readable Schemas:**
   - `schemas/manifest.schema.json` (`manifest.toml`)
   - `schemas/plugin.schema.json` (`plugin.toml`)

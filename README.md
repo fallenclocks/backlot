@@ -9,7 +9,7 @@
 
 **Backlot is a modding platform for Grand Theft Auto VI (single-player).** Build multi-character scenes in Blender, give NPCs memory and moods that persist across saves, and extend the game with plugins in C++, Rust, or Lua. Drop packs and plugins into folders and they just work, without overwriting game files.
 
-> **Where it stands:** this is a pre-release. Everything below is implemented and tested offline against a mock game. Much of it is also wired into RDR2 Story Mode (the testbed), but **no in-game verification is recorded in this repository yet**. [Project Status](#project-status) says which parts are which.
+> **Where it stands:** this is a pre-release. Everything below is implemented and tested offline against a mock game. Much of it is also wired into RDR2 Story Mode (the testbed), but **nothing is labelled live-verified yet**: the only in-game record in this repository is a written note from one manual session on 2026-12-06 ([what was seen](docs/audits/2026-12-06-animation-and-contact-audit.md#seen-in-the-game-on-2026-12-06)). [Project Status](#project-status) says which parts are which.
 
 ---
 

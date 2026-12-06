@@ -3,7 +3,7 @@
 > **Maintenance Rule (Living Document):** This file is the single architectural source of truth for **Backlot** across **RDR2 (`rdr2_testbed` / RAGE 8)** and **Grand Theft Auto VI (`rage9` / Windows `x86_64`)**. Whenever a phase milestone, crate change, or bug fix lands, check off `[ ]` -> `[x]`, update the **Baseline** below, and prune superseded notes immediately so no dead legacy documentation accumulates.
 
 - **Checkbox Legend:** `[x]` Implemented, offline tests pass (says nothing about the running game) · `[-]` In Progress · `[ ]` Planned
-- **Status Labels:** **offline-only**, **wired-but-unverified** and **live-verified** are defined once in [`ROADMAP.md` — Status Labels](ROADMAP.md#status-labels). Nothing in this document is live-verified: the repository holds no recorded in-game run. Each phase in Section 6 ends with a status table, and [`ROADMAP.md` — Known Gaps](ROADMAP.md#known-gaps) lists what is confirmed missing.
+- **Status Labels:** **offline-only**, **wired-but-unverified** and **live-verified** are defined once in [`ROADMAP.md` — Status Labels](ROADMAP.md#status-labels). Nothing in this document is labelled live-verified: the repository's only in-game record is a written note from one manual session on 2026-12-06 (see the same section). Each phase in Section 6 ends with a status table, and [`ROADMAP.md` — Known Gaps](ROADMAP.md#known-gaps) lists what is confirmed missing.
 - **Baseline:** `v0.2.0-preview.1` + **Phases 0–3.5, Animation/Body/Tooling Phases A–F & Epic #17 (V2 Algorithms) implemented and tested offline; Epic #18 (V2.1 Universal Anatomy & Blender 1:1 WYSIWYG) In Progress** (`backlot-runtime`, `backlot-bridge`, `backlot-cast`, `backlot-vfs`, `backlot-audio`, `backlot-menu`, calibrated 62-bone `rage9_biped_v1` bijection, general 5-finger grasp synthesis, Task-Priority DLS whole-body IK + CoM balance, landmark-anchored elliptical corridors, `AnatomicalSoftTissueSolver` + 64-byte GPU `DeformFieldPod`, `WorldPerceptionSnapshot`, **C-ABI `v0.11`**, **`93` Lua `host.*` APIs**, **`27` `HookKind`s**)
 - **V2 / V2.1 Subsystem Specs:**
   - [`ARCHITECTURE_V2_ALGORITHMS.md`](ARCHITECTURE_V2_ALGORITHMS.md) — Engine-agnostic V2 contracts: bijective `rig_calibration.json` retargeting, 62-bone registry, hybrid grasp synthesis, prioritized whole-body IK, landmark corridors, sub-skeleton facial synergies, and `WorldPerceptionSnapshot`.
@@ -187,7 +187,7 @@ Backlot's open-source engine core stays **100% neutral** (shipping zero explicit
   2. **1-Line Custom Emote ("Floss")** (`backlot.poc.floss` BVH-converted `.bclip` + `F7` / radial trigger)
   3. **Gameplay Sandbox** (`gameplay-sandbox` cash / weapon / vehicle / `EVENT_SHOCKING_GUNSHOT_FIRED` + `F8` toggle)
 
-**Phase 1 status: wired-but-unverified.** Every row is a code path into the game process and none has a recorded in-game run, so "Proof-of-Life" is still the goal, not a result.
+**Phase 1 status: wired-but-unverified.** Every row is a code path into the game process. One manual session on 2026-12-06 saw the safety gate confirm, the hooks arm and `live smoke` pass ([`ROADMAP.md` — Status Labels](ROADMAP.md#status-labels)); no evidence file is committed and no row is relabelled, so "Proof-of-Life" is still the goal, not a result.
 
 | Row | Status | Note |
 | :--- | :--- | :--- |
@@ -255,7 +255,7 @@ Backlot's open-source engine core stays **100% neutral** (shipping zero explicit
 
 | Row | Status | Note |
 | :--- | :--- | :--- |
-| Phase A pose pipeline and layouts | wired-but-unverified | The check the repository provides for these layouts is static: `backlot-cli disasm-pe --verify-cr-skeleton --verify-cr-frame` against a PE image. "Verified" in the row does not mean an in-game run; none is recorded. |
+| Phase A pose pipeline and layouts | wired-but-unverified | The check the repository provides for these layouts is static: `backlot-cli disasm-pe --verify-cr-skeleton --verify-cr-frame` against a PE image. "Verified" in the row does not mean an in-game run; the only in-game record of the pose path is the 2026-12-06 session note. |
 | Phase B grounding, `foot_lock`, affordance probes | wired-but-unverified | Probes use live shape-test natives; results feed the pose path. |
 | Phase C soft-stretch IK, body profiles | wired-but-unverified | Pose path. |
 | Phase C garment actions | wired-but-unverified for `wearable_state`, `component_swap`, `remove_category`; offline-only for `expression_squash`, `sub_mesh_mask` | The last two are stored and answered `Unsupported`. |
