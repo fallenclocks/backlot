@@ -17,7 +17,12 @@ use std::path::{Path, PathBuf};
 const GUARD_MARKERS: [&str; 2] = ["hook_entry_guard(", "catch_unwind("];
 
 /// Source roots scanned, relative to the workspace `crates/` directory.
-const SCANNED_ROOTS: [&str; 3] = ["backlot-native/src", "backlot-asi/src", "backlot-runtime/src"];
+const SCANNED_ROOTS: [&str; 4] = [
+    "backlot-native/src",
+    "backlot-asi/src",
+    "backlot-core/src",
+    "backlot-runtime/src",
+];
 
 #[derive(Debug)]
 struct Allowed {
@@ -48,13 +53,6 @@ const ALLOWLIST: &[Allowed] = &[
         name: "DllMain",
         reason: "loader entry, not a hook: atomics plus Win32 calls only; real work runs on \
                  backlot_bootstrap_thread, which has its own catch_unwind",
-    },
-    Allowed {
-        file: "backlot-runtime/src/diagnostics.rs",
-        name: "veh_handler",
-        reason: "crash-path VEH, not a hook: runs only for fatal hardware exceptions and always \
-                 continues the search. It DOES allocate (format!, Vec, PathBuf) and has no \
-                 catch_unwind today; tolerated only because the process is already dying",
     },
 ];
 

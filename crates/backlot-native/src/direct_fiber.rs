@@ -185,12 +185,47 @@ mod win32 {
         target_va: u64,
         trampoline_va: u64,
         original_bytes: Vec<u8>,
+        shim_hosted: bool,
     }
 
     impl InstalledDirectFiberDetour {
         pub fn install(target_va: u64, on_fiber_tick: FiberTickCb) -> Result<Self, String> {
             if target_va == 0 {
                 return Err("target_va is 0".into());
+            }
+
+            FIBER_ACTIVE.store(false, Ordering::Release);
+            let cell = FIBER_CALLBACK.get_or_init(|| Mutex::new(None));
+            if crate::shim_host::is_shim_hosted() {
+                if let Ok(mut guard) = cell.lock() {
+                    *guard = Some(on_fiber_tick);
+                }
+                if let Some(res) = crate::shim_host::shim_attach_detour_into_u64(
+                    backlot_bridge::DetourSlotId::DirectFiber,
+                    target_va,
+                    direct_fiber_detour_entry as *const () as usize as u64,
+                    &ORIG_TRAMPOLINE_VA,
+                ) {
+                    let trampoline_va = match res {
+                        Ok(v) => v,
+                        Err(e) => {
+                            if let Ok(mut guard) = cell.lock() {
+                                *guard = None;
+                            }
+                            return Err(e);
+                        }
+                    };
+                    return Ok(Self {
+                        target_va,
+                        trampoline_va,
+                        original_bytes: Vec::new(),
+                        shim_hosted: true,
+                    });
+                }
+                if let Ok(mut guard) = cell.lock() {
+                    *guard = None;
+                }
+                return Err("shim host cleared concurrently during DirectFiber attach".into());
             }
 
             let prologue = unsafe { detour::win32::read_code_prologue_32(target_va) }.map_err(
@@ -256,6 +291,7 @@ mod win32 {
                 target_va,
                 trampoline_va,
                 original_bytes: patch.original_bytes,
+                shim_hosted: false,
             })
         }
 
@@ -265,9 +301,9 @@ mod win32 {
 
         pub fn uninstall(&mut self) {
             FIBER_ACTIVE.store(false, Ordering::Release);
-            // 1. Restore the original bytes first, so no new call can enter the entry. If the
-            //    restore is refused the detour stays live as a pass-through and keeps its VA.
-            if self.target_va != 0
+            if self.shim_hosted {
+                crate::shim_host::shim_detach_detour(backlot_bridge::DetourSlotId::DirectFiber);
+            } else if self.target_va != 0
                 && !self.original_bytes.is_empty()
                 && unsafe { detour::win32::write_code_patch(self.target_va, &self.original_bytes) }
             {

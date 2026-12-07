@@ -15,6 +15,7 @@ members = [
     "crates/backlot-sdk",
     "crates/backlot-runtime",
     "crates/backlot-asi",
+    "crates/backlot-core",
     "crates/backlot-cli",
 ]
 exclude = ["templates/sample-plugin-rust"]

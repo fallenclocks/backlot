@@ -11,7 +11,7 @@
 
 > **Documentation Site:** [https://backlot-docs.clocks.workers.dev](https://backlot-docs.clocks.workers.dev)
 >
-> **Where it stands (`0.1.0-preview`):** GTA VI PC is not released yet, and **no prebuilt player release zip is published yet** (watch [GitHub Releases](https://github.com/fallenclocks/backlot/releases)). Everything below runs offline against a mock game today, and much of it is also wired into **Red Dead Redemption 2 (`RDR2.exe`) Story Mode** as an active testbed — including a 10/10 unattended `live cycle` harness pass on 2026-12-06 ([archived evidence](docs-internal/evidence/2026-12-06-rdr2-live-cycle/README.md)) and a manual session note ([what was seen](docs-internal/audits/2026-12-06-animation-and-contact-audit.md#seen-in-the-game-on-2026-12-06)) — though **no feature is labelled live-verified yet**. See [Project Status](#project-status).
+> **Where it stands (`0.1.0-preview`):** GTA VI PC is not released yet, and **no prebuilt player release zip is published yet** (watch [GitHub Releases](https://github.com/fallenclocks/backlot/releases)). Everything below runs offline against a mock game today, and much of it is also wired into **Red Dead Redemption 2 (`RDR2.exe`) Story Mode** as an active testbed — including **`live-verified`** zero-restart `BacklotCore.dll` hot-reloading (`#12`, `Gen 1 -> Gen 2 -> Gen 3` on 2026-12-07 with `5/5` `live smoke` and DX12 readback), a 10/10 unattended `live cycle` harness pass on 2026-12-06 ([archived evidence](docs-internal/evidence/2026-12-06-rdr2-live-cycle/README.md)), and a manual session note ([what was seen](docs-internal/audits/2026-12-06-animation-and-contact-audit.md#seen-in-the-game-on-2026-12-06)) — while most gameplay and animation features remain `wired-but-unverified` or `offline-only`. See [Project Status](#project-status).
 
 ---
 
@@ -33,7 +33,7 @@
 | **Lua / framework modder** | [Plugin SDK Guide](https://backlot-docs.clocks.workers.dev/plugins/plugin-sdk-guide/) · [Lua Reference](https://backlot-docs.clocks.workers.dev/plugins/lua-api-reference/) · [Cookbook](https://backlot-docs.clocks.workers.dev/plugins/lua-cookbook/) | Sandboxed Lua 5.4 (`93` `host.*` APIs incl. `host.log`, `27` tiered/mutable hooks, `types/backlot.lua`), sync RPC (`export`/`call_export`), 1-line `play_clip`, native prompts (`register_native_prompt`), live MCM menu getters (`get_menu_*`), `plugin.toml`, declarative `menu.toml`, scoped leases (`appearance`) & consequences, `conformance` |
 | **Native C++ / Rust dev** | [Plugin SDK Guide](https://backlot-docs.clocks.workers.dev/plugins/plugin-sdk-guide/) · [Headers](include/README.md) | C-ABI `v0.12` (`plugin_sdk.h`, `backlot_sdk.hpp`, `backlot-plugin-abi`), `AddressLib`, `NativeCrossmap` |
 | **Player / modpack curator** | [Player & Modpack Guide](https://backlot-docs.clocks.workers.dev/start/player-guide/) | Drop-in `Backlot/packs` & `Backlot/plugins`, `backlot-loader`, persistent `%LOCALAPPDATA%\Backlot`, `overrides.toml`, `menu_settings.json` |
-| **Core contributor / AI agent** | [Universal Architecture](https://backlot-docs.clocks.workers.dev/contributing/architecture/) · [Crate Map](crates/README.md) · [Discovery Playbook](https://backlot-docs.clocks.workers.dev/contributing/discovery-playbook/) · [AI Index (`llms.txt`)](https://backlot-docs.clocks.workers.dev/llms.txt) | 4-layer platform roadmap, 15-crate acyclic DAG (dependency tiers T0–T5), RAGE 8/9 discovery & interception playbook, `schemas/*.schema.json`, `roadmap.md`, `publishing.md`, CI |
+| **Core contributor / AI agent** | [Universal Architecture](https://backlot-docs.clocks.workers.dev/contributing/architecture/) · [Crate Map](crates/README.md) · [Discovery Playbook](https://backlot-docs.clocks.workers.dev/contributing/discovery-playbook/) · [AI Index (`llms.txt`)](https://backlot-docs.clocks.workers.dev/llms.txt) | 4-layer platform roadmap, 16-crate acyclic DAG (dependency tiers T0–T5), RAGE 8/9 discovery & interception playbook, `schemas/*.schema.json`, `roadmap.md`, `publishing.md`, CI |
 
 ---
 
@@ -143,11 +143,11 @@ Browse the searchable docs site at **[https://backlot-docs.clocks.workers.dev](h
 
 ## Under the Hood
 
-Backlot is organized as a **15-crate acyclic Rust workspace** (`T0`–`T5`, enforced by `workspace_layers`). See **[crates/README.md](crates/README.md)** for the full dependency graph and per-crate breakdown:
+Backlot is organized as a **16-crate acyclic Rust workspace** (`T0`–`T5`, enforced by `workspace_layers`). See **[crates/README.md](crates/README.md)** for the full dependency graph and per-crate breakdown:
 
 | Area | Path | Summary |
 | :--- | :--- | :--- |
-| **Workspace Crates (`15`)** | [`crates/README.md`](crates/README.md) | `T0`–`T5` acyclic DAG: `backlot-plugin-abi` (`C-ABI v0.12`, `39` fns), `backlot-menu`, `backlot-bridge`, `backlot-scan`, `backlot-loader`, `backlot-vfs`, `backlot-audio`, `backlot-sdk` (`93` Lua `host.*` APIs), `backlot-menu-asi`, `backlot-native`, `backlot-stage`, `backlot-cast`, `backlot-runtime`, `backlot-asi`, `backlot-cli` (`32` subcommands) |
+| **Workspace Crates (`16`)** | [`crates/README.md`](crates/README.md) | `T0`–`T5` acyclic DAG: `backlot-plugin-abi` (`C-ABI v0.12`, `39` fns), `backlot-menu`, `backlot-bridge`, `backlot-scan`, `backlot-loader`, `backlot-vfs`, `backlot-audio`, `backlot-sdk` (`93` Lua `host.*` APIs), `backlot-menu-asi`, `backlot-native`, `backlot-stage`, `backlot-cast`, `backlot-asi` (pinned `Backlot.asi` shim), `backlot-runtime`, `backlot-core` (hot-reloadable `BacklotCore.dll`), `backlot-cli` (`33` subcommands) |
 | **Showcase Packs & PoCs** | [`showcase/living-world/`](showcase/living-world/README.md) · [`showcase/phase1-pocs/`](showcase/phase1-pocs/README.md) | Living-World demo pack + RDR2 Phase 1 PoCs |
 | **Blender Add-ons & Rigging** | [`tools/blender/`](tools/blender/README.md) | Blender 4.x / 5.x `.bclip`, `.bsdf`, and `manifest.toml` exporter |
 | **SDK Headers, Types & Schemas** | [`include/`](include/README.md) · [`types/backlot.lua`](types/backlot.lua) · `schemas/` | `plugin_sdk.h` (`C-ABI v0.12`), `backlot_sdk.hpp`, `backlot_menu.h`, LuaLS stubs, and `5` JSON Schemas |

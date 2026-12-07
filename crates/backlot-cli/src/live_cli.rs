@@ -148,10 +148,16 @@ fn strip_flags(args: &[String]) -> Vec<&str> {
             | "--clip"
             | "--timeout-sec"
             | "--duration-sec"
-            | "--max-repins" => {
+            | "--max-repins"
+            | "--game-root"
+            | "--core-dll"
+            | "--profile"
+            | "--repo-root"
+            | "--data-root" => {
                 i += 2;
             }
             "--no-color"
+            | "--no-build"
             | "--all"
             | "--no-wait"
             | "--hide-vanilla"
@@ -181,8 +187,8 @@ pub fn cmd_live(args: &[String], format: OutputFormat) -> ExitCode {
             severity: Severity::Error,
             path: None,
             field: None,
-            message: "usage: backlot-cli live <status|smoke|screenshot|cycle|trace|call-native|call-native-batch|reload|key|skeleton|capture|capture-status|capture-stop|export-rig-calibration|custom-body|start-scene|stop-scene|direct-touch|tether|compose> [args...] [--port 7879] [--format human|json]".into(),
-            hint: Some("Examples: `backlot-cli live smoke`, `backlot-cli live status`, `backlot-cli live start-scene oral_insertion_qa`, `backlot-cli live compose start --clip-id duet --fps 30`.".into()),
+            message: "usage: backlot-cli live <status|smoke|screenshot|cycle|trace|call-native|call-native-batch|reload|reload-core|key|skeleton|capture|capture-status|capture-stop|export-rig-calibration|custom-body|start-scene|stop-scene|direct-touch|tether|compose> [args...] [--port 7879] [--format human|json]".into(),
+            hint: Some("Examples: `backlot-cli live smoke`, `backlot-cli live reload-core --game-root <DIR>`, `backlot-cli live status`, `backlot-cli live start-scene oral_insertion_qa`.".into()),
         });
         println!("{}", report.render(format));
         return ExitCode::FAILURE;
@@ -199,6 +205,7 @@ pub fn cmd_live(args: &[String], format: OutputFormat) -> ExitCode {
             cmd_live_call_native_batch(port, args, timeout, format)
         }
         "reload" => cmd_live_reload(port, timeout, format),
+        "reload-core" | "reload_core" => cmd_live_reload_core(port, args, format),
         "key" | "trigger-key" => cmd_live_key(port, &positional[1..], timeout, format),
         "skeleton" | "skel" => cmd_live_skeleton(port, args, timeout, format),
         "capture" => cmd_live_capture(port, args, timeout, format),
@@ -228,7 +235,7 @@ pub fn cmd_live(args: &[String], format: OutputFormat) -> ExitCode {
                 path: None,
                 field: None,
                 message: format!("unknown `live` subcommand `{other}`"),
-                hint: Some("Valid subcommands: status, smoke, screenshot, cycle, trace, call-native, reload, key, skeleton, capture, capture-status, capture-stop, export-rig-calibration, custom-body, start-scene, stop-scene, direct-touch, tether, compose.".into()),
+                hint: Some("Valid subcommands: status, smoke, screenshot, cycle, trace, call-native, reload, reload-core, key, skeleton, capture, capture-status, capture-stop, export-rig-calibration, custom-body, start-scene, stop-scene, direct-touch, tether, compose.".into()),
             });
             println!("{}", report.render(format));
             ExitCode::FAILURE
@@ -280,15 +287,19 @@ fn cmd_live_status(port: u16, timeout: Duration, format: OutputFormat) -> ExitCo
     }
 
     println!(
-        "Backlot Live Session (127.0.0.1:{port}) | backend={} | build={} | tick={}",
+        "Backlot Live Session (127.0.0.1:{port}) | backend={} | build={} | core_gen={} | tick={}",
         if snapshot.backend_mode.is_empty() {
             "unknown"
         } else {
             &snapshot.backend_mode
         },
         status.game_build,
+        status.core_generation,
         status.tick
     );
+    if let Some(err) = &status.last_core_reload_error {
+        println!("  last_core_reload_error={err}");
+    }
     println!(
         "  packs={} plugins={} active_scenes={} loaded_dicts={} actors={}",
         status.loaded_packs,
@@ -965,6 +976,408 @@ fn cmd_live_reload(port: u16, timeout: Duration, format: OutputFormat) -> ExitCo
             ExitCode::FAILURE
         }
     }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct ReloadCoreOutcome {
+    ok: bool,
+    previous_generation: u32,
+    current_generation: u32,
+    rolled_back: bool,
+    trigger_fallback_used: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    core_dll_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    elapsed_ms: u64,
+    shim_log_tail: Vec<String>,
+}
+
+fn read_shim_log_tail(paths: &backlot_bridge::BacklotPaths, max_lines: usize) -> Vec<String> {
+    let log_path = paths.logs_dir.join("backlot_shim.log");
+    let Ok(raw) = std::fs::read_to_string(&log_path) else {
+        return Vec::new();
+    };
+    let lines: Vec<String> = raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(str::to_owned)
+        .collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].to_vec()
+}
+
+fn emit_reload_core_outcome(outcome: &ReloadCoreOutcome, format: OutputFormat) -> ExitCode {
+    if matches!(format, OutputFormat::Json) {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(outcome).unwrap_or_else(|_| "{}".into())
+        );
+    } else if outcome.ok {
+        println!(
+            "BacklotCore.dll reloaded: gen {} -> {} in {}ms{}",
+            outcome.previous_generation,
+            outcome.current_generation,
+            outcome.elapsed_ms,
+            outcome
+                .core_dll_path
+                .as_deref()
+                .map(|p| format!(" ({p})"))
+                .unwrap_or_default()
+        );
+    } else {
+        eprintln!(
+            "BacklotCore.dll reload FAILED (gen={}, rolled_back={}): {}",
+            outcome.current_generation,
+            outcome.rolled_back,
+            outcome.error.as_deref().unwrap_or("unknown error")
+        );
+        if !outcome.shim_log_tail.is_empty() {
+            eprintln!("backlot_shim.log tail:");
+            for line in &outcome.shim_log_tail {
+                eprintln!("  {line}");
+            }
+        }
+    }
+    if outcome.ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn cmd_live_reload_core(port: u16, args: &[String], format: OutputFormat) -> ExitCode {
+    let started = std::time::Instant::now();
+    let mut game_root: Option<std::path::PathBuf> = None;
+    let mut core_dll: Option<std::path::PathBuf> = None;
+    let mut repo_root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let mut data_root: Option<std::path::PathBuf> = None;
+    let mut profile = "dev-fast".to_string();
+    let mut no_build = false;
+    let mut timeout_sec: u64 = 15;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "reload-core" | "reload_core" | "--no-color" => i += 1,
+            "--no-build" => {
+                no_build = true;
+                i += 1;
+            }
+            "--game-root" if i + 1 < args.len() => {
+                game_root = Some(std::path::PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--core-dll" if i + 1 < args.len() => {
+                core_dll = Some(std::path::PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--profile" if i + 1 < args.len() => {
+                profile = args[i + 1].trim().to_string();
+                i += 2;
+            }
+            "--repo-root" if i + 1 < args.len() => {
+                repo_root = std::path::PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--data-root" if i + 1 < args.len() => {
+                data_root = Some(std::path::PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--port" | "--format" if i + 1 < args.len() => i += 2,
+            "--timeout-sec" if i + 1 < args.len() => {
+                if let Ok(sec) = args[i + 1].parse::<u64>() {
+                    timeout_sec = sec.max(1);
+                }
+                i += 2;
+            }
+            other => {
+                let outcome = ReloadCoreOutcome {
+                    ok: false,
+                    previous_generation: 0,
+                    current_generation: 0,
+                    rolled_back: false,
+                    trigger_fallback_used: false,
+                    core_dll_path: None,
+                    error: Some(format!("unknown `live reload-core` argument `{other}`")),
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    shim_log_tail: Vec::new(),
+                };
+                return emit_reload_core_outcome(&outcome, format);
+            }
+        }
+    }
+
+    let paths = backlot_bridge::BacklotPaths::resolve(
+        game_root
+            .clone()
+            .unwrap_or_else(|| repo_root.clone()),
+        data_root,
+    );
+
+    if !no_build {
+        let mut cmd = std::process::Command::new("cargo");
+        cmd.current_dir(&repo_root).arg("build");
+        if profile == "release" {
+            cmd.arg("--release");
+        } else {
+            cmd.arg("--profile").arg(&profile);
+        }
+        cmd.arg("-p").arg("backlot-core");
+        match cmd.status() {
+            Ok(st) if st.success() => {}
+            Ok(st) => {
+                let outcome = ReloadCoreOutcome {
+                    ok: false,
+                    previous_generation: 0,
+                    current_generation: 0,
+                    rolled_back: false,
+                    trigger_fallback_used: false,
+                    core_dll_path: None,
+                    error: Some(format!("`cargo build` for backlot-core exited with {st}")),
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    shim_log_tail: Vec::new(),
+                };
+                return emit_reload_core_outcome(&outcome, format);
+            }
+            Err(e) => {
+                let outcome = ReloadCoreOutcome {
+                    ok: false,
+                    previous_generation: 0,
+                    current_generation: 0,
+                    rolled_back: false,
+                    trigger_fallback_used: false,
+                    core_dll_path: None,
+                    error: Some(format!("failed to spawn cargo build: {e}")),
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    shim_log_tail: Vec::new(),
+                };
+                return emit_reload_core_outcome(&outcome, format);
+            }
+        }
+    }
+
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| repo_root.join("target"));
+    let built_dll = core_dll.unwrap_or_else(|| target_dir.join(&profile).join("backlot_core.dll"));
+
+    let reload_source_path: Option<String> = if let Some(ref gr) = game_root {
+        let dest = gr.join("Backlot").join("BacklotCore.dll");
+        if let Err(err) = crate::live_cycle::check_deploy_target(gr, &dest) {
+            let outcome = ReloadCoreOutcome {
+                ok: false,
+                previous_generation: 0,
+                current_generation: 0,
+                rolled_back: false,
+                trigger_fallback_used: false,
+                core_dll_path: Some(dest.display().to_string()),
+                error: Some(err),
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                shim_log_tail: Vec::new(),
+            };
+            return emit_reload_core_outcome(&outcome, format);
+        }
+        match std::fs::read(&built_dll) {
+            Ok(bytes) if !bytes.is_empty() => {
+                if let Err(err) = backlot_bridge::write_file_atomic_with_backup(&dest, &bytes) {
+                    let outcome = ReloadCoreOutcome {
+                        ok: false,
+                        previous_generation: 0,
+                        current_generation: 0,
+                        rolled_back: false,
+                        trigger_fallback_used: false,
+                        core_dll_path: Some(dest.display().to_string()),
+                        error: Some(format!(
+                            "failed to deploy `{}` -> `{}`: {err}",
+                            built_dll.display(),
+                            dest.display()
+                        )),
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        shim_log_tail: Vec::new(),
+                    };
+                    return emit_reload_core_outcome(&outcome, format);
+                }
+                Some(dest.display().to_string())
+            }
+            Ok(_) => {
+                let outcome = ReloadCoreOutcome {
+                    ok: false,
+                    previous_generation: 0,
+                    current_generation: 0,
+                    rolled_back: false,
+                    trigger_fallback_used: false,
+                    core_dll_path: Some(built_dll.display().to_string()),
+                    error: Some(format!("built module `{}` is empty", built_dll.display())),
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    shim_log_tail: Vec::new(),
+                };
+                return emit_reload_core_outcome(&outcome, format);
+            }
+            Err(err) => {
+                let outcome = ReloadCoreOutcome {
+                    ok: false,
+                    previous_generation: 0,
+                    current_generation: 0,
+                    rolled_back: false,
+                    trigger_fallback_used: false,
+                    core_dll_path: Some(built_dll.display().to_string()),
+                    error: Some(format!(
+                        "cannot read `{}`: {err}",
+                        built_dll.display()
+                    )),
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    shim_log_tail: Vec::new(),
+                };
+                return emit_reload_core_outcome(&outcome, format);
+            }
+        }
+    } else if built_dll.is_file() {
+        Some(built_dll.display().to_string())
+    } else {
+        None
+    };
+
+    let ipc_timeout = Duration::from_secs(2);
+    let (prev_generation, prev_loaded_ms, prev_err) =
+        match send_ipc_request(port, &StudioIpcRequest::GetStatus, ipc_timeout) {
+            Ok(StudioIpcResponse::Status(s)) => (
+                s.core_generation,
+                s.core_loaded_unix_ms,
+                s.last_core_reload_error,
+            ),
+            _ => (0, 0, None),
+        };
+
+    let mut trigger_fallback_used = false;
+    match send_ipc_request(
+        port,
+        &StudioIpcRequest::ReloadCore {
+            source_dll_path: reload_source_path.clone(),
+        },
+        ipc_timeout,
+    ) {
+        Ok(StudioIpcResponse::ActionAck { ok: true, .. }) => {}
+        Ok(StudioIpcResponse::ActionAck { ok: false, message })
+        | Ok(StudioIpcResponse::Error { message }) => {
+            let outcome = ReloadCoreOutcome {
+                ok: false,
+                previous_generation: prev_generation,
+                current_generation: prev_generation,
+                rolled_back: false,
+                trigger_fallback_used: false,
+                core_dll_path: reload_source_path,
+                error: Some(message),
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                shim_log_tail: read_shim_log_tail(&paths, 30),
+            };
+            return emit_reload_core_outcome(&outcome, format);
+        }
+        Ok(other) => {
+            let outcome = ReloadCoreOutcome {
+                ok: false,
+                previous_generation: prev_generation,
+                current_generation: prev_generation,
+                rolled_back: false,
+                trigger_fallback_used: false,
+                core_dll_path: reload_source_path,
+                error: Some(format!("unexpected IPC response: {other:?}")),
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                shim_log_tail: read_shim_log_tail(&paths, 30),
+            };
+            return emit_reload_core_outcome(&outcome, format);
+        }
+        Err(_) => {
+            // IPC server unreachable (e.g. previous core crashed during init): fall back to the
+            // shim's trigger file watcher.
+            let tmp_dir = paths
+                .user_dir
+                .parent()
+                .unwrap_or(&paths.backlot_root)
+                .join("tmp");
+            let trigger_path = tmp_dir.join("reload_core.trigger");
+            let body = reload_source_path.as_deref().unwrap_or("");
+            if let Err(err) = write_file_atomic(&trigger_path, body.as_bytes()) {
+                let outcome = ReloadCoreOutcome {
+                    ok: false,
+                    previous_generation: prev_generation,
+                    current_generation: prev_generation,
+                    rolled_back: false,
+                    trigger_fallback_used: true,
+                    core_dll_path: reload_source_path,
+                    error: Some(format!(
+                        "IPC unreachable and trigger file `{}` write failed: {err}",
+                        trigger_path.display()
+                    )),
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    shim_log_tail: read_shim_log_tail(&paths, 30),
+                };
+                return emit_reload_core_outcome(&outcome, format);
+            }
+            trigger_fallback_used = true;
+        }
+    }
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(timeout_sec);
+    let mut last_seen_gen = prev_generation;
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(150));
+        if let Ok(StudioIpcResponse::Status(st)) =
+            send_ipc_request(port, &StudioIpcRequest::GetStatus, Duration::from_millis(500))
+        {
+            last_seen_gen = st.core_generation;
+            let reloaded_stamp = st.core_loaded_unix_ms > prev_loaded_ms
+                || st.core_generation > prev_generation
+                || st.last_core_reload_error != prev_err;
+            if !reloaded_stamp {
+                continue;
+            }
+            if let Some(err) = st.last_core_reload_error {
+                let outcome = ReloadCoreOutcome {
+                    ok: false,
+                    previous_generation: prev_generation,
+                    current_generation: st.core_generation,
+                    rolled_back: true,
+                    trigger_fallback_used,
+                    core_dll_path: st.core_dll_path.or(reload_source_path),
+                    error: Some(err),
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    shim_log_tail: read_shim_log_tail(&paths, 30),
+                };
+                return emit_reload_core_outcome(&outcome, format);
+            }
+            if st.core_generation > prev_generation {
+                let outcome = ReloadCoreOutcome {
+                    ok: true,
+                    previous_generation: prev_generation,
+                    current_generation: st.core_generation,
+                    rolled_back: false,
+                    trigger_fallback_used,
+                    core_dll_path: st.core_dll_path.or(reload_source_path),
+                    error: None,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    shim_log_tail: Vec::new(),
+                };
+                return emit_reload_core_outcome(&outcome, format);
+            }
+        }
+    }
+
+    let outcome = ReloadCoreOutcome {
+        ok: false,
+        previous_generation: prev_generation,
+        current_generation: last_seen_gen,
+        rolled_back: false,
+        trigger_fallback_used,
+        core_dll_path: reload_source_path,
+        error: Some(format!(
+            "timed out after {timeout_sec}s waiting for BacklotCore.dll generation to advance past {prev_generation}"
+        )),
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        shim_log_tail: read_shim_log_tail(&paths, 30),
+    };
+    emit_reload_core_outcome(&outcome, format)
 }
 
 fn cmd_live_key(
@@ -2810,6 +3223,7 @@ mod tests {
                             active_scenes: 0,
                             loaded_packs: 1,
                             loaded_plugins: 1,
+                            ..Default::default()
                         })
                     }
                     StudioIpcRequest::GetLiveSnapshot => {
@@ -2914,6 +3328,7 @@ mod tests {
                             active_scenes: 0,
                             loaded_packs: 1,
                             loaded_plugins: 1,
+                            ..Default::default()
                         })
                     }
                     StudioIpcRequest::GetLiveSnapshot => {
@@ -3073,5 +3488,203 @@ mod tests {
         let fail_rep = evaluate_live_scene_trace("tonic_care", &bad_repins, 3, true);
         assert!(!fail_rep.passed, "excessive repins + failed prop attach must fail");
         assert!(fail_rep.violations.len() >= 3);
+    }
+
+    #[test]
+    fn live_reload_core_deploys_and_succeeds_when_generation_increments() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::{AtomicBool, AtomicU32, Ordering},
+            Arc,
+        };
+
+        let dir = std::env::temp_dir().join(format!("backlot_reload_cli_ok_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let game_root = dir.join("game");
+        let data_root = dir.join("data");
+        std::fs::create_dir_all(&game_root).unwrap();
+        let src_dll = dir.join("backlot_core.dll");
+        std::fs::write(&src_dll, b"MZ-fake-core-dll").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let gen_counter = Arc::new(AtomicU32::new(1));
+        let stop = Arc::new(AtomicBool::new(false));
+        let gen_srv = Arc::clone(&gen_counter);
+        let stop_srv = Arc::clone(&stop);
+
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_srv.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(stream) = stream else { break };
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let req: StudioIpcRequest = backlot_bridge::decode_ipc_line(&line).unwrap();
+                let resp = match req {
+                    StudioIpcRequest::GetStatus => {
+                        let gen = gen_srv.load(Ordering::SeqCst);
+                        StudioIpcResponse::Status(backlot_bridge::LiveSessionStatus {
+                            attached: true,
+                            single_player_safe: true,
+                            game_build: "rdr2_testbed:rage8".into(),
+                            core_generation: gen,
+                            core_loaded_unix_ms: u64::from(gen) * 1000,
+                            ..Default::default()
+                        })
+                    }
+                    StudioIpcRequest::ReloadCore { .. } => {
+                        gen_srv.store(2, Ordering::SeqCst);
+                        StudioIpcResponse::ActionAck {
+                            ok: true,
+                            message: "queued".into(),
+                        }
+                    }
+                    other => StudioIpcResponse::Error {
+                        message: format!("unexpected request: {other:?}"),
+                    },
+                };
+                let mut out = stream;
+                out.write_all(&backlot_bridge::encode_ipc_line(&resp).unwrap())
+                    .unwrap();
+            }
+        });
+
+        let args: Vec<String> = [
+            "reload-core",
+            "--no-build",
+            "--game-root",
+            game_root.to_str().unwrap(),
+            "--core-dll",
+            src_dll.to_str().unwrap(),
+            "--data-root",
+            data_root.to_str().unwrap(),
+            "--timeout-sec",
+            "3",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let code = cmd_live_reload_core(port, &args, OutputFormat::Json);
+        stop.store(true, Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+        server.join().unwrap();
+
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(game_root.join("Backlot/BacklotCore.dll").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_reload_core_reports_rollback_and_writes_trigger_on_ipc_failure() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::{AtomicBool, AtomicU64, Ordering},
+            Arc,
+        };
+
+        let dir = std::env::temp_dir().join(format!("backlot_reload_cli_rb_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data_root = dir.join("data");
+        std::fs::create_dir_all(&data_root).unwrap();
+
+        // 1. Rollback test
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stamped = Arc::new(AtomicU64::new(100));
+        let has_err = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stamped_srv = Arc::clone(&stamped);
+        let err_srv = Arc::clone(&has_err);
+        let stop_srv = Arc::clone(&stop);
+
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_srv.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(stream) = stream else { break };
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let req: StudioIpcRequest = backlot_bridge::decode_ipc_line(&line).unwrap();
+                let resp = match req {
+                    StudioIpcRequest::GetStatus => {
+                        StudioIpcResponse::Status(backlot_bridge::LiveSessionStatus {
+                            attached: true,
+                            single_player_safe: true,
+                            game_build: "rdr2_testbed:rage8".into(),
+                            core_generation: 1,
+                            core_loaded_unix_ms: stamped_srv.load(Ordering::SeqCst),
+                            last_core_reload_error: err_srv
+                                .load(Ordering::SeqCst)
+                                .then(|| "ABI mismatch".to_string()),
+                            ..Default::default()
+                        })
+                    }
+                    StudioIpcRequest::ReloadCore { .. } => {
+                        stamped_srv.store(200, Ordering::SeqCst);
+                        err_srv.store(true, Ordering::SeqCst);
+                        StudioIpcResponse::ActionAck {
+                            ok: true,
+                            message: "queued".into(),
+                        }
+                    }
+                    other => StudioIpcResponse::Error {
+                        message: format!("unexpected request: {other:?}"),
+                    },
+                };
+                let mut out = stream;
+                out.write_all(&backlot_bridge::encode_ipc_line(&resp).unwrap())
+                    .unwrap();
+            }
+        });
+
+        let args: Vec<String> = [
+            "reload-core",
+            "--no-build",
+            "--data-root",
+            data_root.to_str().unwrap(),
+            "--timeout-sec",
+            "2",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let rb_code = cmd_live_reload_core(port, &args, OutputFormat::Json);
+        stop.store(true, Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+        server.join().unwrap();
+        assert_eq!(rb_code, ExitCode::FAILURE);
+
+        // 2. Fallback trigger file when IPC is unreachable (bind & drop listener to get dead port).
+        let dead_port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let args_dead: Vec<String> = [
+            "reload-core",
+            "--no-build",
+            "--data-root",
+            data_root.to_str().unwrap(),
+            "--timeout-sec",
+            "1",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let dead_code = cmd_live_reload_core(dead_port, &args_dead, OutputFormat::Json);
+        assert_eq!(dead_code, ExitCode::FAILURE);
+        assert!(data_root.join("tmp/reload_core.trigger").is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

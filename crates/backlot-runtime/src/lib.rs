@@ -30,7 +30,8 @@ pub use diagnostics::{
     DEFAULT_MAX_LOG_FILES, MAX_RECENT_LOG_ENTRIES,
 };
 pub use ipc_server::{
-    dispatch_ipc_line, dump_filename, send_ipc_request, LiveIpcState, StudioIpcServer,
+    dispatch_ipc_line, dump_filename, send_ipc_request, CoreReloadHandler, LiveIpcState,
+    StudioIpcServer,
 };
 pub use perf_hud::{PerfHudTracker, TickTimingBreakdown, DEFAULT_FRAME_BUDGET_US};
 pub use safe_mode::{
@@ -430,64 +431,11 @@ impl CrashRingBuffer {
 /// Returns true if the current process is allowed to activate runtime hooks.
 /// Enforces single-player-only safety (never hooks in Online or non-Windows dev hosts).
 pub fn is_single_player_safe_to_hook() -> bool {
-    backlot_native::is_rage_target_supported() && !is_online_or_anticheat_active()
+    backlot_native::safety_gate::is_single_player_safe_to_hook()
 }
 
 pub fn is_online_or_anticheat_active() -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        win32_sp_gate::is_online_or_anticheat_active()
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        false
-    }
-}
-
-#[cfg(target_os = "windows")]
-mod win32_sp_gate {
-    #![allow(unsafe_code)]
-    use core::ffi::c_void;
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetModuleHandleA(lp_module_name: *const u8) -> *mut c_void;
-    }
-
-    pub fn is_online_or_anticheat_active() -> bool {
-        const FORBIDDEN_DLLS: &[&core::ffi::CStr] = &[
-            c"BEClient_x64.dll",
-            c"BEClient2_x64.dll",
-            c"BEService_x64.dll",
-            c"EasyAntiCheat_x64.dll",
-            c"EasyAntiCheat_EOS_x64.dll",
-            c"EasyAntiCheat_EOS.dll",
-            c"EasyAntiCheat.dll",
-            c"EasyAntiCheat_WOW64.dll",
-            c"RockstarAntiCheat.dll",
-        ];
-        // SAFETY: Null-terminated static ASCII module names passed to `GetModuleHandleA`.
-        let anticheat_loaded = unsafe {
-            FORBIDDEN_DLLS
-                .iter()
-                .any(|name| !GetModuleHandleA(name.as_ptr().cast::<u8>()).is_null())
-        };
-        if anticheat_loaded {
-            return true;
-        }
-        std::env::args().any(|arg| {
-            matches!(
-                arg.to_ascii_lowercase().as_str(),
-                "-online"
-                    | "--online"
-                    | "-multiplayer"
-                    | "--multiplayer"
-                    | "-gtaonline"
-                    | "-rdronline"
-                    | "-sconlineonly"
-            )
-        })
-    }
+    backlot_native::safety_gate::is_online_or_anticheat_active()
 }
 
 /// Lock-free runtime lifecycle state machine for the `.asi` plugin host.
@@ -2456,6 +2404,15 @@ impl<B: GameBridge> RuntimeHost<B> {
     ) -> u64 {
         self.toasts
             .push_dedup(severity, title, body, backlot_menu::DEFAULT_TOAST_TTL_SEC)
+    }
+
+    /// Surface a core hot-reload or rollback notification toast to the in-game overlay.
+    pub fn notify_core_reload(&mut self, title: &str, body: &str, is_error: bool) {
+        if is_error {
+            self.push_toast_error(title, body);
+        } else {
+            self.push_toast_success(title, body);
+        }
     }
 
     #[cfg(feature = "menu")]
@@ -11974,6 +11931,7 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                         active_scenes: host.runner.active_count(),
                         loaded_packs: host.loaded_pack_count(),
                         loaded_plugins: host.loaded_plugin_count(),
+                        ..Default::default()
                     };
                     guard.boot_selftest = boot_report.to_ipc_summary();
                     guard.live_capabilities = Some(live_capabilities);
@@ -12138,6 +12096,46 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
     pub fn bind_process_safety_gate(&mut self, gate: &'static backlot_bridge::SafetyGate) {
         self.gate = SessionGate::Process(gate);
         self.publish_safety_status();
+    }
+
+    /// Populate `BacklotCore.dll` generation and reload diagnostics in `LiveSessionStatus`.
+    pub fn set_core_metadata(
+        &mut self,
+        generation: u32,
+        dll_path: Option<String>,
+        loaded_unix_ms: u64,
+        last_reload_error: Option<String>,
+    ) {
+        if let Some(server) = &self.ipc {
+            let mut guard = match server.state().lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            guard.status.core_generation = generation;
+            guard.status.core_dll_path = dll_path;
+            guard.status.core_loaded_unix_ms = loaded_unix_ms;
+            guard.status.last_core_reload_error = last_reload_error.clone();
+        }
+        if let Some(err) = last_reload_error {
+            self.host.notify_core_reload(
+                "Core Reload Failed — Rolled Back",
+                &err,
+                true,
+            );
+        } else if generation > 1 {
+            self.host.notify_core_reload(
+                &format!("Core Reloaded (Gen {generation})"),
+                "BacklotCore.dll hot-reload active",
+                false,
+            );
+        }
+    }
+
+    /// Register the IPC handler invoked for `StudioIpcRequest::ReloadCore`.
+    pub fn set_core_reload_handler(&self, handler: CoreReloadHandler) {
+        if let Some(server) = &self.ipc {
+            server.set_core_reload_handler(handler);
+        }
     }
 
     /// Restores the game state Backlot changed, ahead of an unload. Call it on the script

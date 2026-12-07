@@ -48,7 +48,7 @@ Backlot is currently **`0.1.0-preview`** targeting **Grand Theft Auto VI (PC, Si
 ### Option C — Manual Installation & Extracting Mod Archives
 1. Place **`version.dll`** (or another compatible ASI loader) and optional **`BacklotLoader.toml`** in **`<GAME_ROOT>/`** (the folder containing `RDR2.exe` / future `GTA6.exe`).
    *(Note: If you use ScriptHook's `dinput8.dll` without Backlot's `version.dll`, check your ASI loader's documentation — some `dinput8.dll` loaders only scan `<GAME_ROOT>/` or `scripts/`, not `<GAME_ROOT>/Backlot/`.)*
-2. Place **`Backlot.asi`** inside **`<GAME_ROOT>/Backlot/Backlot.asi`**.
+2. Place **`Backlot.asi`** and **`BacklotCore.dll`** inside **`<GAME_ROOT>/Backlot/`** (`Backlot.asi` is the pinned loader shim; `BacklotCore.dll` holds the hot-reloadable runtime).
 3. Create **`<GAME_ROOT>/Backlot/packs/`** and **`<GAME_ROOT>/Backlot/plugins/`**.
 4. **How to extract community mods:**
    - **Packs** have a `manifest.toml` (animations, overrides, body profiles). **Plugins** have a `plugin.toml` or `.lua`/`.dll` (gameplay scripts, hotkeys, HUDs).
@@ -64,7 +64,8 @@ Backlot keeps mod files inside your game folder and saves your settings and logs
 ├── version.dll                          # Proxy ASI loader (or your existing loader)
 ├── BacklotLoader.toml                   # Optional loader configuration
 └── Backlot/
-    ├── Backlot.asi                      # Full Backlot runtime
+    ├── Backlot.asi                      # Pinned permanent shim (owns DllMain + forwarding trampolines)
+    ├── BacklotCore.dll                  # Hot-reloadable Backlot runtime core
     ├── packs/                           # Animation, override & body packs
     │   ├── acme.grappling-core/
     │   │   └── manifest.toml

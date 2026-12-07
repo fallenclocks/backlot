@@ -85,16 +85,16 @@ flowchart TD
 | **`T0`** | `backlot-plugin-abi`, `backlot-menu`, `backlot-bridge`, `backlot-scan`, `backlot-loader` | 0–3 | Pure C-ABI `v0.12`, `serde`-only menu state, `WorldSnapshot`/`GameBridge`/`SafetyGate`, PE/RTTI/AoB/BLAL/BLCM scanner, proxy DLL (`version.dll`). |
 | **`T1`** | `backlot-vfs`, `backlot-audio`, `backlot-sdk`, `backlot-menu-asi` | 1–3 | Lazy XML VFS (currently offline-only), 3D WASAPI mixer + lip-sync, plugin loader + Lua 5.4 sandbox (`93` APIs), standalone `BacklotMenu.asi` (`C-ABI v0.2`). |
 | **`T2`** | `backlot-native`, `backlot-stage` *(never depend on each other)* | 0, 3 | `Win32Rage9Ops`, detours, `crSkeleton` hook, DX12/Vulkan overlays; deterministic scenes, `.bclip`, `.bsdf`, IK, contact & body-mesh solvers. |
-| **`T3`** | `backlot-cast` | 3 | 1 Hz `ActorSim`, VIP identity, `GameClockTimer`, `WorldChronicle`, `QuestGraph`, `GTASIM1` sidecars. |
+| **`T3`** | `backlot-cast`, `backlot-asi` | 3 / Shim | 1 Hz `ActorSim`, VIP identity, `GameClockTimer`, `WorldChronicle`, `QuestGraph`, `GTASIM1` sidecars; permanent pinned `Backlot.asi` loader shim + forwarding trampolines. |
 | **`T4`** | `backlot-runtime` | 1 | `RuntimeHost` tick loop, hook dispatch, IPC server (`:7879`), diagnostics & VEH crash handler. |
-| **`T5`** | `backlot-asi`, `backlot-cli` | Entry | Thin Win32 `Backlot.asi` DLL shell; `backlot-cli` (`32` subcommands + Live Studio `:7878`). |
+| **`T5`** | `backlot-core`, `backlot-cli` | Entry | Hot-reloadable `BacklotCore.dll` runtime; `backlot-cli` (`33` subcommands + Live Studio `:7878`). |
 
 ---
 
 ## 4. Picking an Issue
 
 * **No RDR2 Windows install needed (offline / CI-friendly):**
-  * Fixing [Known Gaps](/contributing/roadmap/#known-gaps) that are pure Rust/safety/testable locally (e.g., removing heap allocations / adding panic boundary in `veh_handler`, fixing the `ScriptHookRDR2` hook-teardown lock race, adding capability checks to the 7 unchecked `DirectTouch`/tether calls, or `#12` `BacklotCore.dll` loader split).
+  * Fixing remaining [Known Gaps](/contributing/roadmap/#known-gaps) that are pure Rust/safety/testable locally (e.g., removing heap allocations in `veh_handler` on fatal crashes, adding capability checks to the 7 unchecked `DirectTouch`/tether calls, or `live-cycle` shutdown IPC).
   * Authoring offline tooling, schema, CLI, or Blender improvements (`tools/blender/`).
 * **Requires retail `RDR2.exe` Story Mode (live QA / RAGE discovery):**
   * Verifying `wired-but-unverified` features via [Live QA Guide](/start/live-qa-guide/) and committing dated evidence under `docs-internal/evidence/`.

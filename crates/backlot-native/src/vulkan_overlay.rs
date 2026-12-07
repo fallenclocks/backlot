@@ -1634,6 +1634,80 @@ pub mod win32_vulkan {
 
             VK_GET_DEVICE_PROC_ADDR.store(procs.get_device_proc_addr, Ordering::Release);
 
+            if crate::shim_host::is_shim_hosted() {
+                let cached_present = crate::shim_host::shim_get_detour_target(
+                    backlot_bridge::DetourSlotId::VulkanQueuePresent,
+                ) as usize;
+                let target_present = if cached_present != 0 {
+                    cached_present
+                } else {
+                    resolve_jmp_thunk_chain(procs.queue_present_addr)
+                };
+                let Some(Ok(_)) = crate::shim_host::shim_attach_detour_into_usize(
+                    backlot_bridge::DetourSlotId::VulkanQueuePresent,
+                    target_present as u64,
+                    hooked_vk_queue_present as *const () as usize as u64,
+                    &ORIG_QUEUE_PRESENT_ADDR,
+                ) else {
+                    release_held_modules(procs.held_modules);
+                    VK_GET_DEVICE_PROC_ADDR.store(0, Ordering::Release);
+                    HOOK_ACTIVE.store(false, Ordering::Release);
+                    return VulkanHookStatus::PrologueUnsupported;
+                };
+
+                let mut resolved_create_sc_addr = 0usize;
+                let cached_sc = crate::shim_host::shim_get_detour_target(
+                    backlot_bridge::DetourSlotId::VulkanCreateSwapchain,
+                ) as usize;
+                let target_sc = if cached_sc != 0 {
+                    cached_sc
+                } else if procs.create_swapchain_addr != 0 {
+                    resolve_jmp_thunk_chain(procs.create_swapchain_addr)
+                } else {
+                    0
+                };
+                if target_sc != 0 && target_sc != target_present {
+                    if let Some(Ok(_)) = crate::shim_host::shim_attach_detour_into_usize(
+                        backlot_bridge::DetourSlotId::VulkanCreateSwapchain,
+                        target_sc as u64,
+                        hooked_vk_create_swapchain as *const () as usize as u64,
+                        &ORIG_CREATE_SWAPCHAIN_ADDR,
+                    ) {
+                        resolved_create_sc_addr = target_sc;
+                    }
+                }
+
+                let cached_dsc = crate::shim_host::shim_get_detour_target(
+                    backlot_bridge::DetourSlotId::VulkanDestroySwapchain,
+                ) as usize;
+                let target_dsc = if cached_dsc != 0 {
+                    cached_dsc
+                } else if procs.destroy_swapchain_addr != 0 {
+                    resolve_jmp_thunk_chain(procs.destroy_swapchain_addr)
+                } else {
+                    0
+                };
+                if target_dsc != 0 && target_dsc != target_present && target_dsc != target_sc {
+                    let _ = crate::shim_host::shim_attach_detour_into_usize(
+                        backlot_bridge::DetourSlotId::VulkanDestroySwapchain,
+                        target_dsc as u64,
+                        hooked_vk_destroy_swapchain as *const () as usize as u64,
+                        &ORIG_DESTROY_SWAPCHAIN_ADDR,
+                    );
+                }
+
+                let mod_lock = HELD_VULKAN_MODULES.get_or_init(|| Mutex::new(Vec::new()));
+                if let Ok(mut guard) = mod_lock.lock() {
+                    guard.extend(procs.held_modules);
+                }
+                VULKAN_HOOK_INSTALLED.store(true, Ordering::Release);
+                global_overlay_queue().set_hook_installed(true);
+                return VulkanHookStatus::Installed {
+                    queue_present_addr: target_present,
+                    create_swapchain_addr: resolved_create_sc_addr,
+                };
+            }
+
             let Some(present_patch) = install_vulkan_detour(
                 procs.queue_present_addr,
                 hooked_vk_queue_present as *const () as usize,
@@ -1699,15 +1773,27 @@ pub mod win32_vulkan {
             return;
         }
         unsafe {
-            // 1. Restore the original bytes first, so no new call can enter a hook entry. A
-            //    patch whose restore was refused stays recorded for a later retry.
             let mut restore_pending = false;
-            if let Some(lock) = INSTALLED_VULKAN_PATCHES.get() {
-                if let Ok(mut patches) = lock.lock() {
-                    patches.retain(|patch| {
-                        !detour::win32::write_code_patch(patch.target_addr, &patch.original_bytes)
-                    });
-                    restore_pending = !patches.is_empty();
+            if crate::shim_host::is_shim_hosted() {
+                crate::shim_host::shim_detach_detour(
+                    backlot_bridge::DetourSlotId::VulkanQueuePresent,
+                );
+                crate::shim_host::shim_detach_detour(
+                    backlot_bridge::DetourSlotId::VulkanCreateSwapchain,
+                );
+                crate::shim_host::shim_detach_detour(
+                    backlot_bridge::DetourSlotId::VulkanDestroySwapchain,
+                );
+            } else {
+                // 1. Restore the original bytes first, so no new call can enter a hook entry. A
+                //    patch whose restore was refused stays recorded for a later retry.
+                if let Some(lock) = INSTALLED_VULKAN_PATCHES.get() {
+                    if let Ok(mut patches) = lock.lock() {
+                        patches.retain(|patch| {
+                            !detour::win32::write_code_patch(patch.target_addr, &patch.original_bytes)
+                        });
+                        restore_pending = !patches.is_empty();
+                    }
                 }
             }
 

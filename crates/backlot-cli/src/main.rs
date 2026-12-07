@@ -1349,6 +1349,12 @@ fn cmd_package(args: &[String], format: OutputFormat) -> ExitCode {
             format!("Backlot Core Runtime v{version}\nExtract into <GAME_ROOT>/ (GTA VI or RDR2 RAGE 8 testbed).\n"),
         )?;
         let _ = copy_named_binary(&release_dir, "backlot_asi", "Backlot.asi", &core_dir.join("Backlot"))?;
+        let _ = copy_named_binary(
+            &release_dir,
+            "backlot_core",
+            "BacklotCore.dll",
+            &core_dir.join("Backlot"),
+        )?;
         let _ = copy_named_binary(&release_dir, "backlot_loader", "version.dll", &core_dir)?;
 
         // 2. BacklotMenu-Standalone
@@ -1481,6 +1487,12 @@ fn cmd_package(args: &[String], format: OutputFormat) -> ExitCode {
         fs::write(fomod_dir.join("00-Core/Backlot/packs/.gitkeep"), b"")?;
         fs::write(fomod_dir.join("00-Core/Backlot/plugins/.gitkeep"), b"")?;
         let _ = copy_named_binary(&release_dir, "backlot_asi", "Backlot.asi", &fomod_dir.join("00-Core/Backlot"))?;
+        let _ = copy_named_binary(
+            &release_dir,
+            "backlot_core",
+            "BacklotCore.dll",
+            &fomod_dir.join("00-Core/Backlot"),
+        )?;
         fs::create_dir_all(fomod_dir.join("01-MenuStandalone/Backlot"))?;
         let _ = copy_named_binary(
             &release_dir,

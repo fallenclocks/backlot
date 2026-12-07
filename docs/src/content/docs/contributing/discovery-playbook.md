@@ -121,9 +121,12 @@ Keep every game-specific detail isolated behind `GameTargetProfile` and the `bac
 
 ---
 
-## 5. Live Checks & the Unattended Restart Loop (`live smoke`, `live screenshot`, `live cycle`)
+## 5. Live Checks, Hot Core Reload (`#12`) & the Unattended Restart Loop (`live smoke`, `live screenshot`, `live reload-core`, `live cycle`)
 
-`Backlot.asi` is pinned in the game process, so a runtime code change only takes effect after a full game restart. For day-to-day build/deploy setup, `version.dll` installation, DX12 setup, and a concrete Steam `live-cycle.toml` example, start with the **[Live QA Guide](/start/live-qa-guide/)**. All `backlot-cli live` subcommands talk to the Studio IPC server (`127.0.0.1:7879`, override with `--port`), accept `--format json`, and exit non-zero on failure.
+`Backlot.asi` is pinned in the game process as a permanent loader shim, while `BacklotCore.dll` holds the hot-reloadable runtime (`#12`, **`live-verified`** `2026-12-07` in retail `RDR2.exe` Story Mode across `Gen 1 -> Gen 2 -> Gen 3` without restarting):
+
+- **Zero-restart runtime reload:** Rebuild `backlot-core` (`cargo build --profile dev-fast -p backlot-core`) and run `backlot-cli live reload-core --game-root "<GAME_DIR>"` (or press `Ctrl+Shift+F11` in-game, or write `%LOCALAPPDATA%\Backlot\tmp\reload_core.trigger`). Failed reloads roll back to the previous generation and log details to `%LOCALAPPDATA%\Backlot\logs\backlot_shim.log`.
+- **Full cold restart loop:** Changes to `Backlot.asi` itself (`crates/backlot-asi`) or the core ABI still require a game restart (`live cycle`). For day-to-day build/deploy setup, `version.dll` installation, DX12 setup, and a concrete Steam `live-cycle.toml` example, start with the **[Live QA Guide](/start/live-qa-guide/)**. All `backlot-cli live` subcommands talk to the Studio IPC server (`127.0.0.1:7879`, override with `--port`), accept `--format json`, and exit non-zero on failure.
 
 > **Verification status:** On `2026-12-06`, an unattended `live cycle` run passed `10/10` steps (`5/5` `live smoke` checks, `dx12_readback` screenshot, `boot selftest` 10/10, clean quit) against retail Steam `RDR2.exe` Story Mode ([archived evidence](https://github.com/fallenclocks/backlot/tree/main/docs-internal/evidence/2026-12-06-rdr2-live-cycle)). Individual gameplay and animation features remain `wired-but-unverified` or `offline-only` until verified per feature.
 
@@ -151,8 +154,8 @@ One cycle is a small state machine. Before the launch a failed step ends the cyc
 | Step | What it does | Failure kinds (`failure.kind`) |
 | :--- | :--- | :--- |
 | `preflight` | Refuses to start if a `--process-name` process is already running or something already answers on the IPC port. | `game_already_running`, `ipc_port_busy`, `process_query_failed` |
-| `build` | `cargo build --release -p backlot-asi` in the repo root (`--no-build` skips it). | `build_failed` |
-| `deploy` | Copies `target/release/backlot_asi.dll` to `<GAME_DIR>/Backlot/Backlot.asi` via temp file + rename; the previous module is kept as `Backlot.asi.bak`. Identical bytes are not rewritten. | `deploy_failed` |
+| `build` | `cargo build --release -p backlot-asi -p backlot-core` in the repo root (`--no-build` skips it). | `build_failed` |
+| `deploy` | Copies `target/release/backlot_asi.dll` -> `<GAME_DIR>/Backlot/Backlot.asi` and `target/release/backlot_core.dll` -> `<GAME_DIR>/Backlot/BacklotCore.dll` via temp file + rename; the previous modules are kept as `.bak`. Identical bytes are not rewritten. | `deploy_failed` |
 | `launch` | Spawns the launch command directly (no shell). | `launch_failed`, `forbidden_online_flag`, `game_already_running` |
 | `wait_process` | Waits for the game process (`--process-timeout-sec`, default 120). | `process_timeout` ("process not up"), `process_exited` |
 | `wait_ipc` | Polls `GetStatus` until the session answers (`--ipc-timeout-sec`, default 300). | `ipc_timeout` ("IPC not up"), `process_exited` |

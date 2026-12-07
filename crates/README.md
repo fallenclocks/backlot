@@ -1,6 +1,6 @@
 # Backlot Workspace Crates (Acyclic DAG)
 
-Backlot is organized as a 15-crate acyclic Rust workspace with `unsafe_code = "deny"` at the workspace root (`unsafe` is isolated strictly to FFI/Win32 boundaries) and `panic = "unwind"` for FFI panic containment.
+Backlot is organized as a 16-crate acyclic Rust workspace with `unsafe_code = "deny"` at the workspace root (`unsafe` is isolated strictly to FFI/Win32 boundaries) and `panic = "unwind"` for FFI panic containment.
 
 ## Dependency Tiers
 
@@ -11,9 +11,9 @@ The dependency order is pinned by `TIERS` in [`backlot-cli/tests/workspace_layer
 | **T0** | `backlot-plugin-abi`, `backlot-menu`, `backlot-bridge`, `backlot-scan`, `backlot-loader` |
 | **T1** | `backlot-vfs`, `backlot-audio`, `backlot-sdk`, `backlot-menu-asi` |
 | **T2** | `backlot-native`, `backlot-stage` |
-| **T3** | `backlot-cast` |
+| **T3** | `backlot-cast`, `backlot-asi` |
 | **T4** | `backlot-runtime` |
-| **T5** | `backlot-asi`, `backlot-cli` |
+| **T5** | `backlot-core`, `backlot-cli` |
 
 - `backlot-native` and `backlot-stage` are siblings in T2 and must never depend on each other, in either direction. `backlot-runtime` is the lowest crate that uses both.
 - The same test pins two external-dependency allowlists: `backlot-plugin-abi` may have no external dependency, and `backlot-menu` may have only `serde`.
@@ -35,6 +35,7 @@ flowchart TD
     BRIDGE --> CAST[backlot-cast]
     BRIDGE --> RUNTIME
     BRIDGE --> ASI[backlot-asi]
+    BRIDGE --> CORE[backlot-core]
     BRIDGE --> CLI[backlot-cli]
     SCAN[backlot-scan] --> NATIVE
     SCAN --> RUNTIME
@@ -50,14 +51,16 @@ flowchart TD
     ABI --> CLI
     NATIVE --> RUNTIME
     NATIVE --> ASI
+    NATIVE --> CORE
     NATIVE --> CLI
     STAGE --> CAST
     STAGE --> RUNTIME
     STAGE --> CLI
     CAST --> RUNTIME
     CAST --> CLI
-    RUNTIME --> ASI
+    RUNTIME --> CORE
     RUNTIME --> CLI
+    MENUASI[backlot-menu-asi] --> CORE
     LOADER[backlot-loader]
 ```
 
@@ -80,5 +83,6 @@ Statuses for what each crate does in the running game are in [Roadmap — Status
 | `backlot-stage` | T2 | 3 | `manifest.toml`, `.bclip`, `.bsdf`, `SceneRunner`, inertialization, Multi-Chain 6-DoF IK, soft-tissue and contact solvers, body meshes, `[garment_states]`, `[[distributions]]`, `[[anim_layers]]`, `audit`, leases & consequences | Deterministic; must not depend on `backlot-native`. `mock` feature |
 | `backlot-cast` | T3 | 3 | 1Hz `ActorSim`, 3-tier VIP identity, `GameClockTimer`, `WorldChronicle`, `QuestGraph`, custom meters, status tags, `GTASIM1` sidecars | Off-thread simulation |
 | `backlot-runtime` | T4 | 1 | Composition root: `RuntimeHost` tick loop, hook dispatch, `LiveBootstrapSession`, Studio IPC server (`:7879`), diagnostics and VEH crash handler, `menu_settings.json` | `default = ["menu"]` |
-| `backlot-asi` | T5 | entry | Thin Windows `Backlot.asi` shell: `DllMain`, script-fiber bootstrap, staged hook arming behind the safety gate | `cdylib`; `default = ["menu"]` |
-| `backlot-cli` | T5 | entry | Developer & creator CLI (`32` subcommands incl. `live smoke` / `live screenshot` / `live cycle`, + Live Studio `:7878`) | `live cycle` 10/10 pass archived in `docs-internal/evidence/2026-12-06-rdr2-live-cycle/` |
+| `backlot-asi` | T3 | shim | Pinned Windows `Backlot.asi` permanent shim: `DllMain`, 13 forwarding trampolines, `SHIM_GATE_TRIPPED`, `BacklotCore.dll` versioned staging, `Ctrl+Shift+F11` / trigger reload, rollback | `cdylib`; `menu = []` (no-op feature kept for compatibility) |
+| `backlot-core` | T5 | entry | Hot-reloadable `BacklotCore.dll` runtime: `LiveBootstrapSession`, `RuntimeHost`, skeleton hook arming, IPC server (`backlot_core_*` C ABI) | `cdylib`; `default = ["menu"]` |
+| `backlot-cli` | T5 | entry | Developer & creator CLI (`33` subcommands incl. `live smoke` / `live screenshot` / `live reload-core` / `live cycle`, + Live Studio `:7878`) | `live cycle` 10/10 pass archived in `docs-internal/evidence/2026-12-06-rdr2-live-cycle/` |

@@ -263,17 +263,9 @@ fn pe_slice_at_rva<'a>(pe: &'a PeImageView<'a>, rva: u64) -> Option<&'a [u8]> {
     None
 }
 
-/// Discover `rage::crSkeleton::Update` and `handle_to_entity_ptr` RVAs directly from a parsed
-/// host PE image (`RDR2.exe` dump or live mapped image) with zero hardcoded offsets.
-pub fn discover_cr_skeleton_symbols_from_pe(
-    pe: &PeImageView<'_>,
-) -> Result<DiscoveredCrSkeletonSymbols, String> {
-    // 1. Scan executable code sections for unique `crSkeleton::Update` & `crFrame::FastPoseAndUpdate`.
-    let cr_skeleton_update_rva = scan_unique_sig_in_pe(pe, &RDR2_CR_SKELETON_UPDATE_SIG)?;
-    let cr_frame_fast_pose_rva = scan_unique_sig_in_pe(pe, &RDR2_CR_FRAME_FAST_POSE_SIG)?;
-
-    // 2. Resolve `handle_to_entity_ptr` by disassembling `GET_ENTITY_BONE_INDEX_BY_NAME`:
-    //    wrapper -> call impl_fn -> 1st call = ConvertBoneNameToId, 2nd call = handle_to_entity_ptr.
+fn resolve_handle_to_entity_rva(pe: &PeImageView<'_>) -> Result<u64, String> {
+    // Resolve `handle_to_entity_ptr` by disassembling `GET_ENTITY_BONE_INDEX_BY_NAME`:
+    // wrapper -> call impl_fn -> 1st call = ConvertBoneNameToId, 2nd call = handle_to_entity_ptr.
     let handlers = extract_canonical_native_handlers_from_pe(pe);
     let bone_name_entry = handlers
         .iter()
@@ -296,9 +288,20 @@ pub fn discover_cr_skeleton_symbols_from_pe(
     let _convert_bone_name_rva = direct_calls
         .next()
         .ok_or_else(|| "missing ConvertBoneNameToId call in bone-index impl".to_string())?;
-    let handle_to_entity_rva = direct_calls
+    direct_calls
         .next()
-        .ok_or_else(|| "missing handle_to_entity_ptr call in bone-index impl".to_string())?;
+        .ok_or_else(|| "missing handle_to_entity_ptr call in bone-index impl".to_string())
+}
+
+/// Discover `rage::crSkeleton::Update` and `handle_to_entity_ptr` RVAs directly from a parsed
+/// host PE image (`RDR2.exe` dump or live mapped image) with zero hardcoded offsets.
+pub fn discover_cr_skeleton_symbols_from_pe(
+    pe: &PeImageView<'_>,
+) -> Result<DiscoveredCrSkeletonSymbols, String> {
+    // 1. Scan executable code sections for unique `crSkeleton::Update` & `crFrame::FastPoseAndUpdate`.
+    let cr_skeleton_update_rva = scan_unique_sig_in_pe(pe, &RDR2_CR_SKELETON_UPDATE_SIG)?;
+    let cr_frame_fast_pose_rva = scan_unique_sig_in_pe(pe, &RDR2_CR_FRAME_FAST_POSE_SIG)?;
+    let handle_to_entity_rva = resolve_handle_to_entity_rva(pe)?;
 
     Ok(DiscoveredCrSkeletonSymbols {
         cr_skeleton_update_rva,
@@ -321,7 +324,27 @@ pub fn discover_live_cr_skeleton_symbols(
             .map_err(|e| format!("failed to read live PE at 0x{image_base:x}: {e}"))?;
         let pe = backlot_scan::PeImageView::parse(&image, true)
             .map_err(|e| format!("live PE parse failed: {e}"))?;
-        discover_cr_skeleton_symbols_from_pe(&pe)
+        match discover_cr_skeleton_symbols_from_pe(&pe) {
+            Ok(syms) => Ok(syms),
+            Err(err) => {
+                let cached_upd = crate::shim_host::shim_get_detour_target(
+                    backlot_bridge::DetourSlotId::CrSkeletonUpdate,
+                );
+                let cached_fp = crate::shim_host::shim_get_detour_target(
+                    backlot_bridge::DetourSlotId::CrFrameFastPose,
+                );
+                if cached_upd > image_base && cached_fp > image_base {
+                    let handle_to_entity_rva = resolve_handle_to_entity_rva(&pe)?;
+                    Ok(DiscoveredCrSkeletonSymbols {
+                        cr_skeleton_update_rva: cached_upd - image_base,
+                        cr_frame_fast_pose_rva: cached_fp - image_base,
+                        handle_to_entity_rva,
+                    })
+                } else {
+                    Err(err)
+                }
+            }
+        }
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -359,7 +382,28 @@ pub fn discover_live_cr_frame_symbols(image_base: u64) -> Result<DiscoveredCrFra
             .map_err(|e| format!("failed to read live PE at 0x{image_base:x}: {e}"))?;
         let pe = backlot_scan::PeImageView::parse(&image, true)
             .map_err(|e| format!("live PE parse failed: {e}"))?;
-        discover_cr_frame_symbols_from_pe(&pe)
+        match discover_cr_frame_symbols_from_pe(&pe) {
+            Ok(syms) => Ok(syms),
+            Err(err) => {
+                let cached_exprs = crate::shim_host::shim_get_detour_target(
+                    backlot_bridge::DetourSlotId::CrmtNodeExpressionsTask,
+                );
+                let cached_expr = crate::shim_host::shim_get_detour_target(
+                    backlot_bridge::DetourSlotId::CrmtNodeExpressionTask,
+                );
+                if cached_exprs > image_base && cached_expr > image_base {
+                    let pose_task_rva =
+                        scan_unique_sig_in_pe(&pe, &RDR2_CRMT_MOTION_TREE_POSE_TASK_SIG)?;
+                    Ok(DiscoveredCrFrameSymbols {
+                        exprs_task_rva: cached_exprs - image_base,
+                        expr_task_rva: cached_expr - image_base,
+                        pose_task_rva,
+                    })
+                } else {
+                    Err(err)
+                }
+            }
+        }
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -1935,6 +1979,7 @@ mod win32 {
         exprs_task_original_bytes: Vec<u8>,
         expr_task_target_va: u64,
         expr_task_original_bytes: Vec<u8>,
+        shim_hosted: bool,
     }
 
     impl InstalledCrSkeletonDetour {
@@ -1979,77 +2024,131 @@ mod win32 {
             queue: Arc<CrSkeletonWriteQueue>,
             write_enabled: bool,
         ) -> Result<Self, String> {
-            let (upd_tramp, upd_orig) = Self::install_one(
-                update_va,
-                cr_skeleton_update_detour_entry as *const () as usize as u64,
-                "crSkeleton::Update",
-            )?;
-            let (fp_tramp, fp_orig) = Self::install_one(
-                fast_pose_va,
-                cr_frame_fast_pose_detour_entry as *const () as usize as u64,
-                "crFrame::FastPoseAndUpdate",
-            )?;
+            let shim_hosted = crate::shim_host::is_shim_hosted();
+            let (upd_tramp, upd_orig, fp_tramp, fp_orig, prev_upd_tramp, prev_fp_tramp) = if shim_hosted {
+                SKEL_TRANSFORMS_OFF.store(layout.skel_transforms_offset, Ordering::Release);
+                SKEL_PARENT_MATRIX_OFF.store(layout.skel_parent_matrix_offset, Ordering::Release);
+                SKEL_TOTAL_BONES_OFF.store(layout.skel_total_bones_offset, Ordering::Release);
+                UPDATE_VA.store(update_va, Ordering::Release);
+                HANDLE_TO_ENTITY_VA.store(handle_to_entity_va, Ordering::Release);
+                WRITE_ENABLED.store(write_enabled, Ordering::Release);
 
-            SKEL_TRANSFORMS_OFF.store(layout.skel_transforms_offset, Ordering::Release);
-            SKEL_PARENT_MATRIX_OFF.store(layout.skel_parent_matrix_offset, Ordering::Release);
-            SKEL_TOTAL_BONES_OFF.store(layout.skel_total_bones_offset, Ordering::Release);
-            // Publish both trampolines BEFORE either jump is written: an entry is only
-            // reachable through its jump, so it can never observe an empty slot
-            // (`detour::publish_trampoline`, rule 1).
-            let prev_upd_tramp = ORIG_TRAMPOLINE_VA.swap(upd_tramp, Ordering::AcqRel);
-            let prev_fp_tramp = ORIG_FAST_POSE_TRAMPOLINE_VA.swap(fp_tramp, Ordering::AcqRel);
-            UPDATE_VA.store(update_va, Ordering::Release);
-            HANDLE_TO_ENTITY_VA.store(handle_to_entity_va, Ordering::Release);
-            WRITE_ENABLED.store(write_enabled, Ordering::Release);
+                let cell = ACTIVE_QUEUE.get_or_init(|| RwLock::new(None));
+                if let Ok(mut guard) = cell.write() {
+                    *guard = Some(queue);
+                }
 
-            let cell = ACTIVE_QUEUE.get_or_init(|| RwLock::new(None));
-            if let Ok(mut guard) = cell.write() {
-                *guard = Some(queue);
-            }
-
-            let upd_jmp = crate::encode_abs_jmp(
-                cr_skeleton_update_detour_entry as *const () as usize as u64,
-            );
-            let fp_jmp = crate::encode_abs_jmp(
-                cr_frame_fast_pose_detour_entry as *const () as usize as u64,
-            );
-
-            let mut upd_patch = upd_jmp.to_vec();
-            upd_patch.resize(upd_orig.len(), 0x90);
-            let mut fp_patch = fp_jmp.to_vec();
-            fp_patch.resize(fp_orig.len(), 0x90);
-
-            if let Err(e) = unsafe { detour::win32::write_code_patch_guarded(update_va, &upd_patch) }
-            {
-                // Neither jump was written, so neither entry became reachable through this
-                // install: put back what the slots held (zero, or older still-valid trampolines).
-                ORIG_TRAMPOLINE_VA.store(prev_upd_tramp, Ordering::Release);
-                ORIG_FAST_POSE_TRAMPOLINE_VA.store(prev_fp_tramp, Ordering::Release);
-                UPDATE_VA.store(0, Ordering::Release);
-                WRITE_ENABLED.store(false, Ordering::Release);
-                return Err(format!(
-                    "write_code_patch failed for Update at 0x{update_va:x}: {e}"
-                ));
-            }
-            if let Err(e) =
-                unsafe { detour::win32::write_code_patch_guarded(fast_pose_va, &fp_patch) }
-            {
-                // The Update jump is live. Take it out again first; its trampoline slot stays
-                // published because a call may already be inside the entry (rule 2). The
-                // FastPose jump was never written, so that slot goes back to its old value.
-                WRITE_ENABLED.store(false, Ordering::Release);
-                let update_restored =
-                    unsafe { detour::win32::write_code_patch(update_va, &upd_orig) };
-                ORIG_FAST_POSE_TRAMPOLINE_VA.store(prev_fp_tramp, Ordering::Release);
-                UPDATE_VA.store(0, Ordering::Release);
-                return Err(format!(
-                    "write_code_patch failed for FastPose at 0x{fast_pose_va:x}: {e}{}",
-                    if update_restored {
-                        ""
-                    } else {
-                        "; the Update detour could not be removed and stays as a pass-through"
+                let upd_tramp = crate::shim_host::shim_attach_detour_into_u64(
+                    backlot_bridge::DetourSlotId::CrSkeletonUpdate,
+                    update_va,
+                    cr_skeleton_update_detour_entry as *const () as usize as u64,
+                    &ORIG_TRAMPOLINE_VA,
+                )
+                .ok_or_else(|| "shim host missing".to_string())??;
+                let fp_tramp = match crate::shim_host::shim_attach_detour_into_u64(
+                    backlot_bridge::DetourSlotId::CrFrameFastPose,
+                    fast_pose_va,
+                    cr_frame_fast_pose_detour_entry as *const () as usize as u64,
+                    &ORIG_FAST_POSE_TRAMPOLINE_VA,
+                )
+                .ok_or_else(|| "shim host missing".to_string())?
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        crate::shim_host::shim_detach_detour(
+                            backlot_bridge::DetourSlotId::CrSkeletonUpdate,
+                        );
+                        WRITE_ENABLED.store(false, Ordering::Release);
+                        UPDATE_VA.store(0, Ordering::Release);
+                        return Err(e);
                     }
-                ));
+                };
+                (upd_tramp, Vec::new(), fp_tramp, Vec::new(), 0, 0)
+            } else {
+                let (upd_tramp, upd_orig) = Self::install_one(
+                    update_va,
+                    cr_skeleton_update_detour_entry as *const () as usize as u64,
+                    "crSkeleton::Update",
+                )?;
+                let (fp_tramp, fp_orig) = Self::install_one(
+                    fast_pose_va,
+                    cr_frame_fast_pose_detour_entry as *const () as usize as u64,
+                    "crFrame::FastPoseAndUpdate",
+                )?;
+
+                SKEL_TRANSFORMS_OFF.store(layout.skel_transforms_offset, Ordering::Release);
+                SKEL_PARENT_MATRIX_OFF.store(layout.skel_parent_matrix_offset, Ordering::Release);
+                SKEL_TOTAL_BONES_OFF.store(layout.skel_total_bones_offset, Ordering::Release);
+                // Publish both trampolines BEFORE either jump is written: an entry is only
+                // reachable through its jump, so it can never observe an empty slot
+                // (`detour::publish_trampoline`, rule 1).
+                let prev_upd_tramp = ORIG_TRAMPOLINE_VA.swap(upd_tramp, Ordering::AcqRel);
+                let prev_fp_tramp = ORIG_FAST_POSE_TRAMPOLINE_VA.swap(fp_tramp, Ordering::AcqRel);
+                UPDATE_VA.store(update_va, Ordering::Release);
+                HANDLE_TO_ENTITY_VA.store(handle_to_entity_va, Ordering::Release);
+                WRITE_ENABLED.store(write_enabled, Ordering::Release);
+
+                let cell = ACTIVE_QUEUE.get_or_init(|| RwLock::new(None));
+                if let Ok(mut guard) = cell.write() {
+                    *guard = Some(queue);
+                }
+                (
+                    upd_tramp,
+                    upd_orig,
+                    fp_tramp,
+                    fp_orig,
+                    prev_upd_tramp,
+                    prev_fp_tramp,
+                )
+            };
+            let _ = (upd_tramp, fp_tramp);
+
+            if !shim_hosted {
+                let upd_jmp = crate::encode_abs_jmp(
+                    cr_skeleton_update_detour_entry as *const () as usize as u64,
+                );
+                let fp_jmp = crate::encode_abs_jmp(
+                    cr_frame_fast_pose_detour_entry as *const () as usize as u64,
+                );
+
+                let mut upd_patch = upd_jmp.to_vec();
+                upd_patch.resize(upd_orig.len(), 0x90);
+                let mut fp_patch = fp_jmp.to_vec();
+                fp_patch.resize(fp_orig.len(), 0x90);
+
+                if let Err(e) =
+                    unsafe { detour::win32::write_code_patch_guarded(update_va, &upd_patch) }
+                {
+                    // Neither jump was written, so neither entry became reachable through this
+                    // install: put back what the slots held (zero, or older still-valid trampolines).
+                    ORIG_TRAMPOLINE_VA.store(prev_upd_tramp, Ordering::Release);
+                    ORIG_FAST_POSE_TRAMPOLINE_VA.store(prev_fp_tramp, Ordering::Release);
+                    UPDATE_VA.store(0, Ordering::Release);
+                    WRITE_ENABLED.store(false, Ordering::Release);
+                    return Err(format!(
+                        "write_code_patch failed for Update at 0x{update_va:x}: {e}"
+                    ));
+                }
+                if let Err(e) =
+                    unsafe { detour::win32::write_code_patch_guarded(fast_pose_va, &fp_patch) }
+                {
+                    // The Update jump is live. Take it out again first; its trampoline slot stays
+                    // published because a call may already be inside the entry (rule 2). The
+                    // FastPose jump was never written, so that slot goes back to its old value.
+                    WRITE_ENABLED.store(false, Ordering::Release);
+                    let update_restored =
+                        unsafe { detour::win32::write_code_patch(update_va, &upd_orig) };
+                    ORIG_FAST_POSE_TRAMPOLINE_VA.store(prev_fp_tramp, Ordering::Release);
+                    UPDATE_VA.store(0, Ordering::Release);
+                    return Err(format!(
+                        "write_code_patch failed for FastPose at 0x{fast_pose_va:x}: {e}{}",
+                        if update_restored {
+                            ""
+                        } else {
+                            "; the Update detour could not be removed and stays as a pass-through"
+                        }
+                    ));
+                }
             }
 
             INSTALLED.store(true, Ordering::Release);
@@ -2062,6 +2161,7 @@ mod win32 {
                 exprs_task_original_bytes: Vec::new(),
                 expr_task_target_va: 0,
                 expr_task_original_bytes: Vec::new(),
+                shim_hosted,
             };
 
             if let Some((exprs_va, expr_va, cf_layout)) = cr_frame {
@@ -2088,47 +2188,71 @@ mod win32 {
             if exprs_task_va != 0 && self.exprs_task_target_va == 0 {
                 let detour_va =
                     crmt_node_expressions_task_detour_entry as *const () as usize as u64;
-                let (tramp, orig) =
-                    Self::install_one(exprs_task_va, detour_va, "crmtNodeExpressions::Task")?;
-                // Published before the jump is written; put back if the jump is refused.
-                let previous = ORIG_EXPRS_TASK_TRAMPOLINE_VA.swap(tramp, Ordering::AcqRel);
-                let jmp = crate::encode_abs_jmp(detour_va);
-                let mut patch = jmp.to_vec();
-                patch.resize(orig.len(), 0x90);
-                if let Err(e) =
-                    unsafe { detour::win32::write_code_patch_guarded(exprs_task_va, &patch) }
-                {
-                    ORIG_EXPRS_TASK_TRAMPOLINE_VA.store(previous, Ordering::Release);
-                    return Err(format!(
-                        "write_code_patch failed for crmtNodeExpressions::Task at 0x{exprs_task_va:x}: {e}"
-                    ));
+                if self.shim_hosted {
+                    let _ = crate::shim_host::shim_attach_detour_into_u64(
+                        backlot_bridge::DetourSlotId::CrmtNodeExpressionsTask,
+                        exprs_task_va,
+                        detour_va,
+                        &ORIG_EXPRS_TASK_TRAMPOLINE_VA,
+                    )
+                    .ok_or_else(|| "shim host missing".to_string())??;
+                    self.exprs_task_target_va = exprs_task_va;
+                    installed_any = true;
+                } else {
+                    let (tramp, orig) =
+                        Self::install_one(exprs_task_va, detour_va, "crmtNodeExpressions::Task")?;
+                    // Published before the jump is written; put back if the jump is refused.
+                    let previous = ORIG_EXPRS_TASK_TRAMPOLINE_VA.swap(tramp, Ordering::AcqRel);
+                    let jmp = crate::encode_abs_jmp(detour_va);
+                    let mut patch = jmp.to_vec();
+                    patch.resize(orig.len(), 0x90);
+                    if let Err(e) =
+                        unsafe { detour::win32::write_code_patch_guarded(exprs_task_va, &patch) }
+                    {
+                        ORIG_EXPRS_TASK_TRAMPOLINE_VA.store(previous, Ordering::Release);
+                        return Err(format!(
+                            "write_code_patch failed for crmtNodeExpressions::Task at 0x{exprs_task_va:x}: {e}"
+                        ));
+                    }
+                    self.exprs_task_target_va = exprs_task_va;
+                    self.exprs_task_original_bytes = orig;
+                    installed_any = true;
                 }
-                self.exprs_task_target_va = exprs_task_va;
-                self.exprs_task_original_bytes = orig;
-                installed_any = true;
             }
 
             if expr_task_va != 0 && self.expr_task_target_va == 0 {
                 let detour_va =
                     crmt_node_expression_task_detour_entry as *const () as usize as u64;
-                let (tramp, orig) =
-                    Self::install_one(expr_task_va, detour_va, "crmtNodeExpression::Task")?;
-                // Published before the jump is written; put back if the jump is refused.
-                let previous = ORIG_EXPR_TASK_TRAMPOLINE_VA.swap(tramp, Ordering::AcqRel);
-                let jmp = crate::encode_abs_jmp(detour_va);
-                let mut patch = jmp.to_vec();
-                patch.resize(orig.len(), 0x90);
-                if let Err(e) =
-                    unsafe { detour::win32::write_code_patch_guarded(expr_task_va, &patch) }
-                {
-                    ORIG_EXPR_TASK_TRAMPOLINE_VA.store(previous, Ordering::Release);
-                    return Err(format!(
-                        "write_code_patch failed for crmtNodeExpression::Task at 0x{expr_task_va:x}: {e}"
-                    ));
+                if self.shim_hosted {
+                    let _ = crate::shim_host::shim_attach_detour_into_u64(
+                        backlot_bridge::DetourSlotId::CrmtNodeExpressionTask,
+                        expr_task_va,
+                        detour_va,
+                        &ORIG_EXPR_TASK_TRAMPOLINE_VA,
+                    )
+                    .ok_or_else(|| "shim host missing".to_string())??;
+                    self.expr_task_target_va = expr_task_va;
+                    installed_any = true;
+                } else {
+                    let (tramp, orig) =
+                        Self::install_one(expr_task_va, detour_va, "crmtNodeExpression::Task")?;
+                    // Published before the jump is written; put back if the jump is refused.
+                    let previous = ORIG_EXPR_TASK_TRAMPOLINE_VA.swap(tramp, Ordering::AcqRel);
+                    let jmp = crate::encode_abs_jmp(detour_va);
+                    let mut patch = jmp.to_vec();
+                    patch.resize(orig.len(), 0x90);
+                    if let Err(e) =
+                        unsafe { detour::win32::write_code_patch_guarded(expr_task_va, &patch) }
+                    {
+                        ORIG_EXPR_TASK_TRAMPOLINE_VA.store(previous, Ordering::Release);
+                        return Err(format!(
+                            "write_code_patch failed for crmtNodeExpression::Task at 0x{expr_task_va:x}: {e}"
+                        ));
+                    }
+                    self.expr_task_target_va = expr_task_va;
+                    self.expr_task_original_bytes = orig;
+                    installed_any = true;
                 }
-                self.expr_task_target_va = expr_task_va;
-                self.expr_task_original_bytes = orig;
-                installed_any = true;
             }
 
             if installed_any {
@@ -2143,13 +2267,30 @@ mod win32 {
             PRE_EXPR_INSTALLED.store(false, Ordering::Release);
             INSTALLED.store(false, Ordering::Release);
 
-            // 1. Restore the original bytes first, so no new call can enter a detour entry.
-            //    A target whose restore was refused keeps its VA: the detour is still live
-            //    there (as a pass-through, `WRITE_ENABLED` is off) and a later call may retry.
-            Self::restore_one(&mut self.exprs_task_target_va, &self.exprs_task_original_bytes);
-            Self::restore_one(&mut self.expr_task_target_va, &self.expr_task_original_bytes);
-            Self::restore_one(&mut self.fast_pose_target_va, &self.fast_pose_original_bytes);
-            Self::restore_one(&mut self.update_target_va, &self.update_original_bytes);
+            if self.shim_hosted {
+                crate::shim_host::shim_detach_detour(
+                    backlot_bridge::DetourSlotId::CrmtNodeExpressionsTask,
+                );
+                crate::shim_host::shim_detach_detour(
+                    backlot_bridge::DetourSlotId::CrmtNodeExpressionTask,
+                );
+                crate::shim_host::shim_detach_detour(backlot_bridge::DetourSlotId::CrFrameFastPose);
+                crate::shim_host::shim_detach_detour(
+                    backlot_bridge::DetourSlotId::CrSkeletonUpdate,
+                );
+                self.exprs_task_target_va = 0;
+                self.expr_task_target_va = 0;
+                self.fast_pose_target_va = 0;
+                self.update_target_va = 0;
+            } else {
+                // 1. Restore the original bytes first, so no new call can enter a detour entry.
+                //    A target whose restore was refused keeps its VA: the detour is still live
+                //    there (as a pass-through, `WRITE_ENABLED` is off) and a later call may retry.
+                Self::restore_one(&mut self.exprs_task_target_va, &self.exprs_task_original_bytes);
+                Self::restore_one(&mut self.expr_task_target_va, &self.expr_task_original_bytes);
+                Self::restore_one(&mut self.fast_pose_target_va, &self.fast_pose_original_bytes);
+                Self::restore_one(&mut self.update_target_va, &self.update_original_bytes);
+            }
 
             // 2. Wait up to 50 ms for any in-flight worker detour invocations to exit cleanly
             //    before clearing `ACTIVE_QUEUE`.

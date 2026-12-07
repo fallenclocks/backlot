@@ -1387,7 +1387,10 @@ pub mod win32 {
             first: u32,
             handler: unsafe extern "system" fn(*mut ExceptionPointers) -> i32,
         ) -> *mut c_void;
+        fn RemoveVectoredExceptionHandler(handle: *mut c_void) -> u32;
+        fn GetModuleHandleA(lp_module_name: *const u8) -> *mut c_void;
         fn LoadLibraryA(lp_lib_file_name: *const u8) -> *mut c_void;
+        fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
         fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
         fn CreateFileW(
             lp_file_name: *const u16,
@@ -1407,9 +1410,11 @@ pub mod win32 {
     const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 
     static VEH_LOGS_DIR: OnceLock<PathBuf> = OnceLock::new();
-    static VEH_INSTALLED: OnceLock<bool> = OnceLock::new();
+    static VEH_HANDLE: AtomicUsize = AtomicUsize::new(0);
+    static VEH_SHIM_REGISTERED: AtomicBool = AtomicBool::new(false);
     static VEH_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
     static MINIDUMP_WRITE_DUMP_FN: AtomicUsize = AtomicUsize::new(0);
+    static DBGHELP_OWNED_MODULE: AtomicUsize = AtomicUsize::new(0);
 
     struct VehReentrantReset;
     impl Drop for VehReentrantReset {
@@ -1462,8 +1467,16 @@ pub mod win32 {
     pub fn install_veh_crash_handler(logs_dir: PathBuf) -> bool {
         let _ = VEH_LOGS_DIR.set(logs_dir);
         if MINIDUMP_WRITE_DUMP_FN.load(Ordering::Acquire) == 0 {
-            let dbghelp = unsafe { LoadLibraryA(c"dbghelp.dll".as_ptr().cast::<u8>()) };
+            let mut dbghelp = unsafe { GetModuleHandleA(c"dbghelp.dll".as_ptr().cast::<u8>()) };
+            let mut owned = false;
+            if dbghelp.is_null() {
+                dbghelp = unsafe { LoadLibraryA(c"dbghelp.dll".as_ptr().cast::<u8>()) };
+                owned = !dbghelp.is_null();
+            }
             if !dbghelp.is_null() {
+                if owned {
+                    DBGHELP_OWNED_MODULE.store(dbghelp as usize, Ordering::Release);
+                }
                 let proc = unsafe {
                     GetProcAddress(dbghelp, c"MiniDumpWriteDump".as_ptr().cast::<u8>())
                 };
@@ -1472,61 +1485,100 @@ pub mod win32 {
                 }
             }
         }
-        *VEH_INSTALLED.get_or_init(|| {
-            let h = unsafe { AddVectoredExceptionHandler(1, veh_handler) };
-            !h.is_null()
-        })
+        if let Some(res) =
+            backlot_native::shim_host::shim_attach_veh(veh_handler as *const () as usize as u64)
+        {
+            let ok = res.is_ok();
+            VEH_SHIM_REGISTERED.store(ok, Ordering::Release);
+            return ok;
+        }
+        if VEH_HANDLE.load(Ordering::Acquire) != 0 {
+            return true;
+        }
+        let h = unsafe { AddVectoredExceptionHandler(1, veh_handler) };
+        if !h.is_null() {
+            VEH_HANDLE.store(h as usize, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Unregister the process-wide Vectored Exception Handler (or detach from the `Backlot.asi`
+    /// permanent VEH forwarder) cleanly prior to DLL unload.
+    pub fn uninstall_veh_crash_handler() {
+        if VEH_SHIM_REGISTERED.swap(false, Ordering::AcqRel) {
+            backlot_native::shim_host::shim_detach_detour(
+                backlot_bridge::DetourSlotId::VehCrashHandler,
+            );
+        }
+        let h = VEH_HANDLE.swap(0, Ordering::AcqRel);
+        if h != 0 {
+            unsafe {
+                let _ = RemoveVectoredExceptionHandler(h as *mut c_void);
+            }
+        }
+        MINIDUMP_WRITE_DUMP_FN.store(0, Ordering::Release);
+        let owned = DBGHELP_OWNED_MODULE.swap(0, Ordering::AcqRel);
+        if owned != 0 {
+            unsafe {
+                let _ = FreeLibrary(owned as *mut c_void);
+            }
+        }
     }
 
     unsafe extern "system" fn veh_handler(info: *mut ExceptionPointers) -> i32 {
-        if crate::diagnostics::should_veh_suppress_for_seh() {
-            return EXCEPTION_CONTINUE_SEARCH;
-        }
-        if VEH_IN_PROGRESS
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return EXCEPTION_CONTINUE_SEARCH;
-        }
-        let _reentrant_reset = VehReentrantReset;
-        if info.is_null() {
-            return EXCEPTION_CONTINUE_SEARCH;
-        }
-        let rec = (*info).exception_record;
-        if rec.is_null() {
-            return EXCEPTION_CONTINUE_SEARCH;
-        }
-        let code = (*rec).exception_code;
-        // Only capture fatal hardware/access exceptions (skip C++/CLR/debugger soft exceptions).
-        if !matches!(
-            code,
-            0xC000_0005 | 0xC000_001D | 0xC000_0094 | 0xC000_00FD
-        ) {
-            return EXCEPTION_CONTINUE_SEARCH;
-        }
-        let addr = (*rec).exception_address as u64;
-        let ts = now_unix_ms();
-        let active_plugin =
-            backlot_bridge::resolve_veh_plugin_name(backlot_bridge::active_veh_plugin_hash());
-        let breadcrumbs = snapshot_veh_breadcrumbs_detailed();
-        let stack_frames = capture_stack_frames();
-        if let Some(dir) = VEH_LOGS_DIR.get() {
-            let dmp_path = dir.join(format!("crash_{ts}.dmp"));
-            let dmp_written = write_minidump_best_effort(&dmp_path, info);
-            let report = build_crash_report_detailed(
-                ts,
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            if crate::diagnostics::should_veh_suppress_for_seh() {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            if VEH_IN_PROGRESS
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            let _reentrant_reset = VehReentrantReset;
+            if info.is_null() {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            let rec = (*info).exception_record;
+            if rec.is_null() {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            let code = (*rec).exception_code;
+            // Only capture fatal hardware/access exceptions (skip C++/CLR/debugger soft exceptions).
+            if !matches!(
                 code,
-                addr,
-                "fatal exception captured by Backlot VEH",
-                &breadcrumbs,
-                dmp_written.then(|| dmp_path.display().to_string()),
-                stack_frames,
-                active_plugin,
-            );
-            let _ = write_crash_report_atomic(dir, &report);
-            let _ = write_crash_summary_atomic(dir, &report, false);
-        }
-        EXCEPTION_CONTINUE_SEARCH
+                0xC000_0005 | 0xC000_001D | 0xC000_0094 | 0xC000_00FD
+            ) {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            let addr = (*rec).exception_address as u64;
+            let ts = now_unix_ms();
+            let active_plugin =
+                backlot_bridge::resolve_veh_plugin_name(backlot_bridge::active_veh_plugin_hash());
+            let breadcrumbs = snapshot_veh_breadcrumbs_detailed();
+            let stack_frames = capture_stack_frames();
+            if let Some(dir) = VEH_LOGS_DIR.get() {
+                let dmp_path = dir.join(format!("crash_{ts}.dmp"));
+                let dmp_written = write_minidump_best_effort(&dmp_path, info);
+                let report = build_crash_report_detailed(
+                    ts,
+                    code,
+                    addr,
+                    "fatal exception captured by Backlot VEH",
+                    &breadcrumbs,
+                    dmp_written.then(|| dmp_path.display().to_string()),
+                    stack_frames,
+                    active_plugin,
+                );
+                let _ = write_crash_report_atomic(dir, &report);
+                let _ = write_crash_summary_atomic(dir, &report, false);
+            }
+            EXCEPTION_CONTINUE_SEARCH
+        }))
+        .unwrap_or(EXCEPTION_CONTINUE_SEARCH)
     }
 
     unsafe fn capture_stack_frames() -> Vec<String> {

@@ -6,7 +6,7 @@ description: "Master 4-layer Universal Game Bridge architecture, red-team guardr
 > **Maintenance Rule (Living Document):** This file is the single architectural source of truth for **Backlot** across **RDR2 (`rdr2_testbed` / RAGE 8)** and **Grand Theft Auto VI (`rage9` / Windows `x86_64`)**. Whenever a phase milestone, crate change, or bug fix lands, check off `[ ]` -> `[x]`, update the **Baseline** below, and prune superseded notes immediately so no dead legacy documentation accumulates.
 
 - **Checkbox Legend:** `[x]` Implemented, offline tests pass (says nothing about the running game) · `[-]` In Progress · `[ ]` Planned
-- **Status Labels:** **offline-only**, **wired-but-unverified** and **live-verified** are defined once in [`ROADMAP.md` — Status Labels](/contributing/roadmap/#status-labels). **No feature is labelled `live-verified` today**, though an unattended `10/10` `live cycle` harness pass on retail `RDR2.exe` Story Mode is archived at [`docs-internal/evidence/2026-12-06-rdr2-live-cycle/`](https://github.com/fallenclocks/backlot/tree/main/docs-internal/evidence/2026-12-06-rdr2-live-cycle). Each phase in Section 6 ends with a status table, and [`ROADMAP.md` — Known Gaps](/contributing/roadmap/#known-gaps) lists what is confirmed missing.
+- **Status Labels:** **offline-only**, **wired-but-unverified** and **live-verified** are defined once in [`ROADMAP.md` — Status Labels](/contributing/roadmap/#status-labels). **Most features remain `wired-but-unverified` or `offline-only` today**, though **`#12` (`Backlot.asi` permanent shim + hot-reloadable `BacklotCore.dll` + `live reload-core`) is `live-verified` (`2026-12-07` in retail `RDR2.exe` Story Mode across `Gen 1 -> Gen 2 -> Gen 3`)**, alongside an unattended `10/10` `live cycle` harness pass archived at [`docs-internal/evidence/2026-12-06-rdr2-live-cycle/`](https://github.com/fallenclocks/backlot/tree/main/docs-internal/evidence/2026-12-06-rdr2-live-cycle). Each phase in Section 6 ends with a status table, and [`ROADMAP.md` — Known Gaps](/contributing/roadmap/#known-gaps) lists what is confirmed missing.
 - **Baseline:** `0.1.0-preview` + **Phases 0–3.5, Animation/Body/Tooling Phases A–F & Epic #17 (V2 Algorithms) implemented and tested offline; Epic #18 (V2.1 Universal Anatomy & Blender 1:1 WYSIWYG) In Progress** (`backlot-runtime`, `backlot-bridge`, `backlot-cast`, `backlot-vfs`, `backlot-audio`, `backlot-menu`, calibrated 62-bone `rage9_biped_v1` bijection, general 5-finger grasp synthesis, Task-Priority DLS whole-body IK + CoM balance, landmark-anchored elliptical corridors, `AnatomicalSoftTissueSolver` + 64-byte GPU `DeformFieldPod`, `WorldPerceptionSnapshot`, **C-ABI `v0.12`**, **`93` Lua `host.*` APIs**, **`27` `HookKind`s**)
 - **V2 / V2.1 Subsystem Specs:**
   - [`ARCHITECTURE_V2_ALGORITHMS.md`](https://github.com/fallenclocks/backlot/blob/main/docs-internal/adr/ARCHITECTURE_V2_ALGORITHMS.md) — Engine-agnostic V2 contracts: bijective `rig_calibration.json` retargeting, 62-bone registry, hybrid grasp synthesis, prioritized whole-body IK, landmark corridors, sub-skeleton facial synergies, and `WorldPerceptionSnapshot`.
@@ -29,7 +29,7 @@ Skyrim Special Edition (`~145,800+` Nexus mods) and Cyberpunk 2077 (`~27,900+` m
 | Solvable Technical Wall in Legacy GTA V / RDR2 | How Backlot Eliminates It |
 | :--- | :--- |
 | **1. Monolithic `.rpf` & Last-File-Wins `.ymt`/`.meta` + Pool Crashes** | **Virtual Asset Mounting + Load-Time Delta Patching + Auto Pool Scaling (`backlot-vfs`, Phase 3):** Mount drop-in loose/compressed assets cleanly without touching `.rpf` or `dlclist.xml`, apply composable TOML/YAML record deltas (`catalog_sp`, `metapeds`, `handling`, `weapons`, `crimevalues`, `timecycle`) before RAGE bakes physics, and auto-scale entity/packfile/heap limits (no `gameconfig.xml` guesswork or LML ghost towns). |
-| **2. Closed-Source Single-Maintainer ScriptHook Cliff & Loader Wars** | **Open-Source Self-Healing Bridge (`backlot-scan` + `backlot-native`):** `AddressLib` (`BLAL`), `NativeCrossmap` (`BLCM`), `dump-anchors`, `auto-sig`, and `Backlot.asi` as the single script-fiber owner end multi-week Title Update blackouts and `SHV` vs `RPH` vs `SHVDN` fiber collisions. |
+| **2. Closed-Source Single-Maintainer ScriptHook Cliff & Loader Wars** | **Open-Source Self-Healing Bridge (`backlot-scan` + `backlot-native`):** `AddressLib` (`BLAL`), `NativeCrossmap` (`BLCM`), `dump-anchors`, `auto-sig`, pinned `Backlot.asi` permanent shim (`backlot-asi`) + hot-reloadable `BacklotCore.dll` (`backlot-core`), and single script-fiber ownership end multi-week Title Update blackouts and `SHV` vs `RPH` vs `SHVDN` fiber collisions. |
 | **3. Impossible 1-Click Modpacks** | **Split Storage + Conflict Linting + Signed Mod Store:** `<GAME_ROOT>/Backlot/{packs,plugins}` + `%LOCALAPPDATA%\Backlot\{user,saves,logs}`, SemVer conflict resolution, `backlot-cli install`, and VEH crash-blame attribution let players stack large modlists without XML surgery. |
 | **4. Missing High-Level Creative Primitives** | **Universal Game Bridge + Animation/World Modules:** First-class 1-line custom clips (`.bclip` + Multi-Chain 6-DoF IK + `.bsdf` without `.ycd` hell), persistent `QuestGraph` & `DynamicAlias`, 24h AI Packages, shared DX12/Vulkan HUD & overlay hook, and 3D `.ogg`/`.wav` spatial audio + lip-sync. |
 
@@ -73,9 +73,9 @@ The real dependency order is the tier table `TIERS` in [`crates/backlot-cli/test
 | **T0** | `backlot-plugin-abi`, `backlot-menu`, `backlot-bridge`, `backlot-scan`, `backlot-loader` | no workspace crate |
 | **T1** | `backlot-vfs`, `backlot-audio`, `backlot-sdk`, `backlot-menu-asi` | T0 |
 | **T2** | `backlot-native`, `backlot-stage` | T0–T1 |
-| **T3** | `backlot-cast` | T0–T2 |
+| **T3** | `backlot-cast`, `backlot-asi` | T0–T2 |
 | **T4** | `backlot-runtime` | T0–T3 |
-| **T5** | `backlot-asi`, `backlot-cli` | T0–T4 |
+| **T5** | `backlot-core`, `backlot-cli` | T0–T4 |
 
 - `backlot-native` and `backlot-stage` are siblings in T2 and must never depend on each other, in either direction. `backlot-runtime` is the lowest crate that uses both.
 - Two crates also have a pinned external-dependency allowlist: `backlot-plugin-abi` may have none and `backlot-menu` may have only `serde`.
@@ -85,10 +85,11 @@ The real dependency order is the tier table `TIERS` in [`crates/backlot-cli/test
 - **Keep the `backlot-*` umbrella prefix** across the entire platform so modders and players see one cohesive, mutually compatible suite rather than 10 unrelated tool brands.
 - **Use boring, literal subsystem names** for every newly extracted/added crate and avoid ambiguous metaphors in API docs:
   - **Original Core (`Layer 0–3`):** `backlot-loader`, `backlot-scan`, `backlot-native`, `backlot-bridge`, `backlot-plugin-abi`, `backlot-sdk`, `backlot-stage`, `backlot-cast`, `backlot-menu`, `backlot-menu-asi`, `backlot-asi`, `backlot-cli`.
-  - **Extracted/Added Crates (all three now exist; the workspace has `15` crates):**
-    - `backlot-runtime` *(Phase 2 — extract `RuntimeHost`, worker scheduler, IPC, and diagnostics out of the `backlot-asi` `cdylib` shell)*.
+  - **Extracted/Added Crates (four now exist; the workspace has `16` crates):**
+    - `backlot-runtime` *(Phase 2 — extract `RuntimeHost`, worker scheduler, IPC, and diagnostics out of the runtime shell)*.
     - `backlot-vfs` *(Phase 3 — virtual `.rpf`/asset mounting, load-time `.meta`/`.ymt` delta patching, `AutoPoolAdjuster`)*.
     - `backlot-audio` *(Phase 3 — 3D spatial `.ogg`/`.wav` mixer, Virtual Radio, `FACIAL_*` viseme lip-sync)*.
+    - `backlot-core` *(Issue #12 — hot-reloadable `BacklotCore.dll` runtime split from the pinned `Backlot.asi` shim)*.
   - **Planned `v0.2` Cleanup Rename:** When cutting a major SDK cleanup (`0.2.0`), align `backlot-stage` -> `backlot-anim` (animations, `.bclip`, IK, scenes) and `backlot-cast` -> `backlot-world` (NPC sim, chronicles, relationships, quests) so crate names match their modules one-for-one.
 
 ---
@@ -181,7 +182,7 @@ Backlot's open-source engine core stays **100% neutral** (shipping zero explicit
 | ScriptHookRDR2 script fiber | wired-but-unverified | |
 | SEH shim, dual-mode native and snapshot capture | wired-but-unverified | Many `Win32Rage9Ops` methods forward to the recording stub, and the live snapshot leaves several fields unfilled (see Known Gaps). |
 | Anti-cheat / Online gate | wired-but-unverified | The row above describes the first version. It was replaced by the three-state gate (`Unknown` → `Confirmed` after `30` consecutive clean probes → latched `Tripped`) with staged arming: only the script-fiber foothold exists until `Confirmed`. The loader's own check is a module and launch-flag blocklist and cannot prove single-player. |
-| DX12 `Present` / `WndProc` hooks, overlay queue | wired-but-unverified | In ScriptHookRDR2 mode the hooks are installed and removed on different threads without a shared lock (see Known Gaps). |
+| DX12 `Present` / `WndProc` hooks, overlay queue | wired-but-unverified (`#12` reload re-arm **`live-verified`**) | `ProcessHooksGate` serializes `ScriptHookRDR2` install/teardown offline (live unverified). In the pinned shim split (`#12`, `live-verified` on `2026-12-07`), permanent forwarding trampolines keep DirectRage/DX12/WndProc/`crSkeleton`/`crFrame` detours intact across `Gen 1 -> Gen 2 -> Gen 3` `BacklotCore.dll` reloads in `RDR2.exe`. |
 | `CrSkeletonWriteQueue`, three PoC mods | wired-but-unverified | The PoCs are validated by an offline test (`phase1_pocs_load_together_hot_reload_render_overlay_and_enforce_online_gate`). In the sandbox PoC, `host.inject_game_event` ends in the recording stub on the live backend. |
 
 ### Phase 2 — Universal Game Bridge Refactor & SDK Unification
@@ -225,7 +226,7 @@ Backlot's open-source engine core stays **100% neutral** (shipping zero explicit
 
 | Row | Status | Note |
 | :--- | :--- | :--- |
-| Logging, crash triage, Safe Mode, `boot_selftest` | wired-but-unverified | Runs in the live session; the VEH handler is installed after the safety gate confirms. It allocates and has no panic guard (see Known Gaps). No crash summary or self-test file from a game run is committed. |
+| Logging, crash triage, Safe Mode, `boot_selftest`, `#12` shim reload log | wired-but-unverified (`#12` **`live-verified`**) | Runs in the live session; `veh_handler` is installed after the safety gate confirms and is wrapped in `catch_unwind` (though it still allocates on fatal crashes — see Known Gaps). `Backlot.asi` writes rotating `backlot_shim.log` reload telemetry (`20ms` 13-slot drain + clean unmap verified live on `2026-12-07` across `Gen 1 -> Gen 2 -> Gen 3`). No crash summary or self-test file from a game run is committed. |
 | Perf overlay, Creator Overlay, auto hot-reload | wired-but-unverified | Drawn through the `Present` hook. Studio tabs are an offline tool. |
 | CLI onboarding (`new`, `watch`, `logs`, `sim-plugin`, `doctor`) | offline-only | Offline tools. |
 | `[F4]` system tabs, toasts, Welcome Guide | wired-but-unverified | Drawn by the overlay in the injected runtime. |

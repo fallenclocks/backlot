@@ -196,6 +196,7 @@ impl CycleEnv for FakeEnv {
                     active_scenes: 0,
                     loaded_packs: 1,
                     loaded_plugins: 1,
+                    ..Default::default()
                 })
             } else {
                 Err("connect failed: connection refused".into())
@@ -213,6 +214,7 @@ impl CycleEnv for FakeEnv {
             active_scenes: 0,
             loaded_packs: 1,
             loaded_plugins: 1,
+            ..Default::default()
         })
     }
 
@@ -316,7 +318,9 @@ fn test_plan() -> CyclePlan {
         build_command: BUILD_COMMAND.iter().map(ToString::to_string).collect(),
         repo_root: PathBuf::from("C:/repo"),
         artifact: PathBuf::from("C:/repo/target/release/backlot_asi.dll"),
+        core_artifact: PathBuf::from("C:/repo/target/release/backlot_core.dll"),
         asi_backup: backup_path_for(&asi_dest),
+        core_dest: game_root.join("Backlot").join("BacklotCore.dll"),
         asi_dest,
         loader_log: game_root.join("BacklotLoader.log"),
         game_root,
@@ -867,7 +871,7 @@ fn build_plan_resolves_defaults_inside_the_game_root() {
     assert_eq!(plan.asi_dest, game.join("Backlot").join("Backlot.asi"));
     assert_eq!(plan.asi_backup, game.join("Backlot").join("Backlot.asi.bak"));
     assert_eq!(plan.artifact, dir.join("target").join("release").join("backlot_asi.dll"));
-    assert_eq!(plan.build_command.join(" "), "cargo build --release -p backlot-asi");
+    assert_eq!(plan.build_command.join(" "), "cargo build --release -p backlot-asi -p backlot-core");
     assert_eq!(plan.launch.program, "game/start.exe");
     assert_eq!(plan.port, DEFAULT_STUDIO_IPC_PORT);
     assert_eq!(plan.backlot_log, dir.join("data").join("logs").join("backlot.log"));

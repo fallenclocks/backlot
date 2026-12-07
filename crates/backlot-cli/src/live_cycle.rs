@@ -58,8 +58,18 @@ pub(crate) const FORBIDDEN_ONLINE_FLAGS: [&str; 7] = [
 pub(crate) const REPORT_SCHEMA: &str = "backlot.live_cycle.v1";
 const DEFAULT_ASI_DEST: &str = "Backlot/Backlot.asi";
 const DEFAULT_ARTIFACT_NAME: &str = "backlot_asi.dll";
+const DEFAULT_CORE_ARTIFACT_NAME: &str = "backlot_core.dll";
+const DEFAULT_CORE_FILENAME: &str = "BacklotCore.dll";
 const DEFAULT_CONFIG_NAME: &str = "live-cycle.toml";
-const BUILD_COMMAND: [&str; 5] = ["cargo", "build", "--release", "-p", "backlot-asi"];
+const BUILD_COMMAND: [&str; 7] = [
+    "cargo",
+    "build",
+    "--release",
+    "-p",
+    "backlot-asi",
+    "-p",
+    "backlot-core",
+];
 const IPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 /// A tracked game process must be missing for this long before a wait gives up early. Launchers
 /// commonly restart the game executable once, so a single missed poll is not a crash.
@@ -82,9 +92,10 @@ Launch and process tracking:
   --config <FILE.toml>         Config file (default: <data-root>/user/live-cycle.toml when present)
 
 Build and deploy:
-  --no-build                   Skip `cargo build --release -p backlot-asi`
+  --no-build                   Skip `cargo build --release -p backlot-asi -p backlot-core`
   --repo-root <DIR>            Backlot workspace root (default: current directory)
-  --artifact <FILE>            Built module (default: <repo-root>/target/release/backlot_asi.dll)
+  --artifact <FILE>            Built shim module (default: <repo-root>/target/release/backlot_asi.dll)
+  --core-artifact <FILE>       Built core module (default: <repo-root>/target/release/backlot_core.dll)
   --asi-dest <REL_PATH>        Destination inside the game root (default: Backlot/Backlot.asi)
 
 Waits (seconds unless noted):
@@ -132,6 +143,7 @@ pub(crate) struct CycleArgs {
     pub(crate) config: Option<PathBuf>,
     pub(crate) repo_root: Option<PathBuf>,
     pub(crate) artifact: Option<PathBuf>,
+    pub(crate) core_artifact: Option<PathBuf>,
     pub(crate) asi_dest: Option<PathBuf>,
     pub(crate) report_dir: Option<PathBuf>,
     pub(crate) port: Option<u16>,
@@ -171,9 +183,9 @@ pub(crate) fn parse_cycle_args(args: &[String]) -> Result<CycleArgs, String> {
             "--no-color" => {}
             "--format" | "--launch" | "--launch-arg" | "--launch-cwd" | "--process-name"
             | "--game-root" | "--data-root" | "--config" | "--repo-root" | "--artifact"
-            | "--asi-dest" | "--report-dir" | "--port" | "--repeat" | "--process-timeout-sec"
-            | "--ipc-timeout-sec" | "--gate-timeout-sec" | "--quit-timeout-sec"
-            | "--settle-sec" | "--poll-ms" | "--smoke-timeout-sec"
+            | "--core-artifact" | "--asi-dest" | "--report-dir" | "--port" | "--repeat"
+            | "--process-timeout-sec" | "--ipc-timeout-sec" | "--gate-timeout-sec"
+            | "--quit-timeout-sec" | "--settle-sec" | "--poll-ms" | "--smoke-timeout-sec"
             | "--screenshot-timeout-sec" | "--dict" | "--clip" | "--log-tail-lines" => {
                 let Some(value) = it.next() else {
                     return Err(format!("flag `{flag}` requires a value"));
@@ -190,6 +202,7 @@ pub(crate) fn parse_cycle_args(args: &[String]) -> Result<CycleArgs, String> {
                     "--config" => out.config = Some(PathBuf::from(value)),
                     "--repo-root" => out.repo_root = Some(PathBuf::from(value)),
                     "--artifact" => out.artifact = Some(PathBuf::from(value)),
+                    "--core-artifact" => out.core_artifact = Some(PathBuf::from(value)),
                     "--asi-dest" => out.asi_dest = Some(PathBuf::from(value)),
                     "--report-dir" => out.report_dir = Some(PathBuf::from(value)),
                     "--port" => out.port = Some(num(flag, value)?),
@@ -229,6 +242,7 @@ pub(crate) struct CycleConfigFile {
     pub(crate) process_name: Option<String>,
     pub(crate) repo_root: Option<PathBuf>,
     pub(crate) artifact: Option<PathBuf>,
+    pub(crate) core_artifact: Option<PathBuf>,
     pub(crate) asi_dest: Option<PathBuf>,
     pub(crate) report_dir: Option<PathBuf>,
     pub(crate) port: Option<u16>,
@@ -299,9 +313,11 @@ pub(crate) struct CyclePlan {
     pub(crate) build_command: Vec<String>,
     pub(crate) repo_root: PathBuf,
     pub(crate) artifact: PathBuf,
+    pub(crate) core_artifact: PathBuf,
     pub(crate) game_root: PathBuf,
     pub(crate) asi_dest: PathBuf,
     pub(crate) asi_backup: PathBuf,
+    pub(crate) core_dest: PathBuf,
     pub(crate) launch: LaunchSpec,
     pub(crate) process_name: Option<String>,
     pub(crate) port: u16,
@@ -617,15 +633,18 @@ pub(crate) fn build_plan(
             Some("Run from the Backlot workspace root, pass `--repo-root <DIR>`, or use `--no-build` with `--artifact <FILE>`."),
         ));
     }
+    let target_dir = match &ctx.cargo_target_dir {
+        Some(dir) => absolutize(&repo_root, dir),
+        None => repo_root.join("target"),
+    };
     let artifact = match args.artifact.as_ref().or(cfg.artifact.as_ref()) {
         Some(p) => absolutize(&ctx.cwd, p),
-        None => {
-            let target_dir = match &ctx.cargo_target_dir {
-                Some(dir) => absolutize(&repo_root, dir),
-                None => repo_root.join("target"),
-            };
-            target_dir.join("release").join(DEFAULT_ARTIFACT_NAME)
-        }
+        None => target_dir.join("release").join(DEFAULT_ARTIFACT_NAME),
+    };
+    let explicit_core_artifact = args.core_artifact.as_ref().or(cfg.core_artifact.as_ref());
+    let core_artifact = match explicit_core_artifact {
+        Some(p) => absolutize(&ctx.cwd, p),
+        None => target_dir.join("release").join(DEFAULT_CORE_ARTIFACT_NAME),
     };
     if !build && !artifact.is_file() {
         errors.push(plan_error(
@@ -635,6 +654,21 @@ pub(crate) fn build_plan(
             Some("Drop `--no-build`, or point `--artifact` at an already built module."),
         ));
     }
+    if !build && explicit_core_artifact.is_some() && !core_artifact.is_file() {
+        errors.push(plan_error(
+            "E0982",
+            "core_artifact",
+            format!(
+                "`--no-build` given with `--core-artifact`, but `{}` does not exist",
+                core_artifact.display()
+            ),
+            Some("Drop `--no-build`, or point `--core-artifact` at an already built backlot_core.dll."),
+        ));
+    }
+    let core_dest = asi_dest
+        .parent()
+        .unwrap_or(&game_root)
+        .join(DEFAULT_CORE_FILENAME);
 
     let repeat = args.repeat.unwrap_or(1);
     if repeat == 0 {
@@ -669,8 +703,10 @@ pub(crate) fn build_plan(
         build_command: BUILD_COMMAND.iter().map(ToString::to_string).collect(),
         repo_root,
         artifact,
+        core_artifact,
         asi_backup: backup_path_for(&asi_dest),
         asi_dest,
+        core_dest,
         loader_log: game_root.join("BacklotLoader.log"),
         game_root,
         launch,
@@ -740,6 +776,19 @@ pub(crate) trait CycleEnv {
         artifact: &Path,
         dest: &Path,
     ) -> Result<DeployOutcome, String>;
+    fn deploy_core(
+        &mut self,
+        game_root: &Path,
+        artifact: &Path,
+        dest: &Path,
+    ) -> Result<DeployOutcome, String> {
+        let _ = (game_root, artifact, dest);
+        Ok(DeployOutcome {
+            bytes: 0,
+            unchanged: true,
+            backup: None,
+        })
+    }
     fn spawn(&mut self, launch: &LaunchSpec) -> Result<u32, String>;
     /// PIDs of running processes with this image name.
     fn pids_by_image(&mut self, image: &str) -> Result<Vec<u32>, String>;
@@ -1157,7 +1206,7 @@ fn step_build(env: &mut dyn CycleEnv, plan: &CyclePlan) -> StepOutcome {
 fn step_deploy(env: &mut dyn CycleEnv, plan: &CyclePlan, st: &mut CycleState) -> StepOutcome {
     match env.deploy(&plan.game_root, &plan.artifact, &plan.asi_dest) {
         Ok(outcome) => {
-            let detail = if outcome.unchanged {
+            let mut detail = if outcome.unchanged {
                 format!(
                     "`{}` already identical ({} bytes); not rewritten",
                     plan.asi_dest.display(),
@@ -1175,6 +1224,19 @@ fn step_deploy(env: &mut dyn CycleEnv, plan: &CyclePlan, st: &mut CycleState) ->
                         .unwrap_or_default()
                 )
             };
+            if plan.build || plan.core_artifact.is_file() {
+                match env.deploy_core(&plan.game_root, &plan.core_artifact, &plan.core_dest) {
+                    Ok(core_out) if core_out.bytes > 0 => {
+                        detail.push_str(&format!(
+                            "; core: {} bytes -> `{}`",
+                            core_out.bytes,
+                            plan.core_dest.display()
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(e) => return StepOutcome::fail(FailureKind::DeployFailed, e),
+                }
+            }
             st.deploy = Some(outcome);
             StepOutcome::pass(detail)
         }
@@ -1894,6 +1956,15 @@ impl CycleEnv for RealEnv {
             unchanged: false,
             backup: existed.then(|| backup_path_for(dest)),
         })
+    }
+
+    fn deploy_core(
+        &mut self,
+        game_root: &Path,
+        artifact: &Path,
+        dest: &Path,
+    ) -> Result<DeployOutcome, String> {
+        self.deploy(game_root, artifact, dest)
     }
 
     fn spawn(&mut self, launch: &LaunchSpec) -> Result<u32, String> {

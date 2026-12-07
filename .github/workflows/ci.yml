@@ -35,17 +35,19 @@ jobs:
       - name: Run backlot-bridge tests with all features
         run: cargo test -p backlot-bridge --all-features
 
-      - name: Run backlot-runtime and backlot-asi tests without default menu feature
+      - name: Run backlot-runtime, backlot-asi, and backlot-core tests without default menu feature
         run: |
           cargo test -p backlot-runtime --no-default-features
           cargo test -p backlot-asi --no-default-features
+          cargo test -p backlot-core --no-default-features
 
       - name: Run strict clippy checks
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Build release backlot-asi, backlot-menu-asi, and backlot-loader (production cdylib without mock)
+      - name: Build release backlot-asi, backlot-core, backlot-menu-asi, and backlot-loader (production cdylib without mock)
         run: |
           cargo build --release -p backlot-asi
+          cargo build --release -p backlot-core
           cargo build --release -p backlot-menu-asi
           cargo build --release -p backlot-loader
 
@@ -64,14 +66,21 @@ jobs:
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
 
-      - name: Verify Windows backlot_asi.dll and backlot_loader.dll exports
+      - name: Verify Windows backlot_asi.dll, backlot_core.dll, and backlot_loader.dll exports
         if: runner.os == 'Windows'
         shell: cmd
         run: |
           if not exist target\release\backlot_asi.dll exit /b 1
+          if not exist target\release\backlot_core.dll exit /b 1
           if not exist target\release\backlot_loader.dll exit /b 1
           dumpbin /headers target\release\backlot_asi.dll | findstr /C:"DLL"
           dumpbin /exports target\release\backlot_asi.dll | findstr /C:"DllMain"
+          dumpbin /headers target\release\backlot_core.dll | findstr /C:"DLL"
+          dumpbin /exports target\release\backlot_core.dll | findstr /C:"backlot_core_abi_version"
+          dumpbin /exports target\release\backlot_core.dll | findstr /C:"backlot_core_init"
+          dumpbin /exports target\release\backlot_core.dll | findstr /C:"backlot_core_on_fiber_tick"
+          dumpbin /exports target\release\backlot_core.dll | findstr /C:"backlot_core_prepare_unload_on_fiber"
+          dumpbin /exports target\release\backlot_core.dll | findstr /C:"backlot_core_shutdown"
           dumpbin /exports target\release\backlot_loader.dll | findstr /C:"DllMain"
           dumpbin /exports target\release\backlot_loader.dll | findstr /C:"GetFileVersionInfoW"
 

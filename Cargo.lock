@@ -64,7 +64,6 @@ version = "0.1.0"
 dependencies = [
  "backlot-bridge",
  "backlot-native",
- "backlot-runtime",
 ]
 
 [[package]]
@@ -120,6 +119,15 @@ dependencies = [
  "serde_json",
  "thiserror",
  "toml",
+]
+
+[[package]]
+name = "backlot-core"
+version = "0.1.0"
+dependencies = [
+ "backlot-bridge",
+ "backlot-native",
+ "backlot-runtime",
 ]
 
 [[package]]

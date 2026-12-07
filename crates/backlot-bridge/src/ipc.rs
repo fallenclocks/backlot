@@ -27,6 +27,7 @@ pub struct LiveStructDiffEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LiveSessionStatus {
     pub attached: bool,
     pub single_player_safe: bool,
@@ -35,6 +36,12 @@ pub struct LiveSessionStatus {
     pub active_scenes: usize,
     pub loaded_packs: usize,
     pub loaded_plugins: usize,
+    pub core_generation: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub core_dll_path: Option<String>,
+    pub core_loaded_unix_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_core_reload_error: Option<String>,
 }
 
 impl Default for LiveSessionStatus {
@@ -47,6 +54,10 @@ impl Default for LiveSessionStatus {
             active_scenes: 0,
             loaded_packs: 0,
             loaded_plugins: 0,
+            core_generation: 0,
+            core_dll_path: None,
+            core_loaded_unix_ms: 0,
+            last_core_reload_error: None,
         }
     }
 }
@@ -548,6 +559,11 @@ pub enum StudioIpcRequest {
         #[serde(default)]
         roles: Vec<String>,
     },
+    /// Request the `Backlot.asi` permanent shim to unload and hot-reload `BacklotCore.dll`.
+    ReloadCore {
+        #[serde(default)]
+        source_dll_path: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -636,6 +652,12 @@ mod tests {
                 match_mode: 1,
             },
             StudioIpcRequest::HotReloadPacks,
+            StudioIpcRequest::ReloadCore {
+                source_dll_path: Some("C:/games/RDR2/Backlot/BacklotCore.dll".into()),
+            },
+            StudioIpcRequest::ReloadCore {
+                source_dll_path: None,
+            },
             StudioIpcRequest::SetGarmentState {
                 actor_raw: 42,
                 slot: 3,

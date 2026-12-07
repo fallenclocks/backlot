@@ -111,6 +111,18 @@ pub struct PendingPoseComposer {
     pub reply: std::sync::mpsc::SyncSender<StudioIpcResponse>,
 }
 
+/// Handler invoked by `StudioIpcRequest::ReloadCore`.
+pub type CoreReloadHandler = Arc<dyn Fn(Option<String>) -> Result<String, String> + Send + Sync>;
+
+#[derive(Clone)]
+struct CoreReloadCallback(CoreReloadHandler);
+
+impl core::fmt::Debug for CoreReloadCallback {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("CoreReloadCallback(..)")
+    }
+}
+
 /// Per-connection socket read/write timeout (accepted sockets are forced back to blocking mode).
 pub const IPC_CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -134,6 +146,7 @@ pub struct LiveIpcState {
     /// What the live backend can do right now, published by the runtime. `None` until the
     /// runtime has published once; requests are then queued without a capability check.
     pub live_capabilities: Option<backlot_bridge::CapabilitySet>,
+    core_reload_handler: Option<CoreReloadCallback>,
     pub pending_native_calls: Vec<PendingNativeCall>,
     pub pending_skeleton_inspects: Vec<PendingSkeletonInspect>,
     pub pending_rig_calibrations: Vec<PendingRigCalibration>,
@@ -229,6 +242,11 @@ impl StudioIpcServer {
 
     pub fn state(&self) -> &Arc<Mutex<LiveIpcState>> {
         &self.state
+    }
+
+    pub fn set_core_reload_handler(&self, handler: CoreReloadHandler) {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.core_reload_handler = Some(CoreReloadCallback(handler));
     }
 
     pub fn stop(&mut self) {
@@ -789,6 +807,19 @@ fn process_request(req: StudioIpcRequest, state: &Arc<Mutex<LiveIpcState>>) -> S
                 Err(_) => StudioIpcResponse::Error {
                     message: "timed out waiting for live runtime to apply PoseComposer action".into(),
                 },
+            }
+        }
+        StudioIpcRequest::ReloadCore { source_dll_path } => {
+            let handler = guard.core_reload_handler.clone();
+            drop(guard);
+            let Some(CoreReloadCallback(cb)) = handler else {
+                return StudioIpcResponse::Error {
+                    message: "hot-reload requires Backlot.asi shim host".into(),
+                };
+            };
+            match cb(source_dll_path) {
+                Ok(message) => StudioIpcResponse::ActionAck { ok: true, message },
+                Err(message) => StudioIpcResponse::Error { message },
             }
         }
     }

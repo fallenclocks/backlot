@@ -1658,6 +1658,16 @@ pub mod win32_dx12 {
                 // BEFORE ours goes live, so a message dispatched in between is still forwarded
                 // to the game instead of falling through to `DefWindowProcW`.
                 let hooked = hooked_wnd_proc as *const () as usize as isize;
+                if let Some(res) = crate::shim_host::shim_attach_wndproc_into(
+                    hwnd_val,
+                    hooked as usize as u64,
+                    &ORIG_WNDPROC,
+                ) {
+                    if res.is_err() {
+                        SUBCLASSED_HWND.store(0, Ordering::Release);
+                    }
+                    return;
+                }
                 let current = GetWindowLongPtrW(desc.output_window, GWLP_WNDPROC);
                 if current != 0 && current != hooked {
                     ORIG_WNDPROC.store(current, Ordering::Release);
@@ -2213,6 +2223,37 @@ pub mod win32_dx12 {
                 return Dx12HookStatus::DeviceOrSwapChainFailed;
             }
 
+            if crate::shim_host::is_shim_hosted() {
+                let Some(Ok(_)) = crate::shim_host::shim_attach_detour_into_usize(
+                    backlot_bridge::DetourSlotId::Dx12Present,
+                    present_addr as u64,
+                    hooked_present as *const () as usize as u64,
+                    &ORIG_PRESENT_ADDR,
+                ) else {
+                    HOOK_ACTIVE.store(false, Ordering::Release);
+                    return Dx12HookStatus::PrologueUnsupported;
+                };
+                let _ = crate::shim_host::shim_attach_detour_into_usize(
+                    backlot_bridge::DetourSlotId::Dx12ResizeBuffers,
+                    resize_addr as u64,
+                    hooked_resize_buffers as *const () as usize as u64,
+                    &ORIG_RESIZE_ADDR,
+                );
+                if exec_lists_addr != 0 {
+                    let _ = crate::shim_host::shim_attach_detour_into_usize(
+                        backlot_bridge::DetourSlotId::Dx12ExecuteCommandLists,
+                        exec_lists_addr as u64,
+                        hooked_execute_command_lists as *const () as usize as u64,
+                        &ORIG_EXECUTE_LISTS_ADDR,
+                    );
+                }
+                global_overlay_queue().set_hook_installed(true);
+                return Dx12HookStatus::Installed {
+                    present_addr,
+                    resize_addr,
+                };
+            }
+
             let Some(present_patch) = install_vtable_detour(
                 present_addr,
                 hooked_present as *const () as usize,
@@ -2256,24 +2297,33 @@ pub mod win32_dx12 {
     pub fn uninstall_dx12_present_hook() {
         unsafe {
             let hwnd = SUBCLASSED_HWND.swap(0, Ordering::AcqRel);
-            // `ORIG_WNDPROC` is read, not cleared: a message already inside `hooked_wnd_proc`
-            // must still be forwarded to the game's own window procedure.
-            let orig_proc = ORIG_WNDPROC.load(Ordering::Acquire);
-            if hwnd != 0 && orig_proc != 0 {
-                let _ = SetWindowLongPtrW(hwnd as *mut c_void, GWLP_WNDPROC, orig_proc);
-            }
-
-            // 1. Restore the original bytes first, so no new call can enter a hook entry. A
-            //    patch whose restore was refused stays recorded (and the hook stays marked
-            //    active) so a later uninstall can retry and a later install cannot stack a
-            //    second detour on top of it.
             let mut restore_pending = false;
-            if let Some(lock) = INSTALLED_PATCHES.get() {
-                if let Ok(mut patches) = lock.lock() {
-                    patches.retain(|patch| {
-                        !detour::win32::write_code_patch(patch.target_addr, &patch.original_bytes)
-                    });
-                    restore_pending = !patches.is_empty();
+            if crate::shim_host::is_shim_hosted() {
+                crate::shim_host::shim_detach_detour(backlot_bridge::DetourSlotId::Dx12WndProc);
+                crate::shim_host::shim_detach_detour(backlot_bridge::DetourSlotId::Dx12Present);
+                crate::shim_host::shim_detach_detour(backlot_bridge::DetourSlotId::Dx12ResizeBuffers);
+                crate::shim_host::shim_detach_detour(
+                    backlot_bridge::DetourSlotId::Dx12ExecuteCommandLists,
+                );
+            } else {
+                // `ORIG_WNDPROC` is read, not cleared: a message already inside `hooked_wnd_proc`
+                // must still be forwarded to the game's own window procedure.
+                let orig_proc = ORIG_WNDPROC.load(Ordering::Acquire);
+                if hwnd != 0 && orig_proc != 0 {
+                    let _ = SetWindowLongPtrW(hwnd as *mut c_void, GWLP_WNDPROC, orig_proc);
+                }
+
+                // 1. Restore the original bytes first, so no new call can enter a hook entry. A
+                //    patch whose restore was refused stays recorded (and the hook stays marked
+                //    active) so a later uninstall can retry and a later install cannot stack a
+                //    second detour on top of it.
+                if let Some(lock) = INSTALLED_PATCHES.get() {
+                    if let Ok(mut patches) = lock.lock() {
+                        patches.retain(|patch| {
+                            !detour::win32::write_code_patch(patch.target_addr, &patch.original_bytes)
+                        });
+                        restore_pending = !patches.is_empty();
+                    }
                 }
             }
 

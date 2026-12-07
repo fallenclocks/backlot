@@ -20,6 +20,7 @@ pub mod rdr2_natives;
 pub mod safety_gate;
 pub mod scripthook_rdr2;
 pub mod seh;
+pub mod shim_host;
 pub mod tier2_deform;
 pub mod triple_buffer;
 pub mod vulkan_overlay;
@@ -4821,6 +4822,12 @@ impl Win32Rage9Ops {
         let mut ops = Self::new_stub_fallback();
         let _ = ops.auto_connect();
         ops
+    }
+
+    /// Construct a `Win32Rage9Ops` pinned explicitly to `StubFallback` without probing
+    /// `ScriptHookRDR2.dll`.
+    pub fn stub_fallback() -> Self {
+        Self::new_stub_fallback()
     }
 
     /// Construct a `Win32Rage9Ops` pinned directly to resolved `ScriptHookRdr2Exports`.

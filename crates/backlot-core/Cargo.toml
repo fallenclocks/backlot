@@ -1,0 +1,20 @@
+[package]
+name = "backlot-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["menu"]
+menu = ["backlot-runtime/menu"]
+
+[lints]
+workspace = true
+
+[dependencies]
+backlot-runtime = { workspace = true, default-features = false }
+backlot-bridge.workspace = true
+backlot-native.workspace = true

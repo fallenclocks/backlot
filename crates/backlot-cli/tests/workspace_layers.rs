@@ -37,11 +37,11 @@ const TIERS: &[&[&str]] = &[
     // T2: native hooks and the stage framework. Siblings: neither may depend on the other.
     &["backlot-native", "backlot-stage"],
     // T3
-    &["backlot-cast"],
+    &["backlot-cast", "backlot-asi"],
     // T4
     &["backlot-runtime"],
     // T5: entrypoints.
-    &["backlot-asi", "backlot-cli"],
+    &["backlot-core", "backlot-cli"],
 ];
 
 /// Crates whose external dependency set is itself part of the contract (AGENTS.md section 4).

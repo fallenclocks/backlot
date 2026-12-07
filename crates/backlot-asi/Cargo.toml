@@ -9,12 +9,11 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 default = ["menu"]
-menu = ["backlot-runtime/menu"]
+menu = []
 
 [lints]
 workspace = true
 
 [dependencies]
-backlot-runtime = { workspace = true, default-features = false }
 backlot-bridge.workspace = true
 backlot-native.workspace = true

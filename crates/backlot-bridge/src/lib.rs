@@ -7,6 +7,7 @@ pub mod calibration;
 pub mod capability;
 pub mod command_queue;
 pub mod commands;
+pub mod core_abi;
 pub mod fs_util;
 pub mod intercept;
 pub mod ipc;
@@ -56,6 +57,15 @@ pub use perception::{
 pub use command_queue::{
     command_queue_pair, CommandChannel, CommandConsumer, CommandProducer, CommandQueueError,
     QueueTelemetrySnapshot, SceneCommand, StampedCommand,
+};
+pub use core_abi::{
+    BacklotCoreHostV1, CoreHostError, DetourSlotId, FnAttachDetour, FnAttachVeh, FnAttachWndProc,
+    FnCoreAbiVersion, FnCoreHeadlessSelfTest, FnCoreInit, FnCoreOnFiberTick,
+    FnCorePrepareUnloadOnFiber, FnCoreShutdown, FnDetachDetour, FnGetDetourTarget,
+    FnIsProcessGateTripped, FnIsShutdownRequested, FnRequestReload, FnScriptHookWait,
+    FnTripProcessGate, BACKLOT_CORE_ABI_VERSION, DETOUR_SLOT_COUNT, HOST_FLAG_HEADLESS_TEST,
+    HOST_FLAG_SCRIPTHOOK_FIBER, SYM_CORE_ABI_VERSION, SYM_CORE_HEADLESS_SELF_TEST, SYM_CORE_INIT,
+    SYM_CORE_ON_FIBER_TICK, SYM_CORE_PREPARE_UNLOAD_ON_FIBER, SYM_CORE_SHUTDOWN,
 };
 pub use commands::{
     AnimCommand, CameraInputCommand, CommandDomain, DomainCommandStreams, EconomyCommand,

@@ -31,7 +31,7 @@ jobs:
 
       - name: Build release binaries
         run: |
-          cargo build --release -p backlot-asi -p backlot-menu-asi -p backlot-loader
+          cargo build --release -p backlot-asi -p backlot-core -p backlot-menu-asi -p backlot-loader
           cargo build --release -p backlot-cli
 
       - name: Package Windows artifacts
