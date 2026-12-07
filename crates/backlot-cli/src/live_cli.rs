@@ -146,10 +146,18 @@ fn strip_flags(args: &[String]) -> Vec<&str> {
             | "--call"
             | "--dict"
             | "--clip"
-            | "--timeout-sec" => {
+            | "--timeout-sec"
+            | "--duration-sec"
+            | "--max-repins" => {
                 i += 2;
             }
-            "--no-color" | "--all" | "--no-wait" | "--hide-vanilla" | "--cutaway" | "--clear" => {
+            "--no-color"
+            | "--all"
+            | "--no-wait"
+            | "--hide-vanilla"
+            | "--cutaway"
+            | "--clear"
+            | "--require-prop-attach" => {
                 i += 1;
             }
             token => {
@@ -204,6 +212,9 @@ pub fn cmd_live(args: &[String], format: OutputFormat) -> ExitCode {
             cmd_live_start_scene(port, args, &positional[1..], timeout, format)
         }
         "stop-scene" | "stop_scene" => cmd_live_stop_scene(port, args, timeout, format),
+        "verify-scene" | "verify_scene" => {
+            cmd_live_verify_scene(port, args, &positional[1..], timeout, format)
+        }
         "direct-touch" | "direct_touch" => {
             cmd_live_direct_touch(port, args, &positional[1..], timeout, format)
         }
@@ -1827,6 +1838,202 @@ fn cmd_live_stop_scene(
     send_ipc_action_ack(port, &req, timeout, format, "stop-scene")
 }
 
+/// Structured trace verification report produced by `backlot-cli live verify-scene` (W6.1).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SceneTraceVerifyReport {
+    pub scene_id: String,
+    pub passed: bool,
+    pub total_entries: usize,
+    pub prop_attach_ok: usize,
+    pub prop_attach_failed: usize,
+    pub hold_settle_count: usize,
+    pub hold_repin_count: usize,
+    pub max_repins_allowed: usize,
+    pub failed_ops: Vec<String>,
+    pub violations: Vec<String>,
+}
+
+/// Evaluate a captured live native trace window against Backlot's showcase stability invariants:
+/// - Zero failed `PROP_ATTACH` / `PROP_REATTACH` entries (and at least one ok when required),
+/// - Bounded `HOLD_REPIN` drift (`<= max_repins`),
+/// - Clean scene teardown (`STOP_ANIM_TASK`, `PROP_DETACH`, `HOLD_RELEASE`) with zero failed ops.
+pub fn evaluate_live_scene_trace(
+    scene_id: &str,
+    entries: &[backlot_bridge::LiveNativeTraceEntry],
+    max_repins: usize,
+    require_prop_attach: bool,
+) -> SceneTraceVerifyReport {
+    let mut prop_attach_ok = 0usize;
+    let mut prop_attach_failed = 0usize;
+    let mut hold_settle_count = 0usize;
+    let mut hold_repin_count = 0usize;
+    let mut failed_ops = Vec::new();
+    let mut violations = Vec::new();
+
+    for e in entries {
+        match e.op.as_str() {
+            "PROP_ATTACH" | "PROP_REATTACH" => {
+                if e.ok {
+                    prop_attach_ok += 1;
+                } else {
+                    prop_attach_failed += 1;
+                }
+            }
+            "HOLD_SETTLE" => {
+                if e.ok {
+                    hold_settle_count += 1;
+                }
+            }
+            "HOLD_REPIN" => {
+                hold_repin_count += 1;
+            }
+            _ => {}
+        }
+        if !e.ok {
+            failed_ops.push(format!("#{} {} ({})", e.seq, e.op, e.detail));
+        }
+    }
+
+    if require_prop_attach && prop_attach_ok == 0 {
+        violations.push("expected at least one successful PROP_ATTACH or PROP_REATTACH".into());
+    }
+    if prop_attach_failed > 0 {
+        violations.push(format!("{prop_attach_failed} failed PROP_ATTACH/PROP_REATTACH op(s)"));
+    }
+    if hold_repin_count > max_repins {
+        violations.push(format!(
+            "excessive HOLD_REPIN count: {hold_repin_count} > allowed {max_repins}"
+        ));
+    }
+    if !failed_ops.is_empty() {
+        violations.push(format!("{} native trace op(s) reported ok=false", failed_ops.len()));
+    }
+
+    SceneTraceVerifyReport {
+        scene_id: scene_id.to_string(),
+        passed: violations.is_empty(),
+        total_entries: entries.len(),
+        prop_attach_ok,
+        prop_attach_failed,
+        hold_settle_count,
+        hold_repin_count,
+        max_repins_allowed: max_repins,
+        failed_ops,
+        violations,
+    }
+}
+
+fn cmd_live_verify_scene(
+    port: u16,
+    args: &[String],
+    tail: &[&str],
+    timeout: Duration,
+    format: OutputFormat,
+) -> ExitCode {
+    let Some(&scene_id) = tail.first() else {
+        eprintln!(
+            "usage: backlot-cli live verify-scene <scene_id> [--duration-sec 5] [--max-repins 3] [--require-prop-attach] [--port 7879] [--format human|json]"
+        );
+        return ExitCode::FAILURE;
+    };
+    let duration_sec = parse_str_flag(args, "--duration-sec")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(5)
+        .clamp(1, 60);
+    let max_repins = parse_str_flag(args, "--max-repins")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(3);
+    let require_prop_attach = args.iter().any(|a| a == "--require-prop-attach");
+
+    // 1. Capture baseline native trace sequence number before starting the scene.
+    let baseline_seq = match send_ipc_request(port, &StudioIpcRequest::GetNativeTrace { limit: 64 }, timeout) {
+        Ok(StudioIpcResponse::NativeTrace { entries }) => {
+            entries.iter().map(|e| e.seq).max().unwrap_or(0)
+        }
+        Ok(other) => {
+            eprintln!("unexpected baseline trace IPC response: {other:?}");
+            return ExitCode::FAILURE;
+        }
+        Err(err) => {
+            eprintln!("failed to reach Backlot IPC on 127.0.0.1:{port}: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // 2. Start scene via Studio IPC.
+    match send_ipc_request(
+        port,
+        &StudioIpcRequest::StartScene {
+            scene_id: scene_id.to_string(),
+            actor_handles: Vec::new(),
+        },
+        timeout,
+    ) {
+        Ok(StudioIpcResponse::ActionAck { ok: true, .. }) => {}
+        Ok(StudioIpcResponse::ActionAck { ok: false, message }) => {
+            eprintln!("failed to start scene `{scene_id}`: {message}");
+            return ExitCode::FAILURE;
+        }
+        Ok(other) => {
+            eprintln!("unexpected start-scene response: {other:?}");
+            return ExitCode::FAILURE;
+        }
+        Err(err) => {
+            eprintln!("start-scene IPC error: {err}");
+            return ExitCode::FAILURE;
+        }
+    }
+
+    // 3. Let the scene play for the requested window, then stop cleanly.
+    std::thread::sleep(Duration::from_secs(duration_sec));
+    let _ = send_ipc_request(port, &StudioIpcRequest::StopScene { scene_id: None }, timeout);
+    std::thread::sleep(Duration::from_millis(500));
+
+    // 4. Fetch post-scene native trace and filter entries strictly newer than `baseline_seq`.
+    let entries = match send_ipc_request(port, &StudioIpcRequest::GetNativeTrace { limit: 256 }, timeout) {
+        Ok(StudioIpcResponse::NativeTrace { entries }) => entries
+            .into_iter()
+            .filter(|e| e.seq > baseline_seq)
+            .collect::<Vec<_>>(),
+        Ok(other) => {
+            eprintln!("unexpected post-scene trace IPC response: {other:?}");
+            return ExitCode::FAILURE;
+        }
+        Err(err) => {
+            eprintln!("post-scene trace IPC error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let report = evaluate_live_scene_trace(scene_id, &entries, max_repins, require_prop_attach);
+    if matches!(format, OutputFormat::Json) {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
+        );
+    } else {
+        println!(
+            "verify-scene `{}`: {} (entries={} prop_attach_ok={} hold_settle={} hold_repin={}/{})",
+            report.scene_id,
+            if report.passed { "PASS" } else { "FAIL" },
+            report.total_entries,
+            report.prop_attach_ok,
+            report.hold_settle_count,
+            report.hold_repin_count,
+            report.max_repins_allowed
+        );
+        for v in &report.violations {
+            println!("  [FAIL] {v}");
+        }
+    }
+
+    if report.passed {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
 fn cmd_live_direct_touch(
     port: u16,
     args: &[String],
@@ -2830,5 +3037,41 @@ mod tests {
 
         assert_eq!(code, ExitCode::SUCCESS);
         assert_eq!(seen_frames.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn verify_scene_trace_evaluator_passes_clean_showcase_and_flags_regressions() {
+        use backlot_bridge::LiveNativeTraceEntry;
+        let mk = |seq: u64, op: &str, ok: bool, detail: &str| LiveNativeTraceEntry {
+            seq,
+            tick: seq * 10,
+            op: op.to_string(),
+            detail: detail.to_string(),
+            ok,
+        };
+
+        let clean = vec![
+            mk(1, "PROP_ATTACH", true, "ped=10 obj=20 sock_bone=28422"),
+            mk(2, "HOLD_SETTLE", true, "ped=11 anchor=[1.0,2.0,3.0]"),
+            mk(3, "PROP_REATTACH", true, "ped=10 obj=20 seated"),
+            mk(4, "HOLD_REPIN", true, "ped=11 drift=0.07m"),
+            mk(5, "STOP_ANIM_TASK", true, "ped=10 clean"),
+        ];
+        let pass_rep = evaluate_live_scene_trace("tonic_care", &clean, 3, true);
+        assert!(pass_rep.passed, "clean showcase trace must pass: {pass_rep:?}");
+        assert_eq!(pass_rep.prop_attach_ok, 2);
+        assert_eq!(pass_rep.hold_settle_count, 1);
+        assert_eq!(pass_rep.hold_repin_count, 1);
+
+        let bad_repins = vec![
+            mk(1, "HOLD_REPIN", true, "rep1"),
+            mk(2, "HOLD_REPIN", true, "rep2"),
+            mk(3, "HOLD_REPIN", true, "rep3"),
+            mk(4, "HOLD_REPIN", true, "rep4"),
+            mk(5, "PROP_ATTACH", false, "failed spawn"),
+        ];
+        let fail_rep = evaluate_live_scene_trace("tonic_care", &bad_repins, 3, true);
+        assert!(!fail_rep.passed, "excessive repins + failed prop attach must fail");
+        assert!(fail_rep.violations.len() >= 3);
     }
 }
