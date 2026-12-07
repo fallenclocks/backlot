@@ -1069,18 +1069,62 @@ $sehFaultCount = 0
 $sehFaultCount += [int](Get-SafeProp $skelPlayer "hook_seh_faults" 0)
 $sehFaultCount += [int](Get-SafeProp $skelTarget "hook_seh_faults" 0)
 
-$bestProbe = $probeSamples | Where-Object { $_.ok } | Sort-Object prop_tip_to_mouth_error_mm | Select-Object -First 1
+$okSamples = @($probeSamples | Where-Object { $_.ok })
+$contactSamples = @($okSamples | Where-Object {
+    ($_.PSObject.Properties.Name -contains "prop_axial_depth_mm") -and
+    ($null -ne $_.prop_axial_depth_mm) -and
+    ([double]$_.prop_axial_depth_mm -ge -5.0)
+})
+if ($contactSamples.Count -eq 0) {
+    $contactSamples = $okSamples
+}
+
+$meanErr = $null; $p95Err = $null; $maxErr = $null
+$gripMean = $null; $axisMean = $null; $lipSource = $null
+if ($contactSamples.Count -gt 0) {
+    $tipErrs = @($contactSamples | Where-Object { $null -ne $_.prop_tip_to_mouth_error_mm } | ForEach-Object { [double]$_.prop_tip_to_mouth_error_mm } | Sort-Object)
+    if ($tipErrs.Count -gt 0) {
+        $meanErr = [Math]::Round((($tipErrs | Measure-Object -Average).Average), 2)
+        $p95Idx = [Math]::Max(0, [Math]::Min($tipErrs.Count - 1, [int][Math]::Ceiling(0.95 * $tipErrs.Count) - 1))
+        $p95Err = [Math]::Round([double]$tipErrs[$p95Idx], 2)
+        $maxErr = [Math]::Round([double]$tipErrs[$tipErrs.Count - 1], 2)
+    }
+    $gripErrs = @($contactSamples | Where-Object { $null -ne $_.prop_grip_to_ph_hand_error_mm } | ForEach-Object { [double]$_.prop_grip_to_ph_hand_error_mm })
+    if ($gripErrs.Count -gt 0) {
+        $gripMean = [Math]::Round((($gripErrs | Measure-Object -Average).Average), 2)
+    }
+    $axisErrs = @($contactSamples | Where-Object { $null -ne $_.prop_axis_to_ph_hand_mm } | ForEach-Object { [double]$_.prop_axis_to_ph_hand_mm })
+    if ($axisErrs.Count -gt 0) {
+        $axisMean = [Math]::Round((($axisErrs | Measure-Object -Average).Average), 2)
+    }
+    $firstLip = $contactSamples | Where-Object { $null -ne $_.lip_source } | Select-Object -First 1
+    if ($firstLip) {
+        $lipSource = $firstLip.lip_source
+    }
+}
+
+$wristClampedFrames = [int64](Get-SafeProp $skelPlayer "six_dof_wrist_clamped_count" 0)
+$maxElbowTwistDeg = [Math]::Round([double](Get-SafeProp $skelPlayer "max_elbow_twist_deg" 0.0), 2)
+$preIkVsPostIkErrMm = [Math]::Round([double](Get-SafeProp $skelPlayer "pre_ik_vs_post_ik_max_err_mm" 0.0), 2)
+
 $liveMetrics = [ordered]@{
-    prop_tip_to_mouth_error_mm = if ($bestProbe) { $bestProbe.prop_tip_to_mouth_error_mm } else { $null }
-    prop_grip_to_ph_hand_error_mm = if ($bestProbe) { $bestProbe.prop_grip_to_ph_hand_error_mm } else { $null }
-    prop_axis_to_ph_hand_mm = if ($bestProbe) { $bestProbe.prop_axis_to_ph_hand_mm } else { $null }
-    lip_source = if ($bestProbe) { $bestProbe.lip_source } else { $null }
+    prop_tip_to_mouth_error_mm = $meanErr
+    prop_tip_to_mouth_mean_mm = $meanErr
+    prop_tip_to_mouth_p95_mm = $p95Err
+    prop_tip_to_mouth_max_mm = $maxErr
+    prop_grip_to_ph_hand_error_mm = $gripMean
+    prop_axis_to_ph_hand_mm = $axisMean
+    contact_sample_count = $contactSamples.Count
+    lip_source = $lipSource
     active_curled_fingers = $activeCurledFingers
     invalid_facial_bindings = $invalidFacialCount
     facial_max_scale_deviation = $facialMaxScaleDev
     max_terrain_clearance_error_mm = $terrainClearanceErrMm
     obstacle_clip_count = 0
     seh_fault_count = $sehFaultCount
+    wrist_clamped_frames = $wristClampedFrames
+    max_elbow_twist_deg = $maxElbowTwistDeg
+    pre_ik_vs_post_ik_err_mm = $preIkVsPostIkErrMm
 }
 
 $report = [ordered]@{

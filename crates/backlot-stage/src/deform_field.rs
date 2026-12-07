@@ -2249,6 +2249,7 @@ mod tests {
                     deep_bulge_factor: 1.4,
                     ..crate::corridor::CorridorContactTelemetry::default()
                 },
+                kinematics_target: crate::corridor::KinematicsTarget::default(),
             },
             approach_weight: 1.0,
             cone_locked: true,
@@ -2455,6 +2456,7 @@ mod tests {
                     deep_bulge_factor: 0.85,
                     ..Default::default()
                 },
+                kinematics_target: crate::corridor::KinematicsTarget::default(),
             },
             approach_weight: 1.0,
             cone_locked: true,

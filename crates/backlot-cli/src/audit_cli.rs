@@ -8,8 +8,8 @@ use std::{
 
 use backlot_bridge::{BIPED_V1_PARENTS, TransformPod};
 use backlot_stage::{
-    audit_pack_set, load_packs_quarantined, ActorRigPose, AuditBudgets, AuditConfig,
-    AuditFlagKind, AuditKeyFrame, AuditMatrixMode, AuditPairResult, AuditReport,
+    audit_pack_set, audit_prop_contracts, load_packs_quarantined, ActorRigPose, AuditBudgets,
+    AuditConfig, AuditFlagKind, AuditKeyFrame, AuditMatrixMode, AuditPairResult, AuditReport,
     AuditSceneProfile, AuditSceneResult, BclipLibrary, FlaggedTick, OrientedCapsule,
     OrientedEllipsoid, PackManifest, PenetrationSample, RomViolation,
 };
@@ -810,6 +810,17 @@ pub fn execute_audit(options: &AuditCliOptions) -> AuditExecution {
     };
 
     let audit_report = audit_pack_set(&audit_packs, Some(&clips), &config);
+
+    for issue in audit_prop_contracts(&audit_packs) {
+        report.push(Diagnostic {
+            code: issue.code,
+            severity: Severity::Error,
+            path: None,
+            field: Some(issue.field),
+            message: issue.message,
+            hint: Some(issue.hint),
+        });
+    }
 
     for scene in &audit_report.scenes {
         for pair in &scene.pairs {
@@ -2473,5 +2484,79 @@ contact_anchor = { source_role = "initiator", target_role = "target", kind = "pe
         assert!(empty_svg.contains("Top-Down"));
         assert!(empty_svg.contains("Isometric"));
         assert!(empty_svg.contains("FAIL"));
+    }
+
+    #[test]
+    fn execute_audit_emits_e1008_for_prop_radius_and_offset_conflicts() {
+        let tmp = std::env::temp_dir().join(format!(
+            "backlot_audit_prop_contract_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        fs::write(
+            tmp.join("manifest.toml"),
+            r#"
+schema_version = 1
+[pack]
+id = "acme.prop-conflict"
+name = "Prop Conflict"
+version = "1.0.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+
+[sockets.vial_tip]
+parent_bone = "SKEL_R_Hand"
+grasp_archetype = "cylinder_wrap"
+prop_model = "p_bottlemedicine01x"
+prop_dimensions_m = [0.068, 0.066, 0.218]
+prop_pivot_local_m = [0.0, 0.001, 0.109]
+entry_radius_m = 0.022
+offset_local = [0.02, -0.04, 0.03]
+
+[[scenes]]
+id = "prop_scene"
+display_name = "Prop Scene"
+entry_node = "hold"
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.nodes]]
+id = "hold"
+duration_sec = 0.5
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "t@prop"
+  anim_clip = "hold"
+  bone_mask = "full"
+"#,
+        )
+        .unwrap();
+
+        let exec = execute_audit(&AuditCliOptions {
+            target: tmp.clone(),
+            scene: None,
+            matrix: AuditMatrixMode::Fast,
+            profile: AuditSceneProfile::Auto,
+            out_report: None,
+            render_sheet: None,
+        });
+        assert!(!exec.diagnostics.ok);
+        assert!(!exec.audit_report.passed);
+        assert!(
+            exec.diagnostics
+                .diagnostics
+                .iter()
+                .filter(|d| d.code == "E1008")
+                .count()
+                >= 2,
+            "expected E1008 diagnostics for both radius mismatch and manual offset_local, got {:?}",
+            exec.diagnostics.diagnostics
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

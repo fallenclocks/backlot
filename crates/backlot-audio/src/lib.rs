@@ -78,6 +78,8 @@ mod tests {
             ground_normal: [0.0, 0.0, 1.0],
             skeleton: SkeletonMetrics::preset_average(),
             bone_slice: (0, 0),
+            pre_ik_bone_slice: (0, 0),
+            calibrated_hands: [None, None],
             flags: if is_player {
                 backlot_bridge::ActorStateFlags::IS_PLAYER
             } else {

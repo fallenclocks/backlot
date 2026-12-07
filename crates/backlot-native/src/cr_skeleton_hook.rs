@@ -24,11 +24,14 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(target_os = "windows")]
 use crate::cr_skeleton::{
-    apply_live_axial_effectors, apply_live_pelvis_offset, apply_live_six_dof_effectors,
+    apply_live_non_pelvis_axial_effectors, apply_live_pelvis_axial_effectors,
+    apply_live_pelvis_offset, apply_live_six_dof_effectors_with_swivels,
     apply_live_two_bone_ik_pins, compute_live_rest_object_rotations,
     resolve_arm_torso_self_collision, RageTransformV, SelfCollisionArmIndices,
     Stage2SkeletonApplyResult, CR_FRAME_SENTINEL_RESERVE_BYTES,
 };
+pub(crate) use crate::cr_skeleton::live_object_rot_to_canonical_world_rot;
+use crate::cr_skeleton::{MAX_ELBOW_TWIST_MILLIDEG, SIX_DOF_WRIST_CLAMPED_TOTAL};
 use crate::{
     cr_skeleton::{
         CrFrameLayoutSpec, CrSkeletonWriteQueue, LiveRestBone, RageMat34V, SkeletonLayoutSpec,
@@ -57,7 +60,7 @@ pub struct DiscoveredCrFrameSymbols {
 }
 
 /// Live telemetry counters for the installed `crSkeleton::Update` + Stage 1 `crFrame` detours.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct CrSkeletonHookStats {
     pub installed: bool,
     pub pre_expr_installed: bool,
@@ -73,6 +76,8 @@ pub struct CrSkeletonHookStats {
     pub self_collision_pushouts: u64,
     pub ik_pins_solved_total: u64,
     pub six_dof_effectors_solved: u64,
+    pub six_dof_wrist_clamped_count: u64,
+    pub max_elbow_twist_deg: f32,
     pub seh_faults: u64,
 }
 
@@ -381,38 +386,6 @@ pub fn read_live_entity_skeleton(
     }
 }
 
-/// Convert a live RAGE `m_ObjectTransforms` bone rotation into Backlot canonical world space.
-///
-/// Strips the pre-aligned `live_rest_obj_rot` (`rest_root_to_live_root * rest_obj_rot`) and
-/// conjugates by `R_z(pi)` uniformly for every bone (`SKEL_ROOT`, `Pelvis`, `Head`, limbs, etc.)
-/// so stage IK and inertializers see exact upright canonical world orientations.
-#[cfg(any(target_os = "windows", test))]
-#[inline]
-pub(crate) fn live_object_rot_to_canonical_world_rot(
-    live_obj_rot: glam::Quat,
-    live_rest_obj_arr: [f32; 4],
-    canon_root_q: glam::Quat,
-) -> glam::Quat {
-    let live_rest_obj_q = glam::Quat::from_xyzw(
-        live_rest_obj_arr[0],
-        live_rest_obj_arr[1],
-        live_rest_obj_arr[2],
-        live_rest_obj_arr[3],
-    );
-    let delta_rage = if live_rest_obj_q.is_finite() && live_rest_obj_q.length_squared() > 1e-8 {
-        (live_obj_rot * live_rest_obj_q.normalize().conjugate()).normalize()
-    } else {
-        live_obj_rot
-    };
-    let delta_canon = glam::Quat::from_xyzw(
-        -delta_rage.x,
-        -delta_rage.y,
-        delta_rage.z,
-        delta_rage.w,
-    );
-    (canon_root_q * delta_canon).normalize()
-}
-
 /// Fast per-tick sampler reading ONLY the requested `(canonical_bone_id, live_bone_index, live_rest_obj_rot)`
 /// tuples from a live entity's `crSkeleton` `m_ObjectTransforms` + `m_ParentMatrix` (< 2 us per ped)
 /// so `WorldSnapshot` reflects real live RAGE skeletons for IK, alignment, and anti-clipping.
@@ -675,15 +648,17 @@ mod win32 {
     };
 
     use super::{
-        apply_live_axial_effectors, apply_live_pelvis_offset, apply_live_six_dof_effectors,
-        apply_live_two_bone_ik_pins, compute_live_rest_object_rotations, resolve_arm_torso_self_collision, CrFrameLayoutSpec,
-        CrSkeletonHookStats, CrSkeletonWriteQueue, LiveEntitySkeletonSnapshot, LiveRestBone,
-        RageMat34V, RageTransformV, SelfCollisionArmIndices, SkeletonLayoutSpec,
-        Stage2SkeletonApplyResult, TransformPod, BONES_WRITTEN_TOTAL,
-        CR_FRAME_SENTINEL_RESERVE_BYTES, HAS_ACTIVE_OVERRIDES, IK_PINS_SOLVED_TOTAL,
-        MATCHED_UPDATE_CALLS, POST_FACIAL_BONES_WRITTEN, PRE_EXPR_CALLS, PRE_EXPR_DOFS_WRITTEN,
-        SEH_FAULTS, SELF_COLLISION_PUSHOUTS, SIX_DOF_EFFECTORS_SOLVED, TOTAL_UPDATE_CALLS,
-        WRITE_ENABLED,
+        apply_live_non_pelvis_axial_effectors, apply_live_pelvis_axial_effectors,
+        apply_live_pelvis_offset, apply_live_six_dof_effectors_with_swivels,
+        apply_live_two_bone_ik_pins, compute_live_rest_object_rotations,
+        resolve_arm_torso_self_collision, CrFrameLayoutSpec, CrSkeletonHookStats,
+        CrSkeletonWriteQueue, LiveEntitySkeletonSnapshot, LiveRestBone, RageMat34V,
+        RageTransformV, SelfCollisionArmIndices, SkeletonLayoutSpec, Stage2SkeletonApplyResult,
+        TransformPod, BONES_WRITTEN_TOTAL, CR_FRAME_SENTINEL_RESERVE_BYTES, HAS_ACTIVE_OVERRIDES,
+        IK_PINS_SOLVED_TOTAL, MATCHED_UPDATE_CALLS, MAX_ELBOW_TWIST_MILLIDEG,
+        POST_FACIAL_BONES_WRITTEN, PRE_EXPR_CALLS, PRE_EXPR_DOFS_WRITTEN, SEH_FAULTS,
+        SELF_COLLISION_PUSHOUTS, SIX_DOF_EFFECTORS_SOLVED, SIX_DOF_WRIST_CLAMPED_TOTAL,
+        TOTAL_UPDATE_CALLS, WRITE_ENABLED,
     };
     use crate::{build_abs_jmp_detour, detour, seh};
 
@@ -840,6 +815,8 @@ mod win32 {
             self_collision_pushouts: SELF_COLLISION_PUSHOUTS.load(Ordering::Relaxed),
             ik_pins_solved_total: IK_PINS_SOLVED_TOTAL.load(Ordering::Relaxed),
             six_dof_effectors_solved: SIX_DOF_EFFECTORS_SOLVED.load(Ordering::Relaxed),
+            six_dof_wrist_clamped_count: SIX_DOF_WRIST_CLAMPED_TOTAL.load(Ordering::Relaxed),
+            max_elbow_twist_deg: MAX_ELBOW_TWIST_MILLIDEG.load(Ordering::Relaxed) as f32 / 1000.0,
             seh_faults: SEH_FAULTS.load(Ordering::Relaxed),
         }
     }
@@ -1354,7 +1331,7 @@ mod win32 {
     }
 
     #[inline]
-    unsafe fn apply_overrides_to_live_skeleton(
+    unsafe fn apply_stage2_pre_skin_to_live_skeleton(
         skel: *mut c_void,
         is_fresh_pose: bool,
     ) -> Stage2SkeletonApplyResult {
@@ -1363,8 +1340,6 @@ mod win32 {
             if let Ok(guard) = cell.try_read() {
                 if let Some(queue) = guard.as_ref() {
                     let skel_addr = skel as usize;
-                    // ~2 ns single-atomic / bloom fast exit for non-target NPCs & horses before
-                    // touching the SPMC ring or dereferencing `crSkeleton*`.
                     if queue.might_match_skeleton_ptr(skel_addr) {
                         // Acquire SPMC reader pin STRICTLY OUTSIDE `seh::try_seh` so an access
                         // violation inside `try_seh` can never skip Rust `Drop` or leak a reader!
@@ -1387,7 +1362,7 @@ mod win32 {
                                             transforms_ptr as *mut RageTransformV,
                                             total_bones as usize,
                                         );
-                                        snapshot.apply_stage2_for_transform_v_skeleton(
+                                        snapshot.apply_stage2_pre_skin_for_transform_v_skeleton(
                                             skel_addr,
                                             total_bones,
                                             is_fresh_pose,
@@ -1398,21 +1373,15 @@ mod win32 {
                                     }
                                 })
                             }));
-                        // Release SPMC reader pin unconditionally AFTER `try_seh` returns.
                         drop(snapshot);
 
                         match run_res {
                             Ok(Ok(res)) => {
                                 if res.matched {
                                     MATCHED_UPDATE_CALLS.fetch_add(1, Ordering::Relaxed);
-                                    let tot = res.total_written();
-                                    if tot > 0 {
-                                        BONES_WRITTEN_TOTAL
-                                            .fetch_add(tot as u64, Ordering::Relaxed);
-                                    }
-                                    if res.post_facial_written > 0 {
-                                        POST_FACIAL_BONES_WRITTEN.fetch_add(
-                                            res.post_facial_written as u64,
+                                    if res.pre_skin_written > 0 {
+                                        BONES_WRITTEN_TOTAL.fetch_add(
+                                            res.pre_skin_written as u64,
                                             Ordering::Relaxed,
                                         );
                                     }
@@ -1428,6 +1397,123 @@ mod win32 {
             }
         }
         out
+    }
+
+    #[inline]
+    unsafe fn record_live_pre_ik_pose(skel: *mut c_void) {
+        if let Some(cell) = ACTIVE_QUEUE.get() {
+            if let Ok(guard) = cell.try_read() {
+                if let Some(queue) = guard.as_ref() {
+                    let skel_addr = skel as usize;
+                    if queue.might_match_skeleton_ptr(skel_addr) {
+                        let snapshot = queue.acquire_snapshot();
+                        let run_res =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                seh::try_seh(|| {
+                                    let total_bones = *((skel_addr
+                                        + SKEL_TOTAL_BONES_OFF.load(Ordering::Relaxed))
+                                        as *const u32);
+                                    let transforms_ptr = *((skel_addr
+                                        + SKEL_TRANSFORMS_OFF.load(Ordering::Relaxed))
+                                        as *const usize);
+                                    let pm_ptr = *((skel_addr
+                                        + SKEL_PARENT_MATRIX_OFF.load(Ordering::Relaxed))
+                                        as *const usize);
+                                    if total_bones == 0
+                                        || total_bones > 2048
+                                        || !is_plausible_user_ptr(transforms_ptr)
+                                    {
+                                        return false;
+                                    }
+                                    let Some(pm) = read_parent_matrix(pm_ptr) else {
+                                        return false;
+                                    };
+                                    let n = total_bones as usize;
+                                    let all = core::slice::from_raw_parts(
+                                        transforms_ptr as *const RageTransformV,
+                                        n * 2,
+                                    );
+                                    let (_, objects) = all.split_at(n);
+                                    snapshot.record_pre_ik_pose(
+                                        skel_addr,
+                                        total_bones,
+                                        objects,
+                                        &pm,
+                                    )
+                                })
+                            }));
+                        drop(snapshot);
+                        if !matches!(run_res, Ok(Ok(_))) {
+                            SEH_FAULTS.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn apply_stage2_post_base_and_facial_to_live_skeleton(
+        skel: *mut c_void,
+        is_fresh_pose: bool,
+    ) -> (usize, usize) {
+        if let Some(cell) = ACTIVE_QUEUE.get() {
+            if let Ok(guard) = cell.try_read() {
+                if let Some(queue) = guard.as_ref() {
+                    let skel_addr = skel as usize;
+                    if queue.might_match_skeleton_ptr(skel_addr) {
+                        let snapshot = queue.acquire_snapshot();
+                        let run_res =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                seh::try_seh(|| {
+                                    let total_bones = *((skel_addr
+                                        + SKEL_TOTAL_BONES_OFF.load(Ordering::Relaxed))
+                                        as *const u32);
+                                    let transforms_ptr = *((skel_addr
+                                        + SKEL_TRANSFORMS_OFF.load(Ordering::Relaxed))
+                                        as *const usize);
+                                    if total_bones > 0
+                                        && total_bones <= 2048
+                                        && is_plausible_user_ptr(transforms_ptr)
+                                    {
+                                        let locals = core::slice::from_raw_parts_mut(
+                                            transforms_ptr as *mut RageTransformV,
+                                            total_bones as usize,
+                                        );
+                                        snapshot
+                                            .apply_stage2_post_base_and_facial_for_transform_v_skeleton(
+                                                skel_addr,
+                                                total_bones,
+                                                is_fresh_pose,
+                                                locals,
+                                            )
+                                    } else {
+                                        (0, 0)
+                                    }
+                                })
+                            }));
+                        drop(snapshot);
+                        match run_res {
+                            Ok(Ok((post_base, post_facial))) => {
+                                let tot = post_base + post_facial;
+                                if tot > 0 {
+                                    BONES_WRITTEN_TOTAL.fetch_add(tot as u64, Ordering::Relaxed);
+                                }
+                                if post_facial > 0 {
+                                    POST_FACIAL_BONES_WRITTEN
+                                        .fetch_add(post_facial as u64, Ordering::Relaxed);
+                                }
+                                return (post_base, post_facial);
+                            }
+                            Ok(Err(_)) | Err(_) => {
+                                SEH_FAULTS.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (0, 0)
     }
 
     #[inline]
@@ -1523,9 +1609,19 @@ mod win32 {
             payload.unwrap_or(([None; 4], [None; 4], None, 0, -1));
         let axial_effectors = axial_opt.unwrap_or([None; 3]);
 
-        // Pass 1: Live pelvis offset (followed by `orig_upd(skel)` so hip origins in
-        // `m_ObjectTransforms` reflect the shifted pelvis before solving 2-bone leg IK).
-        if pelvis_offset_world.is_some_and(|(_, w)| w.is_finite() && w > 1e-4) {
+        let has_pelvis_offset = pelvis_offset_world.is_some_and(|(_, w)| w.is_finite() && w > 1e-4);
+        let has_pelvis_axial = axial_effectors.iter().any(|e| {
+            e.is_some_and(|ax| {
+                ax.is_pelvis
+                    && ((ax.position_weight.is_finite() && ax.position_weight > 1e-4)
+                        || (ax.orientation_weight.is_finite() && ax.orientation_weight > 1e-4))
+            })
+        });
+
+        // Pass 1: Live pelvis offset AND any `is_pelvis` axial effector (followed by
+        // `orig_upd(skel)` so hip origins in `m_ObjectTransforms` reflect BOTH pelvis translation
+        // and pelvis rotation before solving leg/arm IK).
+        if has_pelvis_offset || has_pelvis_axial {
             let pel_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 seh::try_seh(|| {
                     let total_bones = *((skel_addr
@@ -1541,10 +1637,10 @@ mod win32 {
                         || total_bones > 2048
                         || !is_plausible_user_ptr(transforms_ptr)
                     {
-                        return false;
+                        return (false, 0usize);
                     }
                     let Some(pm) = read_parent_matrix(pm_ptr) else {
-                        return false;
+                        return (false, 0usize);
                     };
                     let n = total_bones as usize;
                     let all = core::slice::from_raw_parts_mut(
@@ -1552,21 +1648,35 @@ mod win32 {
                         n * 2,
                     );
                     let (locals, objects) = all.split_at_mut(n);
-                    apply_live_pelvis_offset(
-                        locals,
-                        objects,
-                        &pm,
-                        pelvis_idx,
-                        pelvis_parent_idx,
-                        pelvis_offset_world,
-                    )
+                    let pel_moved = if has_pelvis_offset {
+                        apply_live_pelvis_offset(
+                            locals,
+                            objects,
+                            &pm,
+                            pelvis_idx,
+                            pelvis_parent_idx,
+                            pelvis_offset_world,
+                        )
+                    } else {
+                        false
+                    };
+                    let pel_ax = if has_pelvis_axial {
+                        apply_live_pelvis_axial_effectors(locals, objects, &pm, &axial_effectors)
+                    } else {
+                        0
+                    };
+                    (pel_moved, pel_ax)
                 })
             }));
             match pel_res {
-                Ok(Ok(true)) => {
-                    orig_upd(skel);
+                Ok(Ok((pel_moved, pel_ax))) => {
+                    if pel_ax > 0 {
+                        SIX_DOF_EFFECTORS_SOLVED.fetch_add(pel_ax as u64, Ordering::Relaxed);
+                    }
+                    if pel_moved || pel_ax > 0 {
+                        orig_upd(skel);
+                    }
                 }
-                Ok(Ok(false)) => {}
                 Ok(Err(_)) | Err(_) => {
                     SEH_FAULTS.fetch_add(1, Ordering::Relaxed);
                     return;
@@ -1574,11 +1684,19 @@ mod win32 {
             }
         }
 
-        // Pass 2: Live analytic 2-bone IK pins + 6-DoF limb & axial effectors (followed by a single
-        // `orig_upd(skel)` when any limb or axial effector solved to propagate hands/feet/head/props).
+        // Pass 2: Live analytic 2-bone IK pins + 6-DoF limb & non-pelvis axial effectors (`Head` /
+        // `Spine`), followed by a single `orig_upd(skel)` so `SKEL_Pelvis` is never mutated after
+        // leg IK pins have solved.
+        let has_non_pelvis_axial = axial_effectors.iter().any(|e| {
+            e.is_some_and(|ax| {
+                !ax.is_pelvis
+                    && ((ax.position_weight.is_finite() && ax.position_weight > 1e-4)
+                        || (ax.orientation_weight.is_finite() && ax.orientation_weight > 1e-4))
+            })
+        });
         if pins.iter().any(|p| p.is_some())
             || effectors.iter().any(|e| e.is_some())
-            || axial_effectors.iter().any(|e| e.is_some())
+            || has_non_pelvis_axial
         {
             let ik_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 seh::try_seh(|| {
@@ -1595,10 +1713,10 @@ mod win32 {
                         || total_bones > 2048
                         || !is_plausible_user_ptr(transforms_ptr)
                     {
-                        return (0usize, 0usize);
+                        return (0usize, 0usize, 0usize, [0.0f32; 4]);
                     }
                     let Some(pm) = read_parent_matrix(pm_ptr) else {
-                        return (0usize, 0usize);
+                        return (0usize, 0usize, 0usize, [0.0f32; 4]);
                     };
                     let n = total_bones as usize;
                     let all = core::slice::from_raw_parts_mut(
@@ -1606,14 +1724,39 @@ mod win32 {
                         n * 2,
                     );
                     let (locals, objects) = all.split_at_mut(n);
+                    let mut solved_swivels = [0.0f32; 4];
                     let s_pins = apply_live_two_bone_ik_pins(locals, objects, &pm, &pins);
-                    let s_effs = apply_live_six_dof_effectors(locals, objects, &pm, &effectors)
-                        + apply_live_axial_effectors(locals, objects, &pm, &axial_effectors);
-                    (s_pins, s_effs)
+                    let s_arms = apply_live_six_dof_effectors_with_swivels(
+                        locals,
+                        objects,
+                        &pm,
+                        &effectors,
+                        &mut solved_swivels,
+                    );
+                    let s_ax = if has_non_pelvis_axial {
+                        apply_live_non_pelvis_axial_effectors(
+                            locals,
+                            objects,
+                            &pm,
+                            &axial_effectors,
+                        )
+                    } else {
+                        0
+                    };
+                    (s_pins, s_arms + s_ax, s_arms, solved_swivels)
                 })
             }));
             match ik_res {
-                Ok(Ok((s_pins, s_effs))) => {
+                Ok(Ok((s_pins, s_effs, s_arms, solved_swivels))) => {
+                    if s_arms > 0 {
+                        if let Some(cell) = ACTIVE_QUEUE.get() {
+                            if let Ok(guard) = cell.try_read() {
+                                if let Some(queue) = guard.as_ref() {
+                                    queue.record_six_dof_swivels(skel_addr, &solved_swivels);
+                                }
+                            }
+                        }
+                    }
                     if s_pins > 0 {
                         IK_PINS_SOLVED_TOTAL.fetch_add(s_pins as u64, Ordering::Relaxed);
                     }
@@ -1629,6 +1772,41 @@ mod win32 {
                 }
             }
         }
+    }
+
+    #[inline]
+    unsafe fn run_stage2_pipeline(
+        skel: *mut c_void,
+        is_fresh_pose: bool,
+        orig_upd: unsafe extern "C" fn(*mut c_void),
+    ) {
+        // 1. Apply ONLY `PostAnimPreSkinning` Stage-2 fallback; rebuild FK if written.
+        let st2 = apply_stage2_pre_skin_to_live_skeleton(skel, is_fresh_pose);
+        if !st2.matched {
+            return;
+        }
+        if st2.pre_skin_written > 0 {
+            orig_upd(skel);
+        }
+        // 2. Immediately snapshot pre-IK canonical world transforms into `PreIkActorPoseTable`.
+        record_live_pre_ik_pose(skel);
+        // 3. Apply `PostBasePoseProcedural` + `PostFacialAndHelper` layers; rebuild FK if written.
+        let (post_base, post_facial) =
+            apply_stage2_post_base_and_facial_to_live_skeleton(skel, is_fresh_pose);
+        let post_written = post_base + post_facial;
+        if post_written > 0 {
+            orig_upd(skel);
+        }
+        // 4. Run arm-vs-torso/coat/gunbelt self-collision pushout (+ conditional FK rebuild).
+        if st2.pre_expr_ran || st2.pre_skin_written > 0 || post_written > 0 {
+            if let Some(ref sc) = st2.self_collision {
+                if run_live_self_collision(skel, sc) > 0 {
+                    orig_upd(skel);
+                }
+            }
+        }
+        // 5. Run live Stage-2 pelvis offset/axial Pass 1 + limb/head/spine IK Pass 2.
+        run_live_pelvis_offset_and_ik(skel, is_fresh_pose, orig_upd);
     }
 
     unsafe extern "C" fn crmt_node_expressions_task_detour_entry(task: *mut c_void) -> u8 {
@@ -1692,21 +1870,15 @@ mod win32 {
             && ORIG_FAST_POSE_TRAMPOLINE_VA.load(Ordering::Relaxed) == 0
             && WRITE_ENABLED.load(Ordering::Relaxed)
             && HAS_ACTIVE_OVERRIDES.load(Ordering::Acquire);
-        let st2 = if fallback_active {
-            crate::safety_gate::hook_entry_guard(|| apply_overrides_to_live_skeleton(skel, false))
-                .unwrap_or_default()
-        } else {
-            Stage2SkeletonApplyResult::default()
-        };
 
         let orig_va = ORIG_TRAMPOLINE_VA.load(Ordering::Acquire);
         if orig_va != 0 {
             let orig: unsafe extern "C" fn(*mut c_void) =
                 core::mem::transmute::<usize, unsafe extern "C" fn(*mut c_void)>(orig_va as usize);
             orig(skel);
-            if fallback_active && st2.matched {
+            if fallback_active {
                 let _ = crate::safety_gate::hook_entry_guard(|| {
-                    run_live_pelvis_offset_and_ik(skel, false, orig);
+                    run_stage2_pipeline(skel, false, orig);
                 });
             }
         }
@@ -1739,34 +1911,13 @@ mod win32 {
             // Everything Backlot does after the game's own pose runs under the gate check and
             // panic guard; when the gate is not confirmed this entry is a plain pass-through.
             let _ = crate::safety_gate::hook_entry_guard(|| {
-                let st2 = apply_overrides_to_live_skeleton(skel, true);
                 let orig_upd_va = ORIG_TRAMPOLINE_VA.load(Ordering::Acquire);
                 if orig_upd_va != 0 {
                     let orig_upd: unsafe extern "C" fn(*mut c_void) =
                         core::mem::transmute::<usize, unsafe extern "C" fn(*mut c_void)>(
                             orig_upd_va as usize,
                         );
-                    // Only rebuild `m_ObjectTransforms` if Stage 2 actually wrote bones (skipping
-                    // the redundant FK rebuild when Stage 1 already covered 100% of bones!).
-                    if st2.total_written() > 0 {
-                        orig_upd(skel);
-                    }
-                    // Run arm-vs-torso/coat/gunbelt self-collision pushout whenever Stage 1 or
-                    // Stage 2 drove the actor; rebuild object transforms once only if an arm was
-                    // pushed clear.
-                    if st2.pre_expr_ran || st2.total_written() > 0 {
-                        if let Some(ref sc) = st2.self_collision {
-                            if run_live_self_collision(skel, sc) > 0 {
-                                orig_upd(skel);
-                            }
-                        }
-                    }
-                    // Run live Stage-2 pelvis offset + analytic 2-bone IK pins (including Level-0
-                    // foot-lock grounding pins with flat-boot leveling) on up-to-date
-                    // `object_transforms`.
-                    if st2.matched {
-                        run_live_pelvis_offset_and_ik(skel, true, orig_upd);
-                    }
+                    run_stage2_pipeline(skel, true, orig_upd);
                 }
             });
         }

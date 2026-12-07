@@ -45,8 +45,9 @@ pub use bridge::{AnimDictStatus, BridgeCapabilities, GameBridge};
 pub use capability::{BridgeOp, Capability, CapabilitySet, OpOutcome, OpReport};
 pub use safety_gate::{GateState, SafetyGate, SessionProbe};
 pub use calibration::{
-    CalibratedBone, CalibratedPropSocket, CalibratedSubSkeleton, GraspArchetype, PropGeometry,
-    RigCalibration, SemanticLandmark, RIG_CALIBRATION_SCHEMA_VERSION,
+    CalibratedBone, CalibratedDigitRest, CalibratedHandGeometry, CalibratedPropSocket,
+    CalibratedSubSkeleton, EffectorAlignMode, GraspArchetype, PropGeometry, RigCalibration,
+    SemanticLandmark, RIG_CALIBRATION_SCHEMA_VERSION,
 };
 pub use perception::{
     ActorTerrainPerception, ObstacleKind, PerceivedActorDimensions, PerceivedAffordance,
@@ -87,14 +88,14 @@ pub use streaming::{
 };
 pub use trace::{diff_traces, TraceDivergence, TraceFrame, TraceRecorder};
 pub use types::{
-    hash_canonical_str, joaat, quantize_mm_5, ActorSnapshot, ActorStateFlags, AnatomyIdentityKey,
-    AnchorSnapshot, AnimClipHash, AnimDictHash, AttachedPropSnapshot, BodyBuild, BonePoseOverride,
-    EntityHandle, EnvironmentTelemetrySnapshot, GarmentActionKind, GarmentSlotId, InternedId,
-    LimbSlot,
-    PoliceBoloSnapshot, ProbeEntityKind,
-    RegionId, SceneInstanceId, SkeletonHash, SkeletonMetrics, SpatialClearance, SurfaceHit,
-    TickId, TransformPod, VehicleSnapshot, WearableFlags, WitnessEvent, WorldProbeHit,
-    WorldProbeMask, WorldProbeRequest, WorldProbeShape, WorldSnapshot,
+    hash_canonical_str, is_closed_loop_procedural_clip_hash, joaat, quantize_mm_5,
+    ActorSnapshot, ActorStateFlags, AnatomyIdentityKey, AnchorSnapshot, AnimClipHash,
+    AnimDictHash, AttachedPropSnapshot, BodyBuild, BonePoseOverride, EntityHandle,
+    EnvironmentTelemetrySnapshot, GarmentActionKind, GarmentSlotId, InternedId, LimbSlot,
+    PoliceBoloSnapshot, ProbeEntityKind, RegionId, SceneInstanceId, SkeletonHash,
+    SkeletonMetrics, SpatialClearance, SurfaceHit, TickId, TransformPod, VehicleSnapshot,
+    WearableFlags, WitnessEvent, WorldProbeHit, WorldProbeMask, WorldProbeRequest,
+    WorldProbeShape, WorldSnapshot,
 };
 pub use veh_context::{
     active_veh_plugin_hash, enter_plugin_veh_scope, register_veh_plugin_name,

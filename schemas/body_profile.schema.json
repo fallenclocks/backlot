@@ -265,6 +265,11 @@
         "responsiveness": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.6 }
       }
     },
+    "EffectorAlignMode": {
+      "type": "string",
+      "enum": ["position_only", "align_normal", "full6_do_f"],
+      "default": "position_only"
+    },
     "SocketSpec": {
       "type": "object",
       "additionalProperties": false,
@@ -348,7 +353,18 @@
         },
         "soft_tissue_profile": { "type": "string", "minLength": 1 },
         "max_stretch_ratio": { "type": "number", "minimum": 1.0, "maximum": 4.0 },
-        "radial_capture_radius_m": { "type": "number", "exclusiveMinimum": 0.0 }
+        "radial_capture_radius_m": { "type": "number", "exclusiveMinimum": 0.0 },
+        "align_mode": { "$ref": "#/$defs/EffectorAlignMode" },
+        "prop_model": { "type": "string", "minLength": 1 },
+        "grip_station_fraction": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.42 },
+        "tip_station_m": { "type": "number" },
+        "prop_dimensions_m": {
+          "type": "array",
+          "items": { "type": "number", "exclusiveMinimum": 0.0 },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "prop_pivot_local_m": { "$ref": "#/$defs/Vec3" }
       }
     },
     "CustomLandmarkSpec": {

@@ -98,6 +98,12 @@ contact_archetype = "orifice_seal"
 soft_tissue_profile = "fixture_profile"
 max_stretch_ratio = 1.6
 radial_capture_radius_m = 0.08
+align_mode = "align_normal"
+prop_model = "p_fixture01x"
+grip_station_fraction = 0.42
+tip_station_m = 0.21
+prop_dimensions_m = [0.068, 0.066, 0.218]
+prop_pivot_local_m = [0.0, 0.001, 0.109]
 
 [sockets.fixture_corridor.biomechanics]
 firmness = 0.48

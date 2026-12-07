@@ -1,5 +1,5 @@
 use bitflags::bitflags;
-use crate::perception::WorldPerceptionSnapshot;
+use crate::{calibration::CalibratedHandGeometry, perception::WorldPerceptionSnapshot};
 use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +22,44 @@ pub const fn hash_canonical_str(s: &str) -> InternedId {
         i += 1;
     }
     hash
+}
+
+const CLIP_WB_IK_ASSIST: InternedId = hash_canonical_str("__backlot_wb_ik_assist:clip");
+const CLIP_CORRIDOR_HEAD_AIM: InternedId = hash_canonical_str("__backlot_corridor_head_aim:clip");
+const CLIP_CORRIDOR_PELVIS_AIM: InternedId =
+    hash_canonical_str("__backlot_corridor_pelvis_aim:clip");
+const CLIP_CORRIDOR_TORSO_AIM: InternedId = hash_canonical_str("__backlot_corridor_torso_aim:clip");
+const CLIP_CORRIDOR_CONTACT_SYNTH: InternedId =
+    hash_canonical_str("__backlot_corridor_contact_synth:clip");
+const CLIP_CORRIDOR_CHAIN: InternedId = hash_canonical_str("__backlot_corridor_chain:clip");
+const CLIP_REACTIVE_DRIVERS: InternedId = hash_canonical_str("__backlot_reactive_drivers:clip");
+const CLIP_CONTACT_DRIVERS: InternedId = hash_canonical_str("__backlot_contact_drivers:clip");
+const CLIP_SPRING_BONES: InternedId = hash_canonical_str("__backlot_spring_bones:clip");
+const CLIP_CONTACT_SYNTH: InternedId = hash_canonical_str("__backlot_contact_synth:clip");
+const CLIP_SUBTLE_CONTACT: InternedId = hash_canonical_str("__backlot_subtle_contact:clip");
+const CLIP_SPATIAL_GRAPH: InternedId = hash_canonical_str("__backlot_spatial_graph:clip");
+const CLIP_SPATIAL_GRAPH_FINGERS: InternedId =
+    hash_canonical_str("__backlot_spatial_graph_fingers:clip");
+
+/// Returns `true` when `clip_hash` identifies a closed-loop procedural pose layer whose
+/// overrides are computed from live skeleton state and must not feed back into pre-IK capture.
+pub const fn is_closed_loop_procedural_clip_hash(clip_hash: InternedId) -> bool {
+    matches!(
+        clip_hash,
+        CLIP_WB_IK_ASSIST
+            | CLIP_CORRIDOR_HEAD_AIM
+            | CLIP_CORRIDOR_PELVIS_AIM
+            | CLIP_CORRIDOR_TORSO_AIM
+            | CLIP_CORRIDOR_CONTACT_SYNTH
+            | CLIP_CORRIDOR_CHAIN
+            | CLIP_REACTIVE_DRIVERS
+            | CLIP_CONTACT_DRIVERS
+            | CLIP_SPRING_BONES
+            | CLIP_CONTACT_SYNTH
+            | CLIP_SUBTLE_CONTACT
+            | CLIP_SPATIAL_GRAPH
+            | CLIP_SPATIAL_GRAPH_FINGERS
+    )
 }
 
 /// Standard RAGE Jenkins One-At-A-Time (JOAAT) 32-bit lowercase hash for native anim dicts/assets.
@@ -1406,6 +1444,10 @@ pub struct ActorSnapshot {
     pub ground_normal: [f32; 3],
     pub skeleton: SkeletonMetrics,
     pub bone_slice: (u32, u16),
+    #[serde(default)]
+    pub pre_ik_bone_slice: (u32, u16),
+    #[serde(default)]
+    pub calibrated_hands: [Option<CalibratedHandGeometry>; 2],
     pub flags: ActorStateFlags,
     #[serde(default)]
     pub wearables: WearableFlags,
@@ -1424,6 +1466,13 @@ pub struct ActorSnapshot {
     pub active_weapon_hash: u32,
     #[serde(default)]
     pub anatomy_key: AnatomyIdentityKey,
+}
+
+impl ActorSnapshot {
+    /// Return the calibrated rest geometry for the requested hand (`false` = Left, `true` = Right).
+    pub fn calibrated_hand(&self, is_right: bool) -> Option<&CalibratedHandGeometry> {
+        self.calibrated_hands[usize::from(is_right)].as_ref()
+    }
 }
 
 /// First-class RAGE 9 vehicle snapshot with seat/occupant graph for moving-frame interactions.
@@ -1601,6 +1650,8 @@ pub struct WorldSnapshot {
     #[serde(default)]
     pub vehicles: Vec<VehicleSnapshot>,
     pub bones: Vec<(u16, TransformPod)>,
+    #[serde(default)]
+    pub pre_ik_bones: Vec<(u16, TransformPod)>,
     pub anchors: Vec<AnchorSnapshot>,
     pub witnesses: Vec<WitnessEvent>,
     /// Animation dictionaries confirmed loaded and resident on this tick (prevents T-posing).
@@ -1629,6 +1680,7 @@ impl WorldSnapshot {
             actors: Vec::with_capacity(actors),
             vehicles: Vec::with_capacity(16),
             bones: Vec::with_capacity(bones),
+            pre_ik_bones: Vec::with_capacity(bones),
             anchors: Vec::with_capacity(anchors),
             witnesses: Vec::with_capacity(witnesses),
             loaded_anim_dicts: Vec::with_capacity(16),
@@ -1659,6 +1711,7 @@ impl WorldSnapshot {
         self.actors.clear();
         self.vehicles.clear();
         self.bones.clear();
+        self.pre_ik_bones.clear();
         self.anchors.clear();
         self.witnesses.clear();
         self.loaded_anim_dicts.clear();
@@ -1690,6 +1743,19 @@ impl WorldSnapshot {
         } else {
             &[]
         }
+    }
+
+    /// Returns the pre-IK bone transform slice belonging to `actor`, falling back to `bones_for(actor)`.
+    pub fn pre_ik_bones_for(&self, actor: &ActorSnapshot) -> &[(u16, TransformPod)] {
+        let (start, len) = actor.pre_ik_bone_slice;
+        if len > 0 {
+            let start = start as usize;
+            let end = start.saturating_add(len as usize);
+            if end <= self.pre_ik_bones.len() {
+                return &self.pre_ik_bones[start..end];
+            }
+        }
+        self.bones_for(actor)
     }
 
     /// Deterministic hash of the snapshot contents for trace regression diffing.
@@ -1970,6 +2036,8 @@ mod tests {
             ground_normal: [0.0, 0.0, 1.0],
             skeleton: SkeletonMetrics::preset_average(),
             bone_slice: (0, 0),
+            pre_ik_bone_slice: (0, 0),
+            calibrated_hands: [None, None],
             flags: ActorStateFlags::empty(),
             wearables: WearableFlags::empty(),
             outfit_hash: 99,
@@ -2092,5 +2160,88 @@ mod tests {
         let hit_rt: WorldProbeHit =
             serde_json::from_str(&serde_json::to_string(&hit).unwrap()).unwrap();
         assert_eq!(hit_rt, hit);
+    }
+
+    #[test]
+    fn pre_ik_bones_calibrated_hand_and_closed_loop_clip_helpers() {
+        let mut snap = WorldSnapshot::with_capacity(2, 8, 2, 2);
+        assert!(snap.pre_ik_bones.capacity() >= 8);
+
+        let left_hand = crate::calibration::CalibratedHandGeometry {
+            digits: std::array::from_fn(|_| crate::calibration::CalibratedDigitRest {
+                base_pos_l: [0.04, 0.0, 0.0],
+                seg_vecs_l: [[0.02, 0.0, 0.0]; 4],
+                rest_splay_deg: 0.0,
+            }),
+            ph_socket_local_m: Some([0.05, 0.0, -0.02]),
+            ph_socket_rot_in_hand: None,
+        };
+        let post_tf = TransformPod::from_glam(Vec3::new(1.0, 2.0, 3.0), Quat::IDENTITY);
+        let pre_tf = TransformPod::from_glam(Vec3::new(1.0, 2.0, 2.5), Quat::IDENTITY);
+        snap.bones.push((crate::bones::SKEL_L_HAND, post_tf));
+        snap.pre_ik_bones.push((crate::bones::SKEL_L_HAND, pre_tf));
+
+        let actor = ActorSnapshot {
+            handle: EntityHandle::new(1, 1),
+            actor_seed: 1,
+            archetype_hash: 1,
+            root: TransformPod::IDENTITY,
+            velocity: [0.0; 3],
+            ground_normal: [0.0, 0.0, 1.0],
+            skeleton: SkeletonMetrics::preset_average(),
+            bone_slice: (0, 1),
+            pre_ik_bone_slice: (0, 1),
+            calibrated_hands: [Some(left_hand.clone()), None],
+            flags: ActorStateFlags::empty(),
+            wearables: WearableFlags::empty(),
+            outfit_hash: 0,
+            health_norm: 1.0,
+            stamina_norm: 1.0,
+            active_anchor_id: None,
+            vehicle_handle: None,
+            vehicle_seat: None,
+            interior_id: 0,
+            active_weapon_hash: 0,
+            anatomy_key: AnatomyIdentityKey::default(),
+        };
+        assert_eq!(actor.calibrated_hand(false), Some(&left_hand));
+        assert_eq!(actor.calibrated_hand(true), None);
+        assert_eq!(snap.pre_ik_bones_for(&actor), &[(crate::bones::SKEL_L_HAND, pre_tf)]);
+
+        let fallback_actor = ActorSnapshot {
+            pre_ik_bone_slice: (0, 0),
+            ..actor
+        };
+        assert_eq!(
+            snap.pre_ik_bones_for(&fallback_actor),
+            &[(crate::bones::SKEL_L_HAND, post_tf)]
+        );
+
+        snap.clear_in_place();
+        assert!(snap.pre_ik_bones.is_empty());
+
+        for key in [
+            "__backlot_wb_ik_assist:clip",
+            "__backlot_corridor_head_aim:clip",
+            "__backlot_corridor_pelvis_aim:clip",
+            "__backlot_corridor_torso_aim:clip",
+            "__backlot_corridor_contact_synth:clip",
+            "__backlot_corridor_chain:clip",
+            "__backlot_reactive_drivers:clip",
+            "__backlot_contact_drivers:clip",
+            "__backlot_spring_bones:clip",
+            "__backlot_contact_synth:clip",
+            "__backlot_subtle_contact:clip",
+            "__backlot_spatial_graph:clip",
+            "__backlot_spatial_graph_fingers:clip",
+        ] {
+            assert!(
+                is_closed_loop_procedural_clip_hash(hash_canonical_str(key)),
+                "{key} must match is_closed_loop_procedural_clip_hash"
+            );
+        }
+        assert!(!is_closed_loop_procedural_clip_hash(hash_canonical_str(
+            "clips/authored_idle.bclip"
+        )));
     }
 }

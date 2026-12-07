@@ -478,12 +478,12 @@ pub fn lint_manifest_with_externals(
             }
         }
         if let Some(sep) = scene.approach.pair_separation_m {
-            if !sep.is_finite() || !(0.25..=3.0).contains(&sep) {
+            if !sep.is_finite() || !(0.15..=3.0).contains(&sep) {
                 issues.push(LintIssue {
                     code: "E0209",
                     severity: LintSeverity::Error,
                     field: format!("scenes[{s_idx}].approach.pair_separation_m"),
-                    message: format!("approach.pair_separation_m {sep} out of [0.25, 3.0]"),
+                    message: format!("approach.pair_separation_m {sep} out of [0.15, 3.0]"),
                     hint: None,
                 });
             }
@@ -2024,6 +2024,67 @@ fn lint_socket_spec(
                     "Use `namespace.identifier` format (ASCII alphanumeric, `_`, `.`; 3..=64 chars; no whitespace, `..`, `/`, or `\\`), e.g. `face.mouth_center` or a custom `body_profile.toml` landmark."
                         .into(),
                 ),
+            });
+        }
+    }
+    if let Some(prop_model) = &socket.prop_model {
+        if prop_model.trim().is_empty() {
+            issues.push(LintIssue {
+                code: "E0229",
+                severity: LintSeverity::Error,
+                field: format!("{prefix}.{socket_name}.prop_model"),
+                message: format!("socket `{socket_name}` prop_model must not be empty"),
+                hint: None,
+            });
+        }
+    }
+    if let Some(frac) = socket.grip_station_fraction {
+        if !frac.is_finite() || !(0.0..=1.0).contains(&frac) {
+            issues.push(LintIssue {
+                code: "E0209",
+                severity: LintSeverity::Error,
+                field: format!("{prefix}.{socket_name}.grip_station_fraction"),
+                message: format!(
+                    "socket `{socket_name}` grip_station_fraction must be finite and within 0.0..=1.0"
+                ),
+                hint: None,
+            });
+        }
+    }
+    if let Some(tip_s) = socket.tip_station_m {
+        if !tip_s.is_finite() {
+            issues.push(LintIssue {
+                code: "E0209",
+                severity: LintSeverity::Error,
+                field: format!("{prefix}.{socket_name}.tip_station_m"),
+                message: format!("socket `{socket_name}` tip_station_m must be finite"),
+                hint: None,
+            });
+        }
+    }
+    if let Some(dims) = socket.prop_dimensions_m {
+        if !dims.iter().all(|v| v.is_finite() && *v > 0.0) {
+            issues.push(LintIssue {
+                code: "E0209",
+                severity: LintSeverity::Error,
+                field: format!("{prefix}.{socket_name}.prop_dimensions_m"),
+                message: format!(
+                    "socket `{socket_name}` prop_dimensions_m must contain only finite values > 0"
+                ),
+                hint: None,
+            });
+        }
+    }
+    if let Some(piv) = socket.prop_pivot_local_m {
+        if !piv.iter().all(|v| v.is_finite()) {
+            issues.push(LintIssue {
+                code: "E0209",
+                severity: LintSeverity::Error,
+                field: format!("{prefix}.{socket_name}.prop_pivot_local_m"),
+                message: format!(
+                    "socket `{socket_name}` prop_pivot_local_m must contain only finite values"
+                ),
+                hint: None,
             });
         }
     }

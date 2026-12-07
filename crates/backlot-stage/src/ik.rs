@@ -1057,43 +1057,7 @@ pub fn default_joint_limit_for_bone(bone_id: u16) -> Option<JointSwingTwistLimit
     }
 }
 
-/// Orientation alignment mode for a 6-DoF socket or bone effector.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EffectorAlignMode {
-    #[default]
-    PositionOnly,
-    AlignNormal,
-    Full6DoF,
-}
-
-impl EffectorAlignMode {
-    pub fn from_name(name: &str) -> Option<Self> {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "position_only" | "positiononly" | "pos" | "position" => Some(Self::PositionOnly),
-            "align_normal" | "alignnormal" | "normal" => Some(Self::AlignNormal),
-            "full_6_dof" | "full_6dof" | "full6dof" | "6dof" => Some(Self::Full6DoF),
-            _ => None,
-        }
-    }
-
-    pub const fn from_u8(v: u8) -> Option<Self> {
-        match v {
-            0 => Some(Self::PositionOnly),
-            1 => Some(Self::AlignNormal),
-            2 => Some(Self::Full6DoF),
-            _ => None,
-        }
-    }
-
-    pub const fn as_u8(self) -> u8 {
-        match self {
-            Self::PositionOnly => 0,
-            Self::AlignNormal => 1,
-            Self::Full6DoF => 2,
-        }
-    }
-}
+pub use backlot_bridge::EffectorAlignMode;
 
 /// 6-DoF effector target attached to a source bone (with optional local socket offset & rotation).
 #[derive(Debug, Clone, Copy, PartialEq)]

@@ -27,24 +27,21 @@ include_children = true
 preserve_cloth_hair = true
 
 # Tip of the spawned frontier medicine bottle (`p_bottlemedicine01x`) held snugly in Arthur's
-# right palm/thumb-index grip. Verified visually in Blender (`tonic_care_scene.blend`, `TonicCare`
-# scene v17 MP4 QA) in canonical `z_up_rh` T-pose (`SKEL_R_Hand`: `-X` fingers, `-Y` thumb, `-Z` palm).
-# `rotation_deg` orients socket `+Y` directly along the bottle's cylindrical neck axis so the
-# corridor solver aligns the actual bottle neck (not the wrist-to-tip chord) into the mouth.
-# `segment_radii_m` runs base -> tip at evenly spaced stations and scales automatically from live
-# RAGE `GET_MODEL_DIMENSIONS` when a narrower vial or wider canteen is attached. The live
-# `p_bottlemedicine01x` is a flask 68 x 66 x 218 mm: full width for about three quarters of its
-# length, then a short neck, so the profile holds the body radius for six stations before the neck.
-# The hand-space offsets here and in the `prop_attach` keyframe were authored for a 22 mm mock;
-# the grasp solver pushes whatever prop is actually measured out of the palm, so they stay as is.
+# right palm/thumb-index grip. Single-source prop authoring derives both the initial `AttachProp`
+# offset/orientation (in calibrated `PH_R_Hand` / `SKEL_R_Hand` space) and the corridor tip frame
+# directly from `prop_dimensions_m`, `prop_pivot_local_m`, and `grip_station_fraction`.
+# Live `p_bottlemedicine01x` is 68 x 66 x 218 mm (barrel radius 34 mm, neck/cap radius 12 mm).
 [sockets.tonic_vial_tip]
 parent_bone = "SKEL_R_Hand"
 grasp_archetype = "cylinder_wrap"
-offset_local = [-0.1159, -0.1576, -0.0360]
-rotation_deg = [0.0, 0.0, 165.0]
+align_mode = "align_normal"
+prop_model = "p_bottlemedicine01x"
+prop_dimensions_m = [0.068, 0.066, 0.218]
+prop_pivot_local_m = [0.0, 0.001, 0.109]
+grip_station_fraction = 0.42
 kind = "point"
-entry_radius_m = 0.010
-segment_radii_m = [0.022, 0.022, 0.022, 0.022, 0.022, 0.022, 0.010, 0.010]
+entry_radius_m = 0.012
+segment_radii_m = [0.034, 0.034, 0.034, 0.034, 0.034, 0.034, 0.012, 0.012]
 compliance = 0.0
 
 # Target's oral entry corridor anchored dynamically to `face.mouth_center` (`-Y` out of face,
@@ -170,4 +167,4 @@ posture_out = "standing"
   time_sec = 0.0
   kind = "prop_attach"
   role = "initiator"
-  params = { prop = "p_bottlemedicine01x", bone = "SKEL_R_Hand", offset = [-0.0877, -0.0523, -0.0360], rot_deg = [90.0, -15.0, -180.0] }
+  params = { prop = "p_bottlemedicine01x", bone = "SKEL_R_Hand" }

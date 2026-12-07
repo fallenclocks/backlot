@@ -6,9 +6,13 @@ use crate::diagnostics::{Diagnostic, DiagnosticReport, OutputFormat, Severity};
 
 /// Epic #17 hard pass/fail thresholds for live visual & geometric QA reports.
 pub const MAX_PROP_TIP_TO_MOUTH_ERROR_MM: f64 = 15.0;
+pub const MAX_PROP_TIP_TO_MOUTH_P95_MM: f64 = 20.0;
+pub const MAX_PROP_TIP_TO_MOUTH_MAX_MM: f64 = 25.0;
 pub const MAX_PROP_GRIP_TO_PH_HAND_ERROR_MM: f64 = 10.0;
 pub const MIN_ACTIVE_CURLED_FINGERS: u64 = 10;
 pub const MAX_TERRAIN_CLEARANCE_ERROR_MM: f64 = 15.0;
+pub const MAX_ELBOW_TWIST_DEG: f64 = 35.0;
+pub const MAX_ELBOW_TWIST_NON_HELPER_DEG: f64 = 80.0;
 
 fn lookup_field<'a>(root: &'a Value, key: &str) -> Option<&'a Value> {
     root.get("metrics")
@@ -16,10 +20,11 @@ fn lookup_field<'a>(root: &'a Value, key: &str) -> Option<&'a Value> {
         .or_else(|| root.get(key))
 }
 
-fn require_finite_f64(root: &Value, key: &str) -> Result<f64, String> {
-    let Some(val) = lookup_field(root, key) else {
-        return Err(format!("missing required metric `{key}`"));
-    };
+fn lookup_non_null<'a>(root: &'a Value, key: &str) -> Option<&'a Value> {
+    lookup_field(root, key).filter(|v| !v.is_null())
+}
+
+fn parse_finite_f64_value(val: &Value, key: &str) -> Result<f64, String> {
     let Some(n) = val.as_f64() else {
         return Err(format!("metric `{key}` must be a finite number (got {val})"));
     };
@@ -29,10 +34,7 @@ fn require_finite_f64(root: &Value, key: &str) -> Result<f64, String> {
     Ok(n)
 }
 
-fn require_u64(root: &Value, key: &str) -> Result<u64, String> {
-    let Some(val) = lookup_field(root, key) else {
-        return Err(format!("missing required metric `{key}`"));
-    };
+fn parse_u64_value(val: &Value, key: &str) -> Result<u64, String> {
     if let Some(u) = val.as_u64() {
         return Ok(u);
     }
@@ -44,6 +46,83 @@ fn require_u64(root: &Value, key: &str) -> Result<u64, String> {
     Err(format!(
         "metric `{key}` must be a non-negative integer (got {val})"
     ))
+}
+
+fn require_finite_f64(root: &Value, key: &str) -> Result<f64, String> {
+    let Some(val) = lookup_field(root, key) else {
+        return Err(format!("missing required metric `{key}`"));
+    };
+    parse_finite_f64_value(val, key)
+}
+
+fn require_u64(root: &Value, key: &str) -> Result<u64, String> {
+    let Some(val) = lookup_field(root, key) else {
+        return Err(format!("missing required metric `{key}`"));
+    };
+    parse_u64_value(val, key)
+}
+
+fn compute_probe_sample_stats(root: &Value) -> Option<(usize, f64, f64, f64)> {
+    let arr = root.get("probe_samples")?.as_array()?;
+    let ok_samples: Vec<&Value> = arr
+        .iter()
+        .filter(|s| {
+            s.get("ok").and_then(|v| v.as_bool()) == Some(true)
+                && s.get("prop_tip_to_mouth_error_mm")
+                    .and_then(|v| v.as_f64())
+                    .is_some_and(f64::is_finite)
+        })
+        .collect();
+    if ok_samples.is_empty() {
+        return None;
+    }
+    let contact_samples: Vec<&Value> = ok_samples
+        .iter()
+        .copied()
+        .filter(|s| {
+            s.get("prop_axial_depth_mm")
+                .and_then(|v| v.as_f64())
+                .is_some_and(|d| d.is_finite() && d >= -5.0)
+        })
+        .collect();
+    let active = if contact_samples.is_empty() {
+        &ok_samples
+    } else {
+        &contact_samples
+    };
+    let mut errs: Vec<f64> = active
+        .iter()
+        .filter_map(|s| {
+            s.get("prop_tip_to_mouth_error_mm")
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite())
+        })
+        .collect();
+    if errs.is_empty() {
+        return None;
+    }
+    errs.sort_by(f64::total_cmp);
+    let n = errs.len();
+    let mean = errs.iter().sum::<f64>() / n as f64;
+    let p95_idx = ((0.95 * n as f64).ceil() as usize)
+        .saturating_sub(1)
+        .min(n - 1);
+    let p95 = errs[p95_idx];
+    let max = errs[n - 1];
+    Some((n, mean, p95, max))
+}
+
+fn elbow_twist_limit_deg(root: &Value) -> f64 {
+    let explicit_flag = lookup_non_null(root, "has_forearm_roll_helper")
+        .or_else(|| {
+            root.get("skeleton_player")
+                .and_then(|s| s.get("has_forearm_roll_helper"))
+        })
+        .and_then(|v| v.as_bool());
+    if explicit_flag == Some(false) {
+        return MAX_ELBOW_TWIST_NON_HELPER_DEG;
+    }
+    MAX_ELBOW_TWIST_DEG
 }
 
 fn is_forbidden_facial_binding(name: &str) -> bool {
@@ -117,34 +196,92 @@ pub fn evaluate_live_report_value(root: &Value, path_label: Option<&str>) -> Dia
     let path = path_label.map(str::to_string);
 
     let mut passed_gates = 0u32;
-    let total_gates = 8u32;
+    let mut total_gates = 8u32;
 
-    // 1. prop_tip_to_mouth_error_mm < 15.0
+    // 1. prop_tip_to_mouth_error_mm < 15.0 AND multi-sample mean < 15.0, p95 < 20.0, max < 25.0
+    let sample_stats = compute_probe_sample_stats(root);
+    let explicit_mean = lookup_non_null(root, "prop_tip_to_mouth_mean_mm")
+        .map(|v| parse_finite_f64_value(v, "prop_tip_to_mouth_mean_mm"));
+    let explicit_p95 = lookup_non_null(root, "prop_tip_to_mouth_p95_mm")
+        .map(|v| parse_finite_f64_value(v, "prop_tip_to_mouth_p95_mm"));
+    let explicit_max = lookup_non_null(root, "prop_tip_to_mouth_max_mm")
+        .map(|v| parse_finite_f64_value(v, "prop_tip_to_mouth_max_mm"));
+
     match require_finite_f64(root, "prop_tip_to_mouth_error_mm") {
-        Ok(v) if (0.0..MAX_PROP_TIP_TO_MOUTH_ERROR_MM).contains(&v) => {
-            passed_gates += 1;
-            report.push(Diagnostic {
-                code: "I1201".into(),
-                severity: Severity::Info,
-                path: path.clone(),
-                field: Some("prop_tip_to_mouth_error_mm".into()),
-                message: format!(
-                    "PASS: prop_tip_to_mouth_error_mm = {v:.2} mm (< {MAX_PROP_TIP_TO_MOUTH_ERROR_MM:.1} mm)"
-                ),
-                hint: None,
-            });
-        }
         Ok(v) => {
-            report.push(Diagnostic {
-                code: "E1201".into(),
-                severity: Severity::Error,
-                path: path.clone(),
-                field: Some("prop_tip_to_mouth_error_mm".into()),
-                message: format!(
-                    "FAIL: prop_tip_to_mouth_error_mm = {v:.2} mm (must be in [0, {MAX_PROP_TIP_TO_MOUTH_ERROR_MM:.1}) mm)"
-                ),
-                hint: Some("Check live mouth landmark resolution and hand/arm IK corridor alignment.".into()),
-            });
+            let mut fail_reasons = Vec::new();
+            if !(0.0..MAX_PROP_TIP_TO_MOUTH_ERROR_MM).contains(&v) {
+                fail_reasons.push(format!(
+                    "prop_tip_to_mouth_error_mm = {v:.2} mm (must be in [0, {MAX_PROP_TIP_TO_MOUTH_ERROR_MM:.1}) mm)"
+                ));
+            }
+            if let Some(res) = explicit_mean {
+                match res {
+                    Ok(m) if (0.0..MAX_PROP_TIP_TO_MOUTH_ERROR_MM).contains(&m) => {}
+                    Ok(m) => fail_reasons.push(format!(
+                        "prop_tip_to_mouth_mean_mm = {m:.2} mm (>= {MAX_PROP_TIP_TO_MOUTH_ERROR_MM:.1} mm)"
+                    )),
+                    Err(e) => fail_reasons.push(e),
+                }
+            }
+            if let Some(res) = explicit_p95 {
+                match res {
+                    Ok(p) if (0.0..MAX_PROP_TIP_TO_MOUTH_P95_MM).contains(&p) => {}
+                    Ok(p) => fail_reasons.push(format!(
+                        "prop_tip_to_mouth_p95_mm = {p:.2} mm (>= {MAX_PROP_TIP_TO_MOUTH_P95_MM:.1} mm)"
+                    )),
+                    Err(e) => fail_reasons.push(e),
+                }
+            }
+            if let Some(res) = explicit_max {
+                match res {
+                    Ok(mx) if (0.0..MAX_PROP_TIP_TO_MOUTH_MAX_MM).contains(&mx) => {}
+                    Ok(mx) => fail_reasons.push(format!(
+                        "prop_tip_to_mouth_max_mm = {mx:.2} mm (>= {MAX_PROP_TIP_TO_MOUTH_MAX_MM:.1} mm)"
+                    )),
+                    Err(e) => fail_reasons.push(e),
+                }
+            }
+            if let Some((n, s_mean, s_p95, s_max)) = sample_stats {
+                if s_mean >= MAX_PROP_TIP_TO_MOUTH_ERROR_MM
+                    || s_p95 >= MAX_PROP_TIP_TO_MOUTH_P95_MM
+                    || s_max >= MAX_PROP_TIP_TO_MOUTH_MAX_MM
+                {
+                    fail_reasons.push(format!(
+                        "probe_samples ({n} contact samples): mean={s_mean:.2}mm (<{MAX_PROP_TIP_TO_MOUTH_ERROR_MM:.1}), p95={s_p95:.2}mm (<{MAX_PROP_TIP_TO_MOUTH_P95_MM:.1}), max={s_max:.2}mm (<{MAX_PROP_TIP_TO_MOUTH_MAX_MM:.1})"
+                    ));
+                }
+            }
+
+            if fail_reasons.is_empty() {
+                passed_gates += 1;
+                let detail = if let Some((n, s_mean, s_p95, s_max)) = sample_stats {
+                    format!(
+                        "PASS: prop_tip_to_mouth_error_mm = {v:.2} mm (n={n}, mean={s_mean:.2}, p95={s_p95:.2}, max={s_max:.2} mm)"
+                    )
+                } else {
+                    format!(
+                        "PASS: prop_tip_to_mouth_error_mm = {v:.2} mm (< {MAX_PROP_TIP_TO_MOUTH_ERROR_MM:.1} mm)"
+                    )
+                };
+                report.push(Diagnostic {
+                    code: "I1201".into(),
+                    severity: Severity::Info,
+                    path: path.clone(),
+                    field: Some("prop_tip_to_mouth_error_mm".into()),
+                    message: detail,
+                    hint: None,
+                });
+            } else {
+                report.push(Diagnostic {
+                    code: "E1201".into(),
+                    severity: Severity::Error,
+                    path: path.clone(),
+                    field: Some("prop_tip_to_mouth_error_mm".into()),
+                    message: format!("FAIL: {}", fail_reasons.join("; ")),
+                    hint: Some("Check live mouth landmark resolution, multi-sample corridor tracking, and hand/arm IK alignment.".into()),
+                });
+            }
         }
         Err(err) => {
             report.push(Diagnostic {
@@ -423,6 +560,113 @@ pub fn evaluate_live_report_value(root: &Value, path_label: Option<&str>) -> Dia
         }
     }
 
+    // 9. Optional telemetry gate: wrist_clamped_frames == 0 (when reported)
+    if let Some(val) = lookup_non_null(root, "wrist_clamped_frames").or_else(|| {
+        root.get("skeleton_player")
+            .and_then(|s| s.get("six_dof_wrist_clamped_count"))
+            .filter(|v| !v.is_null())
+    }) {
+        total_gates += 1;
+        match parse_u64_value(val, "wrist_clamped_frames") {
+            Ok(0) => {
+                passed_gates += 1;
+                report.push(Diagnostic {
+                    code: "I1209".into(),
+                    severity: Severity::Info,
+                    path: path.clone(),
+                    field: Some("wrist_clamped_frames".into()),
+                    message: "PASS: wrist_clamped_frames = 0".into(),
+                    hint: None,
+                });
+            }
+            Ok(v) => {
+                report.push(Diagnostic {
+                    code: "E1209".into(),
+                    severity: Severity::Error,
+                    path: path.clone(),
+                    field: Some("wrist_clamped_frames".into()),
+                    message: format!("FAIL: wrist_clamped_frames = {v} (must be 0)"),
+                    hint: Some("Verify `AlignNormal` free-roll selection and elbow swivel optimization keep wrist within physiological limits.".into()),
+                });
+            }
+            Err(err) => {
+                report.push(Diagnostic {
+                    code: "E1209".into(),
+                    severity: Severity::Error,
+                    path: path.clone(),
+                    field: Some("wrist_clamped_frames".into()),
+                    message: format!("FAIL: {err}"),
+                    hint: None,
+                });
+            }
+        }
+    }
+
+    // 10. Optional telemetry gate: max_elbow_twist_deg <= 35.0 (or <= 80.0 when non-helper)
+    if let Some(val) = lookup_non_null(root, "max_elbow_twist_deg").or_else(|| {
+        root.get("skeleton_player")
+            .and_then(|s| s.get("max_elbow_twist_deg"))
+            .filter(|v| !v.is_null())
+    }) {
+        total_gates += 1;
+        let limit_deg = elbow_twist_limit_deg(root);
+        match parse_finite_f64_value(val, "max_elbow_twist_deg") {
+            Ok(v) if (0.0..=limit_deg).contains(&v) => {
+                passed_gates += 1;
+                report.push(Diagnostic {
+                    code: "I1210".into(),
+                    severity: Severity::Info,
+                    path: path.clone(),
+                    field: Some("max_elbow_twist_deg".into()),
+                    message: format!(
+                        "PASS: max_elbow_twist_deg = {v:.2} deg (<= {limit_deg:.1} deg)"
+                    ),
+                    hint: None,
+                });
+            }
+            Ok(v) => {
+                report.push(Diagnostic {
+                    code: "E1210".into(),
+                    severity: Severity::Error,
+                    path: path.clone(),
+                    field: Some("max_elbow_twist_deg".into()),
+                    message: format!(
+                        "FAIL: max_elbow_twist_deg = {v:.2} deg (must be in [0, {limit_deg:.1}] deg)"
+                    ),
+                    hint: Some("Check forearm pronation sharing (60/40) and passive `RB_*_ForeArmRoll` skin follower.".into()),
+                });
+            }
+            Err(err) => {
+                report.push(Diagnostic {
+                    code: "E1210".into(),
+                    severity: Severity::Error,
+                    path: path.clone(),
+                    field: Some("max_elbow_twist_deg".into()),
+                    message: format!("FAIL: {err}"),
+                    hint: None,
+                });
+            }
+        }
+    }
+
+    // 11. Informational telemetry: pre_ik_vs_post_ik_err_mm
+    if let Some(val) = lookup_non_null(root, "pre_ik_vs_post_ik_err_mm").or_else(|| {
+        root.get("skeleton_player")
+            .and_then(|s| s.get("pre_ik_vs_post_ik_max_err_mm"))
+            .filter(|v| !v.is_null())
+    }) {
+        if let Ok(v) = parse_finite_f64_value(val, "pre_ik_vs_post_ik_err_mm") {
+            report.push(Diagnostic {
+                code: "I1211".into(),
+                severity: Severity::Info,
+                path: path.clone(),
+                field: Some("pre_ik_vs_post_ik_err_mm".into()),
+                message: format!("INFO: pre_ik_vs_post_ik_err_mm = {v:.2} mm"),
+                hint: None,
+            });
+        }
+    }
+
     if passed_gates == total_gates {
         report.push(Diagnostic {
             code: "I1200".into(),
@@ -658,5 +902,68 @@ mod tests {
         assert!(!rep.ok);
         assert!(rep.diagnostics.iter().any(|d| d.code == "E1202"));
         assert!(rep.diagnostics.iter().any(|d| d.code == "E1208"));
+    }
+
+    #[test]
+    fn fails_when_probe_samples_have_nine_bad_and_one_lucky_sample() {
+        let mut v = passing_report();
+        // Even if scalar metric was cherry-picked to 12.0 mm, multi-sample stats must reject it.
+        v["metrics"]["prop_tip_to_mouth_error_mm"] = json!(12.0);
+        let mut samples = Vec::new();
+        for _ in 0..9 {
+            samples.push(json!({
+                "ok": true,
+                "prop_axial_depth_mm": 12.0,
+                "prop_tip_to_mouth_error_mm": 33.0
+            }));
+        }
+        samples.push(json!({
+            "ok": true,
+            "prop_axial_depth_mm": 15.0,
+            "prop_tip_to_mouth_error_mm": 12.0
+        }));
+        v["probe_samples"] = json!(samples);
+
+        let rep = evaluate_live_report_value(&v, Some("cherry_picked.json"));
+        assert!(!rep.ok, "9 bad + 1 lucky sample must fail evaluation");
+        assert!(rep.diagnostics.iter().any(|d| d.code == "E1201"));
+    }
+
+    #[test]
+    fn passes_aligned_multi_sample_report_and_checks_wrist_and_elbow_gates() {
+        let mut v = passing_report();
+        v["metrics"]["prop_tip_to_mouth_error_mm"] = json!(8.5);
+        v["metrics"]["prop_tip_to_mouth_mean_mm"] = json!(8.5);
+        v["metrics"]["prop_tip_to_mouth_p95_mm"] = json!(14.2);
+        v["metrics"]["prop_tip_to_mouth_max_mm"] = json!(16.8);
+        v["metrics"]["wrist_clamped_frames"] = json!(0);
+        v["metrics"]["max_elbow_twist_deg"] = json!(12.0);
+        v["metrics"]["pre_ik_vs_post_ik_err_mm"] = json!(4.2);
+        v["probe_samples"] = json!([
+            { "ok": true, "prop_axial_depth_mm": 10.0, "prop_tip_to_mouth_error_mm": 6.0 },
+            { "ok": true, "prop_axial_depth_mm": 22.0, "prop_tip_to_mouth_error_mm": 8.0 },
+            { "ok": true, "prop_axial_depth_mm": 30.0, "prop_tip_to_mouth_error_mm": 14.2 },
+            { "ok": true, "prop_axial_depth_mm": 15.0, "prop_tip_to_mouth_error_mm": 5.8 }
+        ]);
+
+        let rep = evaluate_live_report_value(&v, Some("aligned.json"));
+        assert!(rep.ok, "aligned multi-sample report must pass: {:?}", rep.diagnostics);
+        assert!(rep.diagnostics.iter().any(|d| d.code == "I1201"));
+        assert!(rep.diagnostics.iter().any(|d| d.code == "I1209"));
+        assert!(rep.diagnostics.iter().any(|d| d.code == "I1210"));
+        assert!(rep.diagnostics.iter().any(|d| d.code == "I1211"));
+
+        // Wrist clamp > 0 or elbow twist > 35 deg must fail E1209 / E1210.
+        let mut bad_wrist = v.clone();
+        bad_wrist["metrics"]["wrist_clamped_frames"] = json!(3);
+        let rep_w = evaluate_live_report_value(&bad_wrist, None);
+        assert!(!rep_w.ok);
+        assert!(rep_w.diagnostics.iter().any(|d| d.code == "E1209"));
+
+        let mut bad_elbow = v;
+        bad_elbow["metrics"]["max_elbow_twist_deg"] = json!(41.5);
+        let rep_e = evaluate_live_report_value(&bad_elbow, None);
+        assert!(!rep_e.ok);
+        assert!(rep_e.diagnostics.iter().any(|d| d.code == "E1210"));
     }
 }

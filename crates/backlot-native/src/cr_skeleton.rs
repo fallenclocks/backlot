@@ -2,7 +2,7 @@
 //! generic multi-layer pose stacks (`Override` / `Additive`), rest-pose delta retargeting,
 //! physics/cloth bone preservation, cloth collider injection, and Euphoria handoff.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use backlot_bridge::{EntityHandle, SkeletonMetrics, TransformPod};
 use glam::{Quat, Vec3};
@@ -2272,9 +2272,15 @@ pub struct LiveSixDofEffector {
     /// Fraction `[0, 1]` of the out-of-comfort-reach deficit (`> 0.94 * (L1 + L2)`) absorbed
     /// upstream by clavicle (`<= 25 deg`) then spine3 (`<= 12 deg`). `0` disables reach sharing.
     pub spine_reach_share: f32,
+    /// Neutral elbow/knee local rotation (mid relative to upper) in the virtual T-pose frame
+    /// (`LiveRestBone::retarget_rest_local_rot` of `mid_idx`) used as the forearm twist reference.
+    pub mid_neutral_local_rot: [f32; 4],
     /// Neutral wrist local rotation (end relative to mid) in the virtual T-pose frame
     /// (`LiveRestBone::retarget_rest_local_rot` of `end_idx`) used as the wrist clamp reference.
     pub end_neutral_local_rot: [f32; 4],
+    /// Last solved elbow swivel (radians) persisted across ticks per `(actor, limb)` for smooth
+    /// temporal continuity (`0.0` initially).
+    pub prev_swivel_hint_rad: f32,
     /// Ergonomic wrist deviation clamp from `end_neutral_local_rot` in degrees (`<= 0` disables).
     pub max_wrist_deviation_deg: f32,
     /// Ergonomic minimum elbow/knee interior angle in degrees (`<= 0` disables).
@@ -2287,6 +2293,10 @@ pub struct LiveSixDofEffector {
     /// Orientation alignment mode matching `EffectorAlignMode::as_u8()`:
     /// `0 = PositionOnly`, `1 = AlignNormal` (swing-only matching canonical `+Y`), `2 = Full6DoF`.
     pub align_mode: u8,
+    /// Optional mid-forearm roll helper bone (`RB_L_ForeArmRoll` / `RB_R_ForeArmRoll`, composite
+    /// index, `-1` disables). When present, axial pronation/supination is driven on this twist
+    /// helper while the elbow hinge (`mid_idx`) stays twist-bounded (`<= 20 deg`).
+    pub forearm_roll_idx: i16,
 }
 
 impl Default for LiveSixDofEffector {
@@ -2307,11 +2317,14 @@ impl Default for LiveSixDofEffector {
             clavicle_idx: -1,
             spine3_idx: -1,
             spine_reach_share: 0.0,
+            mid_neutral_local_rot: [0.0, 0.0, 0.0, 1.0],
             end_neutral_local_rot: [0.0, 0.0, 0.0, 1.0],
+            prev_swivel_hint_rad: 0.0,
             max_wrist_deviation_deg: 0.0,
             min_elbow_interior_deg: 0.0,
             end_distal_axis_local: [0.0; 3],
             align_mode: 2,
+            forearm_roll_idx: -1,
         }
     }
 }
@@ -2825,6 +2838,11 @@ fn apply_live_two_bone_ik_pins_with_pelvis_delta(
     solved
 }
 
+/// Global telemetry: total number of 6-DoF solves where wrist flexion/pronation hit an ergonomic clamp.
+pub static SIX_DOF_WRIST_CLAMPED_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// Global telemetry: latest observed max elbow hinge axial twist (millidegrees) across solved arms.
+pub static MAX_ELBOW_TWIST_MILLIDEG: AtomicU32 = AtomicU32::new(0);
+
 /// Maximum upstream clavicle swing (deg) used for 6-DoF reach sharing.
 pub const SIX_DOF_MAX_CLAVICLE_SWING_DEG: f32 = 25.0;
 /// Maximum upstream spine3 (chest) swing (deg) used for 6-DoF reach sharing.
@@ -2840,44 +2858,24 @@ pub const SIX_DOF_WRIST_RELIEF_COMFORT_SWING_DEG: f32 = 22.0;
 /// Largest elbow swivel (deg) away from the animated bend plane that wrist relief may apply.
 pub const SIX_DOF_WRIST_RELIEF_MAX_SWIVEL_DEG: f32 = 80.0;
 
-fn smoothstep01(edge0: f32, edge1: f32, x: f32) -> f32 {
-    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-/// Ergonomic elbow-up guard: smoothly biases arm bend axes pointing more than `max_z` upward
-/// back toward the natural outward/downward `hint_axis`.
-fn guard_arm_bend_axis_elbow_up_limit(
-    bend_axis: Vec3,
-    dir: Vec3,
-    hint_axis: Vec3,
-    max_z: f32,
-) -> Vec3 {
-    if bend_axis.z <= max_z {
-        return bend_axis;
-    }
-    let span = (1.0 - max_z).max(0.05);
-    let t = ((bend_axis.z - max_z) / span).clamp(0.0, 1.0);
-    let s = t * t * (3.0 - 2.0 * t);
-    let blended = bend_axis.lerp(hint_axis, s);
-    let proj = blended - dir * blended.dot(dir);
-    if proj.is_finite() && proj.length_squared() > 1e-6 {
-        proj.normalize()
-    } else {
-        bend_axis
-    }
-}
-
-fn guard_arm_bend_axis_elbow_up(bend_axis: Vec3, dir: Vec3, hint_axis: Vec3) -> Vec3 {
-    guard_arm_bend_axis_elbow_up_limit(bend_axis, dir, hint_axis, 0.6)
-}
-
-/// Fraction of axial wrist twist redistributed onto the forearm (`mid_idx`) as pronation/supination.
-const SIX_DOF_FOREARM_ROLL_SHARE: f32 = 0.80;
-/// Maximum forearm pronation/supination roll (deg) transferred from the wrist in one solve.
+/// Fraction of axial wrist twist redistributed onto the forearm (`mid_idx`) on rigs without a
+/// dedicated `RB_*_ForeArmRoll` helper bone (`Forearm 60% + Hand 40%`).
+const SIX_DOF_FOREARM_ROLL_SHARE: f32 = 0.60;
+/// Maximum forearm pronation/supination roll (deg) transferred onto `mid_idx` on non-helper rigs.
 const SIX_DOF_MAX_FOREARM_ROLL_DEG: f32 = 75.0;
+/// Maximum axial twist (deg) permitted at the elbow hinge (`SKEL_*_Forearm`) relative to
+/// `mid_neutral_local_rot` when a dedicated mid-forearm roll helper bone (`RB_*_ForeArmRoll`)
+/// is present, preventing `MH_*_OuterElbow` corkscrewing.
+const SIX_DOF_MAX_ELBOW_HINGE_TWIST_DEG: f32 = 20.0;
+/// Fraction of total forearm pronation/supination mirrored in object space onto `RB_*_ForeArmRoll`.
+const SIX_DOF_HELPER_ROLL_SHARE: f32 = 0.50;
+/// Maximum local twist (deg) written to `RB_*_ForeArmRoll`.
+const SIX_DOF_HELPER_MAX_LOCAL_TWIST_DEG: f32 = 65.0;
+/// Maximum anatomical hand axial pronation/supination twist (deg) permitted independently of
+/// `max_wrist_deviation_deg` (flexion/deviation swing clamp).
+const SIX_DOF_MAX_AXIAL_PRONATION_DEG: f32 = 115.0;
 
-/// Extract the pure twist rotation component of `q` about unit `axis` (`q = twist * swing`).
+/// Extract the pure twist rotation component of `q` about unit `axis` (`q = swing * twist`).
 fn extract_axial_twist_quat(q: Quat, axis: Vec3) -> Quat {
     let qn = if q.w < 0.0 { -q } else { q };
     let v = Vec3::new(qn.x, qn.y, qn.z);
@@ -2890,85 +2888,372 @@ fn extract_axial_twist_quat(q: Quat, axis: Vec3) -> Quat {
     }
 }
 
-/// Signed angle (rad) about `dir` that rotates the unit vector `from` onto `to`; both are
-/// perpendicular to `dir`.
-fn signed_angle_about(dir: Vec3, from: Vec3, to: Vec3) -> f32 {
-    dir.dot(from.cross(to)).atan2(from.dot(to))
+/// Signed twist angle (radians in `[-pi, pi]`) of `q` about unit `axis`.
+#[inline]
+fn signed_twist_rad(q: Quat, axis: Vec3) -> f32 {
+    let tw = extract_axial_twist_quat(q, axis);
+    let qn = if tw.w < 0.0 { -tw } else { tw };
+    let v = Vec3::new(qn.x, qn.y, qn.z);
+    let ang = 2.0 * v.dot(axis).atan2(qn.w);
+    if ang.is_finite() { ang } else { 0.0 }
 }
 
-/// Elbow swivel (rad, signed about `dir`) that relieves the wrist of a solved two-bone arm.
+/// Convert a live RAGE `m_ObjectTransforms` bone rotation into Backlot canonical world space.
 ///
-/// The elbow of a solved arm can sit anywhere on a circle around the shoulder-to-wrist line
-/// `dir`. The animated bend plane picks one point; if that leaves the forearm more than
-/// [`SIX_DOF_WRIST_RELIEF_COMFORT_SWING_DEG`] away from the hand's `distal_obj` axis, this
-/// returns the smallest rotation toward the best point on the circle that brings the wrist
-/// back to the comfort angle. Returns `0` when the wrist is already comfortable, so authored
-/// elbows are kept. Fades out where the best point is ill-defined (hand axis along `dir`) or
-/// nearly opposite the animated elbow, so the result is continuous in its inputs.
-fn wrist_relief_swivel_rad(
-    dir: Vec3,
-    bend_axis: Vec3,
-    distal_obj: Vec3,
+/// Strips the pre-aligned `live_rest_obj_rot` (`rest_root_to_live_root * rest_obj_rot`) and
+/// conjugates by `R_z(pi)` uniformly for every bone (`SKEL_ROOT`, `Pelvis`, `Head`, limbs, etc.)
+/// so stage IK and inertializers see exact upright canonical world orientations.
+#[inline]
+pub(crate) fn live_object_rot_to_canonical_world_rot(
+    live_obj_rot: Quat,
+    live_rest_obj_arr: [f32; 4],
+    canon_root_q: Quat,
+) -> Quat {
+    let live_rest_obj_q = Quat::from_xyzw(
+        live_rest_obj_arr[0],
+        live_rest_obj_arr[1],
+        live_rest_obj_arr[2],
+        live_rest_obj_arr[3],
+    );
+    let delta_rage = if live_rest_obj_q.is_finite() && live_rest_obj_q.length_squared() > 1e-8 {
+        (live_obj_rot * live_rest_obj_q.normalize().conjugate()).normalize()
+    } else {
+        live_obj_rot
+    };
+    let delta_canon = Quat::from_xyzw(
+        -delta_rage.x,
+        -delta_rage.y,
+        delta_rage.z,
+        delta_rage.w,
+    );
+    (canon_root_q * delta_canon).normalize()
+}
+
+/// Exact inverse of [`live_object_rot_to_canonical_world_rot`].
+#[inline]
+fn canonical_world_rot_to_live_object_rot(
+    canon_world_rot: Quat,
+    live_rest_q: Quat,
+    canon_root_q: Quat,
+) -> Quat {
+    let delta_canon = (canon_root_q.conjugate() * canon_world_rot).normalize();
+    let delta_rage = Quat::from_xyzw(
+        -delta_canon.x,
+        -delta_canon.y,
+        delta_canon.z,
+        delta_canon.w,
+    );
+    (delta_rage * live_rest_q).normalize()
+}
+
+/// Decompose a local end-bone rotation relative to `end_neutral` into `(swing_rad, signed_twist_rad)`
+/// about `forearm_axis_opt`.
+#[inline]
+fn decompose_wrist_swing_and_twist(
+    target_end_local: Quat,
+    mut end_neutral: Quat,
+    forearm_axis_opt: Option<Vec3>,
+) -> (f32, f32) {
+    if end_neutral.dot(target_end_local) < 0.0 {
+        end_neutral = -end_neutral;
+    }
+    let delta = (target_end_local * end_neutral.conjugate()).normalize();
+    if let Some(fa) = forearm_axis_opt {
+        let twist = extract_axial_twist_quat(delta, fa);
+        let swing = (twist.conjugate() * delta).normalize();
+        let swing_ang = Quat::IDENTITY.angle_between(swing);
+        let twist_ang = signed_twist_rad(twist, fa);
+        (
+            if swing_ang.is_finite() { swing_ang } else { 0.0 },
+            twist_ang,
+        )
+    } else {
+        let ang = Quat::IDENTITY.angle_between(delta);
+        (if ang.is_finite() { ang } else { 0.0 }, 0.0)
+    }
+}
+
+/// Precomputed two-bone geometry for zero-alloc continuous elbow swivel evaluation.
+#[derive(Clone, Copy)]
+struct TwoBoneSwivelGeom {
+    upper_pos: Vec3,
+    upper_parent_rot: Quat,
+    upper_rot: Quat,
+    mid_rot: Quat,
+    v_upper_orig: Vec3,
+    v_lower_orig: Vec3,
+    upper_local_orig: Quat,
+    mid_local_orig: Quat,
     l1: f32,
     clamped_dist: f32,
+    dir: Vec3,
+    anim_bend_axis: Vec3,
     cos_alpha: f32,
     sin_alpha: f32,
-) -> f32 {
-    if !(dir.is_finite() && bend_axis.is_finite() && distal_obj.is_finite())
-        || distal_obj.length_squared() < 0.25
-        || sin_alpha < 1e-3
-    {
-        return 0.0;
-    }
-    let distal = distal_obj.normalize();
-    // Forearm direction for an elbow at `bend`: wrist minus elbow.
-    let along = clamped_dist - l1 * cos_alpha;
-    let swing_at = |bend: Vec3| -> f32 {
-        let forearm = dir * along - bend * (l1 * sin_alpha);
-        let len = forearm.length();
-        if len > 1e-6 {
-            (forearm / len).dot(distal).clamp(-1.0, 1.0).acos()
+}
+
+#[derive(Clone, Copy)]
+struct SwivelEvalSample {
+    bend: Vec3,
+    forearm_dir_obj: Vec3,
+    next_upper_local: Quat,
+    next_mid_local: Quat,
+    mid_obj_updated: Quat,
+}
+
+impl TwoBoneSwivelGeom {
+    #[inline]
+    fn eval_at_swivel(&self, psi: f32) -> Option<SwivelEvalSample> {
+        let q_swivel = if psi.abs() > 1e-6 {
+            Quat::from_axis_angle(self.dir, psi).normalize()
         } else {
-            0.0
+            Quat::IDENTITY
+        };
+        let bend = q_swivel.mul_vec3(self.anim_bend_axis);
+        let new_mid_pos = self.upper_pos
+            + self.dir * (self.l1 * self.cos_alpha)
+            + bend * (self.l1 * self.sin_alpha);
+        let new_end_pos = self.upper_pos + self.dir * self.clamped_dist;
+        let q_arc = safe_from_rotation_arc(
+            q_swivel.mul_vec3(self.v_upper_orig),
+            new_mid_pos - self.upper_pos,
+        )?;
+        let q_upper_obj = (q_arc * q_swivel).normalize();
+        let v_lower_after_upper = q_upper_obj.mul_vec3(self.v_lower_orig);
+        let forearm_vec_obj = new_end_pos - new_mid_pos;
+        let q_mid_obj = safe_from_rotation_arc(v_lower_after_upper, forearm_vec_obj)?;
+        let upper_local_delta =
+            (self.upper_parent_rot.conjugate() * q_upper_obj * self.upper_parent_rot).normalize();
+        let next_upper_local = (upper_local_delta * self.upper_local_orig).normalize();
+        let upper_obj_updated = (q_upper_obj * self.upper_rot).normalize();
+        let mid_local_delta =
+            (upper_obj_updated.conjugate() * q_mid_obj * upper_obj_updated).normalize();
+        let next_mid_local = (mid_local_delta * self.mid_local_orig).normalize();
+        if !(next_upper_local.is_finite() && next_mid_local.is_finite()) {
+            return None;
+        }
+        let q_total = (q_mid_obj * q_upper_obj).normalize();
+        let mid_obj_updated = (q_total * self.mid_rot).normalize();
+        let forearm_dir_obj = forearm_vec_obj.normalize_or_zero();
+        Some(SwivelEvalSample {
+            bend,
+            forearm_dir_obj,
+            next_upper_local,
+            next_mid_local,
+            mid_obj_updated,
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_two_bone_swivel_geom(
+    st: &SixDofChainState,
+    upper_local_orig: Quat,
+    mid_local_orig: Quat,
+    target_obj: Vec3,
+    pos_w: f32,
+    is_leg: bool,
+    min_elbow_interior_deg: f32,
+) -> Option<(TwoBoneSwivelGeom, f32, f32)> {
+    if !(target_obj.is_finite()
+        && st.upper_pos.is_finite()
+        && st.mid_pos.is_finite()
+        && st.end_pos.is_finite())
+    {
+        return None;
+    }
+    let eff_target_obj = st.end_pos.lerp(target_obj, pos_w);
+    let upper_pos = st.upper_pos;
+    let v_upper_orig = st.mid_pos - upper_pos;
+    let v_lower_orig = st.end_pos - st.mid_pos;
+    let l1 = v_upper_orig.length();
+    let l2 = v_lower_orig.length();
+    let to_target = eff_target_obj - upper_pos;
+    let raw_dist = to_target.length();
+    if !(l1.is_finite()
+        && l2.is_finite()
+        && l1 > 0.05
+        && l2 > 0.05
+        && to_target.is_finite()
+        && raw_dist.is_finite())
+    {
+        return None;
+    }
+    let mut clamped_dist = soft_stretch_ik_reach(raw_dist, l1, l2);
+    if min_elbow_interior_deg.is_finite() && min_elbow_interior_deg > 0.0 {
+        let cos_min = min_elbow_interior_deg.min(170.0).to_radians().cos();
+        let d_min_sq = l1 * l1 + l2 * l2 - 2.0 * l1 * l2 * cos_min;
+        if d_min_sq.is_finite() && d_min_sq > 0.0 {
+            let max_reach = 0.992 * (l1 + l2);
+            clamped_dist = clamped_dist.max(d_min_sq.sqrt().min(max_reach));
+        }
+    }
+    let dir = if raw_dist > 1e-5 {
+        to_target / raw_dist
+    } else {
+        Vec3::NEG_Z
+    };
+    let fallback_hint = if is_leg {
+        Vec3::Y
+    } else {
+        let side = if upper_pos.x >= 0.0 { 1.0 } else { -1.0 };
+        Vec3::new(side, -0.35, -0.65).normalize()
+    };
+    let hint_axis = {
+        let proj = fallback_hint - dir * fallback_hint.dot(dir);
+        if proj.is_finite() && proj.length_squared() > 1e-6 {
+            proj.normalize()
+        } else {
+            let alt = if dir.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+            dir.cross(alt).normalize_or(Vec3::X)
         }
     };
-    let comfort = SIX_DOF_WRIST_RELIEF_COMFORT_SWING_DEG.to_radians();
-    if swing_at(bend_axis) <= comfort {
-        return 0.0;
+    let cur_bend = v_upper_orig - dir * v_upper_orig.dot(dir);
+    let anim_bend_axis = if cur_bend.is_finite() && cur_bend.length_squared() > 1e-5 {
+        cur_bend.normalize()
+    } else {
+        hint_axis
+    };
+    let denom_alpha = 2.0 * l1 * clamped_dist;
+    if !denom_alpha.is_finite() || denom_alpha <= 1e-6 {
+        return None;
     }
-    // The forearm aligns best with the hand when the elbow sits opposite the hand axis's
-    // component perpendicular to `dir`.
-    let perp = distal - dir * distal.dot(dir);
-    let perp_len = perp.length();
-    if perp_len < 0.15 {
-        return 0.0;
-    }
-    let ideal = -perp / perp_len;
-    let full = signed_angle_about(dir, bend_axis, ideal);
-    if !full.is_finite() {
-        return 0.0;
-    }
-    let bend_at = |t: f32| Quat::from_axis_angle(dir, full * t).mul_vec3(bend_axis);
-    let t = if swing_at(bend_at(1.0)) > comfort {
+    let cos_alpha = ((l1 * l1 + clamped_dist * clamped_dist - l2 * l2) / denom_alpha).clamp(-1.0, 1.0);
+    let sin_alpha = (1.0 - cos_alpha * cos_alpha).max(0.0).sqrt();
+    Some((
+        TwoBoneSwivelGeom {
+            upper_pos,
+            upper_parent_rot: st.upper_parent_rot,
+            upper_rot: st.upper_rot,
+            mid_rot: st.mid_rot,
+            v_upper_orig,
+            v_lower_orig,
+            upper_local_orig,
+            mid_local_orig,
+            l1,
+            clamped_dist,
+            dir,
+            anim_bend_axis,
+            cos_alpha,
+            sin_alpha,
+        },
+        raw_dist,
+        l1 + l2,
+    ))
+}
+
+/// Evaluate continuous $C^1$ elbow swivel $\psi \in [-\pi, \pi]$ minimizing wrist swing/twist
+/// excess, elbow-up posture excess, deviation from animated bend plane, and temporal delta.
+#[allow(clippy::too_many_arguments)]
+fn solve_continuous_elbow_swivel(
+    geom: &TwoBoneSwivelGeom,
+    target_live_obj_opt: Option<Quat>,
+    pm_rot: Quat,
+    desired_distal_world_opt: Option<Vec3>,
+    end_neutral: Quat,
+    forearm_axis_opt: Option<Vec3>,
+    enable_wrist_relief: bool,
+    prev_swivel_hint_rad: f32,
+    coarse_samples: usize,
+    refine_iters: usize,
+) -> (f32, Option<SwivelEvalSample>) {
+    let comfort_swing = SIX_DOF_WRIST_RELIEF_COMFORT_SWING_DEG.to_radians();
+    let comfort_twist = 105.0_f32.to_radians();
+    let max_swivel = SIX_DOF_WRIST_RELIEF_MAX_SWIVEL_DEG.to_radians();
+    let prev_psi = if prev_swivel_hint_rad.is_finite() {
+        prev_swivel_hint_rad.clamp(-max_swivel, max_swivel)
+    } else {
+        0.0
+    };
+    let w_swing = if enable_wrist_relief
+        && (target_live_obj_opt.is_some() || desired_distal_world_opt.is_some())
+    {
+        24.0
+    } else {
+        0.0
+    };
+    let w_twist = if enable_wrist_relief && target_live_obj_opt.is_some() {
         1.0
     } else {
-        // Swing falls monotonically along the arc toward `ideal`: bisect for the comfort angle.
-        let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
-        for _ in 0..14 {
-            let mid = 0.5 * (lo + hi);
-            if swing_at(bend_at(mid)) > comfort {
-                lo = mid;
-            } else {
-                hi = mid;
+        0.0
+    };
+    let w_up = 0.05;
+    let w_anim = 0.04;
+    let w_temp = 0.35;
+
+    let eval_cost = |psi: f32| -> Option<(f32, SwivelEvalSample)> {
+        let solved = geom.eval_at_swivel(psi)?;
+        let up_ex = (solved.bend.z - 0.35).max(0.0);
+        let mut cost = w_up * up_ex * up_ex + w_anim * psi * psi + w_temp * (psi - prev_psi) * (psi - prev_psi);
+        if w_swing > 0.0 {
+            if let Some(desired_distal_w) = desired_distal_world_opt {
+                let forearm_w = pm_rot.mul_vec3(solved.forearm_dir_obj).normalize_or_zero();
+                if forearm_w.length_squared() > 1e-6 && desired_distal_w.length_squared() > 1e-6 {
+                    let swing_ang = forearm_w.angle_between(desired_distal_w.normalize());
+                    let swing_ex = (swing_ang - comfort_swing).max(0.0);
+                    cost += w_swing * swing_ex * swing_ex;
+                }
+            } else if let Some(target_live_obj) = target_live_obj_opt {
+                let target_end_local = (solved.mid_obj_updated.conjugate() * target_live_obj).normalize();
+                let (swing_ang, twist_ang) =
+                    decompose_wrist_swing_and_twist(target_end_local, end_neutral, forearm_axis_opt);
+                let swing_ex = (swing_ang - comfort_swing).max(0.0);
+                let twist_ex = (twist_ang.abs() - comfort_twist).max(0.0);
+                cost += w_swing * swing_ex * swing_ex + w_twist * twist_ex * twist_ex;
+            }
+            if desired_distal_world_opt.is_some() {
+                if let Some(target_live_obj) = target_live_obj_opt {
+                    let target_end_local = (solved.mid_obj_updated.conjugate() * target_live_obj).normalize();
+                    let (_, twist_ang) =
+                        decompose_wrist_swing_and_twist(target_end_local, end_neutral, forearm_axis_opt);
+                    let twist_ex = (twist_ang.abs() - comfort_twist).max(0.0);
+                    cost += w_twist * twist_ex * twist_ex;
+                }
             }
         }
-        hi
+        Some((cost, solved))
     };
-    let fade_axis = smoothstep01(0.15, 0.35, perp_len);
-    let fade_opposite =
-        1.0 - smoothstep01(120.0_f32.to_radians(), 170.0_f32.to_radians(), full.abs());
-    let max_swivel = SIX_DOF_WRIST_RELIEF_MAX_SWIVEL_DEG.to_radians();
-    (full * t * fade_axis * fade_opposite).clamp(-max_swivel, max_swivel)
+
+    let mut best_psi = 0.0_f32;
+    let mut best_res = eval_cost(0.0);
+    if let Some((c0, _)) = best_res {
+        if c0 <= 1e-9 {
+            return (0.0, best_res.map(|(_, s)| s));
+        }
+    }
+
+    let consider = |psi: f32,
+                    best_psi: &mut f32,
+                    best_res: &mut Option<(f32, SwivelEvalSample)>| {
+        if let Some((c, s)) = eval_cost(psi) {
+            if best_res.is_none_or(|(bc, _)| c < bc) {
+                *best_psi = psi;
+                *best_res = Some((c, s));
+            }
+        }
+    };
+
+    if prev_psi.abs() > 1e-4 {
+        consider(prev_psi, &mut best_psi, &mut best_res);
+    }
+    let n = coarse_samples.max(4);
+    let step0 = (2.0 * max_swivel) / n as f32;
+    for i in 0..=n {
+        let psi = -max_swivel + step0 * (i as f32);
+        consider(psi, &mut best_psi, &mut best_res);
+    }
+
+    let mut half_span = step0;
+    for _ in 0..refine_iters {
+        let center = best_psi;
+        for k in [-2.0_f32, -1.0, 1.0, 2.0] {
+            let psi = (center + k * (half_span * 0.5)).clamp(-max_swivel, max_swivel);
+            consider(psi, &mut best_psi, &mut best_res);
+        }
+        half_span *= 0.38;
+    }
+
+    (best_psi, best_res.map(|(_, s)| s))
 }
 
 /// Mutable zero-allocation working copy of one 6-DoF chain's object-space state so upstream
@@ -3071,22 +3356,34 @@ fn write_local_rot(local: &mut RageTransformV, q: Quat) -> bool {
 /// Zero-allocation Stage-2 6-DoF limb effector solver running directly on a live `RageTransformV`
 /// skeleton (`crFrame::FastPoseAndUpdate` / `crSkeleton::Update`).
 ///
-/// Compensates for any non-zero canonical socket `source_offset_local` (e.g. a held bottle tip
-/// extending from `SKEL_R_Hand`), optionally shares out-of-reach deficits upstream through
-/// `clavicle_idx` (`<= 25 deg`) and `spine3_idx` (`<= 12 deg`) scaled by `spine_reach_share`,
-/// solves analytic 2-bone IK along the live limb's natural bend plane using `soft_stretch_ik_reach`
-/// with an ergonomic minimum elbow interior angle and elbow-up pole guard, and blends the end
-/// bone's orientation to the exact inverse of `live_object_rot_to_canonical_world_rot` (using the
-/// bijective `end_live_rest_obj_rot` populated from `LiveRestBone::retarget_obj_rot`) with an
-/// optional ergonomic wrist deviation clamp around `end_neutral_local_rot`.
-///
-/// Spine3 reach sharing is applied at most once per call (first requesting effector wins); later
-/// effectors declaring the same `spine3_idx` see that rotation pre-applied so both arms stay exact.
+/// Uses a continuous $C^1$ elbow swivel optimizer (zero-alloc), analytic `AlignNormal` free-roll +
+/// lever-arm solver, single damped `Full6DoF` wrist-clamp lever-arm re-solve, and clean forearm
+/// pronation / `RB_*_ForeArmRoll` distribution relative to `mid_neutral_local_rot` and
+/// `end_neutral_local_rot`.
 pub fn apply_live_six_dof_effectors(
     local_transforms: &mut [RageTransformV],
     object_transforms: &[RageTransformV],
     parent_matrix: &RageMat34V,
     effectors: &[Option<LiveSixDofEffector>; 4],
+) -> usize {
+    let mut swivels = [0.0f32; 4];
+    apply_live_six_dof_effectors_with_swivels(
+        local_transforms,
+        object_transforms,
+        parent_matrix,
+        effectors,
+        &mut swivels,
+    )
+}
+
+/// Variant of [`apply_live_six_dof_effectors`] that outputs the solved elbow swivel angle (rad)
+/// per limb slot into `out_swivels` for zero-alloc temporal persistence across frames.
+pub fn apply_live_six_dof_effectors_with_swivels(
+    local_transforms: &mut [RageTransformV],
+    object_transforms: &[RageTransformV],
+    parent_matrix: &RageMat34V,
+    effectors: &[Option<LiveSixDofEffector>; 4],
+    out_swivels: &mut [f32; 4],
 ) -> usize {
     if !rage_mat34v_is_valid(parent_matrix) {
         return 0;
@@ -3097,12 +3394,14 @@ pub fn apply_live_six_dof_effectors(
         .rotation_quat();
     let canon_root_q = (pm_q * Quat::from_rotation_z(core::f32::consts::PI)).normalize();
     let mut solved = 0usize;
+    let mut saw_arm = false;
+    let mut call_max_elbow_twist_deg = 0.0_f32;
     // `(spine3_idx, q_spine_obj, spine_pivot_obj)` applied earlier in this call.
     let mut spine_applied: Option<(usize, Quat, Vec3)> = None;
     let n_local = local_transforms.len();
     let n_obj = object_transforms.len();
 
-    for eff_opt in effectors {
+    for (slot_i, eff_opt) in effectors.iter().enumerate() {
         let Some(eff) = eff_opt else {
             continue;
         };
@@ -3177,30 +3476,228 @@ pub fn apply_live_six_dof_effectors(
             }
         }
 
-        let live_rest_q = quat_from_arr_or_identity(eff.end_live_rest_obj_rot);
-        let cur_delta_rage = (st.end_rot * live_rest_q.conjugate()).normalize();
-        let cur_delta_canon = Quat::from_xyzw(
-            -cur_delta_rage.x,
-            -cur_delta_rage.y,
-            cur_delta_rage.z,
-            cur_delta_rage.w,
-        );
-        let cur_end_canon_world = (canon_root_q * cur_delta_canon).normalize();
+        let orig_upper_local = local_transforms[upper_idx].rotation_quat();
+        let orig_mid_local = local_transforms[mid_idx].rotation_quat();
+        let orig_end_local = local_transforms[end_idx].rotation_quat();
+        let roll_helper_idx = if !eff.is_leg && eff.forearm_roll_idx >= 0 {
+            let idx = eff.forearm_roll_idx as usize;
+            (idx < n_local && idx != mid_idx && idx != end_idx).then_some(idx)
+        } else {
+            None
+        };
+        let forearm_axis_opt = if !eff.is_leg {
+            let forearm_vec = local_transforms[end_idx].translation_vec3();
+            (forearm_vec.is_finite() && forearm_vec.length_squared() > 1e-6)
+                .then(|| forearm_vec.normalize())
+        } else {
+            None
+        };
+        let mid_neutral = quat_from_arr_or_identity(eff.mid_neutral_local_rot);
+        let end_neutral = quat_from_arr_or_identity(eff.end_neutral_local_rot);
+        let distal_local = Vec3::from_array(eff.end_distal_axis_local);
+        let has_distal_relief =
+            !eff.is_leg && distal_local.is_finite() && distal_local.length_squared() > 0.25;
 
+        let live_rest_q = quat_from_arr_or_identity(eff.end_live_rest_obj_rot);
+        let cur_end_canon_world =
+            live_object_rot_to_canonical_world_rot(st.end_rot, live_rest_q.to_array(), canon_root_q);
         let src_rot_loc = quat_from_arr_or_identity(eff.source_rot_local);
+        let src_off_raw = Vec3::from_array(eff.source_offset_local);
+        let src_off = if src_off_raw.is_finite() {
+            src_off_raw
+        } else {
+            Vec3::ZERO
+        };
+        let has_src_off = src_off.length_squared() > 1e-10;
+
         let desired_end_canon_world = eff.target_rot_canon_world.and_then(|arr| {
             let q = Quat::from_xyzw(arr[0], arr[1], arr[2], arr[3]);
             (q.is_finite() && q.length_squared() > 1e-8).then(|| {
                 let q_norm = q.normalize();
                 let full_q = (q_norm * src_rot_loc.conjugate()).normalize();
                 if eff.align_mode == 1 {
-                    // AlignNormal: swing-only alignment matching the SOCKET's canonical `+Y` axis
-                    // (`cur_end * src_rot_loc * +Y` -> `target_rot * +Y`), preserving hand roll.
+                    // AlignNormal: minimal swing taking socket `+Y` (`(cur_end * src_rot) * +Y`)
+                    // to `tgt_axis = q_norm * +Y`, then optimize free roll `phi` around `tgt_axis`
+                    // jointly over wrist comfort + lever-arm reach in one analytic pass.
                     let cur_axis = (cur_end_canon_world * src_rot_loc).mul_vec3(Vec3::Y);
-                    let tgt_axis = q_norm.mul_vec3(Vec3::Y);
-                    safe_from_rotation_arc(cur_axis, tgt_axis)
+                    let tgt_axis = q_norm.mul_vec3(Vec3::Y).normalize_or(Vec3::Y);
+                    let q_base_end = safe_from_rotation_arc(cur_axis, tgt_axis)
                         .map(|swing| (swing * cur_end_canon_world).normalize())
-                        .unwrap_or(full_q)
+                        .unwrap_or(full_q);
+
+                    let swing_comfort = 50.0_f32.to_radians();
+                    let twist_comfort = if roll_helper_idx.is_some() {
+                        75.0_f32.to_radians()
+                    } else {
+                        60.0_f32.to_radians()
+                    };
+
+                    let eval_phi = |phi: f32| -> f32 {
+                        let q_end = (Quat::from_axis_angle(tgt_axis, phi) * q_base_end).normalize();
+                        let mut tq = q_end;
+                        if cur_end_canon_world.dot(tq) < 0.0 {
+                            tq = -tq;
+                        }
+                        let q_eff = if ori_w > 1e-4 {
+                            cur_end_canon_world.slerp(tq, ori_w).normalize()
+                        } else {
+                            cur_end_canon_world
+                        };
+                        let target_live_cand =
+                            canonical_world_rot_to_live_object_rot(q_eff, live_rest_q, canon_root_q);
+                        let (mid_obj_cand, mid_local_cand, cand_psi, cand_bend_z, reach_ex) = if pos_w > 1e-4 {
+                            let wrist_world = if has_src_off {
+                                target_world - q_eff.mul_vec3(src_off)
+                            } else {
+                                target_world
+                            };
+                            let target_obj = world_to_entity_object(parent_matrix, wrist_world);
+                            if let Some((geom, raw_dist, total_len)) = prepare_two_bone_swivel_geom(
+                                &st,
+                                orig_upper_local,
+                                orig_mid_local,
+                                target_obj,
+                                pos_w,
+                                eff.is_leg,
+                                eff.min_elbow_interior_deg,
+                            ) {
+                                let rex = (raw_dist - 0.94 * total_len).max(0.0);
+                                let (psi_c, sample_opt) = if !eff.is_leg {
+                                    let pm_r = parent_matrix
+                                        .to_bone_matrix_3x4()
+                                        .to_transform_pod()
+                                        .rotation_quat();
+                                    let d_w = has_distal_relief
+                                        .then(|| q_eff.mul_vec3(distal_local.normalize()));
+                                    solve_continuous_elbow_swivel(
+                                        &geom,
+                                        Some(target_live_cand),
+                                        pm_r,
+                                        d_w,
+                                        end_neutral,
+                                        forearm_axis_opt,
+                                        has_distal_relief,
+                                        eff.prev_swivel_hint_rad,
+                                        16,
+                                        4,
+                                    )
+                                } else {
+                                    (0.0, geom.eval_at_swivel(0.0))
+                                };
+                                sample_opt.map_or(
+                                    (st.mid_rot, orig_mid_local, 0.0, 0.0, rex),
+                                    |s| (s.mid_obj_updated, s.next_mid_local, psi_c, s.bend.z, rex),
+                                )
+                            } else {
+                                (st.mid_rot, orig_mid_local, 0.0, 0.0, 0.0)
+                            }
+                        } else {
+                            (st.mid_rot, orig_mid_local, 0.0, 0.0, 0.0)
+                        };
+                        let target_end_local_cand =
+                            (mid_obj_cand.conjugate() * target_live_cand).normalize();
+                        let (_swing_ang, twist_ang) = decompose_wrist_swing_and_twist(
+                            target_end_local_cand,
+                            end_neutral,
+                            forearm_axis_opt,
+                        );
+                        let post_roll_end_local = if let Some(fa) = forearm_axis_opt {
+                            let mid_twist_cur = extract_axial_twist_quat(mid_local_cand, fa);
+                            let mid_twist_neutral = extract_axial_twist_quat(mid_neutral, fa);
+                            let mid_twist_delta_rad = signed_twist_rad(
+                                (mid_twist_neutral.conjugate() * mid_twist_cur).normalize(),
+                                fa,
+                            );
+                            let delta_mid = if roll_helper_idx.is_some() {
+                                let max_elbow = SIX_DOF_MAX_ELBOW_HINGE_TWIST_DEG.to_radians();
+                                mid_twist_delta_rad.clamp(-max_elbow, max_elbow)
+                                    - mid_twist_delta_rad
+                            } else {
+                                let total_twist = mid_twist_delta_rad + twist_ang;
+                                let max_roll = SIX_DOF_MAX_FOREARM_ROLL_DEG.to_radians();
+                                let goal_mid = (total_twist * SIX_DOF_FOREARM_ROLL_SHARE)
+                                    .clamp(-max_roll, max_roll);
+                                (goal_mid - mid_twist_delta_rad) * ori_w
+                            };
+                            let q_roll = Quat::from_axis_angle(fa, delta_mid).normalize();
+                            (q_roll.conjugate() * target_end_local_cand).normalize()
+                        } else {
+                            target_end_local_cand
+                        };
+                        let (post_swing, post_twist) = decompose_wrist_swing_and_twist(
+                            post_roll_end_local,
+                            end_neutral,
+                            forearm_axis_opt,
+                        );
+                        let swing_ex = (post_swing - swing_comfort).max(0.0);
+                        let twist_ex = (post_twist.abs() - twist_comfort).max(0.0);
+                        let clamp_pen = if eff.max_wrist_deviation_deg.is_finite()
+                            && eff.max_wrist_deviation_deg > 0.0
+                        {
+                            let max_dev = eff.max_wrist_deviation_deg.min(180.0).to_radians();
+                            if roll_helper_idx.is_some() && forearm_axis_opt.is_some() {
+                                let max_twist = SIX_DOF_MAX_AXIAL_PRONATION_DEG.to_radians();
+                                let s_ex = (post_swing - (max_dev - 0.10).max(0.0)).max(0.0);
+                                let t_ex = (post_twist.abs() - (max_twist - 0.10).max(0.0)).max(0.0);
+                                500.0 * (s_ex * s_ex + t_ex * t_ex)
+                            } else {
+                                let mut neutral = end_neutral;
+                                if neutral.dot(post_roll_end_local) < 0.0 {
+                                    neutral = -neutral;
+                                }
+                                let dev = neutral.angle_between(post_roll_end_local);
+                                let dev_ex = (dev - (max_dev - 0.12).max(0.0)).max(0.0);
+                                500.0 * dev_ex * dev_ex
+                            }
+                        } else {
+                            0.0
+                        };
+                        let max_swivel = SIX_DOF_WRIST_RELIEF_MAX_SWIVEL_DEG.to_radians();
+                        let prev_psi = if eff.prev_swivel_hint_rad.is_finite() {
+                            eff.prev_swivel_hint_rad.clamp(-max_swivel, max_swivel)
+                        } else {
+                            0.0
+                        };
+                        let up_ex = (cand_bend_z - 0.35).max(0.0);
+                        let swivel_pen = 0.50 * (cand_psi - prev_psi) * (cand_psi - prev_psi)
+                            + 0.04 * cand_psi * cand_psi
+                            + 0.05 * up_ex * up_ex;
+                        8.0 * swing_ex * swing_ex
+                            + 3.0 * twist_ex * twist_ex
+                            + clamp_pen
+                            + swivel_pen
+                            + 100.0 * reach_ex * reach_ex
+                            + 0.02 * phi * phi
+                    };
+
+                    let mut best_phi = 0.0_f32;
+                    let mut best_cost = eval_phi(0.0);
+                    if best_cost > 1e-9 {
+                        let step0 = (2.0 * core::f32::consts::PI) / 24.0;
+                        for i in 0..24 {
+                            let phi = -core::f32::consts::PI + step0 * (i as f32 + 0.5);
+                            let c = eval_phi(phi);
+                            if c.is_finite() && c < best_cost {
+                                best_cost = c;
+                                best_phi = phi;
+                            }
+                        }
+                        let mut half_span = step0;
+                        for _ in 0..5 {
+                            let center = best_phi;
+                            for k in [-2.0_f32, -1.0, 1.0, 2.0] {
+                                let phi = (center + k * (half_span * 0.5))
+                                    .clamp(-core::f32::consts::PI, core::f32::consts::PI);
+                                let c = eval_phi(phi);
+                                if c.is_finite() && c < best_cost {
+                                    best_cost = c;
+                                    best_phi = phi;
+                                }
+                            }
+                            half_span *= 0.38;
+                        }
+                    }
+                    (Quat::from_axis_angle(tgt_axis, best_phi) * q_base_end).normalize()
                 } else {
                     full_q
                 }
@@ -3216,8 +3713,7 @@ pub fn apply_live_six_dof_effectors(
             _ => cur_end_canon_world,
         };
 
-        let src_off = Vec3::from_array(eff.source_offset_local);
-        let end_target_world = if src_off.is_finite() && src_off.length_squared() > 1e-10 {
+        let end_target_world = if has_src_off {
             target_world - eff_end_orient_canon.mul_vec3(src_off)
         } else {
             target_world
@@ -3259,8 +3755,6 @@ pub fn apply_live_six_dof_effectors(
                             SIX_DOF_MAX_CLAVICLE_SWING_DEG.to_radians(),
                         ) {
                             let q_c = Quat::IDENTITY.slerp(q_c_full, pos_w).normalize();
-                            // `P_clav = R_clav * L_clav^-1` stays exact even after an earlier
-                            // spine3 rotation (both sides were pre-rotated together).
                             let l_c = local_transforms[c].rotation_quat();
                             let p_c = (st.clav_rot * l_c.conjugate()).normalize();
                             let next_c = ((p_c.conjugate() * q_c * p_c).normalize() * l_c).normalize();
@@ -3301,310 +3795,330 @@ pub fn apply_live_six_dof_effectors(
             }
         }
 
-        let st_pre_2bone = st;
-        let orig_upper_local = local_transforms[upper_idx].rotation_quat();
-        let orig_mid_local = local_transforms[mid_idx].rotation_quat();
-        let orig_end_local = local_transforms[end_idx].rotation_quat();
-        let mut iter_end_target_world = end_target_world;
-        let mut prev_secant: Option<(Vec3, Vec3)> = None;
+        let target_live_obj_opt = if ori_w > 1e-4 && desired_end_canon_world.is_some() {
+            Some(canonical_world_rot_to_live_object_rot(
+                eff_end_orient_canon,
+                live_rest_q,
+                canon_root_q,
+            ))
+        } else {
+            None
+        };
 
-        for iter in 0..8 {
-            if iter >= 1 {
-                st = st_pre_2bone;
-                write_local_rot(&mut local_transforms[upper_idx], orig_upper_local);
-                write_local_rot(&mut local_transforms[mid_idx], orig_mid_local);
-                write_local_rot(&mut local_transforms[end_idx], orig_end_local);
+        let pm_rot = parent_matrix
+            .to_bone_matrix_3x4()
+            .to_transform_pod()
+            .rotation_quat();
+        let desired_distal_world_opt = if has_distal_relief {
+            desired_end_canon_world.map(|q| q.mul_vec3(distal_local.normalize()))
+        } else {
+            None
+        };
+
+        let mut mid_obj_updated = st.mid_rot;
+        let mut solved_psi = 0.0_f32;
+
+        if pos_w > 1e-4 {
+            let target_obj = world_to_entity_object(parent_matrix, end_target_world);
+            if let Some((geom, _, _)) = prepare_two_bone_swivel_geom(
+                &st,
+                orig_upper_local,
+                orig_mid_local,
+                target_obj,
+                pos_w,
+                eff.is_leg,
+                eff.min_elbow_interior_deg,
+            ) {
+                let (psi, solved_two_bone) = if !eff.is_leg {
+                    solve_continuous_elbow_swivel(
+                        &geom,
+                        target_live_obj_opt,
+                        pm_rot,
+                        desired_distal_world_opt,
+                        end_neutral,
+                        forearm_axis_opt,
+                        has_distal_relief,
+                        eff.prev_swivel_hint_rad,
+                        16,
+                        4,
+                    )
+                } else {
+                    (0.0, geom.eval_at_swivel(0.0))
+                };
+                solved_psi = psi;
+                if let Some(sample) = solved_two_bone {
+                    write_local_rot(&mut local_transforms[upper_idx], sample.next_upper_local);
+                    write_local_rot(&mut local_transforms[mid_idx], sample.next_mid_local);
+                    mid_obj_updated = sample.mid_obj_updated;
+                    touched = true;
+                }
             }
-            let mut mid_obj_updated = st.mid_rot;
+        }
+        if !eff.is_leg && slot_i < 4 {
+            out_swivels[slot_i] = solved_psi;
+        }
 
-            if pos_w > 1e-4 {
-                let target_obj = world_to_entity_object(parent_matrix, iter_end_target_world);
-                if target_obj.is_finite()
-                    && st.upper_pos.is_finite()
-                    && st.mid_pos.is_finite()
-                    && st.end_pos.is_finite()
-                {
-                    // Pre-blend end-effector position in object space before solving the 2-bone
-                    // triangle so partial weights interpolate linearly with zero arc distortion.
-                    let eff_target_obj = st.end_pos.lerp(target_obj, pos_w);
-                    // --- Analytic 2-bone IK with ergonomic elbow clamp. ---
-                    let upper_pos = st.upper_pos;
-                    let mid_pos = st.mid_pos;
-                    let end_pos = st.end_pos;
-                    let v_upper_orig = mid_pos - upper_pos;
-                    let v_lower_orig = end_pos - mid_pos;
-                    let l1 = v_upper_orig.length();
-                    let l2 = v_lower_orig.length();
-                    let to_target = eff_target_obj - upper_pos;
-                    let raw_dist = to_target.length();
-                    if l1.is_finite()
-                        && l2.is_finite()
-                        && l1 > 0.05
-                        && l2 > 0.05
-                        && to_target.is_finite()
-                        && raw_dist.is_finite()
-                    {
-                        let mut clamped_dist = soft_stretch_ik_reach(raw_dist, l1, l2);
-                        if eff.min_elbow_interior_deg.is_finite() && eff.min_elbow_interior_deg > 0.0 {
-                            let cos_min = eff.min_elbow_interior_deg.min(170.0).to_radians().cos();
-                            let d_min_sq = l1 * l1 + l2 * l2 - 2.0 * l1 * l2 * cos_min;
-                            if d_min_sq.is_finite() && d_min_sq > 0.0 {
-                                let max_reach = 0.992 * (l1 + l2);
-                                clamped_dist = clamped_dist.max(d_min_sq.sqrt().min(max_reach));
+        let mut wrist_was_clamped = false;
+        if ori_w > 1e-4 {
+            if let Some(target_end_canon) = desired_end_canon_world {
+                let target_live_obj =
+                    canonical_world_rot_to_live_object_rot(target_end_canon, live_rest_q, canon_root_q);
+                let mut target_end_local =
+                    (mid_obj_updated.conjugate() * target_live_obj).normalize();
+                let mut cur_end_local = orig_end_local;
+
+                if let Some(forearm_axis) = forearm_axis_opt {
+                    let cur_mid = local_transforms[mid_idx].rotation_quat();
+                    let mid_twist_cur = extract_axial_twist_quat(cur_mid, forearm_axis);
+                    let mid_twist_neutral = extract_axial_twist_quat(mid_neutral, forearm_axis);
+                    let mid_twist_delta =
+                        (mid_twist_neutral.conjugate() * mid_twist_cur).normalize();
+                    let mid_twist_delta_rad = signed_twist_rad(mid_twist_delta, forearm_axis);
+                    let hand_delta_pre = (target_end_local * end_neutral.conjugate()).normalize();
+                    let hand_twist_delta_rad = signed_twist_rad(hand_delta_pre, forearm_axis);
+                    let total_desired_twist_rad = mid_twist_delta_rad + hand_twist_delta_rad;
+
+                    if roll_helper_idx.is_some() {
+                        // RAGE 8/9 rigs with `RB_*_ForeArmRoll`: keep elbow hinge axial twist
+                        // relative to `mid_neutral_local_rot` within `<= 20 deg` so `MH_*_OuterElbow`
+                        // never corkscrews, transferring any excess cleanly downstream.
+                        let max_elbow_twist = SIX_DOF_MAX_ELBOW_HINGE_TWIST_DEG.to_radians();
+                        if mid_twist_delta_rad.abs() > max_elbow_twist {
+                            let target_mid_twist_rad =
+                                mid_twist_delta_rad.clamp(-max_elbow_twist, max_elbow_twist);
+                            let delta_mid_rad = target_mid_twist_rad - mid_twist_delta_rad;
+                            let q_unroll =
+                                Quat::from_axis_angle(forearm_axis, delta_mid_rad).normalize();
+                            let next_mid = (cur_mid * q_unroll).normalize();
+                            if next_mid.is_finite()
+                                && write_local_rot(&mut local_transforms[mid_idx], next_mid)
+                            {
+                                mid_obj_updated = (mid_obj_updated * q_unroll).normalize();
+                                target_end_local =
+                                    (q_unroll.conjugate() * target_end_local).normalize();
+                                cur_end_local =
+                                    (q_unroll.conjugate() * cur_end_local).normalize();
+                                touched = true;
                             }
                         }
-                        let dir = if raw_dist > 1e-5 {
-                            to_target / raw_dist
-                        } else {
-                            Vec3::NEG_Z
-                        };
-                        let fallback_hint = if eff.is_leg {
-                            Vec3::Y
-                        } else {
-                            let side = if upper_pos.x >= 0.0 { 1.0 } else { -1.0 };
-                            Vec3::new(side, -0.35, -0.65).normalize()
-                        };
-                        let hint_axis = {
-                            let proj = fallback_hint - dir * fallback_hint.dot(dir);
-                            if proj.is_finite() && proj.length_squared() > 1e-6 {
-                                proj.normalize()
-                            } else {
-                                let alt = if dir.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
-                                dir.cross(alt).normalize_or(Vec3::X)
-                            }
-                        };
-                        // Preserve the limb's current animated bend plane so elbows/knees never flip;
-                        // fall back smoothly to a natural outward/downward hint when nearly straight.
-                        let cur_bend = v_upper_orig - dir * v_upper_orig.dot(dir);
-                        let mut bend_axis =
-                            if cur_bend.is_finite() && cur_bend.length_squared() > 1e-5 {
-                                cur_bend.normalize()
-                            } else {
-                                hint_axis
-                            };
-                        // Ergonomic elbow-up guard: smoothly bias arm poles pointing > ~37 deg upward
-                        // back toward the natural outward/downward hint.
-                        if !eff.is_leg {
-                            bend_axis = guard_arm_bend_axis_elbow_up(bend_axis, dir, hint_axis);
-                        }
-                        let denom_alpha = 2.0 * l1 * clamped_dist;
-                        if denom_alpha.is_finite() && denom_alpha > 1e-6 {
-                            let cos_alpha = ((l1 * l1 + clamped_dist * clamped_dist - l2 * l2)
-                                / denom_alpha)
-                                .clamp(-1.0, 1.0);
-                            let sin_alpha = (1.0 - cos_alpha * cos_alpha).max(0.0).sqrt();
-                            // Wrist relief: swivel the elbow about the shoulder-to-wrist line
-                            // when the animated bend plane would leave the wrist badly bent for
-                            // the hand orientation being solved. The whole arm turns with the
-                            // elbow, so the forearm's roll follows its hinge.
-                            let distal_local = Vec3::from_array(eff.end_distal_axis_local);
-                            let mut q_swivel = Quat::IDENTITY;
-                            if !eff.is_leg
-                                && ori_w > 1e-4
-                                && desired_end_canon_world.is_some()
-                                && distal_local.is_finite()
-                                && distal_local.length_squared() > 0.25
+                    } else {
+                        // Simple/custom rigs without `RB_*_ForeArmRoll`: share total pronation
+                        // kinematically `Forearm (60%, clamped <= 75 deg) + Hand (40%)` relative
+                        // to `mid_neutral_local_rot` / `end_neutral_local_rot`.
+                        let max_roll = SIX_DOF_MAX_FOREARM_ROLL_DEG.to_radians();
+                        let goal_mid_twist_rad = (total_desired_twist_rad
+                            * SIX_DOF_FOREARM_ROLL_SHARE)
+                            .clamp(-max_roll, max_roll);
+                        let desired_mid_twist_rad = mid_twist_delta_rad
+                            + (goal_mid_twist_rad - mid_twist_delta_rad) * ori_w;
+                        let delta_mid_rad = desired_mid_twist_rad - mid_twist_delta_rad;
+                        if delta_mid_rad.is_finite() && delta_mid_rad.abs() > 1e-4 {
+                            let q_roll =
+                                Quat::from_axis_angle(forearm_axis, delta_mid_rad).normalize();
+                            let next_mid_rolled = (cur_mid * q_roll).normalize();
+                            if next_mid_rolled.is_finite()
+                                && write_local_rot(&mut local_transforms[mid_idx], next_mid_rolled)
                             {
-                                let distal_obj = pm_q
-                                    .conjugate()
-                                    .mul_vec3(eff_end_orient_canon.mul_vec3(distal_local));
-                                let swivel = wrist_relief_swivel_rad(
-                                    dir,
-                                    bend_axis,
-                                    distal_obj,
-                                    l1,
-                                    clamped_dist,
-                                    cos_alpha,
-                                    sin_alpha,
-                                ) * ori_w;
-                                if swivel.abs() > 1e-5 {
-                                    // Allow relieved elbows up to ~55 deg above horizontal (z <= 0.82)
-                                    // so lifting the elbow can actually straighten a bent wrist while
-                                    // still preventing inverted straight-up elbows.
-                                    let relieved = guard_arm_bend_axis_elbow_up_limit(
-                                        Quat::from_axis_angle(dir, swivel).mul_vec3(bend_axis),
-                                        dir,
-                                        hint_axis,
-                                        0.82,
-                                    );
-                                    let applied = signed_angle_about(dir, bend_axis, relieved);
-                                    if applied.is_finite() {
-                                        q_swivel = Quat::from_axis_angle(dir, applied);
-                                        bend_axis = relieved;
-                                    }
-                                }
-                            }
-                            let new_mid_pos =
-                                upper_pos + dir * (l1 * cos_alpha) + bend_axis * (l1 * sin_alpha);
-                            let new_end_pos = upper_pos + dir * clamped_dist;
-                            if let Some(q_upper_obj) = safe_from_rotation_arc(
-                                q_swivel.mul_vec3(v_upper_orig),
-                                new_mid_pos - upper_pos,
-                            )
-                            .map(|q_arc| (q_arc * q_swivel).normalize())
-                            {
-                                let upper_parent_obj = st.upper_parent_rot;
-                                let upper_local_delta = (upper_parent_obj.conjugate()
-                                    * q_upper_obj
-                                    * upper_parent_obj)
-                                    .normalize();
-                                let next_upper_local = (upper_local_delta
-                                    * local_transforms[upper_idx].rotation_quat())
-                                .normalize();
-                                let v_lower_after_upper = q_upper_obj.mul_vec3(v_lower_orig);
-                                if let Some(q_mid_obj) = safe_from_rotation_arc(
-                                    v_lower_after_upper,
-                                    new_end_pos - new_mid_pos,
-                                ) {
-                                    let upper_obj_updated = (q_upper_obj * st.upper_rot).normalize();
-                                    let mid_local_delta = (upper_obj_updated.conjugate()
-                                        * q_mid_obj
-                                        * upper_obj_updated)
-                                        .normalize();
-                                    let next_mid_local = (mid_local_delta
-                                        * local_transforms[mid_idx].rotation_quat())
-                                    .normalize();
-                                    if next_upper_local.is_finite() && next_mid_local.is_finite() {
-                                        write_local_rot(
-                                            &mut local_transforms[upper_idx],
-                                            next_upper_local,
-                                        );
-                                        write_local_rot(
-                                            &mut local_transforms[mid_idx],
-                                            next_mid_local,
-                                        );
-                                        let q_total = (q_mid_obj * q_upper_obj).normalize();
-                                        mid_obj_updated = (q_total * st.mid_rot).normalize();
-                                        touched = true;
-                                    }
-                                }
+                                mid_obj_updated = (mid_obj_updated * q_roll).normalize();
+                                target_end_local =
+                                    (q_roll.conjugate() * target_end_local).normalize();
+                                cur_end_local =
+                                    (q_roll.conjugate() * cur_end_local).normalize();
+                                touched = true;
                             }
                         }
                     }
                 }
-            }
 
-            let mut wrist_was_clamped = false;
-            if ori_w > 1e-4 {
-                if let Some(target_end_canon) = desired_end_canon_world {
-                    // Exact inverse of `live_object_rot_to_canonical_world_rot`.
-                    let delta_canon = (canon_root_q.conjugate() * target_end_canon).normalize();
-                    let delta_rage = Quat::from_xyzw(
-                        -delta_canon.x,
-                        -delta_canon.y,
-                        delta_canon.z,
-                        delta_canon.w,
-                    );
-                    let target_live_obj = (delta_rage * live_rest_q).normalize();
-                    let mut target_end_local =
-                        (mid_obj_updated.conjugate() * target_live_obj).normalize();
-                    // Forearm pronation/supination roll sharing (arms only): anatomically the
-                    // forearm carries axial twist while the wrist only flexes/deviates. Transfer
-                    // 80% of axial twist (clamped <= 75 deg) onto `mid_idx` around the forearm
-                    // bone axis (`mid -> end`), leaving wrist position and world hand orientation
-                    // bit-for-bit exact while preventing candy-wrapper wrist twisting.
-                    if !eff.is_leg {
-                        let forearm_vec = local_transforms[end_idx].translation_vec3();
-                        if forearm_vec.is_finite() && forearm_vec.length_squared() > 1e-6 {
-                            let forearm_axis = forearm_vec.normalize();
-                            let neutral_ref = quat_from_arr_or_identity(eff.end_neutral_local_rot);
-                            let wrist_delta =
-                                (target_end_local * neutral_ref.conjugate()).normalize();
-                            let twist = extract_axial_twist_quat(wrist_delta, forearm_axis);
-                            let twist_ang = Quat::IDENTITY.angle_between(twist);
-                            if twist_ang.is_finite() && twist_ang > 1e-4 {
-                                let max_roll = SIX_DOF_MAX_FOREARM_ROLL_DEG.to_radians();
-                                let desired_share =
-                                    (twist_ang * SIX_DOF_FOREARM_ROLL_SHARE * ori_w).min(max_roll);
-                                let frac = (desired_share / twist_ang).clamp(0.0, 1.0);
-                                let q_roll = Quat::IDENTITY.slerp(twist, frac).normalize();
-                                let next_mid_rolled =
-                                    (local_transforms[mid_idx].rotation_quat() * q_roll)
-                                        .normalize();
-                                if next_mid_rolled.is_finite()
-                                    && write_local_rot(
-                                        &mut local_transforms[mid_idx],
-                                        next_mid_rolled,
-                                    )
-                                {
-                                    mid_obj_updated = (mid_obj_updated * q_roll).normalize();
-                                    target_end_local =
-                                        (q_roll.conjugate() * target_end_local).normalize();
-                                    touched = true;
-                                }
-                            }
-                        }
+                // Ergonomic wrist clamp around `end_neutral_local_rot`.
+                if eff.max_wrist_deviation_deg.is_finite() && eff.max_wrist_deviation_deg > 0.0 {
+                    let mut neutral = end_neutral;
+                    if neutral.dot(target_end_local) < 0.0 {
+                        neutral = -neutral;
                     }
-                    // Ergonomic wrist clamp around the virtual T-pose neutral wrist.
-                    if eff.max_wrist_deviation_deg.is_finite() && eff.max_wrist_deviation_deg > 0.0 {
-                        let mut neutral = quat_from_arr_or_identity(eff.end_neutral_local_rot);
-                        if neutral.dot(target_end_local) < 0.0 {
-                            neutral = -neutral;
+                    let max_dev = eff.max_wrist_deviation_deg.min(180.0).to_radians();
+                    if let (Some(_), Some(forearm_axis)) = (roll_helper_idx, forearm_axis_opt) {
+                        let delta = (target_end_local * neutral.conjugate()).normalize();
+                        let mut twist = extract_axial_twist_quat(delta, forearm_axis);
+                        let mut swing = (twist.conjugate() * delta).normalize();
+                        let twist_ang = Quat::IDENTITY.angle_between(twist);
+                        let max_twist = SIX_DOF_MAX_AXIAL_PRONATION_DEG.to_radians();
+                        if twist_ang.is_finite() && twist_ang > max_twist && twist_ang > 1e-6 {
+                            twist = Quat::IDENTITY
+                                .slerp(twist, (max_twist / twist_ang).clamp(0.0, 1.0))
+                                .normalize();
+                            wrist_was_clamped = true;
                         }
+                        let swing_ang = Quat::IDENTITY.angle_between(swing);
+                        if swing_ang.is_finite() && swing_ang > max_dev && swing_ang > 1e-6 {
+                            swing = Quat::IDENTITY
+                                .slerp(swing, (max_dev / swing_ang).clamp(0.0, 1.0))
+                                .normalize();
+                            wrist_was_clamped = true;
+                        }
+                        if wrist_was_clamped {
+                            target_end_local = (twist * swing * neutral).normalize();
+                        }
+                    } else {
                         let dev = neutral.angle_between(target_end_local);
-                        let max_dev = eff.max_wrist_deviation_deg.min(180.0).to_radians();
                         if dev.is_finite() && dev > max_dev && dev > 1e-6 {
                             target_end_local =
                                 neutral.slerp(target_end_local, max_dev / dev).normalize();
                             wrist_was_clamped = true;
                         }
                     }
-                    let cur_end_local = local_transforms[end_idx].rotation_quat();
-                    if cur_end_local.dot(target_end_local) < 0.0 {
-                        target_end_local = -target_end_local;
-                    }
-                    let next_end_local = cur_end_local.slerp(target_end_local, ori_w).normalize();
-                    if write_local_rot(&mut local_transforms[end_idx], next_end_local) {
-                        touched = true;
-                    }
-                    if iter < 7
-                        && wrist_was_clamped
-                        && pos_w > 1e-4
-                        && src_off.is_finite()
-                        && src_off.length_squared() > 1e-10
-                    {
-                        let actual_end_live_obj = (mid_obj_updated * next_end_local).normalize();
-                        let actual_delta_rage =
-                            (actual_end_live_obj * live_rest_q.conjugate()).normalize();
-                        let actual_delta_canon = Quat::from_xyzw(
-                            -actual_delta_rage.x,
-                            -actual_delta_rage.y,
-                            actual_delta_rage.z,
-                            actual_delta_rage.w,
-                        );
-                        let actual_end_canon_world = (canon_root_q * actual_delta_canon).normalize();
-                        let resolved_end_target =
-                            target_world - actual_end_canon_world.mul_vec3(src_off);
-                        let residual = resolved_end_target - iter_end_target_world;
-                        let step_delta = residual.length();
-                        if step_delta > 0.0005 {
-                            // Barzilai-Borwein secant acceleration overcomes high spectral radius
-                            // when a rigid clamped prop length (`|src_off|`) approaches forearm `L2`.
-                            let gain = if let Some((prev_x, prev_r)) = prev_secant {
-                                let dx = iter_end_target_world - prev_x;
-                                let dr = residual - prev_r;
-                                let dr_sq = dr.length_squared();
-                                if dr_sq > 1e-9 {
-                                    (-dx.dot(dr) / dr_sq).clamp(0.45, 6.0)
-                                } else {
-                                    1.0
+                }
+
+                if wrist_was_clamped {
+                    SIX_DOF_WRIST_CLAMPED_TOTAL.fetch_add(1, Ordering::Relaxed);
+                }
+
+                if cur_end_local.dot(target_end_local) < 0.0 {
+                    target_end_local = -target_end_local;
+                }
+                let next_end_local = cur_end_local.slerp(target_end_local, ori_w).normalize();
+                if write_local_rot(&mut local_transforms[end_idx], next_end_local) {
+                    touched = true;
+                }
+
+                // Single damped re-solve of the 2-bone arm for `Full6DoF` when wrist clamp shifted
+                // the rigid prop lever arm (`src_off != 0`).
+                let mut final_end_local = next_end_local;
+                if eff.align_mode == 2 && wrist_was_clamped && pos_w > 1e-4 && has_src_off {
+                    let actual_end_live_obj = (mid_obj_updated * next_end_local).normalize();
+                    let actual_end_canon_world = live_object_rot_to_canonical_world_rot(
+                        actual_end_live_obj,
+                        live_rest_q.to_array(),
+                        canon_root_q,
+                    );
+                    let resolved_end_target_world =
+                        target_world - actual_end_canon_world.mul_vec3(src_off);
+                    if (resolved_end_target_world - end_target_world).length() > 0.0005 {
+                        let target_obj_res =
+                            world_to_entity_object(parent_matrix, resolved_end_target_world);
+                        if let Some((geom_res, _, _)) = prepare_two_bone_swivel_geom(
+                            &st,
+                            orig_upper_local,
+                            orig_mid_local,
+                            target_obj_res,
+                            pos_w,
+                            eff.is_leg,
+                            eff.min_elbow_interior_deg,
+                        ) {
+                            if let Some(sample_res) = geom_res.eval_at_swivel(solved_psi) {
+                                let next_u_res = sample_res.next_upper_local;
+                                let next_m_res = sample_res.next_mid_local;
+                                let mut mid_obj_res = sample_res.mid_obj_updated;
+                                write_local_rot(&mut local_transforms[upper_idx], next_u_res);
+                                write_local_rot(&mut local_transforms[mid_idx], next_m_res);
+                                // Preserve the already-applied forearm twist offset on `mid_idx`.
+                                if let Some(forearm_axis) = forearm_axis_opt {
+                                    let res_mid_twist = extract_axial_twist_quat(next_m_res, forearm_axis);
+                                    let prev_mid_twist = extract_axial_twist_quat(
+                                        local_transforms[mid_idx].rotation_quat(),
+                                        forearm_axis,
+                                    );
+                                    let mid_twist_neutral =
+                                        extract_axial_twist_quat(mid_neutral, forearm_axis);
+                                    let mid_twist_delta =
+                                        (mid_twist_neutral.conjugate() * prev_mid_twist).normalize();
+                                    let mid_twist_rad =
+                                        signed_twist_rad(mid_twist_delta, forearm_axis);
+                                    let max_elbow_twist =
+                                        SIX_DOF_MAX_ELBOW_HINGE_TWIST_DEG.to_radians();
+                                    if roll_helper_idx.is_some()
+                                        && mid_twist_rad.abs() > max_elbow_twist
+                                    {
+                                        let res_delta =
+                                            (mid_twist_neutral.conjugate() * res_mid_twist).normalize();
+                                        let res_rad = signed_twist_rad(res_delta, forearm_axis);
+                                        let clamped_rad =
+                                            res_rad.clamp(-max_elbow_twist, max_elbow_twist);
+                                        let q_unroll = Quat::from_axis_angle(
+                                            forearm_axis,
+                                            clamped_rad - res_rad,
+                                        )
+                                        .normalize();
+                                        let nm = (next_m_res * q_unroll).normalize();
+                                        if nm.is_finite()
+                                            && write_local_rot(&mut local_transforms[mid_idx], nm)
+                                        {
+                                            mid_obj_res = (mid_obj_res * q_unroll).normalize();
+                                        }
+                                    }
                                 }
-                            } else {
-                                1.0
-                            };
-                            prev_secant = Some((iter_end_target_world, residual));
-                            iter_end_target_world += residual * gain;
-                            continue;
+                                let end_local_res =
+                                    (mid_obj_res.conjugate() * actual_end_live_obj).normalize();
+                                if write_local_rot(&mut local_transforms[end_idx], end_local_res) {
+                                    final_end_local = end_local_res;
+                                }
+                                mid_obj_updated = mid_obj_res;
+                                let _ = mid_obj_updated;
+                            }
                         }
                     }
                 }
+
+                // Drive `RB_*_ForeArmRoll` (`rb_idx`) local twist to
+                // `clamp(0.50 * total_twist - applied_mid_twist_delta, -65°, 65°)` so its
+                // object-space skin twist sits at 50% between elbow and wrist with zero double-counting.
+                if let (Some(roll_idx), Some(forearm_axis)) = (roll_helper_idx, forearm_axis_opt) {
+                    let final_mid = local_transforms[mid_idx].rotation_quat();
+                    let mid_twist_cur = extract_axial_twist_quat(final_mid, forearm_axis);
+                    let mid_twist_neutral = extract_axial_twist_quat(mid_neutral, forearm_axis);
+                    let applied_mid_twist_delta_rad = signed_twist_rad(
+                        (mid_twist_neutral.conjugate() * mid_twist_cur).normalize(),
+                        forearm_axis,
+                    );
+                    let final_hand_twist_rad = signed_twist_rad(
+                        (final_end_local * end_neutral.conjugate()).normalize(),
+                        forearm_axis,
+                    );
+                    let total_twist_rad = applied_mid_twist_delta_rad + final_hand_twist_rad;
+                    let max_helper = SIX_DOF_HELPER_MAX_LOCAL_TWIST_DEG.to_radians();
+                    let helper_twist_rad = (SIX_DOF_HELPER_ROLL_SHARE * total_twist_rad
+                        - applied_mid_twist_delta_rad)
+                        .clamp(-max_helper, max_helper);
+                    let q_helper = if helper_twist_rad.is_finite() && helper_twist_rad.abs() > 1e-4 {
+                        Quat::from_axis_angle(forearm_axis, helper_twist_rad).normalize()
+                    } else {
+                        Quat::IDENTITY
+                    };
+                    if q_helper.is_finite()
+                        && write_local_rot(&mut local_transforms[roll_idx], q_helper)
+                    {
+                        touched = true;
+                    }
+                }
             }
-            break;
+        }
+
+        if !eff.is_leg {
+            saw_arm = true;
+            if let Some(forearm_axis) = forearm_axis_opt {
+                let final_mid = local_transforms[mid_idx].rotation_quat();
+                let mid_twist_cur = extract_axial_twist_quat(final_mid, forearm_axis);
+                let mid_twist_neutral = extract_axial_twist_quat(mid_neutral, forearm_axis);
+                let twist_deg = signed_twist_rad(
+                    (mid_twist_neutral.conjugate() * mid_twist_cur).normalize(),
+                    forearm_axis,
+                )
+                .abs()
+                .to_degrees();
+                if twist_deg.is_finite() {
+                    call_max_elbow_twist_deg = call_max_elbow_twist_deg.max(twist_deg);
+                }
+            }
         }
 
         if touched {
             solved += 1;
         }
+    }
+
+    if saw_arm {
+        let millideg = (call_max_elbow_twist_deg * 1000.0).round().clamp(0.0, u32::MAX as f32) as u32;
+        MAX_ELBOW_TWIST_MILLIDEG.store(millideg, Ordering::Relaxed);
     }
 
     solved
@@ -3617,6 +4131,55 @@ pub fn apply_live_axial_effectors(
     object_transforms: &[RageTransformV],
     parent_matrix: &RageMat34V,
     effectors: &[Option<LiveAxialEffector>; 3],
+) -> usize {
+    apply_live_axial_effectors_filtered(
+        local_transforms,
+        object_transforms,
+        parent_matrix,
+        effectors,
+        None,
+    )
+}
+
+/// Pass-1 axial solver: applies ONLY `is_pelvis` axial effectors so hip origins in
+/// `m_ObjectTransforms` reflect both pelvis translation and pelvis rotation before leg/arm IK.
+pub fn apply_live_pelvis_axial_effectors(
+    local_transforms: &mut [RageTransformV],
+    object_transforms: &[RageTransformV],
+    parent_matrix: &RageMat34V,
+    effectors: &[Option<LiveAxialEffector>; 3],
+) -> usize {
+    apply_live_axial_effectors_filtered(
+        local_transforms,
+        object_transforms,
+        parent_matrix,
+        effectors,
+        Some(true),
+    )
+}
+
+/// Pass-2 axial solver: applies ONLY non-pelvis axial effectors (`Head` / `Spine`) after leg IK.
+pub fn apply_live_non_pelvis_axial_effectors(
+    local_transforms: &mut [RageTransformV],
+    object_transforms: &[RageTransformV],
+    parent_matrix: &RageMat34V,
+    effectors: &[Option<LiveAxialEffector>; 3],
+) -> usize {
+    apply_live_axial_effectors_filtered(
+        local_transforms,
+        object_transforms,
+        parent_matrix,
+        effectors,
+        Some(false),
+    )
+}
+
+fn apply_live_axial_effectors_filtered(
+    local_transforms: &mut [RageTransformV],
+    object_transforms: &[RageTransformV],
+    parent_matrix: &RageMat34V,
+    effectors: &[Option<LiveAxialEffector>; 3],
+    pelvis_filter: Option<bool>,
 ) -> usize {
     if !rage_mat34v_is_valid(parent_matrix) {
         return 0;
@@ -3634,6 +4197,11 @@ pub fn apply_live_axial_effectors(
         let Some(eff) = eff_opt else {
             continue;
         };
+        if let Some(want_pelvis) = pelvis_filter {
+            if eff.is_pelvis != want_pelvis {
+                continue;
+            }
+        }
         let bone_idx = eff.bone_idx as usize;
         if bone_idx >= n_local || bone_idx >= n_obj {
             continue;
@@ -3666,14 +4234,11 @@ pub fn apply_live_axial_effectors(
         let cur_obj_rot = object_transforms[bone_idx].rotation_quat();
         let cur_obj_pos = object_transforms[bone_idx].translation_vec3();
         let live_rest_q = quat_from_arr_or_identity(eff.live_rest_obj_rot);
-        let cur_delta_rage = (cur_obj_rot * live_rest_q.conjugate()).normalize();
-        let cur_delta_canon = Quat::from_xyzw(
-            -cur_delta_rage.x,
-            -cur_delta_rage.y,
-            cur_delta_rage.z,
-            cur_delta_rage.w,
+        let cur_canon_world = live_object_rot_to_canonical_world_rot(
+            cur_obj_rot,
+            live_rest_q.to_array(),
+            canon_root_q,
         );
-        let cur_canon_world = (canon_root_q * cur_delta_canon).normalize();
         let src_rot_loc = quat_from_arr_or_identity(eff.source_rot_local);
         let src_off = Vec3::from_array(eff.source_offset_local);
 
@@ -3683,10 +4248,11 @@ pub fn apply_live_axial_effectors(
         let desired_canon = eff.target_rot_canon_world.and_then(|arr| {
             let q = Quat::from_xyzw(arr[0], arr[1], arr[2], arr[3]);
             (q.is_finite() && q.length_squared() > 1e-8).then(|| {
-                let full_q = (q.normalize() * src_rot_loc.conjugate()).normalize();
+                let q_norm = q.normalize();
+                let full_q = (q_norm * src_rot_loc.conjugate()).normalize();
                 if eff.align_mode == 1 {
-                    let cur_axis = cur_canon_world.mul_vec3(Vec3::Y);
-                    let tgt_axis = full_q.mul_vec3(Vec3::Y);
+                    let cur_axis = (cur_canon_world * src_rot_loc).mul_vec3(Vec3::Y);
+                    let tgt_axis = q_norm.mul_vec3(Vec3::Y);
                     safe_from_rotation_arc(cur_axis, tgt_axis)
                         .map(|swing| (swing * cur_canon_world).normalize())
                         .unwrap_or(full_q)
@@ -3707,14 +4273,11 @@ pub fn apply_live_axial_effectors(
 
         if ori_w > 1e-4 {
             if let Some(target_canon) = desired_canon {
-                let delta_canon = (canon_root_q.conjugate() * target_canon).normalize();
-                let delta_rage = Quat::from_xyzw(
-                    -delta_canon.x,
-                    -delta_canon.y,
-                    delta_canon.z,
-                    delta_canon.w,
+                let target_live_obj = canonical_world_rot_to_live_object_rot(
+                    target_canon,
+                    live_rest_q,
+                    canon_root_q,
                 );
-                let target_live_obj = (delta_rage * live_rest_q).normalize();
                 let mut target_local = (parent_obj_rot.conjugate() * target_live_obj).normalize();
                 let cur_local = local_transforms[bone_idx].rotation_quat();
                 if cur_local.dot(target_local) < 0.0 {
@@ -3728,7 +4291,8 @@ pub fn apply_live_axial_effectors(
         }
 
         // 2. Position tracking: pelvis translates smoothly in parent space; head/spine aim their
-        //    canonical forward axis (`-Y`) toward `target_world` when position weight is active.
+        //    canonical forward axis (`-Y`) toward `target_world` whenever `pos_w > 1e-4` and
+        //    `desired_canon.is_none()` (or `ori_w < 1.0`, blending smoothly).
         if pos_w > 1e-4 && cur_obj_pos.is_finite() {
             if eff.is_pelvis {
                 let bone_target_world = if src_off.is_finite() && src_off.length_squared() > 1e-10 {
@@ -3752,12 +4316,17 @@ pub fn apply_live_axial_effectors(
                         touched = true;
                     }
                 }
-            } else if ori_w <= 1e-4 {
+            } else if desired_canon.is_none() || ori_w < 1.0 - 1e-4 {
+                let aim_w = if desired_canon.is_some() {
+                    pos_w * (1.0 - ori_w)
+                } else {
+                    pos_w
+                };
                 let target_obj = world_to_entity_object(parent_matrix, target_world);
                 let to_target_obj = target_obj - cur_obj_pos;
-                if to_target_obj.is_finite() && to_target_obj.length_squared() > 1e-6 {
+                if to_target_obj.is_finite() && to_target_obj.length_squared() > 1e-6 && aim_w > 1e-4 {
                     let to_target_world = pm_q.mul_vec3(to_target_obj).normalize_or(Vec3::NEG_Y);
-                    let cur_fwd_world = cur_canon_world.mul_vec3(Vec3::NEG_Y);
+                    let cur_fwd_world = eff_orient_canon.mul_vec3(Vec3::NEG_Y);
                     if let Some(swing_world) = safe_from_rotation_arc(cur_fwd_world, to_target_world)
                     {
                         let ang = Quat::IDENTITY.angle_between(swing_world);
@@ -3768,16 +4337,13 @@ pub fn apply_live_axial_effectors(
                             1.0
                         };
                         let clamped_swing =
-                            Quat::IDENTITY.slerp(swing_world, (pos_w * scale).clamp(0.0, 1.0));
-                        let target_canon = (clamped_swing * cur_canon_world).normalize();
-                        let delta_canon = (canon_root_q.conjugate() * target_canon).normalize();
-                        let delta_rage = Quat::from_xyzw(
-                            -delta_canon.x,
-                            -delta_canon.y,
-                            delta_canon.z,
-                            delta_canon.w,
+                            Quat::IDENTITY.slerp(swing_world, (aim_w * scale).clamp(0.0, 1.0));
+                        let target_canon = (clamped_swing * eff_orient_canon).normalize();
+                        let target_live_obj = canonical_world_rot_to_live_object_rot(
+                            target_canon,
+                            live_rest_q,
+                            canon_root_q,
                         );
-                        let target_live_obj = (delta_rage * live_rest_q).normalize();
                         let target_local =
                             (parent_obj_rot.conjugate() * target_live_obj).normalize();
                         if write_local_rot(&mut local_transforms[bone_idx], target_local) {
@@ -4134,11 +4700,13 @@ pub fn should_preserve_physics_bone(
         .any(|p| bone_name.starts_with(p))
 }
 
-/// Two-pass `crSkeleton::Update` hook execution order matching RAGE 8/9 animation pipeline.
+/// Multi-pass `crSkeleton::Update` hook execution order matching RAGE 8/9 animation pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CrSkeletonPassOrder {
     /// Runs after clip evaluation, before matrix skinning and cloth simulation.
     PostAnimPreSkinning,
+    /// Runs after the pre-IK base-pose snapshot, before `PostFacialAndHelper` and live IK.
+    PostBasePoseProcedural,
     /// Runs after RAGE's facial rig (`FACIAL_*`/`FB_*`) and `MH_*`/`RB_*`/`AUX_*` helper solver passes.
     PostFacialAndHelper,
 }
@@ -4155,11 +4723,13 @@ pub fn is_post_facial_or_helper_bone(bone_name: &str) -> bool {
         || bone_name.starts_with("AUX_")
 }
 
-/// Splits procedural bone matrix writes into two passes so `FACIAL_*` and `MH_*` helper
-/// bones are applied in `PostFacialAndHelper` without being clobbered by RAGE's facial pass.
+/// Splits procedural bone matrix writes across passes so `FACIAL_*` and `MH_*` helper
+/// bones are applied in `PostFacialAndHelper` and closed-loop procedural layers in
+/// `PostBasePoseProcedural`.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct CrSkeletonWriteBatch {
     pub post_anim_pre_skinning: Vec<(u16, CrBoneMatrix3x4)>,
+    pub post_base_pose_procedural: Vec<(u16, CrBoneMatrix3x4)>,
     pub post_facial_and_helper: Vec<(u16, CrBoneMatrix3x4)>,
 }
 
@@ -4169,7 +4739,9 @@ impl CrSkeletonWriteBatch {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.post_anim_pre_skinning.is_empty() && self.post_facial_and_helper.is_empty()
+        self.post_anim_pre_skinning.is_empty()
+            && self.post_base_pose_procedural.is_empty()
+            && self.post_facial_and_helper.is_empty()
     }
 
     pub fn push(&mut self, bone_id: u16, bone_name: Option<&str>, matrix: CrBoneMatrix3x4) {
@@ -4177,6 +4749,30 @@ impl CrSkeletonWriteBatch {
             self.post_facial_and_helper.push((bone_id, matrix));
         } else {
             self.post_anim_pre_skinning.push((bone_id, matrix));
+        }
+    }
+
+    pub fn push_for_pass(
+        &mut self,
+        bone_id: u16,
+        bone_name: Option<&str>,
+        non_facial_pass: CrSkeletonPassOrder,
+        matrix: CrBoneMatrix3x4,
+    ) {
+        if bone_name.is_some_and(is_post_facial_or_helper_bone) {
+            self.post_facial_and_helper.push((bone_id, matrix));
+        } else {
+            match non_facial_pass {
+                CrSkeletonPassOrder::PostAnimPreSkinning => {
+                    self.post_anim_pre_skinning.push((bone_id, matrix));
+                }
+                CrSkeletonPassOrder::PostBasePoseProcedural => {
+                    self.post_base_pose_procedural.push((bone_id, matrix));
+                }
+                CrSkeletonPassOrder::PostFacialAndHelper => {
+                    self.post_facial_and_helper.push((bone_id, matrix));
+                }
+            }
         }
     }
 
@@ -4193,6 +4789,7 @@ impl CrSkeletonWriteBatch {
     pub fn writes_for_pass(&self, pass: CrSkeletonPassOrder) -> &[(u16, CrBoneMatrix3x4)] {
         match pass {
             CrSkeletonPassOrder::PostAnimPreSkinning => &self.post_anim_pre_skinning,
+            CrSkeletonPassOrder::PostBasePoseProcedural => &self.post_base_pose_procedural,
             CrSkeletonPassOrder::PostFacialAndHelper => &self.post_facial_and_helper,
         }
     }
@@ -4275,12 +4872,298 @@ pub fn reconcile_root_motion_with_entity_matrix(
     (entity_world, residual)
 }
 
+/// Maximum number of active actors tracked in [`PreIkActorPoseTable`].
+pub const MAX_PRE_IK_SLOTS: usize = 16;
+/// Maximum canonical bone transforms snapshotted per actor in [`PreIkActorPoseTable`].
+pub const MAX_PRE_IK_BONES: usize = 96;
+const SWIVEL_UNSET_BITS: u32 = u32::MAX;
+
+/// Single canonical bone entry stored inside [`PreIkActorPoseSlot`] (`Copy`, zero `Drop`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct PreIkBoneEntry {
+    pub canon_id: u16,
+    pub transform: TransformPod,
+}
+
+/// Lock-free atomic slot entry backing [`PreIkActorPoseSlot`] (zero `unsafe`, zero `Drop`).
+#[derive(Debug, Default)]
+pub struct AtomicPreIkBoneEntry {
+    pub canon_id: AtomicU16,
+    pub pos_bits: [AtomicU32; 3],
+    pub rot_bits: [AtomicU32; 4],
+}
+
+impl AtomicPreIkBoneEntry {
+    #[inline]
+    fn store(&self, entry: PreIkBoneEntry) {
+        self.canon_id.store(entry.canon_id, Ordering::Relaxed);
+        for (dst, v) in self.pos_bits.iter().zip(entry.transform.position) {
+            dst.store(v.to_bits(), Ordering::Relaxed);
+        }
+        for (dst, v) in self.rot_bits.iter().zip(entry.transform.rotation) {
+            dst.store(v.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn load(&self) -> PreIkBoneEntry {
+        PreIkBoneEntry {
+            canon_id: self.canon_id.load(Ordering::Relaxed),
+            transform: TransformPod {
+                position: [
+                    f32::from_bits(self.pos_bits[0].load(Ordering::Relaxed)),
+                    f32::from_bits(self.pos_bits[1].load(Ordering::Relaxed)),
+                    f32::from_bits(self.pos_bits[2].load(Ordering::Relaxed)),
+                ],
+                rotation: [
+                    f32::from_bits(self.rot_bits[0].load(Ordering::Relaxed)),
+                    f32::from_bits(self.rot_bits[1].load(Ordering::Relaxed)),
+                    f32::from_bits(self.rot_bits[2].load(Ordering::Relaxed)),
+                    f32::from_bits(self.rot_bits[3].load(Ordering::Relaxed)),
+                ],
+            },
+        }
+    }
+}
+
+/// Lock-free single-writer seqlock slot storing one actor's pre-IK canonical world bone
+/// transforms plus latest solved arm swivel angles (`last_swivel_bits`).
+#[derive(Debug)]
+pub struct PreIkActorPoseSlot {
+    pub seq: AtomicU64,
+    pub cr_skeleton_ptr: AtomicUsize,
+    pub tick: AtomicU64,
+    pub bone_count: AtomicU16,
+    pub last_swivel_bits: [AtomicU32; 4],
+    pub entries: [AtomicPreIkBoneEntry; MAX_PRE_IK_BONES],
+}
+
+impl Default for PreIkActorPoseSlot {
+    fn default() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            cr_skeleton_ptr: AtomicUsize::new(0),
+            tick: AtomicU64::new(0),
+            bone_count: AtomicU16::new(0),
+            last_swivel_bits: [
+                AtomicU32::new(SWIVEL_UNSET_BITS),
+                AtomicU32::new(SWIVEL_UNSET_BITS),
+                AtomicU32::new(SWIVEL_UNSET_BITS),
+                AtomicU32::new(SWIVEL_UNSET_BITS),
+            ],
+            entries: core::array::from_fn(|_| AtomicPreIkBoneEntry::default()),
+        }
+    }
+}
+
+/// Zero-allocation, lock-free 16-slot seqlock table capturing canonical world bone transforms
+/// immediately after `PostAnimPreSkinning` and before `PostBasePoseProcedural` / `PostFacialAndHelper` / IK.
+#[derive(Debug, Default)]
+pub struct PreIkActorPoseTable {
+    slots: [PreIkActorPoseSlot; MAX_PRE_IK_SLOTS],
+}
+
+impl PreIkActorPoseTable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear_all(&self) {
+        for slot in &self.slots {
+            slot.cr_skeleton_ptr.store(0, Ordering::Release);
+            slot.bone_count.store(0, Ordering::Release);
+            slot.tick.store(0, Ordering::Release);
+            for sb in &slot.last_swivel_bits {
+                sb.store(SWIVEL_UNSET_BITS, Ordering::Release);
+            }
+        }
+    }
+
+    /// Clear any slot whose `cr_skeleton_ptr` no longer matches `expected_ptrs[slot_idx]`.
+    pub fn reconcile_slots(&self, expected_ptrs: &[usize; MAX_PRE_IK_SLOTS]) {
+        for (i, slot) in self.slots.iter().enumerate() {
+            let expected = expected_ptrs[i];
+            let cur = slot.cr_skeleton_ptr.load(Ordering::Acquire);
+            if expected == 0 || cur != expected {
+                slot.cr_skeleton_ptr.store(expected, Ordering::Release);
+                slot.bone_count.store(0, Ordering::Release);
+                slot.tick.store(0, Ordering::Release);
+                for sb in &slot.last_swivel_bits {
+                    sb.store(SWIVEL_UNSET_BITS, Ordering::Release);
+                }
+            }
+        }
+    }
+
+    /// Zero-allocation seqlock write executed on the worker thread (safe inside `seh::try_seh`:
+    /// zero heap allocations, zero blocking locks, zero `Drop` locals).
+    pub fn write_slot(
+        &self,
+        slot_idx: usize,
+        cr_skeleton_ptr: usize,
+        tick: u64,
+        sample_bones: &[(u16, u16, [f32; 4])],
+        object_transforms: &[RageTransformV],
+        parent_matrix: &RageMat34V,
+    ) -> bool {
+        let Some(slot) = self.slots.get(slot_idx) else {
+            return false;
+        };
+        if cr_skeleton_ptr == 0 || sample_bones.is_empty() || !rage_mat34v_is_valid(parent_matrix) {
+            return false;
+        }
+        let seq = slot.seq.load(Ordering::Acquire);
+        if (seq & 1) != 0 {
+            return false;
+        }
+        if slot
+            .seq
+            .compare_exchange(seq, seq.wrapping_add(1), Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+
+        let pm_q = parent_matrix
+            .to_bone_matrix_3x4()
+            .to_transform_pod()
+            .rotation_quat();
+        let canon_root_q = (pm_q * Quat::from_rotation_z(core::f32::consts::PI)).normalize();
+
+        let mut written = 0usize;
+        for &(canon_id, live_idx, live_rest_obj_arr) in sample_bones.iter().take(MAX_PRE_IK_BONES) {
+            let idx = live_idx as usize;
+            if idx >= object_transforms.len() {
+                continue;
+            }
+            let tf = &object_transforms[idx];
+            let ox = tf.translation[0];
+            let oy = tf.translation[1];
+            let oz = tf.translation[2];
+            let wx = parent_matrix.right[0] * ox
+                + parent_matrix.forward[0] * oy
+                + parent_matrix.up[0] * oz
+                + parent_matrix.pos[0];
+            let wy = parent_matrix.right[1] * ox
+                + parent_matrix.forward[1] * oy
+                + parent_matrix.up[1] * oz
+                + parent_matrix.pos[1];
+            let wz = parent_matrix.right[2] * ox
+                + parent_matrix.forward[2] * oy
+                + parent_matrix.up[2] * oz
+                + parent_matrix.pos[2];
+            if wx.is_finite() && wy.is_finite() && wz.is_finite() {
+                let wq = live_object_rot_to_canonical_world_rot(
+                    tf.rotation_quat(),
+                    live_rest_obj_arr,
+                    canon_root_q,
+                );
+                slot.entries[written].store(PreIkBoneEntry {
+                    canon_id,
+                    transform: TransformPod::from_glam(Vec3::new(wx, wy, wz), wq),
+                });
+                written += 1;
+            }
+        }
+
+        slot.cr_skeleton_ptr.store(cr_skeleton_ptr, Ordering::Release);
+        slot.tick.store(tick, Ordering::Release);
+        slot.bone_count.store(written as u16, Ordering::Release);
+        core::sync::atomic::fence(Ordering::Release);
+        slot.seq.store(seq.wrapping_add(2), Ordering::Release);
+        written > 0
+    }
+
+    /// Lock-free seqlock read matching `cr_skeleton_ptr`, returning `Some(tick)` and filling `out`.
+    pub fn read_by_skeleton_ptr(
+        &self,
+        cr_skeleton_ptr: usize,
+        out: &mut Vec<(u16, TransformPod)>,
+    ) -> Option<u64> {
+        if cr_skeleton_ptr == 0 {
+            return None;
+        }
+        for slot in &self.slots {
+            if slot.cr_skeleton_ptr.load(Ordering::Acquire) != cr_skeleton_ptr {
+                continue;
+            }
+            for _ in 0..4 {
+                let s1 = slot.seq.load(Ordering::Acquire);
+                if (s1 & 1) != 0 {
+                    core::hint::spin_loop();
+                    continue;
+                }
+                if slot.cr_skeleton_ptr.load(Ordering::Acquire) != cr_skeleton_ptr {
+                    break;
+                }
+                let count =
+                    (slot.bone_count.load(Ordering::Acquire) as usize).min(MAX_PRE_IK_BONES);
+                if count == 0 {
+                    break;
+                }
+                let tick = slot.tick.load(Ordering::Acquire);
+                let mut local_buf = [PreIkBoneEntry::default(); MAX_PRE_IK_BONES];
+                for (dst, src) in local_buf[..count].iter_mut().zip(&slot.entries[..count]) {
+                    *dst = src.load();
+                }
+                core::sync::atomic::fence(Ordering::Acquire);
+                let s2 = slot.seq.load(Ordering::Acquire);
+                if s1 == s2 {
+                    out.clear();
+                    out.reserve(count);
+                    for entry in &local_buf[..count] {
+                        out.push((entry.canon_id, entry.transform));
+                    }
+                    return Some(tick);
+                }
+            }
+        }
+        None
+    }
+
+    /// Zero-allocation atomic update of solved arm swivel angles (rad) for `cr_skeleton_ptr`.
+    pub fn record_swivels(&self, cr_skeleton_ptr: usize, swivels: &[f32; 4]) {
+        if cr_skeleton_ptr == 0 {
+            return;
+        }
+        for slot in &self.slots {
+            if slot.cr_skeleton_ptr.load(Ordering::Acquire) == cr_skeleton_ptr {
+                for (i, &psi) in swivels.iter().enumerate() {
+                    if psi.is_finite() {
+                        slot.last_swivel_bits[i].store(psi.to_bits(), Ordering::Release);
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    /// Read the latest persisted elbow swivel angle (rad) for `(cr_skeleton_ptr, limb_slot)`.
+    pub fn read_swivel(&self, cr_skeleton_ptr: usize, limb_slot: usize) -> Option<f32> {
+        if cr_skeleton_ptr == 0 || limb_slot >= 4 {
+            return None;
+        }
+        for slot in &self.slots {
+            if slot.cr_skeleton_ptr.load(Ordering::Acquire) == cr_skeleton_ptr {
+                let bits = slot.last_swivel_bits[limb_slot].load(Ordering::Acquire);
+                if bits == SWIVEL_UNSET_BITS {
+                    return None;
+                }
+                let val = f32::from_bits(bits);
+                return val.is_finite().then_some(val);
+            }
+        }
+        None
+    }
+}
+
 /// Per-actor bone override batch queued for application inside `crSkeleton::Update`.
 ///
 /// Keyed by both logical `actor` handle and live `(cr_skeleton_ptr, expected_bone_count)` so the
 /// worker-thread `crSkeleton::Update` hook matches the exact live skeleton instance without
 /// calling into script-fiber handle tables.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CrActorSkeletonOverride {
     pub actor: EntityHandle,
     pub cr_skeleton_ptr: usize,
@@ -4290,6 +5173,10 @@ pub struct CrActorSkeletonOverride {
     /// pre-expression injection to zero RAGE mover tracks (`5`/`6`) so vanilla locomotion deltas
     /// do not fight Backlot alignment.
     pub owns_full_body_root: bool,
+    /// Slot index in [`PreIkActorPoseTable`] (`u8::MAX` if unassigned).
+    pub pre_ik_slot_idx: u8,
+    /// Pre-copied list of `(canon_id, live_idx, live_rest_obj_rot)` up to `MAX_PRE_IK_BONES` (96).
+    pub canonical_sample_bones: Vec<(u16, u16, [f32; 4])>,
     pub batch: CrSkeletonWriteBatch,
     pub resolved_layers: Vec<ResolvedPoseLayer>,
     pub self_collision: SelfCollisionArmIndices,
@@ -4307,6 +5194,29 @@ pub struct CrActorSkeletonOverride {
     pub pelvis_parent_idx: i16,
 }
 
+impl Default for CrActorSkeletonOverride {
+    fn default() -> Self {
+        Self {
+            actor: EntityHandle::default(),
+            cr_skeleton_ptr: 0,
+            expected_bone_count: 0,
+            skel_scale: 0.0,
+            owns_full_body_root: false,
+            pre_ik_slot_idx: u8::MAX,
+            canonical_sample_bones: Vec::new(),
+            batch: CrSkeletonWriteBatch::default(),
+            resolved_layers: Vec::new(),
+            self_collision: SelfCollisionArmIndices::default(),
+            live_ik_pins: [None; 4],
+            live_six_dof_effectors: [None; 4],
+            live_axial_effectors: [None; 3],
+            live_pelvis_offset_world: None,
+            pelvis_bone_idx: 0,
+            pelvis_parent_idx: 0,
+        }
+    }
+}
+
 /// Snapshot of all procedural skeleton bone overrides published for one simulation tick.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct CrSkeletonFrame {
@@ -4314,12 +5224,14 @@ pub struct CrSkeletonFrame {
     pub actors: Vec<CrActorSkeletonOverride>,
 }
 
-/// Summary returned by [`CrSkeletonSnapshotGuard::apply_stage2_for_transform_v_skeleton`].
+/// Summary returned by [`CrSkeletonSnapshotGuard::apply_stage2_for_transform_v_skeleton`] and
+/// [`CrSkeletonSnapshotGuard::apply_stage2_pre_skin_for_transform_v_skeleton`].
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Stage2SkeletonApplyResult {
     pub matched: bool,
     pub pre_expr_ran: bool,
     pub pre_skin_written: usize,
+    pub post_base_pose_written: usize,
     pub post_facial_written: usize,
     pub self_collision: Option<SelfCollisionArmIndices>,
 }
@@ -4327,7 +5239,7 @@ pub struct Stage2SkeletonApplyResult {
 impl Stage2SkeletonApplyResult {
     #[inline]
     pub fn total_written(&self) -> usize {
-        self.pre_skin_written + self.post_facial_written
+        self.pre_skin_written + self.post_base_pose_written + self.post_facial_written
     }
 }
 
@@ -4344,10 +5256,11 @@ fn skeleton_ptr_bloom_mask(ptr: usize) -> u64 {
 }
 
 /// Per-actor lock-free atomic execution state coordinating Stage 1 pre-expression `crFrame`
-/// injection and Stage 2 post-pose `crSkeleton` fallback + `PostFacialAndHelper` writes.
+/// injection and Stage 2 post-pose `crSkeleton` fallback + `PostBasePoseProcedural` + `PostFacialAndHelper` writes.
 #[derive(Debug, Default)]
 struct ActorSlotExecState {
     additive_applied_tick: AtomicU64,
+    post_base_pose_additive_tick: AtomicU64,
     post_facial_additive_tick: AtomicU64,
     pelvis_offset_applied_tick: AtomicU64,
     pre_expr_additive_applied_tick: AtomicU64,
@@ -4360,6 +5273,7 @@ struct ActorSlotExecState {
 impl ActorSlotExecState {
     fn reset_mut(&mut self) {
         *self.additive_applied_tick.get_mut() = 0;
+        *self.post_base_pose_additive_tick.get_mut() = 0;
         *self.post_facial_additive_tick.get_mut() = 0;
         *self.pelvis_offset_applied_tick.get_mut() = 0;
         *self.pre_expr_additive_applied_tick.get_mut() = 0;
@@ -4389,12 +5303,14 @@ const CR_SKELETON_SPMC_SLOTS: usize = 12;
 /// RAII snapshot guard pinning one slot of [`CrSkeletonWriteQueue`]'s wait-free SPMC ring.
 ///
 /// Always acquire and drop this guard **outside** `seh::try_seh`; then invoke
-/// [`Self::apply_pre_expression_cr_frame`], [`Self::apply_stage2_for_transform_v_skeleton`], or
-/// [`Self::apply_for_transform_v_skeleton`] inside `seh::try_seh` with zero `Drop` locals inside
+/// [`Self::apply_pre_expression_cr_frame`], [`Self::apply_stage2_pre_skin_for_transform_v_skeleton`],
+/// [`Self::record_pre_ik_pose`], [`Self::apply_stage2_post_base_and_facial_for_transform_v_skeleton`],
+/// or [`Self::apply_for_transform_v_skeleton`] inside `seh::try_seh` with zero `Drop` locals inside
 /// the SEH block.
 #[derive(Debug)]
 pub struct CrSkeletonSnapshotGuard<'a> {
     guard: SpmcReadGuard<'a, CrSkeletonFrameSlot, CR_SKELETON_SPMC_SLOTS>,
+    pre_ik_poses: &'a PreIkActorPoseTable,
 }
 
 impl CrSkeletonSnapshotGuard<'_> {
@@ -4498,15 +5414,12 @@ impl CrSkeletonSnapshotGuard<'_> {
         (matched, agg)
     }
 
-    /// Stage 2 post-pose/post-expression `crSkeleton` application for `cr_skeleton_ptr` (zero
-    /// allocations, zero locks, zero `Drop` locals; safe inside `seh::try_seh`).
+    /// Stage 2 pass-A: apply ONLY `PostAnimPreSkinning` Stage-2 fallback for `cr_skeleton_ptr`
+    /// (zero allocations, zero locks, zero `Drop` locals; safe inside `seh::try_seh`).
     ///
-    /// - Skips redundant `PostAnimPreSkinning` writes already covered in Stage 1 (avoiding double
-    ///   application and unnecessary FK rebuilds), while seamlessly falling through missing DOFs
-    ///   and `local_scale`.
-    /// - Always executes `CrSkeletonPassOrder::PostFacialAndHelper` layers (`FACIAL_*`, `FB_*`,
-    ///   `MH_*`, `RB_*`, `AUX_*`) after RAGE's facial and helper expression solvers.
-    pub fn apply_stage2_for_transform_v_skeleton(
+    /// Skips redundant `PostAnimPreSkinning` writes already covered in Stage 1 while letting
+    /// missing DOFs and `local_scale` fall through cleanly before the pre-IK base-pose snapshot.
+    pub fn apply_stage2_pre_skin_for_transform_v_skeleton(
         &self,
         cr_skeleton_ptr: usize,
         total_bones: u32,
@@ -4584,6 +5497,103 @@ impl CrSkeletonSnapshotGuard<'_> {
                     local_transforms,
                 );
             }
+        }
+
+        out
+    }
+
+    /// Zero-allocation seqlock snapshot of pre-IK canonical world transforms (`object_transforms`
+    /// and `parent_matrix`) into [`PreIkActorPoseTable`] for `cr_skeleton_ptr` (safe inside
+    /// `seh::try_seh`: zero heap allocations, zero blocking locks, zero `Drop` locals).
+    pub fn record_pre_ik_pose(
+        &self,
+        cr_skeleton_ptr: usize,
+        total_bones: u32,
+        object_transforms: &[RageTransformV],
+        parent_matrix: &RageMat34V,
+    ) -> bool {
+        let slot = &*self.guard;
+        let frame = &slot.frame;
+        if !rage_mat34v_is_valid(parent_matrix) {
+            return false;
+        }
+        for entry in &frame.actors {
+            if entry.cr_skeleton_ptr != cr_skeleton_ptr {
+                continue;
+            }
+            if entry.expected_bone_count != 0 && u32::from(entry.expected_bone_count) != total_bones
+            {
+                continue;
+            }
+            let slot_idx = entry.pre_ik_slot_idx as usize;
+            if slot_idx >= MAX_PRE_IK_SLOTS || entry.canonical_sample_bones.is_empty() {
+                return false;
+            }
+            return self.pre_ik_poses.write_slot(
+                slot_idx,
+                cr_skeleton_ptr,
+                frame.tick,
+                &entry.canonical_sample_bones,
+                object_transforms,
+                parent_matrix,
+            );
+        }
+        false
+    }
+
+    /// Stage 2 pass-B: apply `PostBasePoseProcedural` and `PostFacialAndHelper` layers for
+    /// `cr_skeleton_ptr` (zero allocations, zero locks, zero `Drop` locals; safe inside `seh::try_seh`).
+    ///
+    /// Returns `(post_base_pose_written, post_facial_written)`.
+    pub fn apply_stage2_post_base_and_facial_for_transform_v_skeleton(
+        &self,
+        cr_skeleton_ptr: usize,
+        total_bones: u32,
+        is_fresh_pose: bool,
+        local_transforms: &mut [RageTransformV],
+    ) -> (usize, usize) {
+        let slot = &*self.guard;
+        let frame = &slot.frame;
+        let mut post_base_written = 0usize;
+        let mut post_facial_written = 0usize;
+
+        for (idx, entry) in frame.actors.iter().enumerate() {
+            if entry.cr_skeleton_ptr != cr_skeleton_ptr {
+                continue;
+            }
+            if entry.expected_bone_count != 0 && u32::from(entry.expected_bone_count) != total_bones
+            {
+                continue;
+            }
+
+            let has_post_base = entry
+                .resolved_layers
+                .iter()
+                .any(|l| l.pass == CrSkeletonPassOrder::PostBasePoseProcedural);
+            if has_post_base {
+                let already_applied_post_base_additive = if is_fresh_pose || frame.tick == 0 {
+                    false
+                } else if entry.resolved_layers.iter().any(|l| {
+                    l.pass == CrSkeletonPassOrder::PostBasePoseProcedural
+                        && l.mode == PoseLayerMode::Additive
+                }) {
+                    slot.actor_exec_states.get(idx).is_some_and(|st| {
+                        st.post_base_pose_additive_tick
+                            .swap(frame.tick, Ordering::AcqRel)
+                            == frame.tick
+                    })
+                } else {
+                    false
+                };
+
+                post_base_written += apply_resolved_pose_layers_to_transform_v(
+                    &entry.resolved_layers,
+                    CrSkeletonPassOrder::PostBasePoseProcedural,
+                    entry.skel_scale,
+                    already_applied_post_base_additive,
+                    local_transforms,
+                );
+            }
 
             let has_post_facial = entry
                 .resolved_layers
@@ -4605,7 +5615,7 @@ impl CrSkeletonSnapshotGuard<'_> {
                     false
                 };
 
-                out.post_facial_written += apply_resolved_pose_layers_to_transform_v(
+                post_facial_written += apply_resolved_pose_layers_to_transform_v(
                     &entry.resolved_layers,
                     CrSkeletonPassOrder::PostFacialAndHelper,
                     entry.skel_scale,
@@ -4615,6 +5625,37 @@ impl CrSkeletonSnapshotGuard<'_> {
             }
         }
 
+        (post_base_written, post_facial_written)
+    }
+
+    /// Stage 2 post-pose/post-expression `crSkeleton` application for `cr_skeleton_ptr` (zero
+    /// allocations, zero locks, zero `Drop` locals; safe inside `seh::try_seh`).
+    ///
+    /// Executes `PostAnimPreSkinning` fallback, `PostBasePoseProcedural`, and `PostFacialAndHelper`.
+    pub fn apply_stage2_for_transform_v_skeleton(
+        &self,
+        cr_skeleton_ptr: usize,
+        total_bones: u32,
+        is_fresh_pose: bool,
+        local_transforms: &mut [RageTransformV],
+    ) -> Stage2SkeletonApplyResult {
+        let mut out = self.apply_stage2_pre_skin_for_transform_v_skeleton(
+            cr_skeleton_ptr,
+            total_bones,
+            is_fresh_pose,
+            local_transforms,
+        );
+        if out.matched {
+            let (post_base, post_facial) = self
+                .apply_stage2_post_base_and_facial_for_transform_v_skeleton(
+                    cr_skeleton_ptr,
+                    total_bones,
+                    is_fresh_pose,
+                    local_transforms,
+                );
+            out.post_base_pose_written = post_base;
+            out.post_facial_written = post_facial;
+        }
         out
     }
 
@@ -4662,6 +5703,9 @@ impl CrSkeletonSnapshotGuard<'_> {
                 if let Some(state) = slot.actor_exec_states.get(idx) {
                     let atom = match pass {
                         CrSkeletonPassOrder::PostAnimPreSkinning => &state.additive_applied_tick,
+                        CrSkeletonPassOrder::PostBasePoseProcedural => {
+                            &state.post_base_pose_additive_tick
+                        }
                         CrSkeletonPassOrder::PostFacialAndHelper => {
                             &state.post_facial_additive_tick
                         }
@@ -4784,6 +5828,7 @@ impl CrSkeletonSnapshotGuard<'_> {
 #[derive(Debug, Default)]
 pub struct CrSkeletonWriteQueue {
     inner: SpmcSnapshotRing<CrSkeletonFrameSlot, CR_SKELETON_SPMC_SLOTS>,
+    pre_ik_poses: PreIkActorPoseTable,
     active_actor_count: AtomicUsize,
     single_actor_skel_ptr: AtomicUsize,
     actor_ptr_bloom: AtomicU64,
@@ -4792,6 +5837,34 @@ pub struct CrSkeletonWriteQueue {
 impl CrSkeletonWriteQueue {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Access the lock-free 16-slot pre-IK seqlock pose table.
+    #[inline]
+    pub fn pre_ik_poses(&self) -> &PreIkActorPoseTable {
+        &self.pre_ik_poses
+    }
+
+    /// Read the latest pre-IK canonical world bone transforms for `cr_skeleton_ptr` (returns `Some(tick)`).
+    #[inline]
+    pub fn read_pre_ik_pose(
+        &self,
+        cr_skeleton_ptr: usize,
+        out: &mut Vec<(u16, TransformPod)>,
+    ) -> Option<u64> {
+        self.pre_ik_poses.read_by_skeleton_ptr(cr_skeleton_ptr, out)
+    }
+
+    /// Zero-allocation atomic update of solved arm swivel angles (rad) for `cr_skeleton_ptr`.
+    #[inline]
+    pub fn record_six_dof_swivels(&self, cr_skeleton_ptr: usize, swivels: &[f32; 4]) {
+        self.pre_ik_poses.record_swivels(cr_skeleton_ptr, swivels);
+    }
+
+    /// Read the latest persisted elbow swivel angle (rad) for `(cr_skeleton_ptr, limb_slot)`.
+    #[inline]
+    pub fn read_six_dof_swivel(&self, cr_skeleton_ptr: usize, limb_slot: usize) -> Option<f32> {
+        self.pre_ik_poses.read_swivel(cr_skeleton_ptr, limb_slot)
     }
 
     pub fn has_published(&self) -> bool {
@@ -4838,6 +5911,7 @@ impl CrSkeletonWriteQueue {
     pub fn acquire_snapshot(&self) -> CrSkeletonSnapshotGuard<'_> {
         CrSkeletonSnapshotGuard {
             guard: self.inner.acquire_slot(),
+            pre_ik_poses: &self.pre_ik_poses,
         }
     }
 
@@ -4880,6 +5954,7 @@ impl CrSkeletonWriteQueue {
         self.active_actor_count.store(0, Ordering::Release);
         self.single_actor_skel_ptr.store(0, Ordering::Release);
         self.actor_ptr_bloom.store(0, Ordering::Release);
+        self.pre_ik_poses.clear_all();
         let _ = self.inner.publish_with(|slot| {
             slot.frame.tick = tick;
             slot.frame.actors.clear();
@@ -4897,6 +5972,7 @@ impl CrSkeletonWriteQueue {
         let mut published_count = 0usize;
         let mut new_single = 0usize;
         let mut new_bloom = 0u64;
+        let mut expected_pre_ik_ptrs = [0usize; MAX_PRE_IK_SLOTS];
 
         let ok = self.inner.publish_with(|slot| {
             slot.frame.tick = tick;
@@ -4919,10 +5995,15 @@ impl CrSkeletonWriteQueue {
             }
             for entry in &slot.frame.actors {
                 new_bloom |= skeleton_ptr_bloom_mask(entry.cr_skeleton_ptr);
+                let sidx = entry.pre_ik_slot_idx as usize;
+                if sidx < MAX_PRE_IK_SLOTS {
+                    expected_pre_ik_ptrs[sidx] = entry.cr_skeleton_ptr;
+                }
             }
         });
 
         if ok {
+            self.pre_ik_poses.reconcile_slots(&expected_pre_ik_ptrs);
             // Publish order: snapshot (done above) -> bloom -> single -> active_actor_count.
             // Ensures a consumer passing `might_match_skeleton_ptr` always observes the new slot.
             self.actor_ptr_bloom.store(new_bloom, Ordering::Release);
@@ -8496,8 +9577,8 @@ mod tests {
         let pos_err_mm =
             (solved_roll_objs[5].translation_vec3() - comfortable_target).length() * 1000.0;
         assert!(
-            forearm_delta_deg > 50.0 && wrist_local_deg < 25.0,
-            "forearm should absorb ~80% of 80-deg axial roll: forearm_delta={forearm_delta_deg:.1}deg wrist={wrist_local_deg:.1}deg"
+            (forearm_delta_deg - 48.0).abs() < 2.0 && (wrist_local_deg - 32.0).abs() < 2.0,
+            "forearm should absorb 60% (~48 deg) and hand 40% (~32 deg) of 80-deg axial roll: forearm_delta={forearm_delta_deg:.1}deg wrist={wrist_local_deg:.1}deg"
         );
         assert!(
             ori_err_deg < 0.2 && pos_err_mm < 0.2,
@@ -8549,5 +9630,469 @@ mod tests {
             axis_err_deg < 1.0,
             "AlignNormal must align rotated socket +Y coaxially (< 1 deg), got {axis_err_deg:.2} deg"
         );
+    }
+
+    #[test]
+    fn forearm_roll_helper_untwists_elbow_and_splits_pronation() {
+        // 7-bone rig matching RAGE hierarchy: 4 = SKEL_R_Forearm, 5 = SKEL_R_Hand,
+        // 6 = RB_R_ForeArmRoll (sibling child of forearm, zero hand children).
+        let parents: [i16; 7] = [-1, 0, 1, 2, 3, 4, 4];
+        let mut locals = [RageTransformV::IDENTITY; 7];
+        locals[1].translation = [0.0, 0.0, 0.92, 0.0];
+        locals[2].translation = [0.0, 0.0, 0.46, 0.0];
+        locals[3].translation = [0.18, 0.0, 0.0, 0.0];
+        locals[3].rotation = Quat::from_rotation_z(45.0_f32.to_radians()).to_array();
+        locals[4].translation = [0.25, 0.0, 0.0, 0.0];
+        // Pre-twist forearm by -70 deg about +X (simulating a twisted base clip elbow).
+        locals[4].rotation = (Quat::from_rotation_z(-45.0_f32.to_radians())
+            * Quat::from_rotation_x(-70.0_f32.to_radians()))
+        .normalize()
+        .to_array();
+        locals[5].translation = [0.25, 0.0, 0.0, 0.0];
+        locals[6].translation = [0.125, 0.0, 0.0, 0.0];
+        let objs = rebuild_sqt_objects(&parents, &locals);
+        let pm = RageMat34V::IDENTITY;
+        let rz_pi = Quat::from_rotation_z(core::f32::consts::PI);
+
+        // Request 90 deg axial pronation + 30 deg wrist pitch (combined > 85 deg, but both
+        // within independent physiological limits: twist <= 105 deg, swing <= 85 deg).
+        let target_rot = (rz_pi
+            * Quat::from_rotation_x(90.0_f32.to_radians())
+            * Quat::from_rotation_y(30.0_f32.to_radians()))
+        .normalize();
+        let target_pos = objs[5].translation_vec3();
+        let eff = LiveSixDofEffector {
+            upper_parent_idx: 2,
+            upper_idx: 3,
+            mid_idx: 4,
+            end_idx: 5,
+            source_offset_local: [0.0; 3],
+            source_rot_local: [0.0, 0.0, 0.0, 1.0],
+            target_world: target_pos.to_array(),
+            target_rot_canon_world: Some(target_rot.to_array()),
+            end_live_rest_obj_rot: Quat::IDENTITY.to_array(),
+            position_weight: 1.0,
+            orientation_weight: 1.0,
+            end_neutral_local_rot: [0.0, 0.0, 0.0, 1.0],
+            max_wrist_deviation_deg: 85.0,
+            align_mode: 2,
+            forearm_roll_idx: 6,
+            ..LiveSixDofEffector::default()
+        };
+        let mut solved = locals;
+        assert_eq!(
+            apply_live_six_dof_effectors(&mut solved, &objs, &pm, &[Some(eff), None, None, None]),
+            1
+        );
+        let elbow_twist_deg = Quat::IDENTITY
+            .angle_between(extract_axial_twist_quat(
+                solved[4].rotation_quat(),
+                Vec3::X,
+            ))
+            .to_degrees();
+        let solved_objs = rebuild_sqt_objects(&parents, &solved);
+        let helper_obj_twist_deg = signed_twist_rad(solved_objs[6].rotation_quat(), Vec3::X).to_degrees();
+        let hand_obj_twist_deg = signed_twist_rad(solved_objs[5].rotation_quat(), Vec3::X).to_degrees();
+        let helper_canon = crate::cr_skeleton_hook::live_object_rot_to_canonical_world_rot(
+            solved_objs[6].rotation_quat(),
+            Quat::IDENTITY.to_array(),
+            rz_pi,
+        );
+        let helper_canon_twist_deg = signed_twist_rad((rz_pi.conjugate() * helper_canon).normalize(), Vec3::X).to_degrees();
+        let hand_canon = crate::cr_skeleton_hook::live_object_rot_to_canonical_world_rot(
+            solved_objs[5].rotation_quat(),
+            Quat::IDENTITY.to_array(),
+            rz_pi,
+        );
+        let ori_err_deg = hand_canon.angle_between(target_rot).to_degrees();
+        let pos_err_mm = (solved_objs[5].translation_vec3() - target_pos).length() * 1000.0;
+        assert!(
+            elbow_twist_deg <= 20.5,
+            "elbow hinge axial twist must be stripped <= 20 deg, got {elbow_twist_deg:.2} deg"
+        );
+        assert!(
+            (helper_obj_twist_deg - 0.5 * hand_obj_twist_deg).abs() < 1.5
+                && (helper_canon_twist_deg - 45.0).abs() < 1.5,
+            "RB_R_ForeArmRoll must sit at 50% between elbow and wrist with zero double-counting: obj={helper_obj_twist_deg:.2} vs 0.5*hand={:.2}, canon={helper_canon_twist_deg:.2}",
+            0.5 * hand_obj_twist_deg
+        );
+        assert!(
+            ori_err_deg < 0.3 && pos_err_mm < 0.2,
+            "independent twist+swing clamp must preserve exact hand target: ori_err={ori_err_deg:.3}deg pos_err={pos_err_mm:.3}mm"
+        );
+    }
+
+    #[test]
+    fn align_normal_bottle_probe_and_continuous_swivel_stroke_sweep() {
+        let parents: [i16; 7] = [-1, 0, 1, 2, 3, 4, 4];
+        let mut locals = [RageTransformV::IDENTITY; 7];
+        locals[1].translation = [0.0, 0.0, 1.32, 0.0];
+        locals[2].translation = [-0.04, 0.0, 0.06, 0.0];
+        locals[3].translation = [-0.14, 0.0, 0.0, 0.0];
+        locals[3].rotation = Quat::from_rotation_z(-35.0_f32.to_radians()).to_array();
+        locals[4].translation = [-0.28, 0.0, 0.0, 0.0];
+        locals[4].rotation = Quat::from_rotation_z(-45.0_f32.to_radians()).to_array();
+        locals[5].translation = [-0.25, 0.0, 0.0, 0.0];
+        locals[6].translation = [-0.125, 0.0, 0.0, 0.0]; // RB_R_ForeArmRoll
+        let objs = rebuild_sqt_objects(&parents, &locals);
+        let pm = RageMat34V::IDENTITY;
+        let rz_pi = Quat::from_rotation_z(core::f32::consts::PI);
+
+        let src_rot = Quat::from_rotation_z(165.0_f32.to_radians());
+        let src_off = [-0.098_f32, -0.117, -0.044];
+        let target_rot = (Quat::from_rotation_x(20.0_f32.to_radians())
+            * Quat::from_rotation_y(-30.0_f32.to_radians())
+            * Quat::from_rotation_z(40.0_f32.to_radians()))
+        .normalize();
+
+        let shoulder = objs[3].translation_vec3();
+        let mut prev_elbow: Option<Vec3> = None;
+        let mut prev_hand: Option<Vec3> = None;
+        let mut prev_psi_log = 0.0_f32;
+        let mut prev_swivel = 0.0_f32;
+        let mut max_elbow_jump_mm = 0.0_f32;
+        let mut jump_detail = String::new();
+
+        for frame in 0..180 {
+            let u = frame as f32 / 179.0;
+            let phase = (u * core::f32::consts::TAU).sin();
+            let target_tip = shoulder + Vec3::new(0.14, 0.24 + 0.08 * phase, -0.04 + 0.06 * u);
+            let mut eff = LiveSixDofEffector {
+                upper_parent_idx: 2,
+                upper_idx: 3,
+                mid_idx: 4,
+                end_idx: 5,
+                source_offset_local: src_off,
+                source_rot_local: src_rot.to_array(),
+                target_world: target_tip.to_array(),
+                target_rot_canon_world: Some(target_rot.to_array()),
+                end_live_rest_obj_rot: Quat::IDENTITY.to_array(),
+                position_weight: 1.0,
+                orientation_weight: 1.0,
+                prev_swivel_hint_rad: prev_swivel,
+                max_wrist_deviation_deg: SIX_DOF_DEFAULT_MAX_WRIST_DEVIATION_DEG,
+                min_elbow_interior_deg: SIX_DOF_DEFAULT_MIN_ELBOW_INTERIOR_DEG,
+                end_distal_axis_local: [-1.0, 0.0, 0.0],
+                align_mode: 1,
+                forearm_roll_idx: 6,
+                ..LiveSixDofEffector::default()
+            };
+            let mut work = locals;
+            let mut swivels = [0.0f32; 4];
+            assert_eq!(
+                apply_live_six_dof_effectors_with_swivels(
+                    &mut work,
+                    &objs,
+                    &pm,
+                    &[Some(eff), None, None, None],
+                    &mut swivels,
+                ),
+                1
+            );
+            prev_swivel = swivels[0];
+            let (post_swing_rad, post_twist_rad) = decompose_wrist_swing_and_twist(
+                work[5].rotation_quat(),
+                Quat::IDENTITY,
+                Some(Vec3::NEG_X),
+            );
+            assert!(
+                post_swing_rad.to_degrees() < SIX_DOF_DEFAULT_MAX_WRIST_DEVIATION_DEG - 0.1
+                    && post_twist_rad.abs().to_degrees() < SIX_DOF_MAX_AXIAL_PRONATION_DEG - 0.1,
+                "frame {frame}: AlignNormal free-roll must stay strictly inside wrist limits (swing={:.2} deg, twist={:.2} deg)",
+                post_swing_rad.to_degrees(),
+                post_twist_rad.to_degrees()
+            );
+
+            let solved_objs = rebuild_sqt_objects(&parents, &work);
+            let hand_pos = solved_objs[5].translation_vec3();
+            let hand_canon = live_object_rot_to_canonical_world_rot(
+                solved_objs[5].rotation_quat(),
+                Quat::IDENTITY.to_array(),
+                rz_pi,
+            );
+            let solved_tip = hand_pos + hand_canon.mul_vec3(Vec3::from_array(src_off));
+            let tip_err_mm = (solved_tip - target_tip).length() * 1000.0;
+            let solved_axis = (hand_canon * src_rot).mul_vec3(Vec3::Y).normalize();
+            let expected_axis = target_rot.mul_vec3(Vec3::Y).normalize();
+            let axis_err_deg = solved_axis
+                .dot(expected_axis)
+                .clamp(-1.0, 1.0)
+                .acos()
+                .to_degrees();
+            assert!(
+                tip_err_mm < 1.0,
+                "frame {frame}: AlignNormal bottle probe tip_err={tip_err_mm:.3} mm >= 1.0 mm"
+            );
+            assert!(
+                axis_err_deg < 0.5,
+                "frame {frame}: AlignNormal axis_err={axis_err_deg:.3} deg >= 0.5 deg"
+            );
+
+            let elbow_pos = solved_objs[4].translation_vec3();
+            if let (Some(pe), Some(ph)) = (prev_elbow, prev_hand) {
+                let dj = (elbow_pos - pe).length() * 1000.0;
+                if dj > max_elbow_jump_mm {
+                    max_elbow_jump_mm = dj;
+                    let hj = (hand_pos - ph).length() * 1000.0;
+                    jump_detail = format!(
+                        "frame={frame} psi={:.2}->{:.2} deg hand_jump={hj:.2} mm",
+                        prev_psi_log.to_degrees(),
+                        swivels[0].to_degrees()
+                    );
+                }
+            }
+            prev_elbow = Some(elbow_pos);
+            prev_hand = Some(hand_pos);
+            prev_psi_log = swivels[0];
+            eff.prev_swivel_hint_rad = prev_swivel;
+            let _ = eff;
+        }
+        assert!(
+            max_elbow_jump_mm < 15.0,
+            "continuous C1 swivel must move elbow smoothly across 60-frame sweep, max jump={max_elbow_jump_mm:.2} mm ({jump_detail})"
+        );
+    }
+
+    #[test]
+    fn rb_forearm_roll_scale_parent_and_non_identity_neutral_zero_double_count() {
+        // Hierarchy: 0=root, 1=spine3, 2=clavicle, 3=upper, 4=forearm, 5=hand,
+        // 6=SCALE_R_Forearm (parent 4), 7=RB_R_ForeArmRoll (parent 6 -> SKEL_R_Forearm).
+        let parents: [i16; 8] = [-1, 0, 1, 2, 3, 4, 4, 6];
+        let mut locals = [RageTransformV::IDENTITY; 8];
+        locals[1].translation = [0.0, 0.0, 0.92, 0.0];
+        locals[2].translation = [0.0, 0.0, 0.46, 0.0];
+        locals[3].translation = [0.18, 0.0, 0.0, 0.0];
+        locals[3].rotation = Quat::from_rotation_z(45.0_f32.to_radians()).to_array();
+        locals[4].translation = [0.25, 0.0, 0.0, 0.0];
+        let mid_neutral = Quat::from_rotation_z(-45.0_f32.to_radians());
+        // Pre-twist forearm by -55 deg relative to mid_neutral.
+        locals[4].rotation = (mid_neutral * Quat::from_rotation_x(-55.0_f32.to_radians()))
+            .normalize()
+            .to_array();
+        locals[5].translation = [0.25, 0.0, 0.0, 0.0];
+        locals[6].translation = [0.0, 0.0, 0.0, 0.0]; // SCALE_R_Forearm at elbow
+        locals[7].translation = [0.125, 0.0, 0.0, 0.0]; // RB_R_ForeArmRoll at 50% forearm
+
+        let objs = rebuild_sqt_objects(&parents, &locals);
+        let pm = RageMat34V::IDENTITY;
+        let rz_pi = Quat::from_rotation_z(core::f32::consts::PI);
+
+        // Request +80 deg axial pronation.
+        let target_rot = (rz_pi * Quat::from_rotation_x(80.0_f32.to_radians())).normalize();
+        let eff = LiveSixDofEffector {
+            upper_parent_idx: 2,
+            upper_idx: 3,
+            mid_idx: 4,
+            end_idx: 5,
+            target_world: objs[5].translation_vec3().to_array(),
+            target_rot_canon_world: Some(target_rot.to_array()),
+            end_live_rest_obj_rot: Quat::IDENTITY.to_array(),
+            position_weight: 1.0,
+            orientation_weight: 1.0,
+            mid_neutral_local_rot: mid_neutral.to_array(),
+            end_neutral_local_rot: [0.0, 0.0, 0.0, 1.0],
+            max_wrist_deviation_deg: 85.0,
+            align_mode: 2,
+            forearm_roll_idx: 7,
+            ..LiveSixDofEffector::default()
+        };
+        let mut solved = locals;
+        assert_eq!(
+            apply_live_six_dof_effectors(&mut solved, &objs, &pm, &[Some(eff), None, None, None]),
+            1
+        );
+        let mid_twist_delta_deg = signed_twist_rad(
+            (extract_axial_twist_quat(mid_neutral, Vec3::X).conjugate()
+                * extract_axial_twist_quat(solved[4].rotation_quat(), Vec3::X))
+            .normalize(),
+            Vec3::X,
+        )
+        .abs()
+        .to_degrees();
+        assert!(
+            mid_twist_delta_deg <= 20.5,
+            "elbow twist relative to mid_neutral must stay <= 20 deg, got {mid_twist_delta_deg:.2} deg"
+        );
+        let solved_objs = rebuild_sqt_objects(&parents, &solved);
+        let rb_obj_twist_deg = signed_twist_rad(solved_objs[7].rotation_quat(), Vec3::X).to_degrees();
+        let hand_obj_twist_deg = signed_twist_rad(solved_objs[5].rotation_quat(), Vec3::X).to_degrees();
+        let rb_canon = live_object_rot_to_canonical_world_rot(
+            solved_objs[7].rotation_quat(),
+            Quat::IDENTITY.to_array(),
+            rz_pi,
+        );
+        let rb_canon_twist_deg = signed_twist_rad((rz_pi.conjugate() * rb_canon).normalize(), Vec3::X).to_degrees();
+        assert!(
+            (rb_obj_twist_deg - 0.5 * hand_obj_twist_deg).abs() < 1.5
+                && (rb_canon_twist_deg - 40.0).abs() < 1.5,
+            "RB_R_ForeArmRoll (via SCALE_R_Forearm) must sit at 50% of 80 deg: obj={rb_obj_twist_deg:.2} vs 0.5*hand={:.2}, canon={rb_canon_twist_deg:.2}",
+            0.5 * hand_obj_twist_deg
+        );
+        let hand_canon = live_object_rot_to_canonical_world_rot(
+            solved_objs[5].rotation_quat(),
+            Quat::IDENTITY.to_array(),
+            rz_pi,
+        );
+        assert!(hand_canon.angle_between(target_rot).to_degrees() < 0.3);
+    }
+
+    #[test]
+    fn pass1_pelvis_axial_plus_pass2_foot_pins_stay_planted_within_half_mm() {
+        let parents: [i16; 5] = [-1, 0, 1, 2, 3]; // 0=root, 1=pelvis, 2=thigh, 3=calf, 4=foot
+        let mut locals = [RageTransformV::IDENTITY; 5];
+        locals[1].translation = [0.0, 0.0, 0.92, 0.0];
+        locals[2].translation = [-0.10, 0.0, -0.04, 0.0];
+        locals[3].translation = [0.0, -0.02, -0.43, 0.0];
+        locals[4].translation = [0.0, 0.02, -0.43, 0.0];
+        let objs0 = rebuild_sqt_objects(&parents, &locals);
+        let pm = RageMat34V::IDENTITY;
+        let rz_pi = Quat::from_rotation_z(core::f32::consts::PI);
+
+        let foot_target = objs0[4].translation_vec3();
+        let knee_pole = objs0[3].translation_vec3() + Vec3::new(0.0, -0.35, 0.0);
+        let pel_target_world = objs0[1].translation_vec3() + Vec3::new(0.04, 0.03, -0.10);
+        let pel_target_rot = (rz_pi * Quat::from_euler(glam::EulerRot::XYZ, 0.18, -0.12, 0.20)).normalize();
+
+        let ax_pelvis = LiveAxialEffector {
+            parent_idx: 0,
+            bone_idx: 1,
+            is_pelvis: true,
+            align_mode: 2,
+            source_offset_local: [0.0; 3],
+            source_rot_local: [0.0, 0.0, 0.0, 1.0],
+            target_world: pel_target_world.to_array(),
+            target_rot_canon_world: Some(pel_target_rot.to_array()),
+            live_rest_obj_rot: Quat::IDENTITY.to_array(),
+            position_weight: 1.0,
+            orientation_weight: 1.0,
+        };
+        let foot_pin = LiveTwoBoneIkPin {
+            upper_parent_idx: 1,
+            upper_idx: 2,
+            mid_idx: 3,
+            end_idx: 4,
+            target_world: foot_target.to_array(),
+            pole_world: knee_pole.to_array(),
+            weight: 1.0,
+            keep_end_level: false,
+        };
+
+        // Pass 1: apply pelvis axial effector + rebuild FK.
+        assert_eq!(
+            apply_live_pelvis_axial_effectors(&mut locals, &objs0, &pm, &[None, Some(ax_pelvis), None]),
+            1
+        );
+        let objs1 = rebuild_sqt_objects(&parents, &locals);
+        // Pass 2: non-pelvis axial is no-op on pelvis; 2-bone foot pin solves on updated hips.
+        assert_eq!(
+            apply_live_non_pelvis_axial_effectors(&mut locals, &objs1, &pm, &[None, Some(ax_pelvis), None]),
+            0
+        );
+        assert_eq!(
+            apply_live_two_bone_ik_pins(&mut locals, &objs1, &pm, &[Some(foot_pin), None, None, None]),
+            1
+        );
+        let objs2 = rebuild_sqt_objects(&parents, &locals);
+        let foot_err_mm = (objs2[4].translation_vec3() - foot_target).length() * 1000.0;
+        assert!(
+            foot_err_mm < 0.5,
+            "planted foot must stay within < 0.5 mm after Pass-1 pelvis shift/rotate + Pass-2 IK, got {foot_err_mm:.4} mm"
+        );
+        let pel_err_mm = (objs2[1].translation_vec3() - pel_target_world).length() * 1000.0;
+        assert!(pel_err_mm < 0.5, "pelvis target error={pel_err_mm:.4} mm");
+    }
+
+    #[test]
+    fn apply_live_axial_effectors_align_normal_with_nonzero_source_rot() {
+        let parents: [i16; 2] = [-1, 0];
+        let mut locals = [RageTransformV::IDENTITY; 2];
+        locals[1].translation = [0.0, 0.0, 1.55, 0.0];
+        let objs = rebuild_sqt_objects(&parents, &locals);
+        let pm = RageMat34V::IDENTITY;
+        let rz_pi = Quat::from_rotation_z(core::f32::consts::PI);
+
+        for angle_deg in [90.0_f32, 165.0_f32] {
+            let src_rot = Quat::from_rotation_z(angle_deg.to_radians());
+            let target_rot = (Quat::from_rotation_x(28.0_f32.to_radians())
+                * Quat::from_rotation_y(-40.0_f32.to_radians())
+                * Quat::from_rotation_z(75.0_f32.to_radians()))
+            .normalize();
+            let eff = LiveAxialEffector {
+                parent_idx: 0,
+                bone_idx: 1,
+                is_pelvis: false,
+                align_mode: 1,
+                source_offset_local: [0.0; 3],
+                source_rot_local: src_rot.to_array(),
+                target_world: [0.0, 0.0, 1.55],
+                target_rot_canon_world: Some(target_rot.to_array()),
+                live_rest_obj_rot: Quat::IDENTITY.to_array(),
+                position_weight: 0.0,
+                orientation_weight: 1.0,
+            };
+            let mut work = locals;
+            assert_eq!(
+                apply_live_axial_effectors(&mut work, &objs, &pm, &[Some(eff), None, None]),
+                1
+            );
+            let solved_objs = rebuild_sqt_objects(&parents, &work);
+            let bone_canon = live_object_rot_to_canonical_world_rot(
+                solved_objs[1].rotation_quat(),
+                Quat::IDENTITY.to_array(),
+                rz_pi,
+            );
+            let got_axis = (bone_canon * src_rot).mul_vec3(Vec3::Y).normalize();
+            let want_axis = target_rot.mul_vec3(Vec3::Y).normalize();
+            let err_deg = 2.0
+                * ((got_axis - want_axis).length() * 0.5)
+                    .clamp(0.0, 1.0)
+                    .asin()
+                    .to_degrees();
+            assert!(
+                err_deg < 0.01,
+                "AlignNormal axial with src_rot={angle_deg} deg must match +Y within < 0.01 deg, got {err_deg:.5} deg"
+            );
+        }
+    }
+
+    #[test]
+    fn pre_ik_actor_pose_table_seqlock_round_trip() {
+        let queue = CrSkeletonWriteQueue::new();
+        let skel_ptr = 0x1234_5678usize;
+        let actor = EntityHandle::new(7, 1);
+        let rest = DEFAULT_CANON_TO_REST_OBJ_ROT;
+
+        assert!(queue.publish_tick(42, |actors| {
+            actors.push(CrActorSkeletonOverride {
+                actor,
+                cr_skeleton_ptr: skel_ptr,
+                expected_bone_count: 2,
+                skel_scale: 1.0,
+                pre_ik_slot_idx: 0,
+                canonical_sample_bones: vec![
+                    (backlot_bridge::bones::SKEL_ROOT, 0, rest),
+                    (backlot_bridge::bones::SKEL_R_HAND, 1, rest),
+                ],
+                ..Default::default()
+            });
+        }));
+
+        let mut objs = [RageTransformV::IDENTITY; 2];
+        objs[1].translation = [0.25, 0.40, 1.15, 0.0];
+        let snap_guard = queue.acquire_snapshot();
+        assert!(snap_guard.record_pre_ik_pose(skel_ptr, 2, &objs, &RageMat34V::IDENTITY));
+        drop(snap_guard);
+
+        let mut out = Vec::new();
+        let tick = queue
+            .read_pre_ik_pose(skel_ptr, &mut out)
+            .expect("pre-IK pose present");
+        assert_eq!(tick, 42);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].0, backlot_bridge::bones::SKEL_ROOT);
+        assert_eq!(out[1].0, backlot_bridge::bones::SKEL_R_HAND);
+        assert!((out[1].1.position[0] - 0.25).abs() < 1e-5);
+        assert!((out[1].1.position[1] - 0.40).abs() < 1e-5);
+        assert!((out[1].1.position[2] - 1.15).abs() < 1e-5);
     }
 }

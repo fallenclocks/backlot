@@ -1857,6 +1857,12 @@ The key spacing is detected from the clip when `--key-stride` is omitted. `--out
         /// Optional output path to scaffold a `lint_manifest`-clean `manifest.toml`.
         #[arg(long)]
         emit_manifest: Option<PathBuf>,
+        /// Optional existing `manifest.toml` to lint and fast-audit alongside the imported `.bclip`.
+        #[arg(long)]
+        validate_manifest: Option<PathBuf>,
+        /// Optional `rig_calibration.json` exported from live game to verify bone/socket/landmark coverage.
+        #[arg(long)]
+        rig_calibration: Option<PathBuf>,
         /// Pack ID used when `--emit-manifest` is supplied.
         #[arg(long, default_value = "backlot.imported")]
         pack_id: String,
@@ -2057,6 +2063,8 @@ fn main() -> ExitCode {
             no_skate_fix,
             no_rom_clamp,
             emit_manifest,
+            validate_manifest,
+            rig_calibration,
             pack_id,
         }) => import_motion_cli::cmd_import_motion(
             &import_motion_cli::ImportMotionArgs {
@@ -2070,6 +2078,8 @@ fn main() -> ExitCode {
                 no_skate_fix,
                 no_rom_clamp,
                 emit_manifest,
+                validate_manifest,
+                rig_calibration,
                 pack_id,
             },
             resolve_cli_format(cli.format, &[]),

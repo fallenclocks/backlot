@@ -175,6 +175,12 @@ pub struct LiveSkeletonInspectResult {
     pub hook_ik_pins_solved: u64,
     #[serde(default)]
     pub hook_six_dof_solved: u64,
+    #[serde(default)]
+    pub six_dof_wrist_clamped_count: u64,
+    #[serde(default)]
+    pub max_elbow_twist_deg: f32,
+    #[serde(default)]
+    pub pre_ik_vs_post_ik_max_err_mm: f32,
     pub hook_self_collision_pushouts: u64,
     pub hook_seh_faults: u64,
     /// Per composite sub-skeleton `[sub_index, bone_count, attach_bone_index]`.
@@ -819,5 +825,11 @@ mod tests {
                 message: "ok".into(),
             }
         );
+
+        let inspect_legacy: LiveSkeletonInspectResult =
+            serde_json::from_str(r#"{"ok":true,"entity_id":7}"#).unwrap();
+        assert_eq!(inspect_legacy.six_dof_wrist_clamped_count, 0);
+        assert_eq!(inspect_legacy.max_elbow_twist_deg, 0.0);
+        assert_eq!(inspect_legacy.pre_ik_vs_post_ik_max_err_mm, 0.0);
     }
 }

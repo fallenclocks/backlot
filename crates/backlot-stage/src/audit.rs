@@ -5,14 +5,14 @@ use std::{
 
 use backlot_bridge::{
     bones::{
-        SKEL_L_CALF, SKEL_L_FOOT, SKEL_L_FOREARM, SKEL_L_HAND, SKEL_L_THIGH, SKEL_L_UPPER_ARM,
-        SKEL_PELVIS, SKEL_R_CALF, SKEL_R_FOOT, SKEL_R_FOREARM, SKEL_R_HAND, SKEL_R_THIGH,
-        SKEL_R_UPPER_ARM, SKEL_SPINE3,
+        PH_L_HAND, PH_R_HAND, SKEL_L_CALF, SKEL_L_FOOT, SKEL_L_FOREARM, SKEL_L_HAND,
+        SKEL_L_THIGH, SKEL_L_UPPER_ARM, SKEL_PELVIS, SKEL_R_CALF, SKEL_R_FOOT, SKEL_R_FOREARM,
+        SKEL_R_HAND, SKEL_R_THIGH, SKEL_R_UPPER_ARM, SKEL_SPINE3,
     },
-    BodyBuild, EntityHandle, GameBridge, LimbSlot, MockBridge, SceneCommand, SkeletonMetrics,
-    StampedCommand, TickId, TransformPod, WorldSnapshot,
+    resolve_bone_id, BodyBuild, EntityHandle, GameBridge, LimbSlot, MockBridge, SceneCommand,
+    SkeletonMetrics, StampedCommand, TickId, TransformPod, WorldSnapshot,
 };
-use glam::{Quat, Vec3};
+use glam::{EulerRot, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -23,14 +23,20 @@ use crate::{
         resolve_node_contact_rules, target_bone_or_socket_to_proxy_parts, ActorBodyVolume,
         ExpectedContact, PenetrationSample,
     },
+    grasp::{
+        build_prop_geometry_for_socket, compute_palm_seated_prop_pose_with_station,
+        resolve_ph_pos_in_hand, resolve_ph_rot_in_hand, synthesize_grasp_with_station,
+        GraspRequest,
+    },
     ik::{EffectorAlignMode, EffectorTarget},
     manifest::{
-        ActionWindowKind, ContactAnchorKind, IkLimb, IkTargetKind, NodeSpec, PackManifest,
-        PostureState, SceneSpec,
+        ActionWindowKind, ContactAnchorKind, IkLimb, IkTargetKind, KeyframeKind, NodeSpec,
+        PackManifest, PostureState, SceneSpec,
     },
     pose_eval::{evaluate_actor_rig_pose_with_effectors, ActorRigPose, PoseOverrideLayer},
     runner::{ActiveWindow, ScenePhase, SceneRunner},
     snapshot::{ManifestManager, ManifestSnapshot},
+    subtle_contact::HandSide,
     ActorContextView, CoreMeter, RelMetric, WillingnessResult,
 };
 
@@ -592,6 +598,38 @@ fn build_expected_contacts(
                                     dp,
                                     "contact_anchor_bone_to_bone",
                                 );
+                            }
+                        }
+                        if anchor.kind == ContactAnchorKind::CorridorAlign
+                            && src_parts.contains(&"pelvis")
+                            && dst_parts.contains(&"pelvis")
+                        {
+                            for thigh in ["l_thigh", "r_thigh"] {
+                                push(
+                                    &anchor.source_role,
+                                    "pelvis",
+                                    &anchor.target_role,
+                                    thigh,
+                                    "contact_anchor_pelvis_embrace",
+                                );
+                                push(
+                                    &anchor.target_role,
+                                    "pelvis",
+                                    &anchor.source_role,
+                                    thigh,
+                                    "contact_anchor_pelvis_embrace",
+                                );
+                            }
+                            for t_src in ["l_thigh", "r_thigh"] {
+                                for t_dst in ["l_thigh", "r_thigh"] {
+                                    push(
+                                        &anchor.source_role,
+                                        t_src,
+                                        &anchor.target_role,
+                                        t_dst,
+                                        "contact_anchor_pelvis_embrace",
+                                    );
+                                }
                             }
                         }
                     }
@@ -1734,6 +1772,319 @@ pub fn audit_scene(
     }
 }
 
+/// Offline prop-socket / `prop_attach` consistency issue detected by [`audit_prop_contracts`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PropContractIssue {
+    pub pack_id: String,
+    pub code: String,
+    pub field: String,
+    pub message: String,
+    pub hint: String,
+}
+
+fn hand_side_from_bone_name(bone_name: &str) -> Option<HandSide> {
+    let bid = resolve_bone_id(bone_name);
+    if bid == SKEL_L_HAND || bid == PH_L_HAND {
+        Some(HandSide::Left)
+    } else if bid == SKEL_R_HAND || bid == PH_R_HAND {
+        Some(HandSide::Right)
+    } else {
+        None
+    }
+}
+
+fn point_to_line_dist_m(p: Vec3, line_origin: Vec3, line_dir_unit: Vec3) -> f32 {
+    let d = p - line_origin;
+    (d - line_dir_unit * d.dot(line_dir_unit)).length()
+}
+
+fn point_to_segment_dist_m(p: Vec3, a: Vec3, b: Vec3) -> f32 {
+    let ab = b - a;
+    let len_sq = ab.length_squared();
+    if len_sq <= 1e-10 {
+        return p.distance(a);
+    }
+    let t = ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0);
+    p.distance(a + ab * t)
+}
+
+fn parse_kf_vec3(params: &BTreeMap<String, toml::Value>, key: &str) -> Option<[f32; 3]> {
+    let arr = params.get(key)?.as_array()?;
+    if arr.len() != 3 {
+        return None;
+    }
+    let mut out = [0.0f32; 3];
+    for (i, v) in arr.iter().enumerate() {
+        let f = v.as_float().or_else(|| v.as_integer().map(|n| n as f64))? as f32;
+        if !f.is_finite() {
+            return None;
+        }
+        out[i] = f;
+    }
+    Some(out)
+}
+
+fn parse_kf_f32(params: &BTreeMap<String, toml::Value>, key: &str, default: f32) -> f32 {
+    params
+        .get(key)
+        .and_then(|v| v.as_float().or_else(|| v.as_integer().map(|n| n as f64)))
+        .map_or(default, |v| v as f32)
+}
+
+fn euler_xyz_deg_to_quat(deg: [f32; 3]) -> Quat {
+    let [rx, ry, rz] = deg;
+    if !rx.is_finite() || !ry.is_finite() || !rz.is_finite() {
+        return Quat::IDENTITY;
+    }
+    Quat::from_euler(EulerRot::XYZ, rx.to_radians(), ry.to_radians(), rz.to_radians()).normalize()
+}
+
+/// Audit prop-socket radius declarations and manual `offset_local` / `prop_attach` offsets
+/// against calibrated `PH_{L,R}_Hand` / [`PropGeometry`] contracts.
+pub fn audit_prop_contracts(packs: &[PackManifest]) -> Vec<PropContractIssue> {
+    const MAX_RADIUS_DIFF_MM: f32 = 5.0;
+    const MAX_AXIS_TO_PH_MM: f32 = 15.0;
+    const MAX_GRIP_ERR_MM: f32 = 10.0;
+
+    let mut issues = Vec::new();
+
+    for pack in packs {
+        let pack_id = &pack.pack.id;
+
+        struct ExplicitPropAttach<'a> {
+            scene_id: &'a str,
+            node_id: &'a str,
+            kf_idx: usize,
+            prop: &'a str,
+            bone_name: &'a str,
+            offset: [f32; 3],
+            rot_deg: [f32; 3],
+            uses_sockets: Vec<&'a str>,
+        }
+
+        let mut explicit_attaches: Vec<ExplicitPropAttach<'_>> = Vec::new();
+        for scene in &pack.scenes {
+            for node in &scene.nodes {
+                for (kf_idx, kf) in node.keyframes.iter().enumerate() {
+                    if kf.kind != KeyframeKind::PropAttach {
+                        continue;
+                    }
+                    if kf.params.get("detach").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        continue;
+                    }
+                    let prop = kf
+                        .params
+                        .get("prop")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if prop.is_empty() {
+                        continue;
+                    }
+                    let bone_name = kf
+                        .params
+                        .get("bone")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("SKEL_R_Hand");
+                    let offset = parse_kf_vec3(&kf.params, "offset").unwrap_or([
+                        parse_kf_f32(&kf.params, "offset_x", 0.0),
+                        parse_kf_f32(&kf.params, "offset_y", 0.0),
+                        parse_kf_f32(&kf.params, "offset_z", 0.0),
+                    ]);
+                    let rot_deg = parse_kf_vec3(&kf.params, "rot_deg").unwrap_or([0.0; 3]);
+                    let has_manual_pose = Vec3::from_array(offset).length_squared() >= 1e-8
+                        || rot_deg.iter().any(|a| a.is_finite() && a.abs() > 1e-3);
+                    if !has_manual_pose {
+                        continue;
+                    }
+                    let uses_sockets: Vec<&str> = node
+                        .all_contact_anchors()
+                        .filter(|a| a.source_role == kf.role)
+                        .filter_map(|a| a.source_bone.as_deref())
+                        .collect();
+                    explicit_attaches.push(ExplicitPropAttach {
+                        scene_id: &scene.id,
+                        node_id: &node.id,
+                        kf_idx,
+                        prop,
+                        bone_name,
+                        offset,
+                        rot_deg,
+                        uses_sockets,
+                    });
+                }
+            }
+        }
+
+        for (sock_name, socket) in &pack.sockets {
+            let has_prop_decl = socket.prop_model.is_some() || socket.grasp_archetype.is_some();
+            if !has_prop_decl {
+                continue;
+            }
+            let matching_attaches: Vec<&ExplicitPropAttach<'_>> = explicit_attaches
+                .iter()
+                .filter(|ea| {
+                    ea.uses_sockets.contains(&sock_name.as_str())
+                        || socket.prop_model.as_deref() == Some(ea.prop)
+                })
+                .collect();
+            if socket.prop_dimensions_m.is_none() && matching_attaches.is_empty() {
+                continue;
+            }
+
+            let prop_name = socket.prop_model.as_deref().unwrap_or(sock_name.as_str());
+            let prop_geom = build_prop_geometry_for_socket(Some(socket), None, prop_name);
+
+            // 1. Check base/grip station radius (segment_radii_m[0] if non-empty, else entry_radius_m)
+            // against PropGeometry.radius_m when prop_dimensions_m is declared.
+            if socket.prop_dimensions_m.is_some() {
+                let authored = if let Some(&base_r) = socket.segment_radii_m.first() {
+                    Some(("segment_radii_m[0]", base_r))
+                } else {
+                    socket.entry_radius_m.map(|r| ("entry_radius_m", r))
+                };
+                if let Some((rad_field, authored_r)) = authored {
+                    if authored_r.is_finite() {
+                        let diff_mm = (authored_r - prop_geom.radius_m).abs() * 1000.0;
+                        if diff_mm > MAX_RADIUS_DIFF_MM {
+                            issues.push(PropContractIssue {
+                                pack_id: pack_id.clone(),
+                                code: "E1008".to_string(),
+                                field: format!("{pack_id}:sockets.{sock_name}.{rad_field}"),
+                                message: format!(
+                                    "socket `{sock_name}` {rad_field}={authored_r:.4}m disagrees with prop `{prop_name}` PropGeometry.radius_m={:.4}m by {diff_mm:.1}mm (> {MAX_RADIUS_DIFF_MM:.1}mm)",
+                                    prop_geom.radius_m
+                                ),
+                                hint: "Align `segment_radii_m[0]` (or `entry_radius_m` when `segment_radii_m` is empty) with `prop_dimensions_m`.".to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+
+            // 2. Check manual socket.offset_local and manual prop_attach.offset against palm-seated PH_{L,R}_Hand geometry.
+            let Some(side) = hand_side_from_bone_name(&socket.parent_bone) else {
+                continue;
+            };
+            let side_sign = if side == HandSide::Left { 1.0_f32 } else { -1.0_f32 };
+            let req = GraspRequest {
+                side,
+                archetype: socket.grasp_archetype.unwrap_or(prop_geom.default_grasp),
+                prop: prop_geom.clone(),
+                hand_scale: 1.0,
+                grip_pressure: 0.78,
+                has_four_phalanx_fingers: true,
+            };
+            let (palm_origin_sock, palm_rot_sock) = compute_palm_seated_prop_pose_with_station(
+                &req,
+                &socket.segment_radii_m,
+                None,
+                socket.grip_station_fraction,
+                socket.tip_station_m,
+            );
+            let grasp_out = synthesize_grasp_with_station(
+                &req,
+                None,
+                &socket.segment_radii_m,
+                None,
+                socket.grip_station_fraction,
+                socket.tip_station_m,
+            );
+            let ph_pos = resolve_ph_pos_in_hand(side_sign, 1.0, None);
+            let ph_rot = resolve_ph_rot_in_hand(None);
+            let palm_origin_hand = ph_pos + ph_rot * Vec3::from_array(palm_origin_sock);
+            let palm_rot_hand = (ph_rot * palm_rot_sock).normalize();
+            let palm_centroid_hand =
+                palm_origin_hand + palm_rot_hand * Vec3::from_array(prop_geom.pivot_offset_local);
+            let palm_axis_hand = (palm_rot_hand * Vec3::from_array(prop_geom.principal_axis_local))
+                .normalize_or(Vec3::NEG_Y);
+            let palm_tip_hand = Vec3::from_array(grasp_out.prop_tip_offset_in_hand_m);
+            let grip_station_r = socket
+                .segment_radii_m
+                .first()
+                .copied()
+                .filter(|r| r.is_finite() && *r > 1e-4)
+                .unwrap_or(prop_geom.radius_m);
+            let grip_frac = socket.grip_station_fraction.unwrap_or(0.42).clamp(0.0, 1.0);
+            let palm_grip_pt =
+                palm_centroid_hand + palm_axis_hand * ((grip_frac - 0.5) * prop_geom.length_m);
+
+            let sock_off = Vec3::from_array(socket.offset_local);
+            if sock_off.is_finite() && sock_off.length_squared() >= 1e-8 {
+                let parent_id = resolve_bone_id(&socket.parent_bone);
+                let manual_tip_hand = if parent_id == PH_L_HAND || parent_id == PH_R_HAND {
+                    ph_pos + ph_rot * sock_off
+                } else {
+                    sock_off
+                };
+                let axis_err_mm =
+                    point_to_line_dist_m(manual_tip_hand, palm_centroid_hand, palm_axis_hand)
+                        * 1000.0;
+                let tip_delta_mm = manual_tip_hand.distance(palm_tip_hand) * 1000.0;
+                let prop_axis_to_ph_hand_mm = axis_err_mm.max(tip_delta_mm);
+                let implied_base = manual_tip_hand - palm_axis_hand * prop_geom.length_m;
+                let ph_dist_m = point_to_segment_dist_m(ph_pos, implied_base, manual_tip_hand);
+                let prop_grip_to_ph_hand_error_mm =
+                    (ph_dist_m - grip_station_r).max(0.0) * 1000.0;
+                if prop_axis_to_ph_hand_mm > MAX_AXIS_TO_PH_MM
+                    || prop_grip_to_ph_hand_error_mm > MAX_GRIP_ERR_MM
+                {
+                    issues.push(PropContractIssue {
+                        pack_id: pack_id.clone(),
+                        code: "E1008".to_string(),
+                        field: format!("{pack_id}:sockets.{sock_name}.offset_local"),
+                        message: format!(
+                            "socket `{sock_name}` manual offset_local conflicts with palm-seated PH hand geometry (prop_axis_to_ph_hand_mm={prop_axis_to_ph_hand_mm:.1}mm, prop_grip_to_ph_hand_error_mm={prop_grip_to_ph_hand_error_mm:.1}mm)"
+                        ),
+                        hint: "Omit `offset_local` (set `[0, 0, 0]`) when `prop_dimensions_m` is specified so `SceneRunner` derives the calibrated tip pose automatically.".to_string(),
+                    });
+                }
+            }
+
+            for attach in matching_attaches {
+                let attach_bone_id = resolve_bone_id(attach.bone_name);
+                let off_v = Vec3::from_array(attach.offset);
+                let rot_q = euler_xyz_deg_to_quat(attach.rot_deg);
+                let (centroid_hand, rot_hand) =
+                    if attach_bone_id == PH_L_HAND || attach_bone_id == PH_R_HAND {
+                        (ph_pos + ph_rot * off_v, (ph_rot * rot_q).normalize())
+                    } else {
+                        (off_v, rot_q)
+                    };
+                let axis_hand = (rot_hand * Vec3::from_array(prop_geom.principal_axis_local))
+                    .normalize_or(Vec3::NEG_Y);
+                let half_len = 0.5 * prop_geom.length_m;
+                let seg_a = centroid_hand - axis_hand * half_len;
+                let seg_b = centroid_hand + axis_hand * half_len;
+                let prop_axis_to_ph_hand_mm =
+                    point_to_segment_dist_m(palm_grip_pt, seg_a, seg_b) * 1000.0;
+                let ph_axis_dist_m = point_to_segment_dist_m(ph_pos, seg_a, seg_b);
+                let prop_grip_to_ph_hand_error_mm =
+                    (ph_axis_dist_m - grip_station_r).max(0.0) * 1000.0;
+                if prop_axis_to_ph_hand_mm > MAX_AXIS_TO_PH_MM
+                    || prop_grip_to_ph_hand_error_mm > MAX_GRIP_ERR_MM
+                {
+                    issues.push(PropContractIssue {
+                        pack_id: pack_id.clone(),
+                        code: "E1008".to_string(),
+                        field: format!(
+                            "{pack_id}:{}.{}.keyframes[{}].params.offset",
+                            attach.scene_id, attach.node_id, attach.kf_idx
+                        ),
+                        message: format!(
+                            "scene `{}` node `{}` prop_attach `{}` manual offset conflicts with palm-seated PH hand geometry (prop_axis_to_ph_hand_mm={prop_axis_to_ph_hand_mm:.1}mm, prop_grip_to_ph_hand_error_mm={prop_grip_to_ph_hand_error_mm:.1}mm)",
+                            attach.scene_id, attach.node_id, attach.prop
+                        ),
+                        hint: "Omit manual `offset`/`rot_deg` on `prop_attach` keyframes (or align to `compute_palm_seated_prop_pose_with_station`) so the prop seats cleanly in `PH_{L,R}_Hand`.".to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    issues
+}
+
 /// Audit all scenes across `packs`, auto-loading `.bclip` files from `config.pack_base_dirs`
 /// when `clips` is `None`.
 pub fn audit_pack_set(
@@ -1772,11 +2123,12 @@ pub fn audit_pack_set(
     let total_pairs: usize = scenes.iter().map(|s| s.total_pairs).sum();
     let passed_pairs: usize = scenes.iter().map(|s| s.passed_pairs).sum();
     let failed_pairs = total_pairs.saturating_sub(passed_pairs);
+    let prop_issues = audit_prop_contracts(packs);
 
     AuditReport {
         mode: config.mode,
         budgets: config.budgets.clone(),
-        passed: failed_pairs == 0,
+        passed: failed_pairs == 0 && prop_issues.is_empty(),
         total_scenes,
         total_pairs,
         passed_pairs,
@@ -2698,6 +3050,181 @@ contact_rules = [
         assert!(
             (pad_pelvis - 18.0).abs() < 1e-3,
             "removed UnderBottom should not add padding; expected 18mm, got {pad_pelvis}"
+        );
+    }
+
+    #[test]
+    fn showcase_tonic_care_and_corridor_qa_audit_clean_across_5ft0_to_6ft5_builds() {
+        let tonic = parse_manifest_toml(include_str!(
+            "../../../showcase/phase1-pocs/tonic-care/packs/backlot.poc.tonic-care/manifest.toml"
+        ))
+        .expect("parse tonic-care manifest");
+        let corridor_qa = parse_manifest_toml(include_str!(
+            "../../../showcase/phase1-pocs/corridor-qa/packs/backlot.poc.corridor-qa/manifest.toml"
+        ))
+        .expect("parse corridor-qa manifest");
+
+        for (name, rel_dir, pack) in [
+            (
+                "tonic-care",
+                "showcase/phase1-pocs/tonic-care/packs/backlot.poc.tonic-care",
+                tonic,
+            ),
+            (
+                "corridor-qa",
+                "showcase/phase1-pocs/corridor-qa/packs/backlot.poc.corridor-qa",
+                corridor_qa,
+            ),
+        ] {
+            let lint = crate::lint_manifest(&pack);
+            let lint_errs: Vec<_> = lint
+                .iter()
+                .filter(|i| i.severity == crate::linter::LintSeverity::Error)
+                .collect();
+            assert!(lint_errs.is_empty(), "{name} lint errors: {lint_errs:?}");
+
+            let mut cfg = AuditConfig::default();
+            cfg.pack_base_dirs.insert(
+                pack.pack.id.clone(),
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../..")
+                    .join(rel_dir),
+            );
+            let report = audit_pack_set(&[pack], None, &cfg);
+            assert_eq!(report.mode, AuditMatrixMode::Fast);
+            assert!(!report.scenes.is_empty(), "{name}: expected audited scenes");
+            for scene in &report.scenes {
+                assert_eq!(scene.pairs.len(), 7, "{name}:{} fast pairs", scene.scene_id);
+                for pair in &scene.pairs {
+                    assert!(
+                        pair.rom_violation_count == 0 && pair.pole_flips == 0 && pair.passed,
+                        "{name}:{} ({} -> {}) failed audit: issues={:?} flagged={:?} rom={} pole_flips={} unexp_pen={:.2}mm foot_pen={:.2}mm ik={:.2}mm ang_vel={:.1}deg/s skate={:.1}mm/s",
+                        scene.scene_id,
+                        pair.initiator_build,
+                        pair.target_build,
+                        pair.issues,
+                        pair.flagged_ticks,
+                        pair.rom_violation_count,
+                        pair.pole_flips,
+                        pair.max_unexpected_penetration_mm,
+                        pair.max_foot_ground_penetration_mm,
+                        pair.max_ik_error_mm,
+                        pair.max_angular_velocity_deg_s,
+                        pair.max_foot_skate_mm_s,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prop_contract_audit_passes_tonic_care_and_flags_mismatched_radius_and_manual_offsets() {
+        // 1. Real showcase tonic-care passes cleanly with zero prop contract issues.
+        let tonic = parse_manifest_toml(include_str!(
+            "../../../showcase/phase1-pocs/tonic-care/packs/backlot.poc.tonic-care/manifest.toml"
+        ))
+        .expect("parse tonic-care manifest");
+        let tonic_issues = audit_prop_contracts(std::slice::from_ref(&tonic));
+        assert!(
+            tonic_issues.is_empty(),
+            "tonic-care must pass prop contract audit with zero issues: {tonic_issues:?}"
+        );
+
+        // 2. Mismatched base station radius (22 mm vs 34 mm bottle body) -> flagged.
+        let bad_radius_toml = r#"
+schema_version = 1
+[pack]
+id = "test.prop-bad-radius"
+name = "Bad Prop Radius"
+version = "0.1.0"
+
+[sockets.vial_tip]
+parent_bone = "SKEL_R_Hand"
+grasp_archetype = "cylinder_wrap"
+prop_model = "p_bottlemedicine01x"
+prop_dimensions_m = [0.068, 0.066, 0.218]
+prop_pivot_local_m = [0.0, 0.001, 0.109]
+entry_radius_m = 0.012
+segment_radii_m = [0.022, 0.022, 0.012]
+"#;
+        let bad_radius_pack = parse_manifest_toml(bad_radius_toml).unwrap();
+        let rad_issues = audit_prop_contracts(std::slice::from_ref(&bad_radius_pack));
+        assert!(
+            rad_issues.iter().any(|i| i.field.contains("segment_radii_m[0]")),
+            "expected segment_radii_m[0] mismatch issue, got {rad_issues:?}"
+        );
+
+        // 3. Manual socket.offset_local conflicting with palm-seated PH_R_Hand -> flagged.
+        let bad_sock_offset_toml = r#"
+schema_version = 1
+[pack]
+id = "test.prop-bad-sock-offset"
+name = "Bad Sock Offset"
+version = "0.1.0"
+
+[sockets.vial_tip]
+parent_bone = "SKEL_R_Hand"
+grasp_archetype = "cylinder_wrap"
+prop_model = "p_bottlemedicine01x"
+prop_dimensions_m = [0.068, 0.066, 0.218]
+prop_pivot_local_m = [0.0, 0.001, 0.109]
+offset_local = [0.02, -0.04, 0.03]
+segment_radii_m = [0.034, 0.034, 0.012]
+"#;
+        let bad_sock_pack = parse_manifest_toml(bad_sock_offset_toml).unwrap();
+        let sock_issues = audit_prop_contracts(std::slice::from_ref(&bad_sock_pack));
+        assert!(
+            sock_issues.iter().any(|i| i.field.contains("offset_local")),
+            "expected socket offset_local conflict issue, got {sock_issues:?}"
+        );
+
+        // 4. Manual prop_attach.offset conflicting with palm-seated PH_R_Hand -> flagged.
+        let bad_attach_toml = r#"
+schema_version = 1
+[pack]
+id = "test.prop-bad-attach"
+name = "Bad Attach"
+version = "0.1.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+
+[sockets.vial_tip]
+parent_bone = "SKEL_R_Hand"
+grasp_archetype = "cylinder_wrap"
+prop_model = "p_bottlemedicine01x"
+prop_dimensions_m = [0.068, 0.066, 0.218]
+prop_pivot_local_m = [0.0, 0.001, 0.109]
+grip_station_fraction = 0.42
+segment_radii_m = [0.034, 0.034, 0.012]
+
+[[scenes]]
+id = "bad_attach_scene"
+display_name = "Bad Attach"
+entry_node = "hold"
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.nodes]]
+id = "hold"
+duration_sec = 1.0
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "t@p"
+  anim_clip = "hold"
+  bone_mask = "full"
+  [[scenes.nodes.keyframes]]
+  time_sec = 0.0
+  kind = "prop_attach"
+  role = "initiator"
+  params = { prop = "p_bottlemedicine01x", bone = "SKEL_R_Hand", offset = [-0.0877, -0.0523, -0.0360], rot_deg = [90.0, -15.0, -180.0] }
+"#;
+        let bad_attach_pack = parse_manifest_toml(bad_attach_toml).unwrap();
+        let attach_issues = audit_prop_contracts(std::slice::from_ref(&bad_attach_pack));
+        assert!(
+            attach_issues.iter().any(|i| i.field.contains("params.offset")),
+            "expected prop_attach params.offset conflict issue, got {attach_issues:?}"
         );
     }
 }

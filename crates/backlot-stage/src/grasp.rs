@@ -16,11 +16,13 @@ use backlot_bridge::bones::{
     SKEL_R_FINGER30, SKEL_R_FINGER31, SKEL_R_FINGER32, SKEL_R_FINGER33, SKEL_R_FINGER40,
     SKEL_R_FINGER41, SKEL_R_FINGER42, SKEL_R_FINGER43,
 };
-use backlot_bridge::{BonePoseOverride, GraspArchetype, PropGeometry};
+use backlot_bridge::{
+    hash_canonical_str, AttachedPropSnapshot, BonePoseOverride, GraspArchetype, PropGeometry,
+};
 use glam::{Mat3, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
-use crate::subtle_contact::HandSide;
+use crate::{manifest::SocketSpec, subtle_contact::HandSide};
 
 /// Canonical `PH_{L,R}_Hand` socket position in `SKEL_{L,R}_Hand` local space (unit `hand_scale = 1.0`,
 /// mirrored by `side_sign = +1` for Left, `-1` for Right in canonical `z_up_rh`).
@@ -72,6 +74,12 @@ pub struct GraspRequest {
 pub struct SynthesizedGrasp {
     pub prop_offset_in_socket_m: [f32; 3],
     pub prop_rot_in_socket: Quat,
+    /// Canonical prop bounding-box centroid relative to `PH_{L,R}_Hand` (for `AttachProp` on `PH_*`).
+    pub prop_centroid_in_socket_m: [f32; 3],
+    /// Canonical prop bounding-box centroid relative to `SKEL_{L,R}_Hand` (for `AttachProp` on `SKEL_*_Hand`).
+    pub prop_centroid_in_hand_m: [f32; 3],
+    /// Canonical prop rotation relative to `SKEL_{L,R}_Hand` (`ph_rot * prop_rot_in_socket`).
+    pub prop_rot_in_hand: Quat,
     pub prop_tip_offset_in_hand_m: [f32; 3],
     pub prop_tip_rot_in_hand: Quat,
     pub finger_overrides: Vec<BonePoseOverride>,
@@ -84,22 +92,7 @@ pub struct SynthesizedGrasp {
     pub palm_seat_shift_in_hand_m: [f32; 3],
 }
 
-/// Calibrated rest geometry for a single digit in canonical `SKEL_L_Hand` space
-/// (`+X` distal along fingers, `-Y` radial/thumb, `+Y` ulnar/pinky, `-Z` palmar).
-#[derive(Debug, Clone, PartialEq)]
-pub struct CalibratedDigitRest {
-    pub base_pos_l: [f32; 3],
-    pub seg_vecs_l: [[f32; 3]; 4],
-    pub rest_splay_deg: f32,
-}
-
-/// Calibrated live-rig hand geometry overriding `DIGIT_SPECS` and the canonical `PH_{L,R}_Hand`
-/// socket offset during procedural grasp synthesis.
-#[derive(Debug, Clone, PartialEq)]
-pub struct CalibratedHandGeometry {
-    pub digits: [CalibratedDigitRest; 5],
-    pub ph_socket_local_m: Option<[f32; 3]>,
-}
+pub use backlot_bridge::{CalibratedDigitRest, CalibratedHandGeometry};
 
 /// Canonical kinematic specification of one digit in `SKEL_L_Hand` T-pose space
 /// (`+X` distal along fingers, `-Y` radial/thumb, `+Y` ulnar/pinky, `-Z` palmar).
@@ -468,7 +461,7 @@ fn sanitize_grasp_params(req: &GraspRequest) -> SanitizedGraspParams {
     }
 }
 
-fn resolve_ph_pos_in_hand(
+pub(crate) fn resolve_ph_pos_in_hand(
     side_sign: f32,
     scale: f32,
     calibrated: Option<&CalibratedHandGeometry>,
@@ -483,6 +476,16 @@ fn resolve_ph_pos_in_hand(
         .map(|raw| sanitize_vec3(raw, default_ph))
         .unwrap_or(default_ph)
         * scale
+}
+
+pub(crate) fn resolve_ph_rot_in_hand(calibrated: Option<&CalibratedHandGeometry>) -> Quat {
+    calibrated
+        .and_then(|c| c.ph_socket_rot_in_hand)
+        .and_then(|raw| {
+            let q = Quat::from_xyzw(raw[0], raw[1], raw[2], raw[3]);
+            (q.is_finite() && q.length_squared() > 1e-8).then(|| q.normalize())
+        })
+        .unwrap_or(Quat::IDENTITY)
 }
 
 fn archetype_axis_and_shift(
@@ -634,23 +637,9 @@ fn build_digit_synergy_prior(
     }
 }
 
-/// Evaluate digit FK in `SKEL_{L,R}_Hand` space, returning `(min_clearance_m, local_quats)`.
-///
-/// `min_clearance_m` is the minimum `(SDF(p) - phalanx_radius)` across all phalanx midpoints and
-/// distal ends, so `min_clearance_m >= 0.0` guarantees zero interpenetration along the entire finger.
-#[allow(clippy::too_many_arguments)]
-fn eval_digit_fk_clearance(
-    digit_idx: usize,
-    spec: &DigitSpec,
-    side_sign: f32,
-    scale: f32,
-    num_bones: usize,
-    prior: &DigitSynergyPrior,
-    total_curl_rad: f32,
-    sdf: &HandLocalPropSdf,
-    skip_proximal_mid: bool,
-) -> (f32, [Quat; 4]) {
-    let weights: [f32; 4] = if digit_idx == 0 {
+/// Per-joint flexion distribution weights for a digit given its bone count.
+fn digit_curl_weights(digit_idx: usize, num_bones: usize) -> [f32; 4] {
+    if digit_idx == 0 {
         [0.15, 0.45, 0.40, 0.0]
     } else if num_bones == 4 {
         // `Finger*0` is the anatomical palm metacarpal; keep index/middle rigid (0.0) and apply
@@ -665,9 +654,45 @@ fn eval_digit_fk_clearance(
         [meta_w, 0.32 * rem, 0.44 * rem, 0.24 * rem]
     } else {
         [0.34, 0.44, 0.22, 0.0]
-    };
+    }
+}
 
+fn curl_rad_to_joint_angles(digit_idx: usize, num_bones: usize, total_curl_rad: f32) -> [f32; 4] {
+    if total_curl_rad < 0.0 && digit_idx > 0 {
+        let base_joint_idx = if num_bones == 4 { 1 } else { 0 };
+        let mut ang = [0.0_f32; 4];
+        ang[base_joint_idx] = total_curl_rad;
+        return ang;
+    }
+    let weights = digit_curl_weights(digit_idx, num_bones);
+    [
+        total_curl_rad * weights[0],
+        total_curl_rad * weights[1],
+        total_curl_rad * weights[2],
+        total_curl_rad * weights[3],
+    ]
+}
+
+/// Evaluate digit FK in `SKEL_{L,R}_Hand` space for explicit per-joint flexion angles, returning
+/// `(min_clearance_m, local_quats, seg_clearances_m)`.
+///
+/// `min_clearance_m` is the minimum `(SDF(p) - phalanx_radius)` across all evaluated phalanx
+/// midpoints and distal ends; `seg_clearances_m[k]` is the minimum clearance of bone `k`'s
+/// phalanx segment so distal joints can be progressively wrapped after a proximal phalanx stops.
+#[allow(clippy::too_many_arguments)]
+fn eval_digit_fk_angles(
+    digit_idx: usize,
+    spec: &DigitSpec,
+    side_sign: f32,
+    scale: f32,
+    num_bones: usize,
+    prior: &DigitSynergyPrior,
+    joint_angles: &[f32; 4],
+    sdf: &HandLocalPropSdf,
+    skip_proximal_mid: bool,
+) -> (f32, [Quat; 4], [f32; 4]) {
     let mut local_quats = [Quat::IDENTITY; 4];
+    let mut seg_clearances = [f32::INFINITY; 4];
     let mut accum_rot = Quat::IDENTITY;
     let mut pos = Vec3::new(
         spec.base_pos_l.x * side_sign,
@@ -680,15 +705,18 @@ fn eval_digit_fk_clearance(
     // finger MCP knuckles on the palm whose world position does not change with finger curl.
     if digit_idx == 0 {
         let base_r = spec.phalanx_radii_m[0] * scale * 0.85;
-        min_clearance = min_clearance.min(sdf.signed_distance(pos) - base_r);
+        let c_base = sdf.signed_distance(pos) - base_r;
+        min_clearance = min_clearance.min(c_base);
+        seg_clearances[0] = seg_clearances[0].min(c_base);
     }
 
+    let base_joint_idx = if digit_idx > 0 && num_bones == 4 { 1 } else { 0 };
     for k in 0..num_bones {
         if digit_idx > 0 && num_bones == 4 && k == 0 {
             // Palm metacarpal (`Finger*0`): subtle palmar arch only, without MCP splay or
             // artificial phalanx advance (`spec.base_pos_l` is already the MCP knuckle).
-            let local_q = if weights[0] > 1e-4 {
-                Quat::from_axis_angle(prior.flex_axis, total_curl_rad * weights[0]).normalize()
+            let local_q = if joint_angles[0].abs() > 1e-5 {
+                Quat::from_axis_angle(prior.flex_axis, joint_angles[0]).normalize()
             } else {
                 Quat::IDENTITY
             };
@@ -697,8 +725,7 @@ fn eval_digit_fk_clearance(
             continue;
         }
 
-        let flex_q = Quat::from_axis_angle(prior.flex_axis, total_curl_rad * weights[k]);
-        let base_joint_idx = if digit_idx > 0 && num_bones == 4 { 1 } else { 0 };
+        let flex_q = Quat::from_axis_angle(prior.flex_axis, joint_angles[k]);
         let local_q = if k == base_joint_idx {
             (prior.base_rot * flex_q).normalize()
         } else {
@@ -734,15 +761,141 @@ fn eval_digit_fk_clearance(
 
         let c_mid = sdf.signed_distance(mid_pos) - phalanx_r;
         let c_end = sdf.signed_distance(next_pos) - phalanx_r;
-        let first_movable_seg = if digit_idx > 0 && num_bones == 4 { 1 } else { 0 };
-        if !(skip_proximal_mid && digit_idx > 0 && k == first_movable_seg) {
-            min_clearance = min_clearance.min(c_mid);
-        }
-        min_clearance = min_clearance.min(c_end);
+        let seg_c = if skip_proximal_mid && digit_idx > 0 && k == base_joint_idx {
+            c_end
+        } else {
+            c_mid.min(c_end)
+        };
+        seg_clearances[k] = seg_clearances[k].min(seg_c);
+        min_clearance = min_clearance.min(seg_c);
         pos = next_pos;
     }
 
-    (min_clearance, local_quats)
+    (min_clearance, local_quats, seg_clearances)
+}
+
+/// Evaluate digit FK in `SKEL_{L,R}_Hand` space for a coupled total curl angle, returning
+/// `(min_clearance_m, local_quats)`.
+///
+/// `min_clearance_m` is the minimum `(SDF(p) - phalanx_radius)` across all phalanx midpoints and
+/// distal ends, so `min_clearance_m >= 0.0` guarantees zero interpenetration along the entire finger.
+#[allow(clippy::too_many_arguments)]
+fn eval_digit_fk_clearance(
+    digit_idx: usize,
+    spec: &DigitSpec,
+    side_sign: f32,
+    scale: f32,
+    num_bones: usize,
+    prior: &DigitSynergyPrior,
+    total_curl_rad: f32,
+    sdf: &HandLocalPropSdf,
+    skip_proximal_mid: bool,
+) -> (f32, [Quat; 4]) {
+    let joint_angles = curl_rad_to_joint_angles(digit_idx, num_bones, total_curl_rad);
+    let (min_c, quats, _) = eval_digit_fk_angles(
+        digit_idx,
+        spec,
+        side_sign,
+        scale,
+        num_bones,
+        prior,
+        &joint_angles,
+        sdf,
+        skip_proximal_mid,
+    );
+    (min_c, quats)
+}
+
+/// Anatomical upper flexion limit (radians) for individual joint `k` during progressive distal wrap.
+fn distal_joint_max_flex_rad(digit_idx: usize, num_bones: usize, joint_idx: usize) -> f32 {
+    if digit_idx == 0 {
+        match joint_idx {
+            1 => 55.0_f32.to_radians(),
+            2 => 72.0_f32.to_radians(),
+            _ => 30.0_f32.to_radians(),
+        }
+    } else {
+        let base_joint_idx = if num_bones == 4 { 1 } else { 0 };
+        if joint_idx == base_joint_idx + 1 {
+            96.0_f32.to_radians() // PIP
+        } else {
+            72.0_f32.to_radians() // DIP
+        }
+    }
+}
+
+/// Progressively wrap distal phalanges (PIP -> DIP, or thumb MCP -> IP) around curved or tapered
+/// surfaces after the coupled first-contact solve stops on a proximal phalanx.
+#[allow(clippy::too_many_arguments)]
+fn refine_digit_distal_wrap(
+    digit_idx: usize,
+    spec: &DigitSpec,
+    side_sign: f32,
+    scale: f32,
+    num_bones: usize,
+    prior: &DigitSynergyPrior,
+    joint_angles: &mut [f32; 4],
+    sdf: &HandLocalPropSdf,
+    skip_proximal_mid: bool,
+    target_clearance_m: f32,
+) {
+    let base_joint_idx = if digit_idx > 0 && num_bones == 4 { 1 } else { 0 };
+    for j in (base_joint_idx + 1)..num_bones {
+        let max_j = distal_joint_max_flex_rad(digit_idx, num_bones, j);
+        let start_j = joint_angles[j];
+        if start_j >= max_j - 1e-3 {
+            continue;
+        }
+        let eval_distal = |ang: f32| -> f32 {
+            let mut probe = *joint_angles;
+            probe[j] = ang;
+            let (_, _, segs) = eval_digit_fk_angles(
+                digit_idx,
+                spec,
+                side_sign,
+                scale,
+                num_bones,
+                prior,
+                &probe,
+                sdf,
+                skip_proximal_mid,
+            );
+            segs[j..num_bones]
+                .iter()
+                .copied()
+                .fold(f32::INFINITY, f32::min)
+        };
+        let start_c = eval_distal(start_j);
+        if start_c <= target_clearance_m + 0.0012 * scale {
+            continue;
+        }
+        const STEPS: usize = 8;
+        let step = (max_j - start_j) / STEPS as f32;
+        let mut prev_a = start_j;
+        let mut best_a = start_j;
+        let mut best_c = start_c;
+        let mut hit = false;
+        for s in 1..=STEPS {
+            let curr_a = start_j + step * s as f32;
+            let c_curr = eval_distal(curr_a);
+            if c_curr <= target_clearance_m {
+                joint_angles[j] =
+                    bisect_last_clear_curl(&eval_distal, prev_a, curr_a, target_clearance_m);
+                hit = true;
+                break;
+            }
+            if c_curr < best_c {
+                best_c = c_curr;
+                best_a = curr_a;
+            }
+            prev_a = curr_a;
+        }
+        if !hit && best_c < start_c - 0.002 * scale && best_c <= 0.012 * scale {
+            // Distal phalanx wraps around a curved shoulder/far side within 12 mm without clipping.
+            let gentle_cap = (start_j + 32.0_f32.to_radians()).min(max_j);
+            joint_angles[j] = best_a.min(gentle_cap);
+        }
+    }
 }
 
 /// Result of the per-digit first-contact curl search.
@@ -845,39 +998,154 @@ fn solve_digit_first_contact_curl(
     }
 }
 
-/// How far to move a prop along the palm normal so its surface rests on the palm skin instead of
-/// inside it.
+/// How far to move a prop in 3D `(X, Y, Z)` hand space so its surface clears the palm skin
+/// and its axis stays centered within the palm pad instead of sinking into or drifting off the hand.
 ///
 /// An explicit attach pose is authored against a prop of some assumed size. When the prop the
-/// game actually spawns is thicker, the same pose leaves it sunk into the hand and the fingers
-/// are then solved against a surface that is not where it is drawn. The correction only ever
-/// pushes the prop out of the palm (`-Z`); a prop that is clear of the palm is not pulled in.
+/// game actually spawns is thicker or offset from the palm pad, the same pose leaves it sunk
+/// into the hand or shifted sideways and the fingers are then solved against a surface that is not
+/// where it is drawn. A prop that is already clear of the palm (or intentionally piercing > 45 mm)
+/// is left untouched.
 fn palm_seat_shift(sdf: &HandLocalPropSdf, side_sign: f32, scale: f32, pressure: f32) -> Vec3 {
     // Soft tissue gives a little under grip pressure; match the procedural seat's allowance.
     let allowed_overlap_m = 0.0012 * pressure * scale;
     let palm_z = PALM_VENTRAL_SKIN_Z_M * scale;
-    let mut seated = sdf.clone();
-    let mut shift_m = 0.0_f32;
-    // The overlap at a sample that is not directly over the prop's axis is less than the push
-    // needed to clear it, so repeat until the deepest sample is clear.
-    for _ in 0..6 {
-        let mut overlap_m = 0.0_f32;
+
+    let max_overlap = |probe_sdf: &HandLocalPropSdf| -> f32 {
+        let mut overlap = 0.0_f32;
         for x in PALM_SEAT_SAMPLE_X_M {
             for y in PALM_SEAT_SAMPLE_Y_M {
                 let p = Vec3::new(x * side_sign * scale, y * scale, palm_z);
-                overlap_m = overlap_m.max(-seated.signed_distance(p));
+                overlap = overlap.max(-probe_sdf.signed_distance(p));
             }
         }
+        overlap
+    };
+
+    let initial_overlap = max_overlap(sdf);
+    if !initial_overlap.is_finite() || initial_overlap <= allowed_overlap_m + 1e-5 {
+        return Vec3::ZERO;
+    }
+
+    // 1. Optional radial (X, Y) palm-pad centering when deeply buried (> 22 mm) or when the
+    //    prop axis lies > 15 mm outside the palm-pad box in (X, Y).
+    let mut seated = sdf.clone();
+    let mut total_shift = Vec3::ZERO;
+    let pad_x_min = PALM_SEAT_SAMPLE_X_M[0] * side_sign * scale;
+    let pad_x_max = PALM_SEAT_SAMPLE_X_M[2] * side_sign * scale;
+    let (x_lo, x_hi) = (pad_x_min.min(pad_x_max), pad_x_min.max(pad_x_max));
+    let (y_lo, y_hi) = (
+        PALM_SEAT_SAMPLE_Y_M[0] * scale,
+        PALM_SEAT_SAMPLE_Y_M[2] * scale,
+    );
+    let pad_center = Vec3::new(0.5 * (x_lo + x_hi), 0.5 * (y_lo + y_hi), palm_z);
+    let prop_axis = (sdf.rot_in_hand * sdf.principal_axis_local).normalize_or(Vec3::NEG_Y);
+    let t_closest = (pad_center - sdf.centroid_in_hand).dot(prop_axis);
+    let half_len = 0.5 * sdf.length_m;
+    let axis_pt = sdf.centroid_in_hand + prop_axis * t_closest.clamp(-half_len, half_len);
+    let out_x = if axis_pt.x < x_lo {
+        x_lo - axis_pt.x
+    } else if axis_pt.x > x_hi {
+        x_hi - axis_pt.x
+    } else {
+        0.0
+    };
+    let out_y = if axis_pt.y < y_lo {
+        y_lo - axis_pt.y
+    } else if axis_pt.y > y_hi {
+        y_hi - axis_pt.y
+    } else {
+        0.0
+    };
+    let radial_out_dist = out_x.hypot(out_y);
+    let deeply_buried = initial_overlap > 0.022 * scale;
+    if radial_out_dist > 0.015 * scale || deeply_buried {
+        let xy_shift = if radial_out_dist > 0.015 * scale {
+            Vec3::new(out_x, out_y, 0.0)
+        } else {
+            Vec3::new(pad_center.x - axis_pt.x, pad_center.y - axis_pt.y, 0.0)
+        }
+        .clamp_length_max(PALM_SEAT_MAX_SHIFT_M * scale);
+        total_shift += xy_shift;
+        seated.centroid_in_hand = sdf.centroid_in_hand + total_shift;
+    }
+
+    // 2. Push out along palm normal (`-Z`) until the deepest palm sample clears `allowed_overlap_m`.
+    // The overlap at a sample that is not directly over the prop's axis is less than the push
+    // needed to clear it, so repeat until the deepest sample is clear.
+    for _ in 0..6 {
+        let overlap_m = max_overlap(&seated);
         if !overlap_m.is_finite() || overlap_m <= allowed_overlap_m + 1e-5 {
             break;
         }
-        shift_m += overlap_m - allowed_overlap_m;
-        if shift_m > PALM_SEAT_MAX_SHIFT_M * scale {
+        total_shift += Vec3::NEG_Z * (overlap_m - allowed_overlap_m);
+        if total_shift.length() > PALM_SEAT_MAX_SHIFT_M * scale {
             return Vec3::ZERO;
         }
-        seated.centroid_in_hand = sdf.centroid_in_hand + Vec3::NEG_Z * shift_m;
+        seated.centroid_in_hand = sdf.centroid_in_hand + total_shift;
     }
-    Vec3::NEG_Z * shift_m
+    total_shift
+}
+
+/// Construct a [`PropGeometry`] from a live [`AttachedPropSnapshot`] if measured, else from the
+/// socket's authored `prop_dimensions_m` / `prop_pivot_local_m`, falling back to `entry_radius_m`.
+pub fn build_prop_geometry_for_socket(
+    socket: Option<&SocketSpec>,
+    measured: Option<&AttachedPropSnapshot>,
+    prop_name: &str,
+) -> PropGeometry {
+    if let Some(m) = measured {
+        let has_min_max = m
+            .min_local
+            .iter()
+            .zip(m.max_local.iter())
+            .any(|(&a, &b)| (b - a).abs() > 1e-4);
+        if has_min_max {
+            return PropGeometry::from_min_max(
+                prop_name,
+                m.prop_hash as u32,
+                m.min_local,
+                m.max_local,
+            );
+        }
+        let he = m.bounds_half_extents;
+        return PropGeometry::from_min_max(
+            prop_name,
+            m.prop_hash as u32,
+            [-he[0], -he[1], -he[2]],
+            he,
+        );
+    }
+    if let Some(dims) = socket.and_then(|s| s.prop_dimensions_m) {
+        if dims.iter().all(|v| v.is_finite() && *v > 1e-4) {
+            let hx = 0.5 * dims[0];
+            let hy = 0.5 * dims[1];
+            let hz = 0.5 * dims[2];
+            let piv = socket
+                .and_then(|s| s.prop_pivot_local_m)
+                .filter(|p| p.iter().all(|v| v.is_finite()))
+                .unwrap_or([0.0; 3]);
+            let name = socket
+                .and_then(|s| s.prop_model.as_deref())
+                .unwrap_or(prop_name);
+            let hash = if name.is_empty() {
+                0
+            } else {
+                hash_canonical_str(name) as u32
+            };
+            return PropGeometry::from_min_max(
+                name,
+                hash,
+                [piv[0] - hx, piv[1] - hy, piv[2] - hz],
+                [piv[0] + hx, piv[1] + hy, piv[2] + hz],
+            );
+        }
+    }
+    let r = socket
+        .and_then(|s| s.entry_radius_m)
+        .unwrap_or(0.022)
+        .clamp(0.008, 0.08);
+    PropGeometry::from_min_max(prop_name, 0, [-r, -r, -0.06], [r, r, 0.06])
 }
 
 /// Compute a deep palm/thumb-web seated prop `(offset_in_socket_m, rot_in_socket)` in
@@ -888,15 +1156,39 @@ pub fn compute_palm_seated_prop_pose(
     segment_radii_base_to_tip_m: &[f32],
     calibrated: Option<&CalibratedHandGeometry>,
 ) -> ([f32; 3], Quat) {
+    compute_palm_seated_prop_pose_with_station(
+        req,
+        segment_radii_base_to_tip_m,
+        calibrated,
+        None,
+        None,
+    )
+}
+
+/// Station-parameterized variant of [`compute_palm_seated_prop_pose`] supporting explicit
+/// normalized `grip_station_fraction` (`[0.0, 1.0]`, default archetype shift when `None`)
+/// and calibrated `PH_{L,R}_Hand` proximity clamping (`dist(PH, axis) <= grip_radius_m + 3 mm`).
+pub fn compute_palm_seated_prop_pose_with_station(
+    req: &GraspRequest,
+    segment_radii_base_to_tip_m: &[f32],
+    calibrated: Option<&CalibratedHandGeometry>,
+    grip_station_fraction: Option<f32>,
+    _tip_station_m: Option<f32>,
+) -> ([f32; 3], Quat) {
     let params = sanitize_grasp_params(req);
     let side_sign = params.side_sign;
     let scale = params.scale;
     let ph_pos_in_hand = resolve_ph_pos_in_hand(side_sign, scale, calibrated);
+    let ph_rot_in_hand = resolve_ph_rot_in_hand(calibrated);
     let palm_skin_z = PALM_VENTRAL_SKIN_Z_M * scale;
     let palm_compliance = 0.0012 * params.pressure * scale;
 
-    let (desired_axis_in_hand, axial_grasp_shift_m) =
+    let (desired_axis_in_hand, default_axial_shift_m) =
         archetype_axis_and_shift(req.archetype, side_sign, params.length_m);
+    let axial_grasp_shift_m = grip_station_fraction
+        .filter(|v| v.is_finite())
+        .map(|f| (f.clamp(0.0, 1.0) - 0.5) * params.length_m)
+        .unwrap_or(default_axial_shift_m);
     let grip_radius_m = grip_station_radius_m(
         &params,
         req.archetype,
@@ -953,14 +1245,30 @@ pub fn compute_palm_seated_prop_pose(
         };
         grasp_center_in_hand +=
             Vec3::new(side_sign * cal_delta_l.x, cal_delta_l.y, cal_delta_l.z) * scale;
+
+        // When calibrated PH_{L,R}_Hand position is provided (e.g. RDR2 `[-0.075, 0.0, 0.0]`),
+        // ensure the seated prop axis passes within `grip_radius_m + 3 mm` of PH_{L,R}_Hand.
+        if cal.ph_socket_local_m.is_some() {
+            let axis = desired_axis_in_hand.normalize_or(Vec3::NEG_Y);
+            let delta = grasp_center_in_hand - ph_pos_in_hand;
+            let perp = delta - axis * delta.dot(axis);
+            let perp_len = perp.length();
+            let max_axis_dist = grip_radius_m + 0.0025 * scale;
+            if perp_len > max_axis_dist && perp_len > 1e-6 {
+                let pull = perp - perp * (max_axis_dist / perp_len);
+                grasp_center_in_hand -= pull;
+            }
+        }
     }
 
-    let prop_rot = safe_rotation_arc(params.principal_axis_local, desired_axis_in_hand);
+    let prop_rot_in_hand = safe_rotation_arc(params.principal_axis_local, desired_axis_in_hand);
     let grasp_point_prop_local =
         params.pivot_offset_local + params.principal_axis_local * axial_grasp_shift_m;
-    let grasp_center_in_socket = grasp_center_in_hand - ph_pos_in_hand;
-    let origin_in_socket = grasp_center_in_socket - prop_rot * grasp_point_prop_local;
-    (origin_in_socket.to_array(), prop_rot)
+    let origin_in_hand = grasp_center_in_hand - prop_rot_in_hand * grasp_point_prop_local;
+    let inv_ph_rot = ph_rot_in_hand.conjugate();
+    let origin_in_socket = inv_ph_rot * (origin_in_hand - ph_pos_in_hand);
+    let prop_rot_in_socket = (inv_ph_rot * prop_rot_in_hand).normalize();
+    (origin_in_socket.to_array(), prop_rot_in_socket)
 }
 
 /// Synthesize a physically valid, zero-interpenetration grasp for any [`PropGeometry`]
@@ -989,11 +1297,33 @@ pub fn synthesize_grasp_calibrated(
     segment_radii_base_to_tip_m: &[f32],
     calibrated_hand: Option<&CalibratedHandGeometry>,
 ) -> SynthesizedGrasp {
+    synthesize_grasp_with_station(
+        req,
+        explicit_prop_pose_in_hand,
+        segment_radii_base_to_tip_m,
+        calibrated_hand,
+        None,
+        None,
+    )
+}
+
+/// Station-parameterized variant of [`synthesize_grasp_calibrated`] accepting optional
+/// `grip_station_fraction` (`[0.0, 1.0]`) and `tip_station_m` (meters from prop base).
+pub fn synthesize_grasp_with_station(
+    req: &GraspRequest,
+    explicit_prop_pose_in_hand: Option<([f32; 3], Quat)>,
+    segment_radii_base_to_tip_m: &[f32],
+    calibrated_hand: Option<&CalibratedHandGeometry>,
+    grip_station_fraction: Option<f32>,
+    tip_station_m: Option<f32>,
+) -> SynthesizedGrasp {
     let params = sanitize_grasp_params(req);
     let side_sign = params.side_sign;
     let scale = params.scale;
     let pressure = params.pressure;
     let ph_pos_in_hand = resolve_ph_pos_in_hand(side_sign, scale, calibrated_hand);
+    let ph_rot_in_hand = resolve_ph_rot_in_hand(calibrated_hand);
+    let inv_ph_rot = ph_rot_in_hand.conjugate();
 
     let mut palm_seat_shift_in_hand = Vec3::ZERO;
     let explicit_pose = explicit_prop_pose_in_hand
@@ -1022,40 +1352,58 @@ pub fn synthesize_grasp_calibrated(
             (centroid_in_hand + palm_seat_shift_in_hand, rot_in_hand)
         });
 
+    let tip_axial_from_centroid = tip_station_m
+        .filter(|v| v.is_finite())
+        .map(|s| s.clamp(0.0, params.length_m) - 0.5 * params.length_m)
+        .unwrap_or(0.5 * params.length_m);
+
     let (
         prop_origin_in_socket,
         prop_rot_in_socket,
         prop_centroid_in_hand,
+        prop_rot_in_hand,
         prop_tip_offset_in_hand,
         prop_tip_rot_in_hand,
     ) = if let Some((centroid_in_hand, rot_in_hand)) = explicit_pose {
         let prop_axis_in_hand =
             (rot_in_hand * params.principal_axis_local).normalize_or(Vec3::NEG_Y);
-        let tip_offset_in_hand = centroid_in_hand + prop_axis_in_hand * (0.5 * params.length_m);
+        let tip_offset_in_hand =
+            centroid_in_hand + prop_axis_in_hand * tip_axial_from_centroid;
         let tip_rot_in_hand = build_tip_frame_from_axis(prop_axis_in_hand, side_sign);
-        let origin_in_socket =
-            (centroid_in_hand - ph_pos_in_hand) - rot_in_hand * params.pivot_offset_local;
+        let origin_in_socket = inv_ph_rot
+            * ((centroid_in_hand - ph_pos_in_hand) - rot_in_hand * params.pivot_offset_local);
+        let rot_in_socket = (inv_ph_rot * rot_in_hand).normalize();
         (
             origin_in_socket,
-            rot_in_hand,
+            rot_in_socket,
             centroid_in_hand,
+            rot_in_hand,
             tip_offset_in_hand,
             tip_rot_in_hand,
         )
     } else {
-        let (origin_arr, prop_rot) =
-            compute_palm_seated_prop_pose(req, segment_radii_base_to_tip_m, calibrated_hand);
+        let (origin_arr, prop_rot_in_socket) = compute_palm_seated_prop_pose_with_station(
+            req,
+            segment_radii_base_to_tip_m,
+            calibrated_hand,
+            grip_station_fraction,
+            tip_station_m,
+        );
         let origin_in_socket = Vec3::from_array(origin_arr);
+        let prop_rot_in_hand = (ph_rot_in_hand * prop_rot_in_socket).normalize();
         let prop_axis_in_hand =
-            (prop_rot * params.principal_axis_local).normalize_or(Vec3::NEG_Y);
-        let centroid_in_hand =
-            ph_pos_in_hand + origin_in_socket + prop_rot * params.pivot_offset_local;
-        let tip_offset_in_hand = centroid_in_hand + prop_axis_in_hand * (0.5 * params.length_m);
+            (prop_rot_in_hand * params.principal_axis_local).normalize_or(Vec3::NEG_Y);
+        let centroid_in_hand = ph_pos_in_hand
+            + ph_rot_in_hand * origin_in_socket
+            + prop_rot_in_hand * params.pivot_offset_local;
+        let tip_offset_in_hand =
+            centroid_in_hand + prop_axis_in_hand * tip_axial_from_centroid;
         let tip_rot_in_hand = build_tip_frame_from_axis(prop_axis_in_hand, side_sign);
         (
             origin_in_socket,
-            prop_rot,
+            prop_rot_in_socket,
             centroid_in_hand,
+            prop_rot_in_hand,
             tip_offset_in_hand,
             tip_rot_in_hand,
         )
@@ -1065,7 +1413,7 @@ pub fn synthesize_grasp_calibrated(
     let sdf = HandLocalPropSdf {
         archetype: req.archetype,
         centroid_in_hand: prop_centroid_in_hand,
-        rot_in_hand: prop_rot_in_socket,
+        rot_in_hand: prop_rot_in_hand,
         principal_axis_local: params.principal_axis_local,
         half_extents: params.half_extents,
         radius_m: params.radius_m,
@@ -1073,8 +1421,12 @@ pub fn synthesize_grasp_calibrated(
         segment_radii_base_to_tip_m: segment_radii_base_to_tip_m.to_vec(),
     };
 
-    let (_, axial_shift_m) =
+    let (_, default_axial_shift_m) =
         archetype_axis_and_shift(req.archetype, side_sign, params.length_m);
+    let axial_shift_m = grip_station_fraction
+        .filter(|v| v.is_finite())
+        .map(|f| (f.clamp(0.0, 1.0) - 0.5) * params.length_m)
+        .unwrap_or(default_axial_shift_m);
     let grip_radius_m = grip_station_radius_m(
         &params,
         req.archetype,
@@ -1114,7 +1466,22 @@ pub fn synthesize_grasp_calibrated(
                 scale,
                 thumb_abduct_bias_deg,
             );
-            let min_rad = prior.min_curl_rad.min(max_rad);
+            let mut min_rad = prior.min_curl_rad.min(max_rad);
+            if digit_idx > 0 && eval_digit_fk_clearance(
+                digit_idx,
+                &spec,
+                side_sign,
+                scale,
+                num_bones,
+                &prior,
+                min_rad,
+                &sdf,
+                explicit_pose.is_some(),
+            )
+            .0 < target_clearance_m
+            {
+                min_rad = (-25.0_f32).to_radians();
+            }
             let solve = solve_digit_first_contact_curl(
                 |curl_rad: f32| -> f32 {
                     eval_digit_fk_clearance(
@@ -1154,15 +1521,30 @@ pub fn synthesize_grasp_calibrated(
             }
         }
         let solved_rad = solve.curl_rad;
+        let mut joint_angles = curl_rad_to_joint_angles(digit_idx, num_bones, solved_rad);
+        if solve.touches_prop {
+            refine_digit_distal_wrap(
+                digit_idx,
+                &spec,
+                side_sign,
+                scale,
+                num_bones,
+                &prior,
+                &mut joint_angles,
+                &sdf,
+                explicit_pose.is_some(),
+                target_clearance_m,
+            );
+        }
 
-        let (final_clearance_m, local_quats) = eval_digit_fk_clearance(
+        let (final_clearance_m, local_quats, _) = eval_digit_fk_angles(
             digit_idx,
             &spec,
             side_sign,
             scale,
             num_bones,
             &prior,
-            solved_rad,
+            &joint_angles,
             &sdf,
             explicit_pose.is_some(),
         );
@@ -1170,7 +1552,10 @@ pub fn synthesize_grasp_calibrated(
         if pen_m > max_penetration_m {
             max_penetration_m = pen_m;
         }
-        *out_curl_deg = solved_rad.to_degrees();
+        *out_curl_deg = joint_angles[..num_bones]
+            .iter()
+            .sum::<f32>()
+            .to_degrees();
 
         let bone_ids = match req.side {
             HandSide::Left => &spec.bone_ids_l,
@@ -1192,9 +1577,13 @@ pub fn synthesize_grasp_calibrated(
         }
     }
 
+    let prop_centroid_in_socket = inv_ph_rot * (prop_centroid_in_hand - ph_pos_in_hand);
     SynthesizedGrasp {
         prop_offset_in_socket_m: prop_origin_in_socket.to_array(),
         prop_rot_in_socket,
+        prop_centroid_in_socket_m: prop_centroid_in_socket.to_array(),
+        prop_centroid_in_hand_m: prop_centroid_in_hand.to_array(),
+        prop_rot_in_hand,
         prop_tip_offset_in_hand_m: prop_tip_offset_in_hand.to_array(),
         prop_tip_rot_in_hand,
         finger_overrides,
@@ -1203,6 +1592,91 @@ pub fn synthesize_grasp_calibrated(
         finger_curls_deg,
         palm_seat_shift_in_hand_m: palm_seat_shift_in_hand.to_array(),
     }
+}
+
+/// Synthesize a natural resting human hand posture (gentle ulnar-graded curl + soft thumb
+/// opposition) so scenes without a prop grasp or authored finger tracks never show flat,
+/// splayed T-pose mannequin paddles.
+pub fn synthesize_relaxed_hand_overrides(
+    side: HandSide,
+    has_four_phalanx_fingers: bool,
+) -> Vec<BonePoseOverride> {
+    let side_sign = match side {
+        HandSide::Left => 1.0_f32,
+        HandSide::Right => -1.0_f32,
+    };
+    // Subtle ulnar-graded curl (index -> pinky) matching resting human finger cascade.
+    const RELAXED_CURL_DEG: [f32; 5] = [16.0, 24.0, 32.0, 40.0, 48.0];
+    let cap = if has_four_phalanx_fingers { 19 } else { 15 };
+    let mut overrides = Vec::with_capacity(cap);
+
+    for (digit_idx, &curl_deg) in RELAXED_CURL_DEG.iter().enumerate() {
+        let spec = resolve_digit_spec(digit_idx, None);
+        let num_bones = if digit_idx == 0 {
+            3
+        } else if has_four_phalanx_fingers {
+            4
+        } else {
+            3
+        };
+        let weights = digit_curl_weights(digit_idx, num_bones);
+        let total_rad = curl_deg.to_radians();
+        let (base_rot, flex_axis) = if digit_idx == 0 {
+            let abduct = Quat::from_axis_angle(Vec3::Z, (18.0 * side_sign).to_radians());
+            let opp = Quat::from_axis_angle(Vec3::X, (-22.0_f32).to_radians());
+            let base = (abduct * opp).normalize();
+            let axis = Vec3::new(0.28, -0.96 * side_sign, 0.0).normalize();
+            (base, axis)
+        } else {
+            let splay_rad = (spec.rest_splay_deg * 0.35 * side_sign).to_radians();
+            (
+                Quat::from_axis_angle(Vec3::Z, splay_rad).normalize(),
+                Vec3::new(0.0, side_sign, 0.0),
+            )
+        };
+        let base_joint_idx = if digit_idx > 0 && num_bones == 4 { 1 } else { 0 };
+        let bone_ids = match side {
+            HandSide::Left => &spec.bone_ids_l,
+            HandSide::Right => &spec.bone_ids_r,
+        };
+        for k in 0..num_bones {
+            let local_q = if digit_idx > 0 && num_bones == 4 && k == 0 {
+                if weights[0] > 1e-4 {
+                    Quat::from_axis_angle(flex_axis, total_rad * weights[0]).normalize()
+                } else {
+                    Quat::IDENTITY
+                }
+            } else {
+                let flex_q = Quat::from_axis_angle(flex_axis, total_rad * weights[k]);
+                if k == base_joint_idx {
+                    (base_rot * flex_q).normalize()
+                } else {
+                    flex_q.normalize()
+                }
+            };
+            overrides.push(BonePoseOverride {
+                bone_id: bone_ids[k],
+                local_translation: None,
+                local_rotation: Some(local_q.to_array()),
+                local_scale: None,
+                weight: 1.0,
+            });
+        }
+    }
+    overrides
+}
+
+/// Returns `Some(HandSide)` if `bone_id` belongs to a canonical left or right finger/thumb chain.
+pub fn finger_bone_hand_side(bone_id: u16) -> Option<HandSide> {
+    for spec in &DIGIT_SPECS {
+        if spec.bone_ids_l.contains(&bone_id) {
+            return Some(HandSide::Left);
+        }
+        if spec.bone_ids_r.contains(&bone_id) {
+            return Some(HandSide::Right);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1697,6 +2171,7 @@ mod tests {
                 rest_splay_deg: DIGIT_SPECS[i].rest_splay_deg,
             }),
             ph_socket_local_m: None,
+            ph_socket_rot_in_hand: None,
         };
 
         // Baseline calibrated == DIGIT_SPECS matches `synthesize_grasp_at_pose` bit-for-bit.
@@ -2008,5 +2483,127 @@ mod tests {
             let got = Quat::from_array(grasp.finger_overrides[k].local_rotation.unwrap());
             assert!(got.angle_between(*q).to_degrees() < 0.05, "thumb bone {k}");
         }
+    }
+
+    #[test]
+    fn progressive_distal_wrap_hugs_wide_flask_without_penetration() {
+        // Real retail `p_bottlemedicine01x` (68 x 66 x 218 mm) held in right hand with explicit
+        // `tonic-care` attach offset: progressive PIP/DIP wrap must curl distal phalanges cleanly
+        // around the barrel/shoulder without exceeding 1 mm penetration.
+        let req = GraspRequest {
+            side: HandSide::Right,
+            archetype: GraspArchetype::CylinderWrap,
+            prop: PropGeometry::from_min_max(
+                "p_bottlemedicine01x",
+                0,
+                [-0.034, -0.033, -0.109],
+                [0.034, 0.033, 0.109],
+            ),
+            hand_scale: 1.0,
+            grip_pressure: 0.78,
+            has_four_phalanx_fingers: true,
+        };
+        let radii = [0.034, 0.034, 0.034, 0.034, 0.034, 0.034, 0.0155, 0.0155];
+        let rot = Quat::from_euler(
+            glam::EulerRot::XYZ,
+            90.0_f32.to_radians(),
+            (-15.0_f32).to_radians(),
+            (-180.0_f32).to_radians(),
+        );
+        let grasp = synthesize_grasp_calibrated(
+            &req,
+            Some(([-0.0877, -0.0523, -0.0360], rot)),
+            &radii,
+            None,
+        );
+        assert!(
+            grasp.max_finger_penetration_mm <= 1.0,
+            "progressive wrap must preserve <= 1 mm penetration, got {:.3} mm",
+            grasp.max_finger_penetration_mm
+        );
+        assert!(
+            grasp.active_curled_finger_bones >= 12,
+            "expected >= 12 actively curled finger bones around wide flask, got {}",
+            grasp.active_curled_finger_bones
+        );
+    }
+
+    #[test]
+    fn relaxed_hand_baseline_emits_ulnar_graded_natural_curl() {
+        let right_4 = synthesize_relaxed_hand_overrides(HandSide::Right, true);
+        let left_3 = synthesize_relaxed_hand_overrides(HandSide::Left, false);
+        assert_eq!(right_4.len(), 19);
+        assert_eq!(left_3.len(), 15);
+        for ov in &right_4 {
+            assert_eq!(finger_bone_hand_side(ov.bone_id), Some(HandSide::Right));
+            let q = Quat::from_array(ov.local_rotation.unwrap());
+            assert!(q.is_finite() && (q.length() - 1.0).abs() < 1e-4);
+        }
+        // Index PIP (`Finger12`, idx 5) should flex less than pinky PIP (`Finger42`, idx 17).
+        let idx_pip = Quat::from_array(right_4[5].local_rotation.unwrap())
+            .angle_between(Quat::IDENTITY)
+            .to_degrees();
+        let pinky_pip = Quat::from_array(right_4[17].local_rotation.unwrap())
+            .angle_between(Quat::IDENTITY)
+            .to_degrees();
+        assert!(
+            pinky_pip > idx_pip + 4.0 && idx_pip > 4.0 && pinky_pip < 45.0,
+            "expected gentle ulnar cascade (index PIP={idx_pip:.1} deg, pinky PIP={pinky_pip:.1} deg)"
+        );
+    }
+
+    #[test]
+    fn calibrated_rdr2_ph_r_hand_places_medicine_bottle_grip_within_5mm() {
+        let ph_r = Vec3::new(-0.075, 0.0, 0.0);
+        let calibrated = CalibratedHandGeometry {
+            digits: std::array::from_fn(|i| CalibratedDigitRest {
+                base_pos_l: DIGIT_SPECS[i].base_pos_l.to_array(),
+                seg_vecs_l: DIGIT_SPECS[i].seg_vecs_l.map(|v| v.to_array()),
+                rest_splay_deg: DIGIT_SPECS[i].rest_splay_deg,
+            }),
+            ph_socket_local_m: Some(ph_r.to_array()),
+            ph_socket_rot_in_hand: None,
+        };
+        let bottle = PropGeometry::from_min_max(
+            "p_bottlemedicine01x",
+            1,
+            [-0.034, -0.033, 0.0],
+            [0.034, 0.033, 0.218],
+        );
+        let radii = [0.034, 0.034, 0.034, 0.034, 0.034, 0.034, 0.012, 0.012];
+        let req = GraspRequest {
+            side: HandSide::Right,
+            archetype: GraspArchetype::CylinderWrap,
+            prop: bottle.clone(),
+            hand_scale: 1.0,
+            grip_pressure: 0.78,
+            has_four_phalanx_fingers: true,
+        };
+        let out = synthesize_grasp_with_station(
+            &req,
+            None,
+            &radii,
+            Some(&calibrated),
+            Some(0.42),
+            None,
+        );
+        let prop_origin_in_hand = ph_r + Vec3::from_array(out.prop_offset_in_socket_m);
+        let prop_centroid_in_hand = prop_origin_in_hand
+            + out.prop_rot_in_socket * Vec3::from_array(bottle.pivot_offset_local);
+        let axis =
+            (out.prop_rot_in_socket * Vec3::from_array(bottle.principal_axis_local)).normalize();
+        let delta = ph_r - prop_centroid_in_hand;
+        let perp_axis_dist_m = (delta - axis * delta.dot(axis)).length();
+        let grip_radius_m = 0.034_f32;
+        let prop_grip_to_ph_hand_error_mm = (perp_axis_dist_m - grip_radius_m).max(0.0) * 1000.0;
+        assert!(
+            prop_grip_to_ph_hand_error_mm < 5.0,
+            "RDR2 PH_R_Hand (-0.075m) must seat bottle grip axis within 5 mm of grip_radius (perp={perp_axis_dist_m:.4} m, err={prop_grip_to_ph_hand_error_mm:.2} mm)"
+        );
+        assert!(
+            out.max_finger_penetration_mm <= 1.0,
+            "calibrated grasp must keep zero finger penetration, got {:.2} mm",
+            out.max_finger_penetration_mm
+        );
     }
 }

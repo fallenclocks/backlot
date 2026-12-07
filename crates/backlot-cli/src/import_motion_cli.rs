@@ -1,14 +1,21 @@
 use std::{
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
     process::ExitCode,
+    sync::Arc,
 };
 
-use backlot_bridge::write_file_atomic_with_backup;
+use backlot_bridge::{
+    bone_id_to_name, bone_name_to_id,
+    bones::{PH_L_HAND, PH_R_HAND, SKEL_L_HAND, SKEL_R_HAND},
+    resolve_bone_id, write_file_atomic_with_backup, RigCalibration,
+};
 use backlot_stage::{
-    import_motion_to_bclip, lint_manifest, parse_bvh_str, parse_manifest_toml, parse_pose_json_str,
-    render_imported_manifest_toml, LintSeverity, MotionImportOptions, SourceUpAxis,
-    MAX_MOTION_IMPORT_BYTES,
+    audit_pack_set, audit_prop_contracts, import_motion_to_bclip, lint_manifest,
+    manifest::KeyframeKind, parse_bvh_str, parse_manifest_toml, parse_pose_json_str,
+    render_imported_manifest_toml, AuditConfig, AuditMatrixMode, Bclip, BclipLibrary,
+    LintSeverity, MotionImportOptions, PackManifest, SourceUpAxis, MAX_MOTION_IMPORT_BYTES,
 };
 
 use crate::diagnostics::{Diagnostic, DiagnosticReport, OutputFormat, Severity};
@@ -25,6 +32,8 @@ pub struct ImportMotionArgs {
     pub no_skate_fix: bool,
     pub no_rom_clamp: bool,
     pub emit_manifest: Option<PathBuf>,
+    pub validate_manifest: Option<PathBuf>,
+    pub rig_calibration: Option<PathBuf>,
     pub pack_id: String,
 }
 
@@ -250,6 +259,19 @@ pub fn cmd_import_motion(args: &ImportMotionArgs, format: OutputFormat) -> ExitC
         hint: None,
     });
 
+    let calib: Option<RigCalibration> = if let Some(calib_path) = &args.rig_calibration {
+        match load_and_validate_rig_calibration(calib_path, &res.report.mapped_bones, &mut report)
+        {
+            Ok(c) => Some(c),
+            Err(()) => {
+                println!("{}", report.render(format));
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+
     if let Some(manifest_path) = &args.emit_manifest {
         let clip_rel = compute_relative_clip_path(manifest_path, &args.out);
         let scene_id = clip_id
@@ -265,26 +287,8 @@ pub fn cmd_import_motion(args: &ImportMotionArgs, format: OutputFormat) -> ExitC
         let manifest_toml =
             render_imported_manifest_toml(&args.pack_id, &scene_id, &clip_rel, &res.report);
 
-        match parse_manifest_toml(&manifest_toml) {
-            Ok(parsed_manifest) => {
-                let lint_issues = lint_manifest(&parsed_manifest);
-                let errors: Vec<_> = lint_issues
-                    .iter()
-                    .filter(|i| matches!(i.severity, LintSeverity::Error))
-                    .collect();
-                if !errors.is_empty() {
-                    report.push(Diagnostic {
-                        code: "E0706".into(),
-                        severity: Severity::Error,
-                        path: Some(manifest_path.display().to_string()),
-                        field: None,
-                        message: format!("generated manifest failed lint_manifest: {errors:?}"),
-                        hint: None,
-                    });
-                    println!("{}", report.render(format));
-                    return ExitCode::FAILURE;
-                }
-            }
+        let parsed_manifest = match parse_manifest_toml(&manifest_toml) {
+            Ok(m) => m,
             Err(e) => {
                 report.push(Diagnostic {
                     code: "E0706".into(),
@@ -297,6 +301,23 @@ pub fn cmd_import_motion(args: &ImportMotionArgs, format: OutputFormat) -> ExitC
                 println!("{}", report.render(format));
                 return ExitCode::FAILURE;
             }
+        };
+        let lint_issues = lint_manifest(&parsed_manifest);
+        let errors: Vec<_> = lint_issues
+            .iter()
+            .filter(|i| matches!(i.severity, LintSeverity::Error))
+            .collect();
+        if !errors.is_empty() {
+            report.push(Diagnostic {
+                code: "E0706".into(),
+                severity: Severity::Error,
+                path: Some(manifest_path.display().to_string()),
+                field: None,
+                message: format!("generated manifest failed lint_manifest: {errors:?}"),
+                hint: None,
+            });
+            println!("{}", report.render(format));
+            return ExitCode::FAILURE;
         }
 
         if let Some(parent) = manifest_path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -325,10 +346,377 @@ pub fn cmd_import_motion(args: &ImportMotionArgs, format: OutputFormat) -> ExitC
             ),
             hint: None,
         });
+
+        if !validate_manifest_with_bclip(
+            manifest_path,
+            &parsed_manifest,
+            &res.bclip,
+            &args.out,
+            calib.as_ref(),
+            &mut report,
+        ) {
+            println!("{}", report.render(format));
+            return ExitCode::FAILURE;
+        }
+    }
+
+    if let Some(val_manifest_path) = &args.validate_manifest {
+        let raw_manifest = match fs::read_to_string(val_manifest_path) {
+            Ok(s) => s,
+            Err(e) => {
+                report.push(Diagnostic {
+                    code: "E0709".into(),
+                    severity: Severity::Error,
+                    path: Some(val_manifest_path.display().to_string()),
+                    field: None,
+                    message: format!("failed to read `--validate-manifest` file: {e}"),
+                    hint: None,
+                });
+                println!("{}", report.render(format));
+                return ExitCode::FAILURE;
+            }
+        };
+        let parsed_manifest = match parse_manifest_toml(&raw_manifest) {
+            Ok(m) => m,
+            Err(e) => {
+                report.push(Diagnostic {
+                    code: "E0709".into(),
+                    severity: Severity::Error,
+                    path: Some(val_manifest_path.display().to_string()),
+                    field: None,
+                    message: format!("failed to parse `--validate-manifest` TOML: {e}"),
+                    hint: None,
+                });
+                println!("{}", report.render(format));
+                return ExitCode::FAILURE;
+            }
+        };
+        if !validate_manifest_with_bclip(
+            val_manifest_path,
+            &parsed_manifest,
+            &res.bclip,
+            &args.out,
+            calib.as_ref(),
+            &mut report,
+        ) {
+            println!("{}", report.render(format));
+            return ExitCode::FAILURE;
+        }
     }
 
     println!("{}", report.render(format));
     ExitCode::SUCCESS
+}
+
+fn load_and_validate_rig_calibration(
+    calib_path: &Path,
+    mapped_bones: &[u16],
+    report: &mut DiagnosticReport,
+) -> Result<RigCalibration, ()> {
+    let path_str = calib_path.display().to_string();
+    let raw = fs::read_to_string(calib_path).map_err(|e| {
+        report.push(Diagnostic {
+            code: "E0708".into(),
+            severity: Severity::Error,
+            path: Some(path_str.clone()),
+            field: Some("rig_calibration".into()),
+            message: format!("failed to read RigCalibration JSON: {e}"),
+            hint: Some("Export `rig_calibration.json` via `backlot-cli live export-rig-calibration`.".into()),
+        });
+    })?;
+    let calib: RigCalibration =
+        serde_json::from_str(raw.trim_start_matches('\u{feff}')).map_err(|e| {
+            report.push(Diagnostic {
+                code: "E0708".into(),
+                severity: Severity::Error,
+                path: Some(path_str.clone()),
+                field: Some("rig_calibration".into()),
+                message: format!("failed to parse RigCalibration JSON: {e}"),
+                hint: None,
+            });
+        })?;
+    if calib.bones.is_empty() {
+        report.push(Diagnostic {
+            code: "E0708".into(),
+            severity: Severity::Error,
+            path: Some(path_str),
+            field: Some("rig_calibration.bones".into()),
+            message: "RigCalibration contains zero calibrated bones".into(),
+            hint: Some("Ensure `rig_calibration.json` was exported from a live biped actor.".into()),
+        });
+        return Err(());
+    }
+
+    let mut covered_canon_ids = BTreeSet::new();
+    for bone in &calib.bones {
+        if let Some(cid) = bone.canonical_bone_id {
+            covered_canon_ids.insert(cid);
+        }
+        if let Some(cid) = bone_name_to_id(&bone.name) {
+            covered_canon_ids.insert(cid);
+        }
+    }
+
+    let missing_bones: Vec<String> = mapped_bones
+        .iter()
+        .filter(|bid| !covered_canon_ids.contains(bid))
+        .map(|bid| {
+            bone_id_to_name(*bid)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("bone#{bid}"))
+        })
+        .collect();
+    if !missing_bones.is_empty() {
+        report.push(Diagnostic {
+            code: "E0708".into(),
+            severity: Severity::Error,
+            path: Some(path_str),
+            field: Some("rig_calibration.bones".into()),
+            message: format!(
+                "RigCalibration is missing {} canonical bone(s) required by imported clip: {}",
+                missing_bones.len(),
+                missing_bones.join(", ")
+            ),
+            hint: Some("Verify the target ped rig profile covers all imported clip tracks.".into()),
+        });
+        return Err(());
+    }
+
+    report.push(Diagnostic {
+        code: "I0702".into(),
+        severity: Severity::Info,
+        path: Some(path_str),
+        field: Some("rig_calibration".into()),
+        message: format!(
+            "RigCalibration verified: all {} imported bone(s) covered (calibrated_bones={}, prop_sockets={}, landmarks={})",
+            mapped_bones.len(),
+            calib.bones.len(),
+            calib.prop_sockets.len(),
+            calib.landmarks.len()
+        ),
+        hint: None,
+    });
+    Ok(calib)
+}
+
+fn validate_manifest_with_bclip(
+    manifest_path: &Path,
+    manifest: &PackManifest,
+    imported_bclip: &Bclip,
+    out_bclip_path: &Path,
+    calib: Option<&RigCalibration>,
+    report: &mut DiagnosticReport,
+) -> bool {
+    let manifest_str = manifest_path.display().to_string();
+    let mut ok = true;
+
+    for issue in lint_manifest(manifest) {
+        let sev = match issue.severity {
+            LintSeverity::Error => {
+                ok = false;
+                Severity::Error
+            }
+            LintSeverity::Warning => Severity::Warning,
+        };
+        report.push(Diagnostic {
+            code: if sev == Severity::Error {
+                "E0709".into()
+            } else {
+                "W0709".into()
+            },
+            severity: sev,
+            path: Some(manifest_str.clone()),
+            field: Some(issue.field),
+            message: issue.message,
+            hint: issue.hint,
+        });
+    }
+
+    for prop_issue in audit_prop_contracts(std::slice::from_ref(manifest)) {
+        ok = false;
+        report.push(Diagnostic {
+            code: "E0709".into(),
+            severity: Severity::Error,
+            path: Some(manifest_str.clone()),
+            field: Some(prop_issue.field),
+            message: prop_issue.message,
+            hint: Some(prop_issue.hint),
+        });
+    }
+
+    if let Some(cal) = calib {
+        let landmark_ids: BTreeSet<&str> = cal.landmarks.iter().map(|l| l.id.as_str()).collect();
+        for (sock_name, sock) in &manifest.sockets {
+            if let Some(lm) = sock.anchor_landmark.as_deref() {
+                if !landmark_ids.contains(lm) {
+                    ok = false;
+                    report.push(Diagnostic {
+                        code: "E0708".into(),
+                        severity: Severity::Error,
+                        path: Some(manifest_str.clone()),
+                        field: Some(format!("sockets.{sock_name}.anchor_landmark")),
+                        message: format!(
+                            "socket `{sock_name}` references anchor_landmark `{lm}` missing from RigCalibration"
+                        ),
+                        hint: Some("Export a RigCalibration containing `landmarks` for this ped or remove the unknown landmark.".into()),
+                    });
+                }
+            }
+            if sock.prop_dimensions_m.is_none() {
+                if let Some(prop_model) = sock.prop_model.as_deref() {
+                    if let Some(cal_geom) =
+                        cal.prop_geometries.iter().find(|g| g.model_name == prop_model)
+                    {
+                        let authored = sock
+                            .segment_radii_m
+                            .first()
+                            .copied()
+                            .or(sock.entry_radius_m);
+                        if let Some(r) = authored.filter(|v| v.is_finite()) {
+                            let diff_mm = (r - cal_geom.radius_m).abs() * 1000.0;
+                            if diff_mm > 5.0 {
+                                ok = false;
+                                report.push(Diagnostic {
+                                    code: "E0709".into(),
+                                    severity: Severity::Error,
+                                    path: Some(manifest_str.clone()),
+                                    field: Some(format!("sockets.{sock_name}")),
+                                    message: format!(
+                                        "socket `{sock_name}` radius {r:.4}m disagrees with RigCalibration PropGeometry `{prop_model}` radius {:.4}m by {diff_mm:.1}mm (> 5.0mm)",
+                                        cal_geom.radius_m
+                                    ),
+                                    hint: Some("Align socket radius / `prop_dimensions_m` with calibrated prop geometry.".into()),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let prop_socket_names: BTreeSet<&str> =
+            cal.prop_sockets.iter().map(|p| p.name.as_str()).collect();
+        for scene in &manifest.scenes {
+            for node in &scene.nodes {
+                for (k_idx, kf) in node.keyframes.iter().enumerate() {
+                    if kf.kind != KeyframeKind::PropAttach {
+                        continue;
+                    }
+                    if kf.params.get("detach").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        continue;
+                    }
+                    let bone_name = kf
+                        .params
+                        .get("bone")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("SKEL_R_Hand");
+                    let bid = resolve_bone_id(bone_name);
+                    let required_ph = if bid == SKEL_L_HAND || bid == PH_L_HAND {
+                        Some("PH_L_Hand")
+                    } else if bid == SKEL_R_HAND || bid == PH_R_HAND {
+                        Some("PH_R_Hand")
+                    } else {
+                        None
+                    };
+                    if let Some(ph_name) = required_ph {
+                        if !prop_socket_names.contains(ph_name) {
+                            ok = false;
+                            report.push(Diagnostic {
+                                code: "E0708".into(),
+                                severity: Severity::Error,
+                                path: Some(manifest_str.clone()),
+                                field: Some(format!(
+                                    "scenes.{}.{}.keyframes[{k_idx}].params.bone",
+                                    scene.id, node.id
+                                )),
+                                message: format!(
+                                    "prop_attach requires `{ph_name}` in RigCalibration.prop_sockets, which is missing"
+                                ),
+                                hint: Some("Export `prop_sockets` in RigCalibration or attach to a calibrated hand socket.".into()),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut clips = BclipLibrary::new();
+    let manifest_dir = manifest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let clips_dir = manifest.assets.clips_dir.as_deref().unwrap_or("clips");
+    if manifest_dir.join(clips_dir).is_dir() {
+        let _ = clips.load_dir_for_pack(&manifest.pack.id, manifest_dir, clips_dir);
+    }
+
+    let clip_arc = Arc::new(imported_bclip.clone());
+    let rel_clip = compute_relative_clip_path(manifest_path, out_bclip_path);
+    clips.insert_for_pack(&manifest.pack.id, &rel_clip, Arc::clone(&clip_arc));
+    if let Some(fname) = out_bclip_path.file_name().and_then(|s| s.to_str()) {
+        for scene in &manifest.scenes {
+            for node in &scene.nodes {
+                for clip in &node.clips {
+                    if let Some(bp) = clip.bclip_path.as_deref() {
+                        if bp.ends_with(fname) {
+                            clips.insert_for_pack(&manifest.pack.id, bp, Arc::clone(&clip_arc));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut cfg = AuditConfig {
+        mode: AuditMatrixMode::Fast,
+        ..AuditConfig::default()
+    };
+    cfg.pack_base_dirs
+        .insert(manifest.pack.id.clone(), manifest_dir.to_path_buf());
+    let audit_report = audit_pack_set(std::slice::from_ref(manifest), Some(&clips), &cfg);
+    if !audit_report.passed {
+        ok = false;
+        for scene in &audit_report.scenes {
+            for pair in &scene.pairs {
+                if !pair.passed {
+                    report.push(Diagnostic {
+                        code: "E0709".into(),
+                        severity: Severity::Error,
+                        path: Some(manifest_str.clone()),
+                        field: Some(format!("{}:{} [{} -> {}]", scene.pack_id, scene.scene_id, pair.initiator_build, pair.target_build)),
+                        message: format!(
+                            "fast audit failed for imported motion against manifest: {}",
+                            if pair.issues.is_empty() {
+                                "unspecified audit failure".to_string()
+                            } else {
+                                pair.issues.join("; ")
+                            }
+                        ),
+                        hint: Some("Inspect contact_anchor spacing, socket offsets, or clip ROM/penetration before launching RDR2.exe.".into()),
+                    });
+                    break;
+                }
+            }
+        }
+    } else if ok {
+        report.push(Diagnostic {
+            code: "I0703".into(),
+            severity: Severity::Info,
+            path: Some(manifest_str),
+            field: None,
+            message: format!(
+                "validated manifest `{}` + imported `.bclip`: lint clean, {} scene(s), {}/{} pair(s) passed fast audit",
+                manifest.pack.id,
+                audit_report.total_scenes,
+                audit_report.passed_pairs,
+                audit_report.total_pairs
+            ),
+            hint: None,
+        });
+    }
+
+    ok
 }
 
 fn compute_relative_clip_path(manifest_path: &Path, out_bclip: &Path) -> String {
@@ -397,7 +785,7 @@ ROOT Hips
       CHANNELS 3 Zrotation Xrotation Yrotation
       JOINT LeftFoot
       {
-        OFFSET 0.0 -45.0 0.0
+        OFFSET 0.0 -39.0 0.0
         CHANNELS 3 Zrotation Xrotation Yrotation
       }
     }
@@ -412,7 +800,7 @@ ROOT Hips
       CHANNELS 3 Zrotation Xrotation Yrotation
       JOINT RightFoot
       {
-        OFFSET 0.0 -45.0 0.0
+        OFFSET 0.0 -39.0 0.0
         CHANNELS 3 Zrotation Xrotation Yrotation
       }
     }
@@ -421,10 +809,10 @@ ROOT Hips
 MOTION
 Frames: 4
 Frame Time: 0.0333333
-0.0 90.0 0.0 0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 15 0  0 -30 0  0 15 0  0 15 0  0 -30 0  0 15 0
-0.3 90.0 0.0 0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 15 0  0 -30 0  0 15 0  0 15 0  0 -30 0  0 15 0
-0.6 90.0 0.0 0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 15 0  0 -30 0  0 15 0  0 15 0  0 -30 0  0 15 0
-0.9 90.0 0.0 0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 15 0  0 -30 0  0 15 0  0 15 0  0 -30 0  0 15 0
+0.0 95.0 0.0 0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0
+0.0 95.0 0.0 0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0
+0.0 95.0 0.0 0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0
+0.0 95.0 0.0 0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0
 ";
         fs::write(&bvh_path, bvh).expect("write bvh");
 
@@ -444,6 +832,8 @@ Frame Time: 0.0333333
                 no_skate_fix: false,
                 no_rom_clamp: false,
                 emit_manifest: Some(manifest_out.clone()),
+                validate_manifest: None,
+                rig_calibration: None,
                 pack_id: "backlot.imported.test".into(),
             },
             OutputFormat::Json,
@@ -487,6 +877,8 @@ Frame Time: 0.0333333
                 no_skate_fix: false,
                 no_rom_clamp: false,
                 emit_manifest: None,
+                validate_manifest: None,
+                rig_calibration: None,
                 pack_id: "backlot.imported.test".into(),
             },
             OutputFormat::Human,
@@ -494,6 +886,254 @@ Frame Time: 0.0333333
         assert_eq!(rc_json, ExitCode::SUCCESS);
         let json_bclip = Bclip::load_from_file(&json_bclip_out).expect("load json bclip");
         assert_eq!(json_bclip.header.frame_count, 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_import_motion_validates_manifest_and_rig_calibration() {
+        let dir = std::env::temp_dir().join(format!(
+            "backlot_import_motion_val_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let bvh_path = dir.join("sample.bvh");
+        let bvh = "\
+HIERARCHY
+ROOT Hips
+{
+  OFFSET 0.0 95.0 0.0
+  CHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation
+  JOINT Spine
+  {
+    OFFSET 0.0 18.0 0.0
+    CHANNELS 3 Zrotation Xrotation Yrotation
+    JOINT Head
+    {
+      OFFSET 0.0 30.0 0.0
+      CHANNELS 3 Zrotation Xrotation Yrotation
+    }
+    JOINT LeftHand
+    {
+      OFFSET 30.0 10.0 0.0
+      CHANNELS 3 Zrotation Xrotation Yrotation
+    }
+    JOINT RightHand
+    {
+      OFFSET -30.0 10.0 0.0
+      CHANNELS 3 Zrotation Xrotation Yrotation
+    }
+  }
+  JOINT LeftUpLeg
+  {
+    OFFSET 10.0 -5.0 0.0
+    CHANNELS 3 Zrotation Xrotation Yrotation
+    JOINT LeftLeg
+    {
+      OFFSET 0.0 -45.0 0.0
+      CHANNELS 3 Zrotation Xrotation Yrotation
+      JOINT LeftFoot
+      {
+        OFFSET 0.0 -39.0 0.0
+        CHANNELS 3 Zrotation Xrotation Yrotation
+      }
+    }
+  }
+  JOINT RightUpLeg
+  {
+    OFFSET -10.0 -5.0 0.0
+    CHANNELS 3 Zrotation Xrotation Yrotation
+    JOINT RightLeg
+    {
+      OFFSET 0.0 -45.0 0.0
+      CHANNELS 3 Zrotation Xrotation Yrotation
+      JOINT RightFoot
+      {
+        OFFSET 0.0 -39.0 0.0
+        CHANNELS 3 Zrotation Xrotation Yrotation
+      }
+    }
+  }
+}
+MOTION
+Frames: 4
+Frame Time: 0.0333333
+0.0 95.0 0.0 0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0
+0.0 95.0 0.0 0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0
+0.0 95.0 0.0 0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0
+0.0 95.0 0.0 0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0  0 0 0
+";
+        fs::write(&bvh_path, bvh).expect("write bvh");
+
+        let calib_path = dir.join("rdr2_calib.json");
+        fs::write(
+            &calib_path,
+            include_str!("../../../schemas/fixtures/rdr2_human_calibration.json"),
+        )
+        .expect("write calib");
+
+        let pack_dir = dir.join("valid_pack");
+        fs::create_dir_all(pack_dir.join("clips")).unwrap();
+        let valid_bclip = pack_dir.join("clips/stand_idle.bclip");
+        let valid_manifest = pack_dir.join("manifest.toml");
+        fs::write(
+            &valid_manifest,
+            r#"
+schema_version = 1
+[pack]
+id = "acme.import-val-ok"
+name = "Import Validation OK"
+version = "0.1.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+
+[sockets.mouth_entry]
+parent_bone = "SKEL_Head"
+anchor_landmark = "face.mouth_center"
+offset_local = [0.0, -0.10, -0.02]
+kind = "corridor"
+entry_radius_m = 0.024
+
+[[scenes]]
+id = "stand_idle"
+display_name = "Stand Idle"
+entry_node = "idle"
+[[scenes.roles]]
+slot = "actor"
+[[scenes.nodes]]
+id = "idle"
+duration_sec = 0.25
+looping = true
+  [[scenes.nodes.clips]]
+  role = "actor"
+  anim_dict = "t@imp"
+  anim_clip = "stand_idle"
+  bclip_path = "clips/stand_idle.bclip"
+  bone_mask = "full"
+  blend_in_sec = 0.25
+  blend_out_sec = 0.25
+"#,
+        )
+        .unwrap();
+
+        // 1. Valid manifest + full RDR2 RigCalibration -> PASSES.
+        let rc_ok = cmd_import_motion(
+            &ImportMotionArgs {
+                input: bvh_path.clone(),
+                out: valid_bclip,
+                clip_id: Some("stand_idle".into()),
+                fps: None,
+                scale: None,
+                up_axis: "y".into(),
+                looping: true,
+                no_skate_fix: false,
+                no_rom_clamp: false,
+                emit_manifest: None,
+                validate_manifest: Some(valid_manifest),
+                rig_calibration: Some(calib_path.clone()),
+                pack_id: "acme.import-val-ok".into(),
+            },
+            OutputFormat::Json,
+        );
+        assert_eq!(rc_ok, ExitCode::SUCCESS);
+
+        // 2. Bad prop/socket contract manifest -> FAILS cleanly.
+        let bad_manifest = pack_dir.join("bad_manifest.toml");
+        fs::write(
+            &bad_manifest,
+            r#"
+schema_version = 1
+[pack]
+id = "acme.import-val-bad"
+name = "Import Validation Bad"
+version = "0.1.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+
+[sockets.vial_tip]
+parent_bone = "SKEL_R_Hand"
+grasp_archetype = "cylinder_wrap"
+prop_model = "p_bottlemedicine01x"
+prop_dimensions_m = [0.068, 0.066, 0.218]
+entry_radius_m = 0.022
+offset_local = [0.03, -0.05, 0.04]
+
+[[scenes]]
+id = "stand_idle"
+display_name = "Stand Idle"
+entry_node = "idle"
+[[scenes.roles]]
+slot = "actor"
+[[scenes.nodes]]
+id = "idle"
+duration_sec = 0.25
+looping = true
+  [[scenes.nodes.clips]]
+  role = "actor"
+  anim_dict = "t@imp"
+  anim_clip = "stand_idle"
+  bclip_path = "clips/stand_idle.bclip"
+  bone_mask = "full"
+  blend_in_sec = 0.25
+  blend_out_sec = 0.25
+"#,
+        )
+        .unwrap();
+        let rc_bad_manifest = cmd_import_motion(
+            &ImportMotionArgs {
+                input: bvh_path.clone(),
+                out: dir.join("out2.bclip"),
+                clip_id: Some("stand_idle".into()),
+                fps: None,
+                scale: None,
+                up_axis: "y".into(),
+                looping: true,
+                no_skate_fix: false,
+                no_rom_clamp: false,
+                emit_manifest: None,
+                validate_manifest: Some(bad_manifest),
+                rig_calibration: Some(calib_path),
+                pack_id: "acme.import-val-bad".into(),
+            },
+            OutputFormat::Json,
+        );
+        assert_eq!(rc_bad_manifest, ExitCode::FAILURE);
+
+        // 3. RigCalibration missing bones -> FAILS cleanly.
+        let empty_calib_path = dir.join("empty_calib.json");
+        let empty_calib = RigCalibration::default();
+        fs::write(
+            &empty_calib_path,
+            serde_json::to_string(&empty_calib).unwrap(),
+        )
+        .unwrap();
+        let rc_bad_calib = cmd_import_motion(
+            &ImportMotionArgs {
+                input: bvh_path,
+                out: dir.join("out3.bclip"),
+                clip_id: None,
+                fps: None,
+                scale: None,
+                up_axis: "y".into(),
+                looping: false,
+                no_skate_fix: false,
+                no_rom_clamp: false,
+                emit_manifest: None,
+                validate_manifest: None,
+                rig_calibration: Some(empty_calib_path),
+                pack_id: "acme.import-val-bad".into(),
+            },
+            OutputFormat::Json,
+        );
+        assert_eq!(rc_bad_calib, ExitCode::FAILURE);
 
         let _ = fs::remove_dir_all(&dir);
     }

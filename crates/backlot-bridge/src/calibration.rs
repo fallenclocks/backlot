@@ -5,6 +5,64 @@ use crate::types::SkeletonMetrics;
 /// Version of the `rig_calibration.json` contract emitted by live engines and consumed by Blender.
 pub const RIG_CALIBRATION_SCHEMA_VERSION: u32 = 1;
 
+/// Orientation alignment mode for a 6-DoF socket or bone effector.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectorAlignMode {
+    #[default]
+    PositionOnly = 0,
+    AlignNormal = 1,
+    Full6DoF = 2,
+}
+
+impl EffectorAlignMode {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "position_only" | "positiononly" | "pos" | "position" => Some(Self::PositionOnly),
+            "align_normal" | "alignnormal" | "normal" => Some(Self::AlignNormal),
+            "full_6_dof" | "full_6dof" | "full6dof" | "6dof" => Some(Self::Full6DoF),
+            _ => None,
+        }
+    }
+
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::PositionOnly),
+            1 => Some(Self::AlignNormal),
+            2 => Some(Self::Full6DoF),
+            _ => None,
+        }
+    }
+
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::PositionOnly => 0,
+            Self::AlignNormal => 1,
+            Self::Full6DoF => 2,
+        }
+    }
+}
+
+/// Calibrated rest geometry for a single digit in canonical `SKEL_L_Hand` space
+/// (`+X` distal along fingers, `-Y` radial/thumb, `+Y` ulnar/pinky, `-Z` palmar).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CalibratedDigitRest {
+    pub base_pos_l: [f32; 3],
+    pub seg_vecs_l: [[f32; 3]; 4],
+    pub rest_splay_deg: f32,
+}
+
+/// Calibrated live-rig hand geometry overriding `DIGIT_SPECS` and the canonical `PH_{L,R}_Hand`
+/// socket offset during procedural grasp synthesis.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CalibratedHandGeometry {
+    pub digits: [CalibratedDigitRest; 5],
+    pub ph_socket_local_m: Option<[f32; 3]>,
+    #[serde(default)]
+    pub ph_socket_rot_in_hand: Option<[f32; 4]>,
+}
+
 /// High-level procedural grasp archetype used by `backlot-stage::grasp`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -227,5 +285,46 @@ mod tests {
         assert!((g.pivot_offset_local[2] - 0.014).abs() < 1e-5);
         assert_eq!(g.principal_axis_local, [0.0, 0.0, 1.0]);
         assert_eq!(g.default_grasp, GraspArchetype::CylinderWrap);
+    }
+
+    #[test]
+    fn effector_align_mode_and_calibrated_hand_contracts() {
+        assert_eq!(EffectorAlignMode::default(), EffectorAlignMode::PositionOnly);
+        for mode in [
+            EffectorAlignMode::PositionOnly,
+            EffectorAlignMode::AlignNormal,
+            EffectorAlignMode::Full6DoF,
+        ] {
+            assert_eq!(EffectorAlignMode::from_u8(mode.as_u8()), Some(mode));
+            let json = serde_json::to_string(&mode).unwrap();
+            let decoded: EffectorAlignMode = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, mode);
+        }
+        assert_eq!(EffectorAlignMode::from_u8(99), None);
+        assert_eq!(
+            EffectorAlignMode::from_name("align_normal"),
+            Some(EffectorAlignMode::AlignNormal)
+        );
+        assert_eq!(
+            EffectorAlignMode::from_name("full_6_dof"),
+            Some(EffectorAlignMode::Full6DoF)
+        );
+
+        let hand = CalibratedHandGeometry {
+            digits: std::array::from_fn(|i| CalibratedDigitRest {
+                base_pos_l: [0.03 + i as f32 * 0.01, 0.0, 0.0],
+                seg_vecs_l: [[0.02, 0.0, 0.0]; 4],
+                rest_splay_deg: i as f32,
+            }),
+            ph_socket_local_m: Some([0.05, -0.02, -0.01]),
+            ph_socket_rot_in_hand: Some([0.0, 0.0, 0.0, 1.0]),
+        };
+        let mut val = serde_json::to_value(&hand).unwrap();
+        let decoded: CalibratedHandGeometry = serde_json::from_value(val.clone()).unwrap();
+        assert_eq!(decoded, hand);
+
+        val.as_object_mut().unwrap().remove("ph_socket_rot_in_hand");
+        let legacy: CalibratedHandGeometry = serde_json::from_value(val).unwrap();
+        assert_eq!(legacy.ph_socket_rot_in_hand, None);
     }
 }

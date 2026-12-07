@@ -692,7 +692,6 @@ impl ActorBodyVolume {
         let calf_r = (thigh_r * 0.78).max(0.024);
         let heel_m = (skel.heel_offset_mm as f32 / 1000.0).clamp(0.015, 0.045);
         let foot_r = heel_m;
-        let calf_ankle_trim = (calf_r - foot_r).clamp(0.0, 0.06);
 
         let head = OrientedCapsule {
             start: (p_neck + (p_head - p_neck) * 0.25).to_array(),
@@ -774,14 +773,22 @@ impl ActorBodyVolume {
             let delta = p_calf - p_foot;
             let len = delta.length();
             let up_dir = if len > 1e-6 { delta / len } else { Vec3::Z };
-            // Continuously taper the calf capsule endpoint away from the narrow ankle whenever
-            // the knee sits above the ankle, eliminating discontinuous ground-penetration cliffs
-            // as an actor blends smoothly from standing into kneeling.
+            // Continuously taper the calf capsule endpoint away from the narrow ankle across the
+            // entire standing -> crouching -> horizontal-kneeling range without a discontinuity
+            // when `(p_calf.z - p_foot.z)` crosses `calf_r - foot_r`.
             let needed_dz = (calf_r - foot_r).max(0.0);
-            let trim = if up_dir.z > 1e-3 && (p_calf.z - p_foot.z) > needed_dz {
-                (needed_dz / up_dir.z).clamp(calf_ankle_trim, len * 0.5)
+            let min_trim = needed_dz.min(len * 0.5);
+            let max_trim = (len * 0.5).max(min_trim);
+            let trim = if needed_dz <= 1e-6 || len <= 1e-6 {
+                0.0
+            } else if up_dir.z > 1e-4 {
+                (needed_dz / up_dir.z).clamp(min_trim, max_trim)
+            } else if up_dir.z >= -0.25 {
+                let t = ((-up_dir.z) / 0.25).clamp(0.0, 1.0);
+                let s = t * t * (3.0 - 2.0 * t);
+                max_trim + (min_trim - max_trim) * s
             } else {
-                calf_ankle_trim
+                min_trim
             };
             OrientedCapsule {
                 start: p_calf.to_array(),

@@ -574,6 +574,24 @@ pub struct SocketSpec {
     /// Optional explicit radial capture radius (meters) gating corridor capture vs. miss hysteresis.
     #[serde(default)]
     pub radial_capture_radius_m: Option<f32>,
+    /// Optional explicit 6-DoF alignment mode (`position_only`, `align_normal`, `full_6_dof`).
+    #[serde(default)]
+    pub align_mode: Option<EffectorAlignMode>,
+    /// Optional single-source prop model name (e.g. `"p_bottlemedicine01x"`).
+    #[serde(default)]
+    pub prop_model: Option<String>,
+    /// Optional normalized axial grip station `[0.0, 1.0]` along the prop length (default `0.42`).
+    #[serde(default)]
+    pub grip_station_fraction: Option<f32>,
+    /// Optional tip station distance (meters from prop base along principal axis).
+    #[serde(default)]
+    pub tip_station_m: Option<f32>,
+    /// Optional prop bounding dimensions `[width_x, depth_y, length_z]` in meters (offline fallback).
+    #[serde(default)]
+    pub prop_dimensions_m: Option<[f32; 3]>,
+    /// Optional prop local pivot offset `[x, y, z]` in meters relative to bounding center.
+    #[serde(default)]
+    pub prop_pivot_local_m: Option<[f32; 3]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

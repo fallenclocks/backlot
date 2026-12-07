@@ -198,7 +198,7 @@ move_speed = "walk"
 max_slope_deg = 15.0
 warp_duration_sec = 0.50
 pair_align_facing = true
-pair_separation_m = 0.62
+pair_separation_m = 0.58
 
 [[scenes.roles]]
 slot = "initiator"

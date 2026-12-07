@@ -73,10 +73,10 @@ pub use auto_transition::{
 };
 #[cfg(any(test, feature = "mock"))]
 pub use audit::{
-    audit_pack_set, audit_scene, build_matrix_pairs, canonical_audit_builds,
-    resolve_scene_profile, AuditBudgets, AuditConfig, AuditFlagKind, AuditKeyFrame,
-    AuditMatrixMode, AuditPairResult, AuditReport, AuditSceneProfile, AuditSceneResult,
-    BuildPreset, FlaggedTick, RomViolation,
+    audit_pack_set, audit_prop_contracts, audit_scene, build_matrix_pairs,
+    canonical_audit_builds, resolve_scene_profile, AuditBudgets, AuditConfig, AuditFlagKind,
+    AuditKeyFrame, AuditMatrixMode, AuditPairResult, AuditReport, AuditSceneProfile,
+    AuditSceneResult, BuildPreset, FlaggedTick, PropContractIssue, RomViolation,
 };
 pub use bclip::{
     scale_pelvis_translation_for_metrics, Bclip, BclipError, BclipFlags, BclipHeader, BclipLibrary,
@@ -125,16 +125,17 @@ pub use contact_synth::*;
 pub use corridor::{
     compute_tapered_shoulder_stop_depth, eval_cubic_hermite, eval_elliptical_funnel_radii,
     eval_elliptical_radial_norm, eval_entry_yield_gate, eval_keep_out_deflection,
-    eval_pre_entry_funnel_weight_with_depth, resolve_semantic_landmark_with_profile,
-    sample_corridor_hermite_spline, sample_corridor_hermite_spline_at_depth,
-    sample_tapered_probe_radius_at_station, select_best_corridor, solve_corridor_contact,
-    solve_corridor_contact_extended, solve_corridor_contact_scaled,
-    solve_corridor_contact_tapered, solve_corridor_contact_with_funnel, ChainProbeGeometry,
-    CorridorBiomechanics, CorridorCandidate, CorridorCaptureState, CorridorConeHysteresisConfig,
+    eval_pre_entry_funnel_weight_with_depth, resolve_semantic_landmark_pre_ik_with_profile,
+    resolve_semantic_landmark_with_profile, sample_corridor_hermite_spline,
+    sample_corridor_hermite_spline_at_depth, sample_tapered_probe_radius_at_station,
+    select_best_corridor, solve_corridor_contact, solve_corridor_contact_extended,
+    solve_corridor_contact_scaled, solve_corridor_contact_tapered,
+    solve_corridor_contact_with_funnel, ChainProbeGeometry, CorridorBiomechanics,
+    CorridorCandidate, CorridorCaptureState, CorridorConeHysteresisConfig,
     CorridorContactTelemetry, CorridorExtendedOptions, CorridorExtendedOutput,
     CorridorFunnelConfig, CorridorGeometry, CorridorHysteresisState, CorridorSelectionConfig,
     CorridorSelectionResult, CorridorSolveInput, CorridorSolveOutput, DepthWaypoint,
-    DerivedCorridorTuning, HandGripConformingConfig, HandGripConformingOutput,
+    DerivedCorridorTuning, HandGripConformingConfig, HandGripConformingOutput, KinematicsTarget,
     TaperedCorridorOutput, TaperedProbeSpec,
 };
 pub use deform_field::{
@@ -299,6 +300,12 @@ pub use snapshot::{
     SceneCatalogQuery, MAX_RETIRED_GENERATIONS,
 };
 pub use soft_tissue::*;
+pub mod spatial_graph;
+pub use spatial_graph::{
+    solve_multi_actor_spatial_graph, ActorSpatialSolution, FreeHandSurfaceSolution,
+    OrificeCorridorKind, OrificeReadinessScores, SpatialActorInput, SpatialCorridorEdge,
+    SpatialEdgePrediction, SpatialGraphConfig, SpatialGraphOutput, SpatialGraphSceneState,
+};
 pub use spring_bones::{
     compute_procedural_breathing, compute_procedural_breathing_at_phase,
     project_chain_outside_body_volumes, solve_xpbd_chain_constraints, ActorSpringBoneRuntime,
@@ -3123,6 +3130,8 @@ duration_sec = 2.0
             ground_normal: [0.0, 0.0, 1.0],
             skeleton: SkeletonMetrics::preset_average(),
             bone_slice: (0, 0),
+            pre_ik_bone_slice: (0, 0),
+            calibrated_hands: [None, None],
             flags: backlot_bridge::ActorStateFlags::empty(),
             wearables: backlot_bridge::WearableFlags::empty(),
             outfit_hash: 0,
@@ -7026,7 +7035,7 @@ trigger = "on_complete"
             )),
             "transition_to_edge must zero dropped active_ik_pins"
         );
-        let chain_hash = hash_canonical_str("target_corridor");
+        let chain_hash = hash_canonical_str("__backlot_corridor_chain:clip");
         assert!(
             edge_cmds.iter().any(|c| matches!(
                 c,

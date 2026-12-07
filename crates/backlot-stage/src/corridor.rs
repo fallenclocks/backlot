@@ -67,6 +67,22 @@ pub fn resolve_semantic_landmark_world(
     fallback_pos: Vec3,
     fallback_rot: Quat,
 ) -> ResolvedLandmarkFrame {
+    resolve_semantic_landmark_from_bones(
+        world.bones_for(actor),
+        actor,
+        landmark,
+        fallback_pos,
+        fallback_rot,
+    )
+}
+
+fn resolve_semantic_landmark_from_bones(
+    bones: &[(u16, TransformPod)],
+    actor: &ActorSnapshot,
+    landmark: &str,
+    fallback_pos: Vec3,
+    fallback_rot: Quat,
+) -> ResolvedLandmarkFrame {
     let fb_pos = sanitize_vec3(fallback_pos, actor.root.position_vec3());
     let fb_rot = if fallback_rot.is_finite() && fallback_rot.length_squared() > 1e-8 {
         fallback_rot.normalize()
@@ -83,7 +99,6 @@ pub fn resolve_semantic_landmark_world(
         used_live_facial_bones: false,
     };
 
-    let bones = world.bones_for(actor);
     let head_tf = find_live_bone(bones, SKEL_HEAD);
     let head_rot = head_tf.map_or(fb_rot, |tf| tf.rotation_quat());
 
@@ -309,9 +324,45 @@ pub fn resolve_semantic_landmark_with_profile(
     fallback_pos: Vec3,
     fallback_rot: Quat,
 ) -> ResolvedLandmarkFrame {
+    resolve_semantic_landmark_with_profile_bones(
+        world.bones_for(actor),
+        actor,
+        landmark,
+        profile,
+        fallback_pos,
+        fallback_rot,
+    )
+}
+
+/// Pre-IK variant of [`resolve_semantic_landmark_with_profile`] reading `world.pre_ik_bones_for(actor)`.
+pub fn resolve_semantic_landmark_pre_ik_with_profile(
+    world: &WorldSnapshot,
+    actor: &ActorSnapshot,
+    landmark: &str,
+    profile: Option<&ResolvedBodyProfile>,
+    fallback_pos: Vec3,
+    fallback_rot: Quat,
+) -> ResolvedLandmarkFrame {
+    resolve_semantic_landmark_with_profile_bones(
+        world.pre_ik_bones_for(actor),
+        actor,
+        landmark,
+        profile,
+        fallback_pos,
+        fallback_rot,
+    )
+}
+
+fn resolve_semantic_landmark_with_profile_bones(
+    bones: &[(u16, TransformPod)],
+    actor: &ActorSnapshot,
+    landmark: &str,
+    profile: Option<&ResolvedBodyProfile>,
+    fallback_pos: Vec3,
+    fallback_rot: Quat,
+) -> ResolvedLandmarkFrame {
     let trimmed = landmark.trim();
     if let Some(custom) = profile.and_then(|bp| bp.custom_landmarks.get(trimmed)) {
-        let bones = world.bones_for(actor);
         let parent_id = resolve_bone_id(&custom.parent_bone);
         if let Some(parent_tf) = find_live_bone(bones, parent_id) {
             let parent_pos = parent_tf.position_vec3();
@@ -350,7 +401,7 @@ pub fn resolve_semantic_landmark_with_profile(
         }
     }
 
-    resolve_semantic_landmark_world(world, actor, trimmed, fallback_pos, fallback_rot)
+    resolve_semantic_landmark_from_bones(bones, actor, trimmed, fallback_pos, fallback_rot)
 }
 
 /// Evaluate the $C^1$-smooth pre-entry capture funnel weight over `depth_m in [-0.08 * scale, 0.0]`.
@@ -832,9 +883,10 @@ pub struct CorridorHysteresisState {
     pub peak_inward_vel_mps: f32,
     /// Whether the active stroke was moving inward prior to peak reversal or bottom-out.
     pub stroke_was_inward: bool,
-    /// Exponentially smoothed world target position for the 6-DoF corridor effector.
+    /// Exponentially smoothed corridor-local target position for the 6-DoF corridor effector.
+    /// Stored in the receiver corridor's frame so moving heads/pelvises incur zero world-space lag.
     pub smoothed_target_tip_world: Option<[f32; 3]>,
-    /// Exponentially smoothed world target rotation for the 6-DoF corridor effector.
+    /// Exponentially smoothed corridor-local target rotation for the 6-DoF corridor effector.
     pub smoothed_target_rot_world: Option<[f32; 4]>,
     /// Previous smoothed additive local rotation applied to cooperative secondary bone (`Neck_1`/`Spine0`).
     pub smoothed_coop_sec_rot: Option<[f32; 4]>,
@@ -1151,6 +1203,29 @@ pub struct CorridorSolveInput {
     pub corridor_yield: f32,
 }
 
+/// Clean geometric target for pre-IK 6-DoF effector driving, strictly decoupled from
+/// soft-tissue compliance (`xpbd_k`, `cavity_u`, radial strain, and recoil morphs).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KinematicsTarget {
+    pub centerline_world: Vec3,
+    pub tangent_world: Vec3,
+    pub target_rot_world: Quat,
+    pub kinematic_weight: f32,
+    pub is_engaged: bool,
+}
+
+impl Default for KinematicsTarget {
+    fn default() -> Self {
+        Self {
+            centerline_world: Vec3::ZERO,
+            tangent_world: Vec3::Y,
+            target_rot_world: Quat::IDENTITY,
+            kinematic_weight: 0.0,
+            is_engaged: false,
+        }
+    }
+}
+
 /// Outputs from [`solve_corridor_contact`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct CorridorSolveOutput {
@@ -1161,6 +1236,7 @@ pub struct CorridorSolveOutput {
     pub clamped_depth_m: f32,
     pub chain_bone_overrides: Vec<BonePoseOverride>,
     pub telemetry: CorridorContactTelemetry,
+    pub kinematics_target: KinematicsTarget,
 }
 
 fn sanitize_vec3(v: Vec3, fallback: Vec3) -> Vec3 {
@@ -1446,6 +1522,67 @@ fn eval_synthetic_curve_bend(curve_bend_deg: [f32; 2], depth_span: f32, u: f32) 
     let m0 = t0 * (depth_span * 1.10);
     let m1 = t1 * (depth_span * 0.90);
     eval_cubic_hermite(p0, m0, p1, m1, u)
+}
+
+/// Evaluate corridor-local centerline `(position, unit_tangent)` in scaled meters at physical
+/// depth `depth_m >= 0.0` across explicit `waypoints` or synthesized `curve_bend_deg`.
+fn eval_corridor_centerline_at_depth(
+    waypoints: &[DepthWaypoint],
+    curve_bend_deg: [f32; 2],
+    max_depth_m: f32,
+    depth_m: f32,
+    scale: f32,
+    include_curve_bend: bool,
+) -> (Vec3, Vec3) {
+    let d = if depth_m.is_finite() {
+        depth_m.max(0.0)
+    } else {
+        0.0
+    };
+    if waypoints.is_empty() && !include_curve_bend {
+        return (Vec3::new(0.0, d, 0.0), Vec3::Y);
+    }
+    let unscaled_max = (max_depth_m / scale.max(1e-4)).max(0.05);
+    let unscaled_d = (d / scale.max(1e-4)).max(0.0);
+    let (sp, st) = sample_corridor_hermite_spline_at_depth(
+        waypoints,
+        curve_bend_deg,
+        unscaled_max,
+        unscaled_d,
+    );
+    let sp_scaled = sp * scale;
+    let cx = if sp_scaled.x.is_finite() { sp_scaled.x } else { 0.0 };
+    let cy = if sp_scaled.y.is_finite() { sp_scaled.y } else { d };
+    let cz = if sp_scaled.z.is_finite() { sp_scaled.z } else { 0.0 };
+    let tan = if st.is_finite() && st.length_squared() > 1e-6 {
+        st.normalize()
+    } else {
+        Vec3::Y
+    };
+    (Vec3::new(cx, cy, cz), tan)
+}
+
+fn corridor_safe_rotation_arc(from: Vec3, to: Vec3, fallback_axis: Vec3) -> Quat {
+    let a = from.normalize_or(Vec3::Y);
+    let b = to.normalize_or(Vec3::Y);
+    let dot = a.dot(b).clamp(-1.0, 1.0);
+    if dot > 0.999999 {
+        return Quat::IDENTITY;
+    }
+    if dot < -0.9999 {
+        let mut axis = fallback_axis - a * fallback_axis.dot(a);
+        if !axis.is_finite() || axis.length_squared() <= 1e-8 {
+            let ortho = if a.x.abs() < 0.9 { Vec3::X } else { Vec3::Z };
+            axis = a.cross(ortho);
+        }
+        return Quat::from_axis_angle(axis.normalize_or(Vec3::X), std::f32::consts::PI);
+    }
+    let q = Quat::from_rotation_arc(a, b);
+    if q.is_finite() && q.length_squared() > 1e-8 {
+        q.normalize()
+    } else {
+        Quat::IDENTITY
+    }
 }
 
 /// Evaluate corridor-local Cubic Hermite spline `(position, unit_tangent)` at physical depth
@@ -2055,21 +2192,15 @@ fn solve_corridor_contact_inner(
     // 1b. Spline-following centerline & local tangent when explicit `depth_waypoints` are authored.
     //     At `depth_m <= 0.0` (pre-entry) or without waypoints, centerline is `(0, 0)` and tangent is `+Y`.
     let (spline_center_xz, spline_tangent_local) = if !opts.waypoints.is_empty() && depth_m > 0.0 {
-        let (sp, st) = sample_corridor_hermite_spline_at_depth(
+        let (sp_scaled, tan) = eval_corridor_centerline_at_depth(
             opts.waypoints,
             input.corridor.curve_bend_deg,
-            (max_depth / scale).max(0.05),
-            (clamped_depth_m / scale).max(0.0),
+            max_depth,
+            clamped_depth_m.max(0.0),
+            scale,
+            false,
         );
-        let sp_scaled = sp * scale;
-        let cx = if sp_scaled.x.is_finite() { sp_scaled.x } else { 0.0 };
-        let cz = if sp_scaled.z.is_finite() { sp_scaled.z } else { 0.0 };
-        let tan = if st.is_finite() && st.length_squared() > 1e-6 {
-            st.normalize()
-        } else {
-            Vec3::Y
-        };
-        ([cx, cz], tan)
+        ([sp_scaled.x, sp_scaled.z], tan)
     } else {
         ([0.0, 0.0], Vec3::Y)
     };
@@ -2486,7 +2617,7 @@ fn solve_corridor_contact_inner(
     let mut local_corr = if let Some(bio_raw) = opts.biomechanics {
         let bio = bio_raw.sanitized();
         let xpbd_k = compute_xpbd_radial_stiffness(bio.firmness, dt);
-        let cavity_u = ((depth_m + 0.025 * scale) / (0.035 * scale)).clamp(0.0, 1.0);
+        let cavity_u = ((depth_m + 0.030 * scale) / (0.030 * scale)).clamp(0.0, 1.0);
         let cavity_s = cavity_u * cavity_u * (3.0 - 2.0 * cavity_u);
         let radial_corr_applied = if let Some(fcfg) = active_funnel {
             let f_depth = fcfg.resolved_funnel_depth_m(scale);
@@ -2679,6 +2810,101 @@ fn solve_corridor_contact_inner(
         HandGripConformingOutput::default()
     };
 
+    // 8. Clean KinematicsTarget decoupled from soft-tissue XPBD compliance / recoil.
+    let has_curve_bend = (input.corridor.curve_bend_deg[0].is_finite()
+        && input.corridor.curve_bend_deg[0].abs() > 1e-4)
+        || (input.corridor.curve_bend_deg[1].is_finite()
+            && input.corridor.curve_bend_deg[1].abs() > 1e-4);
+    let (c0_local, t0_local) = eval_corridor_centerline_at_depth(
+        opts.waypoints,
+        input.corridor.curve_bend_deg,
+        max_depth,
+        0.0,
+        scale,
+        has_curve_bend,
+    );
+    let c0_world = corridor_pos + corridor_rot * c0_local;
+    let t0_world = (corridor_rot * t0_local).normalize_or(corridor_inward_world);
+
+    let kinematics_target = if approach_hemi_rejected || radial_capture_rejected {
+        KinematicsTarget {
+            centerline_world: probe_tip_pos,
+            tangent_world: t0_world,
+            target_rot_world: probe_base_rot,
+            kinematic_weight: 0.0,
+            is_engaged: false,
+        }
+    } else if depth_m >= 0.0 {
+        let (c_local, t_local) = eval_corridor_centerline_at_depth(
+            opts.waypoints,
+            input.corridor.curve_bend_deg,
+            max_depth,
+            clamped_depth_m.max(0.0),
+            scale,
+            has_curve_bend,
+        );
+        let c_world_exact = corridor_pos + corridor_rot * c_local;
+        let t_world = (corridor_rot * t_local).normalize_or(t0_world);
+        let play_max = if effective_probe_radius_m >= effective_corridor_radius * 0.85 {
+            0.0
+        } else {
+            (effective_corridor_radius - effective_probe_radius_m).max(0.0) * 0.5
+        };
+        let radial_world = (probe_tip_pos - c_world_exact)
+            - t_world * (probe_tip_pos - c_world_exact).dot(t_world);
+        let centerline_world = if play_max > 1e-6 && radial_world.length_squared() > 1e-12 {
+            c_world_exact + radial_world.clamp_length_max(play_max)
+        } else {
+            c_world_exact
+        };
+        let align_arc =
+            corridor_safe_rotation_arc(probe_axis_world, t_world, probe_base_rot * Vec3::X);
+        let mut arc = align_arc.normalize();
+        if arc.w < 0.0 {
+            arc = -arc;
+        }
+        let rot_w = cone_weight.clamp(0.0, 1.0);
+        let rot_delta = Quat::IDENTITY.slerp(arc, rot_w).normalize();
+        KinematicsTarget {
+            centerline_world,
+            tangent_world: t_world,
+            target_rot_world: (rot_delta * probe_base_rot).normalize(),
+            kinematic_weight: hemi_weight.clamp(0.0, 1.0),
+            is_engaged: true,
+        }
+    } else if approach_weight > 1e-4 {
+        let dist = (c0_world - probe_tip_pos).length().max(1e-4);
+        let m0 = probe_axis_world * dist;
+        let m1 = t0_world * dist;
+        let u_lead = (1.0 + depth_m / entry_capture_m).clamp(0.0, 1.0);
+        let u_smooth = u_lead * u_lead * (3.0 - 2.0 * u_lead);
+        let (p_lead, t_lead_raw) = eval_cubic_hermite(probe_tip_pos, m0, c0_world, m1, u_smooth);
+        let t_lead = t_lead_raw.try_normalize().unwrap_or(t0_world);
+        let align_arc =
+            corridor_safe_rotation_arc(probe_axis_world, t_lead, probe_base_rot * Vec3::X);
+        let mut arc = align_arc.normalize();
+        if arc.w < 0.0 {
+            arc = -arc;
+        }
+        let rot_w = cone_weight.clamp(0.0, 1.0);
+        let rot_delta = Quat::IDENTITY.slerp(arc, rot_w).normalize();
+        KinematicsTarget {
+            centerline_world: p_lead,
+            tangent_world: t_lead,
+            target_rot_world: (rot_delta * probe_base_rot).normalize(),
+            kinematic_weight: approach_weight.clamp(0.0, 1.0),
+            is_engaged: false,
+        }
+    } else {
+        KinematicsTarget {
+            centerline_world: probe_tip_pos,
+            tangent_world: t0_world,
+            target_rot_world: probe_base_rot,
+            kinematic_weight: 0.0,
+            is_engaged: false,
+        }
+    };
+
     let base = CorridorSolveOutput {
         probe_position_correction_world,
         corridor_position_correction_world,
@@ -2704,6 +2930,7 @@ fn solve_corridor_contact_inner(
             deep_bulge_factor,
             capture_state,
         },
+        kinematics_target,
     };
 
     (
@@ -3781,6 +4008,8 @@ mod tests {
             ground_normal: [0.0, 0.0, 1.0],
             skeleton: skel,
             bone_slice: (0, bone_count),
+            pre_ik_bone_slice: (0, 0),
+            calibrated_hands: [None, None],
             flags: Default::default(),
             wearables: Default::default(),
             outfit_hash: 0,
@@ -4180,6 +4409,8 @@ default_opening_radii_m = [0.012, 0.026]
             ground_normal: [0.0, 0.0, 1.0],
             skeleton: skel,
             bone_slice: (0, bone_count),
+            pre_ik_bone_slice: (0, 0),
+            calibrated_hands: [None, None],
             flags: Default::default(),
             wearables: Default::default(),
             outfit_hash: 0,
@@ -4549,5 +4780,107 @@ default_opening_radii_m = [0.012, 0.026]
             CorridorCaptureState::Disengaged
         );
         assert!(!out_dis.base.telemetry.entry_contact);
+    }
+
+    #[test]
+    fn kinematics_target_decouples_curved_centerline_and_coaxial_rot_from_xpbd_and_deadzones() {
+        let bio = CorridorBiomechanics {
+            firmness: 0.08, // Very soft tissue -> small XPBD k; must NOT soften KinematicsTarget!
+            ..CorridorBiomechanics::default()
+        };
+
+        let corridor = CorridorGeometry {
+            entry_radius_m: 0.040,
+            min_depth_m: 0.0,
+            max_depth_m: 0.160,
+            curve_bend_deg: [28.0, 0.0],
+            max_cone_deg: 35.0,
+        };
+        let depth_m = 0.080;
+        let has_bend = true;
+        let (c_exact, t_exact) = eval_corridor_centerline_at_depth(
+            &[],
+            corridor.curve_bend_deg,
+            corridor.max_depth_m,
+            depth_m,
+            1.0,
+            has_bend,
+        );
+
+        // 1. Thick probe (r >= 0.85 * corridor_r) inside curve with small 3 deg axis tilt:
+        //    zero radial play, zero XPBD attenuation, zero 5-deg coaxial deadzone!
+        let tilted_3 = Quat::from_rotation_x(3.0_f32.to_radians());
+        let thick_in = CorridorSolveInput {
+            corridor_world: TransformPod::IDENTITY,
+            corridor: corridor.clone(),
+            probe_base_world: TransformPod::from_glam(c_exact - t_exact * 0.12, tilted_3),
+            probe_tip_world: c_exact + Vec3::new(0.015, 0.0, 0.008),
+            probe_radius_m: 0.036,
+            chain: None,
+            prev_depth_m: Some(depth_m),
+            dt: 1.0 / 60.0,
+            probe_yield: 1.0,
+            corridor_yield: 0.0,
+        };
+        let thick_opts = CorridorExtendedOptions {
+            biomechanics: Some(bio),
+            probe_axis_world: Some((tilted_3 * Vec3::Y).normalize()),
+            ..CorridorExtendedOptions::default()
+        };
+        let thick_out = solve_corridor_contact_extended(&thick_in, &thick_opts, None);
+        let kt = thick_out.base.kinematics_target;
+        assert!(kt.is_engaged);
+        assert!(
+            (kt.kinematic_weight - 1.0).abs() < 1e-4,
+            "inside capture must keep kinematic_weight=1.0, got {}",
+            kt.kinematic_weight
+        );
+        // Thick probe locks directly onto exact curved centerline point C(s) regardless of soft XPBD k.
+        let tip_err = (kt.centerline_world - c_exact).length();
+        assert!(
+            tip_err < 0.012,
+            "thick probe KinematicsTarget must track curved centerline without XPBD attenuation (err={tip_err:.4} m)"
+        );
+        let aligned_axis = ((kt.target_rot_world * tilted_3.inverse()) * (tilted_3 * Vec3::Y)).normalize();
+        let axis_err_deg = aligned_axis.dot(kt.tangent_world).clamp(-1.0, 1.0).acos().to_degrees();
+        assert!(
+            axis_err_deg < 0.25,
+            "zero 5-deg coaxial deadzone inside capture: 3 deg error must align cleanly, got {axis_err_deg:.3} deg"
+        );
+
+        // 2. Thin probe (r < 0.85 * corridor_r): allows bounded radial play <= (r_c - r_p) * 0.5.
+        let thin_in = CorridorSolveInput {
+            probe_radius_m: 0.010,
+            probe_tip_world: c_exact + Vec3::new(0.028, 0.0, 0.0),
+            ..thick_in.clone()
+        };
+        let thin_out = solve_corridor_contact_extended(&thin_in, &thick_opts, None);
+        let kt_thin = thin_out.base.kinematics_target;
+        let play_max = (0.040 - 0.010) * 0.5;
+        let proj = (kt_thin.centerline_world - c_exact).dot(kt_thin.tangent_world);
+        let radial_play = ((kt_thin.centerline_world - c_exact) - kt_thin.tangent_world * proj).length();
+        assert!(
+            radial_play > 0.005 && radial_play <= play_max + 1e-4,
+            "thin probe must retain bounded radial play in (0, {play_max:.4}], got {radial_play:.4}"
+        );
+
+        // 3. Pre-entry (depth_m < 0 within funnel): smooth C^1 Hermite lead-in toward (C(0), T(0)).
+        let pre_in = CorridorSolveInput {
+            probe_base_world: TransformPod::from_glam(Vec3::new(0.04, -0.20, 0.02), Quat::IDENTITY),
+            probe_tip_world: Vec3::new(0.04, -0.06, 0.02),
+            prev_depth_m: None,
+            ..thick_in
+        };
+        let pre_opts = CorridorExtendedOptions {
+            probe_axis_world: Some(Vec3::Y),
+            ..CorridorExtendedOptions::default()
+        };
+        let pre_out = solve_corridor_contact_extended(&pre_in, &pre_opts, None);
+        let kt_pre = pre_out.base.kinematics_target;
+        assert!(!kt_pre.is_engaged && kt_pre.kinematic_weight > 0.1);
+        assert!(
+            kt_pre.centerline_world.length() < pre_in.probe_tip_world.length(),
+            "Hermite pre-entry lead-in must guide smoothly from probe tip toward C(0)"
+        );
     }
 }

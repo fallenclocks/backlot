@@ -743,11 +743,11 @@ pub fn evaluate_pose_layer_stack_into(
             let has_l_foot_pin = input
                 .ik_pins
                 .iter()
-                .any(|&(limb, _, _, w)| limb == LimbSlot::LeftFoot && w > 1e-4);
+                .any(|&(limb, _, _, w)| limb == LimbSlot::LeftFoot && w >= 0.999);
             let has_r_foot_pin = input
                 .ik_pins
                 .iter()
-                .any(|&(limb, _, _, w)| limb == LimbSlot::RightFoot && w > 1e-4);
+                .any(|&(limb, _, _, w)| limb == LimbSlot::RightFoot && w >= 0.999);
 
             let arm_span = skel.arm_span_mm as f32 / 1000.0;
             let shoulder_x = (arm_span * 0.11).max(0.12);

@@ -3000,14 +3000,14 @@ fn end_to_end_tonic_care_full_lifecycle_corridor_soft_tissue_and_clean_teardown(
         world.delta_sec = 1.0 / 60.0;
         world.attached_props.clear();
         // Provide live RAGE `GET_MODEL_DIMENSIONS` equivalent for `p_bottlemedicine01x`
-        // (body radius 0.022m, height 0.16m -> half-extents [0.022, 0.022, 0.080]).
+        // (body radius 0.034m, height 0.218m -> half-extents [0.034, 0.033, 0.109]).
         world
             .attached_props
             .push(AttachedPropSnapshot::from_half_extents(
                 h_init,
                 bottle_hash,
                 SKEL_R_HAND,
-                [0.022, 0.022, 0.080],
+                [0.034, 0.033, 0.109],
             ));
 
         cmds.clear();
@@ -3154,8 +3154,8 @@ fn end_to_end_tonic_care_full_lifecycle_corridor_soft_tissue_and_clean_teardown(
         "mouth_entry corridor must achieve live entry_contact during the 4s feed loop (max_depth={max_depth_seen:.4}m, min_radial={min_radial_seen:.4}m, max_ant_strain={max_strain_seen:.4}, min_r={min_probe_r:.4}, max_r={max_probe_r:.4})"
     );
     assert!(
-        min_probe_r >= 0.009 && max_probe_r <= 0.024 && max_probe_r > min_probe_r + 1e-4,
-        "tapered bottle radius must interpolate cleanly between cap (0.010m) and shoulder/body (0.022m): min={min_probe_r:.5}m, max={max_probe_r:.5}m"
+        min_probe_r >= 0.011 && max_probe_r <= 0.036 && max_probe_r > min_probe_r + 1e-4,
+        "tapered bottle radius must interpolate cleanly between cap (0.012m) and shoulder/body (0.034m): min={min_probe_r:.5}m, max={max_probe_r:.5}m"
     );
     assert!(
         target_facial_jaw_batches > 30,

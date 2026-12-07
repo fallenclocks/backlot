@@ -154,6 +154,7 @@ pub type MockPoseOverrideLayerMap = BTreeMap<InternedId, (bool, f32, Vec<BonePos
 struct MockActor {
     snapshot: ActorSnapshot,
     bones: Vec<(u16, TransformPod)>,
+    pre_ik_bones: Vec<(u16, TransformPod)>,
     six_dof_effectors: BTreeMap<u16, MockSixDofEffector>,
     garment_states: BTreeMap<u8, (u8, i32, i32, f32)>,
     garment_actions: BTreeMap<u8, (u8, GarmentActionKind, f32)>,
@@ -162,6 +163,7 @@ struct MockActor {
     cloth_colliders: Option<Vec<ClothCapsuleTuple>>,
     euphoria_handoff: Option<EuphoriaHandoffTuple>,
     pose_override_layers: MockPoseOverrideLayerMap,
+    pose_override_layer_clips: BTreeMap<InternedId, InternedId>,
     head_visibility: Option<(bool, f32)>,
 }
 
@@ -609,6 +611,8 @@ impl MockBridge {
             ground_normal: [0.0, 0.0, 1.0],
             skeleton,
             bone_slice: (0, 0),
+            pre_ik_bone_slice: (0, 0),
+            calibrated_hands: [None, None],
             flags,
             wearables: WearableFlags::empty(),
             outfit_hash: actor_seed ^ 0x5A5A,
@@ -627,6 +631,7 @@ impl MockBridge {
             MockActor {
                 snapshot,
                 bones: default_biped_bones(root, skeleton),
+                pre_ik_bones: default_biped_bones(root, skeleton),
                 six_dof_effectors: BTreeMap::new(),
                 garment_states: BTreeMap::new(),
                 garment_actions: BTreeMap::new(),
@@ -635,6 +640,7 @@ impl MockBridge {
                 cloth_colliders: None,
                 euphoria_handoff: None,
                 pose_override_layers: BTreeMap::new(),
+                pose_override_layer_clips: BTreeMap::new(),
                 head_visibility: None,
             },
         );
@@ -664,6 +670,7 @@ impl MockBridge {
     ) -> bool {
         if let Some(actor) = self.actors.get_mut(&handle.raw) {
             if actor.snapshot.handle.gen == handle.gen {
+                actor.pre_ik_bones = bones.clone();
                 actor.bones = bones;
                 return true;
             }
@@ -1275,14 +1282,23 @@ impl MockBridge {
                 if *weight <= 0.0 || !weight.is_finite() || overrides.is_empty() {
                     if let Some(a) = self.actors.get_mut(&actor.raw) {
                         a.pose_override_layers.remove(bone_mask);
+                        a.pose_override_layer_clips.remove(bone_mask);
                         if a.pose_override_layers.is_empty() {
                             self.last_pose_overrides.remove(actor);
-                            a.bones = default_biped_bones(a.snapshot.root, a.snapshot.skeleton);
+                            let rest = default_biped_bones(a.snapshot.root, a.snapshot.skeleton);
+                            a.pre_ik_bones = rest.clone();
+                            a.bones = rest;
                         } else {
                             a.bones = solve_mock_fk_bones(
                                 a.snapshot.root,
                                 a.snapshot.skeleton,
                                 &a.pose_override_layers,
+                            );
+                            a.pre_ik_bones = solve_mock_pre_ik_fk_bones(
+                                a.snapshot.root,
+                                a.snapshot.skeleton,
+                                &a.pose_override_layers,
+                                &a.pose_override_layer_clips,
                             );
                         }
                     }
@@ -1300,10 +1316,17 @@ impl MockBridge {
                         }
                         a.pose_override_layers
                             .insert(*bone_mask, (*additive, *weight, stored));
+                        a.pose_override_layer_clips.insert(*bone_mask, *clip_hash);
                         a.bones = solve_mock_fk_bones(
                             a.snapshot.root,
                             a.snapshot.skeleton,
                             &a.pose_override_layers,
+                        );
+                        a.pre_ik_bones = solve_mock_pre_ik_fk_bones(
+                            a.snapshot.root,
+                            a.snapshot.skeleton,
+                            &a.pose_override_layers,
+                            &a.pose_override_layer_clips,
                         );
                     }
                 }
@@ -2296,6 +2319,24 @@ fn solve_mock_fk_bones(
     skel: SkeletonMetrics,
     map: &BTreeMap<InternedId, (bool, f32, Vec<BonePoseOverride>)>,
 ) -> Vec<(u16, TransformPod)> {
+    solve_mock_fk_bones_filtered(root, skel, map, None)
+}
+
+fn solve_mock_pre_ik_fk_bones(
+    root: TransformPod,
+    skel: SkeletonMetrics,
+    map: &BTreeMap<InternedId, (bool, f32, Vec<BonePoseOverride>)>,
+    layer_clips: &BTreeMap<InternedId, InternedId>,
+) -> Vec<(u16, TransformPod)> {
+    solve_mock_fk_bones_filtered(root, skel, map, Some(layer_clips))
+}
+
+fn solve_mock_fk_bones_filtered(
+    root: TransformPod,
+    skel: SkeletonMetrics,
+    map: &BTreeMap<InternedId, (bool, f32, Vec<BonePoseOverride>)>,
+    exclude_closed_loop_clips: Option<&BTreeMap<InternedId, InternedId>>,
+) -> Vec<(u16, TransformPod)> {
     let rest_pelvis_z = skel.pelvis_height_mm as f32 / 1000.0;
     let avg_pelvis_z =
         (SkeletonMetrics::preset_average().pelvis_height_mm as f32 / 1000.0).max(0.001);
@@ -2303,9 +2344,16 @@ fn solve_mock_fk_bones(
 
     let mut owned: Vec<(Vec<BonePoseOverride>, bool, f32)> = Vec::with_capacity(map.len());
     for pass_additive in [false, true] {
-        for (additive, weight, overrides) in map.values() {
+        for (mask_hash, (additive, weight, overrides)) in map {
             if *additive != pass_additive {
                 continue;
+            }
+            if let Some(clips) = exclude_closed_loop_clips {
+                if let Some(&clip_hash) = clips.get(mask_hash) {
+                    if crate::types::is_closed_loop_procedural_clip_hash(clip_hash) {
+                        continue;
+                    }
+                }
             }
             if !*additive {
                 let mut adjusted = Vec::with_capacity(overrides.len());
@@ -2457,8 +2505,11 @@ impl GameBridge for MockBridge {
         for actor in self.actors.values() {
             let start = out.bones.len() as u32;
             out.bones.extend_from_slice(&actor.bones);
+            let pre_start = out.pre_ik_bones.len() as u32;
+            out.pre_ik_bones.extend_from_slice(&actor.pre_ik_bones);
             let mut snap = actor.snapshot.clone();
             snap.bone_slice = (start, actor.bones.len() as u16);
+            snap.pre_ik_bone_slice = (pre_start, actor.pre_ik_bones.len() as u16);
             out.actors.push(snap);
         }
         for v in self.vehicles.values() {
@@ -4239,5 +4290,119 @@ mod tests {
         assert_eq!(bridge.actor_garment_state(actor, 3).map(|g| g.0), Some(1));
         assert_eq!(bridge.ai_locked_count(), 0);
         assert!(bridge.take_op_report().is_unsupported(BridgeOp::GarmentState));
+    }
+
+    #[test]
+    fn mock_pre_ik_bones_excludes_closed_loop_procedural_layers() {
+        use crate::{bones::SKEL_SPINE1, hash_canonical_str};
+
+        let mut bridge = MockBridge::default();
+        let actor = bridge.spawn_actor(
+            17,
+            TransformPod::IDENTITY,
+            SkeletonMetrics::preset_average(),
+            true,
+        );
+
+        let base_rot = glam::Quat::from_rotation_x(0.25).normalize();
+        let proc_rot = glam::Quat::from_rotation_x(0.45).normalize();
+        let cmds = [
+            StampedCommand {
+                issued_tick: 1,
+                command: SceneCommand::ApplyBonePoseOverrides {
+                    actor,
+                    clip_hash: hash_canonical_str("clips/authored_base.bclip"),
+                    bone_mask: hash_canonical_str("base_mask"),
+                    additive: false,
+                    weight: 1.0,
+                    overrides: vec![BonePoseOverride::new(
+                        SKEL_SPINE1,
+                        None,
+                        Some(base_rot.to_array()),
+                        1.0,
+                    )],
+                },
+            },
+            StampedCommand {
+                issued_tick: 1,
+                command: SceneCommand::ApplyBonePoseOverrides {
+                    actor,
+                    clip_hash: hash_canonical_str("__backlot_spatial_graph:clip"),
+                    bone_mask: hash_canonical_str("__backlot_spatial_graph"),
+                    additive: true,
+                    weight: 1.0,
+                    overrides: vec![BonePoseOverride::new(
+                        SKEL_SPINE1,
+                        None,
+                        Some(proc_rot.to_array()),
+                        1.0,
+                    )],
+                },
+            },
+        ];
+        assert_eq!(bridge.execute_commands(1, &cmds), 0);
+
+        let mut snap = WorldSnapshot::default();
+        bridge.capture_snapshot(1, &mut snap);
+        let a_snap = snap.actors.iter().find(|a| a.handle == actor).unwrap();
+        let post_rot = snap
+            .bones_for(a_snap)
+            .iter()
+            .find(|&&(id, _)| id == SKEL_SPINE1)
+            .unwrap()
+            .1
+            .rotation_quat();
+        let pre_rot = snap
+            .pre_ik_bones_for(a_snap)
+            .iter()
+            .find(|&&(id, _)| id == SKEL_SPINE1)
+            .unwrap()
+            .1
+            .rotation_quat();
+
+        // Post-IK snapshot includes the additive spatial-graph layer; pre-IK excludes it.
+        let post_vs_pre_deg = post_rot.angle_between(pre_rot).to_degrees();
+        assert!(
+            post_vs_pre_deg > 15.0,
+            "expected closed-loop spatial graph layer in bones_for only (diff={post_vs_pre_deg:.2}deg)"
+        );
+
+        // Zeroing the spatial graph layer leaves post and pre-IK aligned to the base clip.
+        let zero_proc = [StampedCommand {
+            issued_tick: 2,
+            command: SceneCommand::ApplyBonePoseOverrides {
+                actor,
+                clip_hash: hash_canonical_str("__backlot_spatial_graph:clip"),
+                bone_mask: hash_canonical_str("__backlot_spatial_graph"),
+                additive: true,
+                weight: 0.0,
+                overrides: vec![],
+            },
+        }];
+        assert_eq!(bridge.execute_commands(2, &zero_proc), 0);
+        bridge.capture_snapshot(2, &mut snap);
+        let a_snap2 = snap.actors.iter().find(|a| a.handle == actor).unwrap();
+        let post_rot2 = snap
+            .bones_for(a_snap2)
+            .iter()
+            .find(|&&(id, _)| id == SKEL_SPINE1)
+            .unwrap()
+            .1
+            .rotation_quat();
+        let pre_rot2 = snap
+            .pre_ik_bones_for(a_snap2)
+            .iter()
+            .find(|&&(id, _)| id == SKEL_SPINE1)
+            .unwrap()
+            .1
+            .rotation_quat();
+        assert!(
+            post_rot2.angle_between(pre_rot2).to_degrees() < 0.01,
+            "post and pre-IK should match once procedural layer zeros"
+        );
+        assert!(
+            pre_rot2.angle_between(pre_rot).to_degrees() < 0.01,
+            "pre-IK bone must remain invariant when closed-loop layer toggles"
+        );
     }
 }
