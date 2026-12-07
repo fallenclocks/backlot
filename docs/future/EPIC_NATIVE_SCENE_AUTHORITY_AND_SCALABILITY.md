@@ -14,10 +14,11 @@ Despite those gains, live open-world testing repeatedly uncovers systemic glitch
 - **Target actor glitching / rubber-banding backwards** during close contact
 - **Persistent arm, shoulder, and sleeve twisting** during 6-DoF hand/prop alignment
 - **Complete breakdown on seated NPCs or across camp tables/furniture** (e.g., NPC stays locked in its chair `0.94 m` higher than the player while the pair gets pushed to `1.71 m` apart)
+- **Cascading one-off per-limb & per-grip procedural tweaks** — even getting **one** simple standing single-hand prop scene (`tonic-care`) close to working required chaining bespoke adjustments across arm, wrist, forearm roll, palm grasp, finger curl, spine, and pelvis rules, a whack-a-mole pattern that does not generalize to complex animation types
 
-Fixing these one bug at a time in `SceneRunner` and post-pose `crSkeleton` hooks has hit diminishing returns. **The core problem is architectural**: Backlot currently operates as an **external post-hoc puppeteer** fighting RAGE's native task manager, Havok capsule physics, scenario system, and `.yed` `crExpressions` after RAGE has already run them. That model does not scale to open-world RDR2 camps or RAGE 9 (`GTA VI`).
+Fixing these one bug at a time in `SceneRunner` and post-pose `crSkeleton` hooks has hit diminishing returns. **The core problem is architectural**: Backlot currently operates as an **external post-hoc puppeteer** fighting RAGE's native task manager, Havok capsule physics, scenario system, and `.yed` `crExpressions` after RAGE has already run them, while trying to procedurally synthesize per-limb/per-grip poses that belong in a unified solver or native animation director. That model does not scale to complex multi-actor animations, open-world RDR2 camps, or RAGE 9 (`GTA VI`).
 
-This Epic documents how the current architecture works, why specific defects keep breaking live gameplay, the 5 structural scaling walls of post-hoc puppeteering, and the **4-Phase architectural pivot** required to scale.
+This Epic documents how the current architecture works, why specific defects keep breaking live gameplay, the 6 structural scaling walls of post-hoc puppeteering, a mandatory **Phase 0 open architecture & prior-art research spike** (to evaluate both our current approach and alternative paradigms before refactoring), and the candidate **4-Phase architectural pivot**.
 
 ---
 
@@ -61,6 +62,14 @@ Live QA capture on a seated camp NPC (`ped=199426`) across a table from Arthur (
 - Script-fiber IK solves `WorldSnapshot` from frame $N-1$ against worker-thread `RageMat34V` `parent_matrix` from frame $N$.
 - Every pose crosses 5 spaces (`z_up_rh` `-Y` -> RAGE `+Y` `R_z(pi)` -> `LiveRestBone` conjugation -> `PH_*` socket -> `manifest.toml` offsets); small upstream root drifts amplify into wrist twist and corridor miss.
 
+### 3.5 Bespoke Per-Limb & Per-Grip Procedural Whack-a-Mole
+Getting even the simplest 2-actor standing, single-hand bottle-feed (`tonic-care`, `F11`) close to working required chaining eight+ separate procedural heuristics across crates, where fixing one symptom repeatedly destabilized other scenes:
+- **Grasp & Prop Seating (`crates/backlot-stage/src/grasp.rs`, `2,609` LOC):** Required bespoke centroid-vs-origin alignment (`109 mm` double-pivot offset), `Left`/`Right` hand-sign mirroring (`150 mm` offset), bottle taper station sliding, thumb opposition, 15-phalanx curl synthesis, and Tick-2+ live re-seating.
+- **Arm, Elbow & Wrist Compensation (`crates/backlot-native/src/cr_skeleton.rs`, `10,098` LOC):** Required manual single-bone forearm roll sharing (`SIX_DOF_FOREARM_ROLL_SHARE`), 16-sample `eval_phi` free-roll grid search, `solve_continuous_elbow_swivel`, and wrist deviation clamps.
+- **Coupled Full-Body Guards (`crates/backlot-stage/src/spatial_graph.rs`, `1,994` LOC; `corridor.rs`, `4,886` LOC):** Each cross-body assist had to be fenced off with special-case guards after breaking another scene — `!is_hand_probe` upper-spine guards (to stop `129 mm` over-penetration on `5'0" -> 6'5"`), `< 0.52 m` standing thigh-abduction gates (to stop `6810 mm/s` planted-foot skate on `corridor-qa`), `<= 55 mm/s` XY pelvis slew caps, and `probe_axis_0` lever-arm guards.
+
+When an isolated standing bottle feed needs that many tightly coupled per-limb tweaks, individual heuristic tuning cannot generalize cleanly to complex multi-actor animations.
+
 ---
 
 ## 4. Why This Approach Is Not Scalable
@@ -70,10 +79,26 @@ Live QA capture on a seated camp NPC (`ped=199426`) across a table from Arthur (
 3. **Combinatorial Euclidean Special-Casing:** Patching each scenario (`standing` -> `hill` -> `bench` -> `table` -> `wagon` -> `bed` -> `3-actor`) in ad-hoc checks scales as $O(\text{Postures} \times \text{Furniture} \times \text{Obstacles} \times \text{NPC Tasks} \times \text{Body Builds})$.
 4. **World-Space Cross-Thread Lag:** Solving contacts on the script fiber in world space breaks under breathing motion, moving vehicles/boats/trains, or subtle root slides.
 5. **Creator Complexity Cliff:** Asking pack authors to hand-tune `capture_radius_m`, `pair_separation_m`, `prop_dimensions_m`, and multi-tier offsets prevents a healthy third-party modder ecosystem.
+6. **Bespoke Per-Limb & Per-Grip Math Does Not Generalize to Complex Animation Archetypes:** Hand-crafting procedural rules per limb, grip, and orifice breaks down across the full SFW & NSFW animation catalog Backlot targets:
+   - **Two-handed & shared-prop interactions** (pouring into another actor's cup, object hand-overs, two-handed weapons/tools/ropes, clinking glasses)
+   - **Full-body tangled & multi-contact poses** (hugs, kisses, grappling, carrying/lifting an actor, seated-on-lap or furniture interactions, and supine/prone/side-lying/all-fours scenes with simultaneous hand-on-body wraps, oral/kissing contacts, and pelvic corridor alignment across `2–4` actors of different heights and builds)
+   - **Dynamic mid-scene transitions** (re-gripping from shoulder to waist, shifting from standing to seated/lying, actors joining or leaving)
+
+   Scaling to hundreds of complex animations requires moving away from *"procedurally inventing grips and limb planes via per-part heuristics"* toward *"preserving full-rig authored motion (including authored wrists/fingers/arm arcs) and adapting it through a single unified whole-body constraint/topology solver."*
 
 ---
 
-## 5. Scalable Architecture Pivot (4-Phase Epic Breakdown)
+## 5. Research Mandate & Candidate Architecture Pivot
+
+### Phase 0 — Open Architecture Discovery & Prior-Art Bake-Off *(Mandatory Before Implementation)*
+**Important:** Whoever picks up this Epic must **NOT** treat Phases A–D below as locked. First audit our existing approach and critically evaluate Phases A–D, while researching alternative industry, modding, and academic approaches to determine whether a fundamentally simpler, cleaner, or higher-ceiling design exists.
+
+Before modifying core runtime pipelines, evaluate at least these four architectural questions / alternatives:
+- [ ] **1. Native RAGE Synchronized / Anim Scenes vs. External Puppeteering:** How much multi-actor root locking, scenario/furniture interaction, and coarse limb IK can RAGE's native scene director (`CAnimScene` / `CNmSynchronizedScene` + `.ycd` VFS streaming via `BacklotFiDevice` + native `CIkManager`) execute directly, leaving Backlot to layer only fine contact and anatomical deltas?
+- [ ] **2. Unified Whole-Body Solver vs. Cascaded Per-Limb Analytic Passes:** Compare a single unified full-body solver across all actors (Position-Based Full-Body IK `PBIK` / XPBD constraints, Jacobian Damped-Least-Squares with null-space clip tracking, Ho et al. Laplacian Interaction Mesh `#23`, or lightweight pose priors) against our current chain of separate pelvis, spine, elbow-swivel, `eval_phi` roll, and grasp passes.
+- [ ] **3. Authored Full-Rig Grips & Contact Markers vs. Procedural Grasp Synthesis:** Determine where `grasp.rs` bounding-box synthesis should be retired in favor of authored hand/finger tracks (`#31 W5.4`, `#33`) adapted minimally by local SDF/surface contact clamping.
+- [ ] **4. AAA & Modding Ecosystem Prior Art:** Benchmark Skyrim (`OAR` / Havok behavior injection), Cyberpunk 2077 (`ArchiveXL` / workspot & scene graphs), FiveM/RedM (`CAnimScene` / synchronized scenes), Unreal Engine 5 (`Control Rig` `PBIK` + `Pose Search` / Motion Warping), and RAGE 9 patents (`US11620781B1` Building-Block Locomotion, `US20250095261A1` Runtime Retargeting / Interaction Islands, `US10395410B2` Pose-Based Muscle Deformation).
+- **Gate 0:** Publish an Architecture Decision Record (ADR) and prototype benchmark evaluated across at least **3 distinct complex archetypes**: (1) standing prop/hand-to-mouth, (2) seated/table obstacle scene, and (3) full-body tangled or lying multi-contact scene. Revise or replace Phases A–D if a superior architecture wins.
 
 ### Phase A — Native Scene Root & Continuous Capsule Authority *(Replace `PairAlignBlend` + `HOLD_REPIN`)*
 - [ ] Replace one-shot `SetPairwiseNoCollision` with **per-tick continuous pairwise capsule suppression** (or native synchronized-scene physics exclusion) across all active scene roles for the full lifetime of `Approaching` and `Playing`, cleanly restored on teardown.
