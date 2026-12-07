@@ -1,7 +1,7 @@
 # Backlot — Complete AI Agent Reference Bundle (`llms-full.txt`)
 
-> Self-contained single-file specification for coding agents authoring Backlot animation packs (`manifest.toml`), Blender exports (`.bclip`), Lua 5.4 plugins (`plugin.lua`), declarative menus (`menu.toml`), and native C-ABI `v0.11` plugins (C++17 / Rust). See `docs/ARCHITECTURE.md` for the 4-layer platform architecture and phase roadmap.
-> **Status:** `0.1.0-preview` · **C-ABI:** `v0.11` (`ABI_MAJOR=0`, `ABI_MINOR=11`, backward-compatible with `v0.1`–`v0.10`) · **Manifest Schema:** `v1` · **LuaLS Types:** `types/backlot.lua`
+> Self-contained single-file specification for coding agents authoring Backlot animation packs (`manifest.toml`), Blender exports (`.bclip`), Lua 5.4 plugins (`plugin.lua`), declarative menus (`menu.toml`), and native C-ABI `v0.12` plugins (C++17 / Rust). See `docs/src/content/docs/contributing/architecture.md` for the 4-layer platform architecture and phase roadmap.
+> **Status:** `0.1.0-preview` · **C-ABI:** `v0.12` (`ABI_MAJOR=0`, `ABI_MINOR=12`, backward-compatible with `v0.1`–`v0.11`) · **Manifest Schema:** `v1` · **LuaLS Types:** `types/backlot.lua`
 
 ---
 
@@ -9,7 +9,7 @@
 
 - **Mods & Packs (portable):** `<GTA6_ROOT>/Backlot/packs/<pack-id>/manifest.toml` and `<GTA6_ROOT>/Backlot/plugins/<plugin-id>/{plugin.toml, plugin.lua|*.dll, menu.toml}`
 - **Persistent User Data (Zero OneDrive locks):** `%LOCALAPPDATA%\Backlot\{user,saves,logs}` (`overrides.toml`, `menu_settings.json`, `GTASIM1` checksummed save sidecars)
-- **JSON Schemas:** `schemas/manifest.schema.json`, `schemas/plugin.schema.json`, `schemas/menu.schema.json`
+- **JSON Schemas (`5`):** `schemas/manifest.schema.json`, `schemas/plugin.schema.json`, `schemas/menu.schema.json`, `schemas/body_profile.schema.json`, `schemas/rig_calibration.schema.json`
 
 ---
 
@@ -25,7 +25,7 @@ cargo run -p backlot-cli -- audit <pack_or_dir> --matrix fast --profile auto --f
 # Simulate multi-pack runtime deterministically
 cargo run -p backlot-cli -- sim --packs-dir <dir> --ticks 120 --format json
 
-# Verify Lua or native plugin against SDK v0.11 contract & per-tier sandbox budgets
+# Verify Lua or native plugin against SDK v0.12 contract & per-tier sandbox budgets
 cargo run -p backlot-cli -- conformance <plugin.lua | plugin.dll | plugin.dylib> --format json
 
 # Inspect a .bclip animation file at timestamp t
@@ -34,7 +34,7 @@ cargo run -p backlot-cli -- inspect-clip <clip.bclip> --time 0.5 --format json
 # Verify height & body-build IK solver presets (6ft5-to-5ft0, skinny-to-heavy, heavy-to-skinny, muscular-to-skinny)
 cargo run -p backlot-cli -- ik-probe --preset skinny-to-heavy --format json
 
-# Offline PE discovery (see docs/DISCOVERY_PLAYBOOK.md)
+# Offline PE discovery (see docs/src/content/docs/contributing/discovery-playbook.md)
 cargo run -p backlot-cli -- dump-anchors <pe_dump> --base <0x...> --domains all --out anchors.json --format json
 cargo run -p backlot-cli -- auto-sig <pe_dump> <rva_hex> --symbol <name> --out-blal sig.blal --format json
 ```
@@ -82,7 +82,7 @@ cargo run -p backlot-cli -- auto-sig <pe_dump> <rva_hex> --symbol <name> --out-b
 | `25` | `GTA_HOOK_ON_PHYSICAL_IMPACT` | `on_physical_impact(ev)` | Reserved for physical contact / bump impact telemetry (registrable; the runtime does not dispatch it yet) |
 | `26` | `GTA_HOOK_ON_WORLD_EVENT` | `on_world_event(ev)` | Reserved world/witness/law/atmosphere event seam for custom NPC reactions (registrable; the runtime does not dispatch it yet) |
 
-Hooks that cannot fire in the game today (see `docs/ROADMAP.md`, Known Gaps): `on_input_override`, `on_physical_impact` and `on_world_event` are never dispatched; `on_witness_alert`, `on_game_timer`, `on_pre_death`, `on_consequence_resolve`, `on_handoff`, `on_actor_damaged`, `on_melee_impact` and `on_weapon_fired` need data or events the live backend does not supply; `on_shocking_event` fires only for an event a plugin injects.
+Hooks that cannot fire in the game today (see `docs/src/content/docs/contributing/roadmap.md`, Known Gaps): `on_input_override`, `on_physical_impact` and `on_world_event` are never dispatched; `on_witness_alert`, `on_game_timer`, `on_pre_death`, `on_consequence_resolve`, `on_handoff`, `on_actor_damaged`, `on_melee_impact` and `on_weapon_fired` need data or events the live backend does not supply; `on_shocking_event` fires only for an event a plugin injects.
 
 ---
 

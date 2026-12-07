@@ -6,7 +6,7 @@ Blender 4.x / 5.x add-on and headless CLI exporter for `rage9_biped_v1` armature
 
 1. Open Blender **Edit → Preferences → Add-ons → Install from Disk...**
 2. Select `tools/blender/backlot_export.py` and enable **Backlot Scene Pack Exporter**.
-3. Follow [docs/BLENDER_RIG_SPEC.md](../../docs/BLENDER_RIG_SPEC.md) for armature naming (`22` canonical `rage9_biped_v1` bones), `z_up_rh` / `-Y` / `1.0m` unit scale, and `IKPIN_*` empties.
+3. Follow [docs/src/content/docs/animators/blender-rig-spec.md](../../docs/src/content/docs/animators/blender-rig-spec.md) for armature naming (`22` canonical `rage9_biped_v1` bones), `z_up_rh` / `-Y` / `1.0m` unit scale, and `IKPIN_*` empties.
 
 ## Headless Demo & Validation (No Blender Required)
 

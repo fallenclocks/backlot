@@ -1,6 +1,6 @@
 # Contributing to Backlot
 
-Backlot is an open-source (`MIT OR Apache-2.0`), **strictly single-player** modding platform. This page is the short version of the rules; [`AGENTS.md`](AGENTS.md) holds the full engineering standards and [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) the design.
+Backlot is an open-source (`MIT OR Apache-2.0`), **strictly single-player** modding platform. This page is the short version of the rules; [`AGENTS.md`](AGENTS.md) holds the full engineering standards and [`docs/src/content/docs/contributing/architecture.md`](docs/src/content/docs/contributing/architecture.md) the design.
 
 ## Ground Rules
 
@@ -24,23 +24,23 @@ Run the Python test when you touch the body kit, `.bmesh` files or Blender scrip
 ## Things the Tests Enforce
 
 - **Crate layering.** A crate may depend only on crates in a strictly lower tier, and `backlot-native` and `backlot-stage` never depend on each other (`workspace_layers`).
-- **Lua API parity.** A `host.*` addition must appear in [`crates/backlot-sdk/src/lua_sandbox.rs`](crates/backlot-sdk/src/lua_sandbox.rs), [`types/backlot.lua`](types/backlot.lua), [`docs/lua-api-reference.md`](docs/lua-api-reference.md) and [`docs/llms-full.txt`](docs/llms-full.txt) (`docs_parity`).
+- **Lua API parity.** A `host.*` addition must appear in [`crates/backlot-sdk/src/lua_sandbox.rs`](crates/backlot-sdk/src/lua_sandbox.rs), [`types/backlot.lua`](types/backlot.lua), [`docs/src/content/docs/plugins/lua-api-reference.md`](docs/src/content/docs/plugins/lua-api-reference.md) and [`docs/llms-full.txt`](docs/llms-full.txt) (`docs_parity`).
 - **Schema parity.** The JSON schemas under `schemas/` must match the serde structs, and every sample under `templates/` and `showcase/` must validate (`schema_parity`).
 - **C-ABI stability.** Changes are additive. Existing vtable offsets, ids and names never change (`abi_parity` and the layout tests).
 - **Guarded entry points.** Every `extern` entry in `backlot-native`, `backlot-asi` and `backlot-runtime` is gated or panic-contained.
 
 ## Saying What Was Verified
 
-Use the three status labels defined in [`docs/ROADMAP.md`](docs/ROADMAP.md#status-labels): **offline-only**, **wired-but-unverified**, **live-verified**. Label from the code, and pick the weaker label when unsure.
+Use the three status labels defined in [`docs/src/content/docs/contributing/roadmap.md`](docs/src/content/docs/contributing/roadmap.md#status-labels): **offline-only**, **wired-but-unverified**, **live-verified**. Label from the code, and pick the weaker label when unsure.
 
 - A changelog entry ends with what was actually done: "Offline tests only", or what was seen in a dated live session.
 - A feature becomes live-verified only when dated evidence is committed and cited.
 - An issue that needs in-game verification stays open until then.
-- The manual in-game loop is described in the [Live QA Guide](docs/live-qa-guide.md).
+- The manual in-game loop is described in the [Live QA Guide](docs/src/content/docs/start/live-qa-guide.md).
 
 ## Commits and Documentation
 
 - Commit subjects follow `type(scope): summary`, for example `fix(native): ...` or `docs(audits): ...`.
 - Update [`CHANGELOG.md`](CHANGELOG.md) under Unreleased for anything a user or pack author would notice.
-- A new manifest key is documented in the [Animator Guide](docs/animator-guide.md) in the same change. A new page under `docs/` is added to [`docs/SUMMARY.md`](docs/SUMMARY.md).
+- A new manifest key is documented in the [Animator Guide](docs/src/content/docs/animators/animator-guide.md) in the same change. A new page under `docs/src/content/docs/` is added to the sidebar in [`docs/astro.config.mjs`](docs/astro.config.mjs).
 - Never commit anything under `.cache/` or `target/`.

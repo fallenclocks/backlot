@@ -1,0 +1,27 @@
+---
+title: AI Agent Index & JSON Schemas
+description: Machine-readable llms.txt, llms-full.txt, LuaLS type definitions, and JSON Schemas published directly with the Backlot docs site.
+---
+
+import metrics from '../../../data/metrics.json';
+
+Backlot publishes machine-readable contracts alongside its human documentation so coding agents and IDEs stay aligned with the live `{metrics.abiVersion}` (`{metrics.vtableFunctions}` vtable functions, `{metrics.luaHostApis}` Lua APIs, `{metrics.cliSubcommands}` CLI commands) codebase.
+
+## Machine-Readable Endpoints
+
+| Resource | URL | Purpose |
+| :--- | :--- | :--- |
+| Compact AI Index | [`/llms.txt`](/llms.txt) | Canonical file map, CLI flags, hook list, and Lua/C-ABI summary |
+| Full AI Context Bundle | [`/llms-full.txt`](/llms-full.txt) | Single-file reference covering sandbox rules, all `{metrics.luaHostApis}` `host.*` signatures, and `{metrics.hookKinds}` hooks |
+| Manifest Schema | [`/schemas/manifest.schema.json`](/schemas/manifest.schema.json) | `manifest.toml` (`schema_version = 1`) validation |
+| Plugin Schema | [`/schemas/plugin.schema.json`](/schemas/plugin.schema.json) | `plugin.toml` capability & metadata validation |
+| Menu Schema | [`/schemas/menu.schema.json`](/schemas/menu.schema.json) | Declarative `menu.toml` & hotkey validation |
+| Body Profile Schema | [`/schemas/body_profile.schema.json`](/schemas/body_profile.schema.json) | `body_profile.toml` directional metrics, landmarks & soft-tissue profiles |
+| Rig Calibration Schema | [`/schemas/rig_calibration.schema.json`](/schemas/rig_calibration.schema.json) | Exported skeleton calibration JSON fixture schema |
+
+## IDE Setup (VS Code / Cursor / Neovim)
+
+The repository root includes [`.luarc.json`](https://github.com/fallenclocks/backlot/blob/main/.luarc.json) and [`.vscode/settings.json`](https://github.com/fallenclocks/backlot/blob/main/.vscode/settings.json) wired to:
+
+- **LuaLS (`sumneko.lua`):** [`types/backlot.lua`](https://github.com/fallenclocks/backlot/blob/main/types/backlot.lua) provides `---@meta` autocomplete for all `{metrics.luaHostApis}` `host.*` functions and `{metrics.hookKinds}` hook callbacks.
+- **Even Better TOML (`tamasfe.even-better-toml`):** Validates `manifest.toml`, `plugin.toml`, and `menu.toml` inline against `/schemas/*.schema.json`.

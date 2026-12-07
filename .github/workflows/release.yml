@@ -45,7 +45,7 @@ jobs:
           Compress-Archive -Path dist/modular/Backlot-Core/* -DestinationPath dist/Backlot-Core.zip -Force
           Compress-Archive -Path dist/modular/BacklotMenu-Standalone/* -DestinationPath dist/BacklotMenu-Standalone.zip -Force
           Compress-Archive -Path dist/modular/Backlot-LivingWorld-Showcase/* -DestinationPath dist/Backlot-LivingWorld-Showcase.zip -Force
-          Compress-Archive -Path tools/blender/backlot_export.py,tools/blender/create_starter_rig.py,docs/BLENDER_RIG_SPEC.md -DestinationPath dist/backlot-blender-addon.zip -Force
+          Compress-Archive -Path tools/blender/backlot_export.py,tools/blender/create_starter_rig.py,docs/src/content/docs/animators/blender-rig-spec.md -DestinationPath dist/backlot-blender-addon.zip -Force
           New-Item -ItemType Directory -Force -Path dist/rdr2_pocs_stage/Backlot/packs,dist/rdr2_pocs_stage/Backlot/plugins | Out-Null
           Copy-Item showcase/phase1-pocs/README.md dist/rdr2_pocs_stage/
           Copy-Item -Recurse showcase/phase1-pocs/floss-emote/packs/*,showcase/phase1-pocs/freecam/packs/* dist/rdr2_pocs_stage/Backlot/packs/
@@ -53,7 +53,7 @@ jobs:
           Compress-Archive -Path dist/rdr2_pocs_stage/* -DestinationPath dist/Backlot-RDR2-PoCs.zip -Force
           New-Item -ItemType Directory -Force -Path dist/sdk_stage | Out-Null
           Copy-Item -Recurse include,templates,schemas,types,.vscode dist/sdk_stage/
-          Copy-Item .luarc.json,docs/llms.txt,docs/llms-full.txt,docs/quickstart-first-mod.md,docs/body-wardrobe-override-guide.md,docs/DISCOVERY_PLAYBOOK.md,docs/ARCHITECTURE.md dist/sdk_stage/
+          Copy-Item .luarc.json,docs/llms.txt,docs/llms-full.txt,docs/src/content/docs/start/quickstart-first-mod.md,docs/src/content/docs/animators/body-wardrobe-override-guide.md,docs/src/content/docs/contributing/discovery-playbook.md,docs/src/content/docs/contributing/architecture.md dist/sdk_stage/
           New-Item -ItemType Directory -Force -Path dist/sdk_stage/.agents | Out-Null
           Copy-Item -Recurse .agents/skills dist/sdk_stage/.agents/
           Compress-Archive -Path dist/sdk_stage/* -DestinationPath dist/Backlot-Creator-SDK.zip -Force

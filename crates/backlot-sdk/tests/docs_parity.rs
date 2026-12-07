@@ -161,13 +161,13 @@ fn live_lua_host_matches_types_and_docs() {
         "types/backlot.lua drifted from live Lua sandbox host table"
     );
 
-    // 2. docs/lua-api-reference.md must document every live host.* API (no omissions).
-    let ref_src = fs::read_to_string(root.join("docs/lua-api-reference.md"))
-        .expect("read docs/lua-api-reference.md");
+    // 2. docs/src/content/docs/plugins/lua-api-reference.md must document every live host.* API (no omissions).
+    let ref_src = fs::read_to_string(root.join("docs/src/content/docs/plugins/lua-api-reference.md"))
+        .expect("read docs/src/content/docs/plugins/lua-api-reference.md");
     let ref_keys = extract_ident_after(&ref_src, "`host.");
     assert_eq!(
         live_keys, ref_keys,
-        "docs/lua-api-reference.md drifted from live Lua sandbox host table"
+        "docs/src/content/docs/plugins/lua-api-reference.md drifted from live Lua sandbox host table"
     );
 
     // 3. docs/llms-full.txt must list every live host.* API.
@@ -191,17 +191,31 @@ fn live_lua_host_matches_types_and_docs() {
             "docs/llms-full.txt missing hook callback `{cb}(ev)`"
         );
     }
+
+    // 5. docs/src/data/metrics.json must match live Lua API & HookKind counts.
+    let metrics = fs::read_to_string(root.join("docs/src/data/metrics.json"))
+        .expect("read docs/src/data/metrics.json");
+    assert!(
+        metrics.contains(&format!("\"luaHostApis\": {}", live_keys.len())),
+        "docs/src/data/metrics.json luaHostApis drifted from {}",
+        live_keys.len()
+    );
+    assert!(
+        metrics.contains(&format!("\"hookKinds\": {}", ALL_HOOK_KINDS.len())),
+        "docs/src/data/metrics.json hookKinds drifted from {}",
+        ALL_HOOK_KINDS.len()
+    );
 }
 
 #[test]
 fn lua_cookbook_recipes_load_and_execute_cleanly() {
     let root = workspace_root();
-    let ref_src = fs::read_to_string(root.join("docs/lua-api-reference.md"))
-        .expect("read docs/lua-api-reference.md");
+    let ref_src = fs::read_to_string(root.join("docs/src/content/docs/plugins/lua-api-reference.md"))
+        .expect("read docs/src/content/docs/plugins/lua-api-reference.md");
     let recipes = extract_lua_code_blocks(&ref_src);
     assert!(
         recipes.len() >= 6,
-        "expected at least 6 Lua cookbook recipes in docs/lua-api-reference.md, found {}",
+        "expected at least 6 Lua cookbook recipes in docs/src/content/docs/plugins/lua-api-reference.md, found {}",
         recipes.len()
     );
 

@@ -18,7 +18,7 @@ current scene without saving unless `--out <path>` is passed).
 Produces:
 - Metric scene (`scale_length = 1.0`, `30 fps`, `-Y` forward, `+Z` up)
 - `rage9_biped_v1` armature with all 22 canonical bones and exact
-  `docs/BLENDER_RIG_SPEC.md` hierarchy
+  `docs/src/content/docs/animators/blender-rig-spec.md` hierarchy
 - `backlot_role = "initiator"` and default Backlot rig custom properties
 - Pre-wired example sockets:
   - Point: `SOCKET_chest_center` (parented to `SKEL_Spine3`)

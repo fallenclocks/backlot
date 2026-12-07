@@ -146,17 +146,20 @@ fn docs_state_the_current_abi_version_and_every_capability_name() {
     let version = format!("v{ABI_MAJOR}.{ABI_MINOR}");
     for rel in [
         "README.md",
-        "docs/plugin-sdk-guide.md",
+        "docs/src/content/docs/plugins/plugin-sdk-guide.md",
         "docs/llms.txt",
         "docs/llms-full.txt",
         "include/README.md",
     ] {
         assert!(read(rel).contains(&version), "{rel} does not state {version}");
     }
-    let guide = read("docs/plugin-sdk-guide.md");
+    let guide = read("docs/src/content/docs/plugins/plugin-sdk-guide.md");
     assert!(guide.contains("39 Functions"));
     for cap in Capability::ALL {
-        for rel in ["docs/plugin-sdk-guide.md", "docs/llms-full.txt"] {
+        for rel in [
+            "docs/src/content/docs/plugins/plugin-sdk-guide.md",
+            "docs/llms-full.txt",
+        ] {
             assert!(
                 read(rel).contains(cap.name()),
                 "{rel} does not document capability `{}`",
@@ -165,4 +168,14 @@ fn docs_state_the_current_abi_version_and_every_capability_name() {
         }
     }
     assert!(guide.contains("GTA_SDK_UNSUPPORTED"));
+
+    let metrics = read("docs/src/data/metrics.json");
+    assert!(
+        metrics.contains(&format!("\"abiMinor\": {ABI_MINOR}")),
+        "docs/src/data/metrics.json abiMinor drifted from {ABI_MINOR}"
+    );
+    assert!(
+        metrics.contains("\"vtableFunctions\": 39"),
+        "docs/src/data/metrics.json vtableFunctions drifted"
+    );
 }

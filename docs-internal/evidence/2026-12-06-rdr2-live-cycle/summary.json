@@ -1,0 +1,230 @@
+{
+  "command": "live cycle",
+  "ok": true,
+  "dry_run": false,
+  "diagnostics": [],
+  "plan": {
+    "dry_run": false,
+    "repeat": 1,
+    "keep_going": false,
+    "config_path": "<USER_HOME>\\AppData\\Local\\Backlot\\user\\live-cycle.toml",
+    "build": true,
+    "build_command": [
+      "cargo",
+      "build",
+      "--release",
+      "-p",
+      "backlot-asi"
+    ],
+    "repo_root": "C:\\dev\\backlot",
+    "artifact": "C:\\dev\\backlot\\target\\release\\backlot_asi.dll",
+    "game_root": "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Red Dead Redemption 2",
+    "asi_dest": "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Red Dead Redemption 2\\Backlot\\Backlot.asi",
+    "asi_backup": "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Red Dead Redemption 2\\Backlot\\Backlot.asi.bak",
+    "launch": {
+      "program": "C:\\Program Files (x86)\\Steam\\steam.exe",
+      "args": [
+        "-applaunch",
+        "1174180"
+      ],
+      "cwd": null
+    },
+    "process_name": "RDR2.exe",
+    "port": 7879,
+    "timeouts": {
+      "process_sec": 180,
+      "ipc_sec": 300,
+      "gate_sec": 180,
+      "settle_sec": 3,
+      "quit_sec": 30,
+      "poll_ms": 1000
+    },
+    "smoke": {
+      "dict": "amb_misc@world_human_wash_face_bucket@ground@male_a@idle_a",
+      "clip": "idle_a",
+      "timeout_sec": 3
+    },
+    "screenshot_timeout_sec": 10,
+    "data_root": "<USER_HOME>\\AppData\\Local\\Backlot",
+    "backlot_log": "<USER_HOME>\\AppData\\Local\\Backlot\\logs\\backlot.log",
+    "loader_log": "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Red Dead Redemption 2\\BacklotLoader.log",
+    "log_tail_lines": 40,
+    "run_dir": "C:\\dev\\backlot\\target\\live-cycle\\run-1796602979",
+    "warnings": []
+  },
+  "cycles_requested": 1,
+  "cycles_passed": 1,
+  "cycles": [
+    {
+      "schema": "backlot.live_cycle.v1",
+      "cycle": 1,
+      "of": 1,
+      "ok": true,
+      "started_unix_ms": 1796602979384,
+      "elapsed_ms": 204707,
+      "failure": null,
+      "game_left_running": false,
+      "steps": [
+        {
+          "step": "preflight",
+          "status": "passed",
+          "elapsed_ms": 2195,
+          "detail": "no tracked game process running; 127.0.0.1:7879 is silent"
+        },
+        {
+          "step": "build",
+          "status": "passed",
+          "elapsed_ms": 406,
+          "detail": "cargo build --release -p backlot-asi"
+        },
+        {
+          "step": "deploy",
+          "status": "passed",
+          "elapsed_ms": 69,
+          "detail": "copied 14706176 bytes to `C:\\Program Files (x86)\\Steam\\steamapps\\common\\Red Dead Redemption 2\\Backlot\\Backlot.asi` (previous kept as `C:\\Program Files (x86)\\Steam\\steamapps\\common\\Red Dead Redemption 2\\Backlot\\Backlot.asi.bak`)"
+        },
+        {
+          "step": "launch",
+          "status": "passed",
+          "elapsed_ms": 1146,
+          "detail": "spawned `C:\\Program Files (x86)\\Steam\\steam.exe` as pid 24184"
+        },
+        {
+          "step": "wait_process",
+          "status": "passed",
+          "elapsed_ms": 17081,
+          "detail": "`RDR2.exe` is running (pid [20268])"
+        },
+        {
+          "step": "wait_ipc",
+          "status": "passed",
+          "elapsed_ms": 16399,
+          "detail": "Studio IPC answered on 127.0.0.1:7879 (attached=true, build=rdr2_testbed:rage8, tick=0)"
+        },
+        {
+          "step": "wait_gate",
+          "status": "passed",
+          "elapsed_ms": 161960,
+          "detail": "safety gate confirmed single-player at tick 86; settled 3s"
+        },
+        {
+          "step": "smoke",
+          "status": "passed",
+          "elapsed_ms": 300,
+          "detail": "5/5 smoke checks passed"
+        },
+        {
+          "step": "screenshot",
+          "status": "passed",
+          "elapsed_ms": 124,
+          "detail": "1280x720 via dx12_readback -> `C:\\dev\\backlot\\target\\live-cycle\\run-1796602979\\cycle-001\\screenshot\\frame_0000.png`"
+        },
+        {
+          "step": "quit",
+          "status": "passed",
+          "elapsed_ms": 5027,
+          "detail": "terminated process tree of pid [20268]; confirmed exited and IPC silent"
+        }
+      ],
+      "checks": {
+        "smoke": {
+          "ok": true,
+          "elapsed_ms": 299,
+          "timeout_ms": 3000,
+          "checks": [
+            {
+              "name": "session_and_camera",
+              "passed": true,
+              "elapsed_ms": 29,
+              "detail": "attached=true sp_safe=true tick=257 player_ped=70658 cam_pos=Some([-138.404, -45.108643, 96.37961])"
+            },
+            {
+              "name": "anim_stream_play_stop",
+              "passed": true,
+              "elapsed_ms": 155,
+              "detail": "ped=70658 dict=`amb_misc@world_human_wash_face_bucket@ground@male_a@idle_a` clip=`idle_a` played+stopped"
+            },
+            {
+              "name": "scripted_camera_lifecycle",
+              "passed": true,
+              "elapsed_ms": 99,
+              "detail": "cam=1026 created->exists->destroyed"
+            },
+            {
+              "name": "plugin_load_errors",
+              "passed": true,
+              "elapsed_ms": 15,
+              "detail": "0 error log entries"
+            },
+            {
+              "name": "latency_budget",
+              "passed": true,
+              "elapsed_ms": 299,
+              "detail": "299ms / 3000ms limit"
+            }
+          ]
+        },
+        "screenshot": {
+          "ok": true,
+          "dir": "C:\\dev\\backlot\\target\\live-cycle\\run-1796602979\\cycle-001\\screenshot",
+          "files": [
+            "C:\\dev\\backlot\\target\\live-cycle\\run-1796602979\\cycle-001\\screenshot\\frame_0000.png"
+          ],
+          "written_frames": 1,
+          "width": 1280,
+          "height": 720,
+          "backend": "dx12_readback",
+          "error": null
+        }
+      },
+      "session": {
+        "attached": true,
+        "single_player_safe": true,
+        "game_build": "rdr2_testbed:rage8",
+        "tick": 86,
+        "active_scenes": 0,
+        "loaded_packs": 6,
+        "loaded_plugins": 8
+      },
+      "game": {
+        "tracking": "process_name",
+        "process_name": "RDR2.exe",
+        "launched_pid": 24184,
+        "pids": [
+          20268
+        ]
+      },
+      "deploy": {
+        "bytes": 14706176,
+        "unchanged": false,
+        "backup": "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Red Dead Redemption 2\\Backlot\\Backlot.asi.bak"
+      },
+      "paths": {
+        "report": "C:\\dev\\backlot\\target\\live-cycle\\run-1796602979\\cycle-001\\report.json",
+        "cycle_dir": "C:\\dev\\backlot\\target\\live-cycle\\run-1796602979\\cycle-001",
+        "screenshot_dir": "C:\\dev\\backlot\\target\\live-cycle\\run-1796602979\\cycle-001\\screenshot",
+        "screenshots": [
+          "C:\\dev\\backlot\\target\\live-cycle\\run-1796602979\\cycle-001\\screenshot\\frame_0000.png"
+        ],
+        "backlot_log": "<USER_HOME>\\AppData\\Local\\Backlot\\logs\\backlot.log",
+        "loader_log": "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Red Dead Redemption 2\\BacklotLoader.log",
+        "artifact": "C:\\dev\\backlot\\target\\release\\backlot_asi.dll",
+        "deployed_asi": "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Red Dead Redemption 2\\Backlot\\Backlot.asi"
+      },
+      "log_tail": [
+        "{\"ts_ms\":1796603015775,\"level\":\"INFO\",\"target\":\"bootstrap\",\"msg\":\"starting Backlot (target=rdr2_testbed, engine=rage8, game_root=C:\\\\Program Files (x86)\\\\Steam\\\\steamapps\\\\common\\\\Red Dead Redemption 2, data_root=<USER_HOME>\\\\AppData\\\\Local\\\\Backlot)\"}",
+        "{\"ts_ms\":1796603016048,\"level\":\"INFO\",\"target\":\"vfs\",\"msg\":\"VFS rebuilt: mounts=0 patched_docs=1 mlo_carve_outs=0 world_swap_packs=0\"}",
+        "{\"ts_ms\":1796603016178,\"level\":\"INFO\",\"target\":\"bootstrap\",\"msg\":\"loaded 6 pack(s), 8 plugin(s), 0 quarantined (safe_mode=false)\"}",
+        "{\"ts_ms\":1796603016188,\"level\":\"INFO\",\"target\":\"selftest\",\"msg\":\"boot selftest passed=true checks=10 elapsed_us=4302\"}",
+        "{\"ts_ms\":1796603016203,\"level\":\"INFO\",\"target\":\"ipc\",\"msg\":\"Studio IPC listening on 127.0.0.1:7879\"}",
+        "{\"ts_ms\":1796603016204,\"level\":\"INFO\",\"target\":\"fiber\",\"msg\":\"DirectRage script-fiber foothold installed; everything else waits for the safety gate (natives=7040, target=PLAYER_PED_ID, trampoline=0x7ff787be0000, ScriptHookRDR2=not_required, crSkeleton::Update=0x7ff7f926a278 (rva=0x264a278), crFrame::FastPoseAndUpdate=0x7ff7f928c294 (rva=0x266c294), handle_to_entity=0x7ff7f7ba9740 (rva=0xf89740), hook=deferred_until_gate_confirms)\"}",
+        "{\"ts_ms\":1796603016205,\"level\":\"INFO\",\"target\":\"cr_frame\",\"msg\":\"crFrame=resolved (exprs=0x7ff7f957b948 rva=0x295b948, expr=0x7ff7f95786e8 rva=0x29586e8, pose_rva=0x295bbfc)\"}",
+        "{\"ts_ms\":1796603174603,\"level\":\"INFO\",\"target\":\"gate\",\"msg\":\"single-player confirmed at tick 30; runtime active\"}",
+        "{\"ts_ms\":1796603175457,\"level\":\"INFO\",\"target\":\"gate\",\"msg\":\"single-player confirmed; armed crash handler and graphics hooks (dx12=true, vulkan=true)\"}",
+        "{\"ts_ms\":1796603175822,\"level\":\"INFO\",\"target\":\"cr_skeleton\",\"msg\":\"crSkeleton::Update=0x7ff7f926a278, crFrame::FastPoseAndUpdate=0x7ff7f928c294, handle_to_entity=0x7ff7f7ba9740, hook=armed, crFrame=resolved (exprs=0x7ff7f957b948 rva=0x295b948, expr=0x7ff7f95786e8 rva=0x29586e8, pose_rva=0x295bbfc)\"}"
+      ]
+    }
+  ],
+  "aborted": null,
+  "summary_path": "C:\\dev\\backlot\\target\\live-cycle\\run-1796602979\\summary.json"
+}

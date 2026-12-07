@@ -1,41 +1,43 @@
 # Backlot — AI Agent & Developer Index (`llms.txt`)
 
 > Open-source (`MIT OR Apache-2.0`), single-player living-world behavioral & animation framework for Grand Theft Auto VI (RAGE 9, Windows `x86_64`).
-> **Current Status:** `0.1.0-preview` · **C-ABI:** `v0.11` (`ABI_MAJOR=0`, `ABI_MINOR=11`, backward-compatible with `v0.1`–`v0.10`) · **Manifest Schema:** `v1`
+> **Current Status:** `0.1.0-preview` · **C-ABI:** `v0.12` (`ABI_MAJOR=0`, `ABI_MINOR=12`, backward-compatible with `v0.1`–`v0.11`) · **Manifest Schema:** `v1` · **Docs Site:** `https://backlot-docs.clocks.workers.dev`
 
 ---
 
 ## 1. Canonical File Map
 
-- **Guides (Humans & Agents):**
-  - `docs/ARCHITECTURE.md` — Master 4-layer platform architecture, red-team guardrails, 18-archetype mod coverage, NSFW/anatomy extensibility primitives, and phased execution tracker.
-  - `docs/player-guide.md` — Installation (`Backlot.asi`, `BacklotMenu.asi`, `backlot-loader`), split paths, `overrides.toml`, `menu_settings.json`, logs/crash reports, `backlot-cli package`.
-  - `docs/animator-guide.md` — `manifest.toml` v1, regional body-volume retargeting, `[sockets.<name>]`, `[contact_profiles]`, `[scenes.nodes.contact_anchor]` (`bone_to_bone`), `[[scenes.nodes.contact_rules]]`, arbitrary bone lookup, 256-track `.bclip`, `[[overrides]]`, `[[distributions]]`, `[[anim_layers]]`, 1-click Blender N-Panel, `backlot-cli audit`, 3D Live Studio, lint/audit codes `E0200`–`E0229` & `E1001`–`E1007`.
-  - `docs/BLENDER_RIG_SPEC.md` — `rage9_biped_v1` 22 canonical bone IDs, `z_up_rh` / `-Y` / `1.0m`, `tools/blender/backlot_export.py`.
-  - `docs/quickstart-first-mod.md` — 5-minute quickstart: VS Code presets (`.luarc.json`/`.vscode`), `new`, `sim-plugin`, `watch`, `studio`, `[F4]`/`[F9]`/`[F10]`, `doctor --bundle`, `safe-mode`.
-  - `docs/plugin-sdk-guide.md` — C-ABI `v0.11` (`36` vtable functions, `27` `HookKind`s: tiered ticks, mutable combat/event verdicts, lifecycle/garment/approach hooks, sync RPC), `93` Lua `host.*` APIs, `plugin.toml` (`capabilities`), `menu.toml`, `HotkeyRegistry`, C++17 / Rust wrappers.
-  - `docs/lua-api-reference.md` — Per-function Lua 5.4 reference (exact parameter types, return table schemas) and `11` copy-pasteable genre recipes.
-  - `docs/body-wardrobe-override-guide.md` — Zero-code body & wardrobe override packs and `.bsdf` local SDF bake workflow.
-  - `docs/sdk-primitives-roadmap.md` — Stage 10C SDK primitives, RAGE 9 Native Partner architecture, auto-boot self-test, and dual Human/AI docs strategy.
-  - `docs/DISCOVERY_PLAYBOOK.md` — Anchor-first RAGE 8 (`rdr2_testbed`) -> RAGE 9 (`gta6`) discovery, 10-domain hook map, `auto-sig`, `dump-anchors`, live Studio IPC struct-diff probe, and x64/skeleton invariants.
-  - `docs/llms-full.txt` — Self-contained single-file AI context bundle covering manifests, contact profiles, Blender markers, `audit`, all `93` Lua APIs, `27` hooks, and C-ABI `v0.11` (`36` vtable functions).
+- **Guides (Humans & Agents — published from `docs/src/content/docs/`):**
+  - `docs/src/content/docs/contributing/architecture.md` — Master 4-layer platform architecture, red-team guardrails, 18-archetype mod coverage, NSFW/anatomy extensibility primitives, and phased execution tracker.
+  - `docs/src/content/docs/start/player-guide.md` — Installation (`Backlot.asi`, `BacklotMenu.asi`, `backlot-loader`), split paths, `overrides.toml`, `menu_settings.json`, logs/crash reports, `backlot-cli package`.
+  - `docs/src/content/docs/animators/animator-guide.md` — `manifest.toml` v1, regional body-volume retargeting, `[sockets.<name>]`, `[contact_profiles]`, `[scenes.nodes.contact_anchor]` (`bone_to_bone`), `[[scenes.nodes.contact_rules]]`, arbitrary bone lookup, 256-track `.bclip`, `[[overrides]]`, `[[distributions]]`, `[[anim_layers]]`, 1-click Blender N-Panel, `backlot-cli audit`, 3D Live Studio, lint/audit codes `E0200`–`E0229` & `E1001`–`E1007`.
+  - `docs/src/content/docs/animators/blender-rig-spec.md` — `rage9_biped_v1` 22 canonical bone IDs, `z_up_rh` / `-Y` / `1.0m`, `tools/blender/backlot_export.py`.
+  - `docs/src/content/docs/start/quickstart-first-mod.md` — 5-minute quickstart: VS Code presets (`.luarc.json`/`.vscode`), `new`, `sim-plugin`, `watch`, `studio`, `[F4]`/`[F9]`/`[F10]`, `doctor --bundle`, `safe-mode`.
+  - `docs/src/content/docs/plugins/plugin-sdk-guide.md` — C-ABI `v0.12` (`39` vtable functions, `27` `HookKind`s: tiered ticks, mutable combat/event verdicts, lifecycle/garment/approach hooks, sync RPC), `93` Lua `host.*` APIs, `plugin.toml` (`capabilities`), `menu.toml`, `HotkeyRegistry`, C++17 / Rust wrappers.
+  - `docs/src/content/docs/plugins/lua-api-reference.md` — Per-function Lua 5.4 reference (exact parameter types, return table schemas) and `11` copy-pasteable genre recipes.
+  - `docs/src/content/docs/animators/body-wardrobe-override-guide.md` — Zero-code body & wardrobe override packs and `.bsdf` local SDF bake workflow.
+  - `docs/src/content/docs/contributing/sdk-primitives-roadmap.md` — Stage 10C SDK primitives, RAGE 9 Native Partner architecture, auto-boot self-test, and dual Human/AI docs strategy.
+  - `docs/src/content/docs/contributing/discovery-playbook.md` — Anchor-first RAGE 8 (`rdr2_testbed`) -> RAGE 9 (`gta6`) discovery, 10-domain hook map, `auto-sig`, `dump-anchors`, live Studio IPC struct-diff probe, and x64/skeleton invariants.
+  - `docs/llms-full.txt` — Self-contained single-file AI context bundle covering manifests, contact profiles, Blender markers, `audit`, all `93` Lua APIs, `27` hooks, and C-ABI `v0.12` (`39` vtable functions).
   - `types/backlot.lua` — LuaLS `---@meta` type definitions for IDE autocomplete & AI type accuracy.
-  - `docs/PUBLISHING.md` — Phase 1 (`0.1.0-preview` private/Pages/artifacts) & Phase 2 (`1.0.0` Nexus Mods + GitHub launch).
-  - `docs/live-qa-guide.md` — Manual in-game loop: build, deploy, wait for the safety gate, `backlot-cli live` commands, reading the native trace (`PROP_ATTACH`, `PROP_REATTACH`, `HOLD_SETTLE`, `HOLD_REPIN`), and how to record a result.
-  - `docs/troubleshooting.md` — Symptom, cause and fix tables for packs, props and hands, scene actors, and running in the game.
-  - `docs/glossary.md` — Short definitions of content, staging, runtime and project terms.
-  - `docs/audits/` — Dated audits and handoffs: `2026-12-06-animation-and-contact-audit.md` (what the engine can and cannot stage, findings `D1`–`D4`, `F1`–`F14`) and `2026-12-06-session-handoff.md` (changes, open gaps and proposed solutions).
+  - `docs/src/content/docs/contributing/publishing.md` — Phase 1 (`0.1.0-preview`) & Phase 2 (`1.0.0` Nexus Mods + GitHub launch).
+  - `docs/src/content/docs/start/live-qa-guide.md` — Manual in-game loop: build, deploy, wait for the safety gate, `backlot-cli live` commands, reading the native trace (`PROP_ATTACH`, `PROP_REATTACH`, `HOLD_SETTLE`, `HOLD_REPIN`), and how to record a result.
+  - `docs/src/content/docs/start/troubleshooting.md` — Symptom, cause and fix tables for packs, props and hands, scene actors, and running in the game.
+  - `docs/src/content/docs/reference/glossary.md` — Short definitions of content, staging, runtime and project terms.
+  - `docs-internal/audits/` & `docs-internal/evidence/` — Dated audits, handoffs, and the 2026-12-06 unattended RDR2 `live cycle` evidence (`docs-internal/evidence/2026-12-06-rdr2-live-cycle/`).
   - `CONTRIBUTING.md` — Ground rules, build and check commands, what the tests enforce, and how to state what was verified.
-  - `docs/ROADMAP.md` — Stage tracker, the three status labels (**offline-only**, **wired-but-unverified**, **live-verified**; no row is labelled live-verified; one manual session on 2026-12-06 is noted under `docs/audits/`), per-feature status tables and the Known Gaps list (Phase 0–4 checklists are in `docs/ARCHITECTURE.md`).
-- **Machine-Readable Schemas:**
+  - `docs/src/content/docs/contributing/roadmap.md` — Stage tracker, status labels (**offline-only**, **wired-but-unverified**, **live-verified**), per-feature status tables, and Known Gaps.
+- **Machine-Readable Schemas (`5` total):**
   - `schemas/manifest.schema.json` (`manifest.toml`)
   - `schemas/plugin.schema.json` (`plugin.toml`)
   - `schemas/menu.schema.json` (`menu.toml`)
+  - `schemas/body_profile.schema.json` (`body_profile.toml`)
+  - `schemas/rig_calibration.schema.json` (rig calibration JSON fixtures)
 - **Headers & Language Wrappers:**
-  - `include/plugin_sdk.h` (C-ABI `v0.11`)
+  - `include/plugin_sdk.h` (C-ABI `v0.12`)
   - `include/backlot_sdk.hpp` (C++17 wrapper)
   - `include/backlot_menu.h` (Standalone `BacklotMenu.asi` C-ABI `v0.2` + choices, read-only rows, live getters/setters & action draining)
-  - `templates/sample-plugin-rust/src/backlot_wrapper.rs` (Safe Rust wrapper over `backlot-plugin-abi` `v0.11`)
+  - `templates/sample-plugin-rust/src/backlot_wrapper.rs` (Safe Rust wrapper over `backlot-plugin-abi` `v0.12`)
 - **Starter Templates & Showcase:**
   - `templates/sample-anim-pack/`, `templates/sample-override-pack/`, `templates/sample-plugin-lua/`, `templates/sample-plugin-cpp/`, `templates/sample-plugin-rust/`, `templates/sample-menu-mod/`
   - `showcase/living-world/` (Flagship Living-World pack + Lua plugin using public SDK only)
@@ -74,16 +76,16 @@
 28. `qa evaluate-live-report <report.json> [--format human|json]`
 29. `calibrate-mesh <input.obj|input.json> [--body-id <id>] [--name <name>] [--up-axis auto] [--scale <f>] [--out <body_profile.toml>]`
 30. `import-motion <input.bvh|input.json> --out <clip.bclip> [--clip-id <id>] [--fps <n>] [--scale <f>] [--up-axis y]`
-31. `live <status|smoke|screenshot|cycle|trace|call-native|call-native-batch|reload|key|skeleton|capture|capture-status|capture-stop|export-rig-calibration|custom-body|start-scene|stop-scene|direct-touch|tether|compose> [args...] [--port 7879] [--format human|json]` — talks to a running Backlot session over IPC. `live cycle --game-root <GAME_DIR> --launch <PROGRAM> [--launch-arg <ARG>]...` is the unattended build → deploy → launch → `live smoke` + `live screenshot` → quit wrapper; it has been exercised against fakes only and has not yet been run against the game.
+31. `live <status|smoke|screenshot|cycle|trace|call-native|call-native-batch|reload|key|skeleton|capture|capture-status|capture-stop|export-rig-calibration|custom-body|start-scene|stop-scene|direct-touch|tether|compose> [args...] [--port 7879] [--format human|json]` — talks to a running Backlot session over IPC. `live cycle --game-root <GAME_DIR> --launch <PROGRAM> [--launch-arg <ARG>]...` is the unattended build → deploy → launch → `live smoke` + `live screenshot` → quit wrapper (10/10 harness pass archived in `docs-internal/evidence/2026-12-06-rdr2-live-cycle/`).
 32. `smooth-clip <clip.bclip> --out <clip.bclip> [--key-stride <n>] [--format json]` — re-fits a `.bclip` whose frames are straight-line blends of fewer keys (e.g. 30 fps motion doubled to 60 fps) with a Catmull-Rom curve through those keys; the key spacing is detected when `--key-stride` is omitted.
 
 ---
 
-## 3. HookKind Callbacks (C-ABI v0.11 / Lua 5.4)
+## 3. HookKind Callbacks (C-ABI v0.12 / Lua 5.4)
 
 `0` `OnSceneStart` (`on_scene_start`), `1` `OnSceneEnd` (`on_scene_end`), `2` `OnInputOverride` (`on_input_override`), `3` `OnTick1Hz` (`on_tick_1hz`, 1 Hz / 50k Lua instr), `4` `OnL2Prompt` (`on_l2_prompt`), `5` `OnPromptSelected` (`on_prompt_selected`), `6` `OnRadialSelected` (`on_radial_selected`), `7` `OnMenuAction` (`on_menu_action`), `8` `OnCustomEvent` (`on_custom_event`), `9` `OnWitnessAlert` (`on_witness_alert`), `10` `OnPreDeath` (`on_pre_death`), `11` `OnConsequenceResolve` (`on_consequence_resolve`), `12` `OnHandoff` (`on_handoff`), `13` `OnGameTimer` (`on_game_timer`), `14` `OnHotkey` (`on_hotkey`), `15` `OnTickSim` (`on_tick_sim`, 20 Hz fixed-step / 10k Lua instr), `16` `OnFrame` (`on_frame`, 60+ Hz / 3k Lua instr, opt-in `capabilities = ["on_frame"]` for Lua; native always allowed), `17` `OnGarmentStateChanged` (`on_garment_state_changed`), `18` `OnApproachFailed` (`on_approach_failed`), `19` `OnActorDamaged` (`on_actor_damaged`), `20` `OnMeleeImpact` (`on_melee_impact`), `21` `OnWeaponFired` (`on_weapon_fired`), `22` `OnEntityCreated` (`on_entity_created`), `23` `OnEntityRemoved` (`on_entity_removed`), `24` `OnShockingEvent` (`on_shocking_event`), `25` `OnPhysicalImpact` (`on_physical_impact`, reserved: registrable, never dispatched yet), `26` `OnWorldEvent` (`on_world_event`, reserved: registrable, never dispatched yet).
 
-Not every hook can fire in the game today: `on_input_override` (`2`) is also never dispatched by the runtime, and `9`–`13`, `19`–`21` need data or events the live backend does not supply. See `docs/ROADMAP.md` (Known Gaps) and `docs/lua-api-reference.md` §6C.
+Not every hook can fire in the game today: `on_input_override` (`2`) is also never dispatched by the runtime, and `9`–`13`, `19`–`21` need data or events the live backend does not supply. See `docs/src/content/docs/contributing/roadmap.md` (Known Gaps) and `docs/src/content/docs/plugins/lua-api-reference.md` §6C.
 
 `HookEventView` fields in Lua: `ev.tick`, `ev.scene_handle`, `ev.actor_handle`, `ev.param_hash`, `ev.payload_hash` (`i64`), `ev.delta_sec`, `ev.delta_ms` (`f32`). Return `"handled"` to stop propagation or `"pass_through"` (default) to continue. Mutable hooks (`19..21`, `24`) receive `MutableHookEventView` and return `"allow"`, `"modify"`, or `"cancel"`.
 

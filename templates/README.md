@@ -7,8 +7,8 @@ Copy any template below to start a new animation pack, conditional override, men
 | `sample-anim-pack/` | `manifest.toml` Pack | Multi-actor scene graph, IK pins, bone masks, and posture transitions. |
 | `sample-override-pack/` | `manifest.toml` Pack | Non-destructive `[[overrides]]` swapping clips/audio on another pack. |
 | `sample-plugin-lua/` | Lua 5.4 Plugin | Event-driven `plugin.toml` + `menu.toml` + `plugin.lua` using `host.*` APIs. |
-| `sample-plugin-cpp/` | C++17 Native Plugin | Native DLL using `include/backlot_sdk.hpp` + `include/plugin_sdk.h` (C-ABI `v0.11`). |
-| `sample-plugin-rust/` | Rust `cdylib` Plugin | Zero-dep Rust plugin using `backlot-plugin-abi` + `src/backlot_wrapper.rs` (C-ABI `v0.11`). |
+| `sample-plugin-cpp/` | C++17 Native Plugin | Native DLL using `include/backlot_sdk.hpp` + `include/plugin_sdk.h` (C-ABI `v0.12`). |
+| `sample-plugin-rust/` | Rust `cdylib` Plugin | Zero-dep Rust plugin using `backlot-plugin-abi` + `src/backlot_wrapper.rs` (C-ABI `v0.12`). |
 | `sample-menu-mod/` | Standalone Menu Mod | C++17 `.asi` targeting `include/backlot_menu.h` (`BacklotMenu.asi`). |
 
 ## Verification Commands

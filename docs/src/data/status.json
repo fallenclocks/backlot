@@ -1,0 +1,69 @@
+[
+  {
+    "id": "offline-tooling",
+    "area": "Authoring & Offline Tooling",
+    "label": "offline-only",
+    "summary": "Blender exporter, lint, audit, sim, conformance, 3D Live Studio, and headless MockBridge. Works today without the game."
+  },
+  {
+    "id": "live-cycle-harness",
+    "area": "Unattended RDR2 live cycle Harness",
+    "label": "wired-but-unverified",
+    "summary": "10/10 unattended build-deploy-launch-smoke-screenshot-quit pass recorded on 2026-12-06 against retail Steam RDR2.exe; individual gameplay/animation features still require per-feature verification.",
+    "evidence": "docs-internal/evidence/2026-12-06-rdr2-live-cycle/README.md"
+  },
+  {
+    "id": "vs1-pose",
+    "area": "Scene Engine & Pose Path (VS1)",
+    "label": "wired-but-unverified",
+    "summary": ".bclip, Multi-Chain 6-DoF IK, .bsdf, grounding, play_clip, and crSkeleton hook. Solved poses write into RDR2; soft-tissue response stays offline."
+  },
+  {
+    "id": "plugin-platform",
+    "area": "Plugin Platform (C-ABI v0.12 / Lua 5.4)",
+    "label": "wired-but-unverified",
+    "summary": "39-fn C-ABI vtable, 93 Lua host.* APIs, 27 hooks, multi-pack loading, hot-reload, F4/F9 menu & overlay, and Studio IPC."
+  },
+  {
+    "id": "live-backend-gate",
+    "area": "Live Backend & 3-State Safety Gate",
+    "label": "wired-but-unverified",
+    "summary": "Dual-mode Win32Rage9Ops (ScriptHookRdr2 or DirectRage) + fail-closed 30-tick Online/AC gate; many ops still forward to a recording stub."
+  },
+  {
+    "id": "custom-body-cutaway",
+    "area": "Custom Body Debug Cutaway",
+    "label": "wired-but-unverified",
+    "summary": "DX12 post-Present debug cutaway visualization only; not integrated into native RAGE lighting."
+  },
+  {
+    "id": "cast-cosave-reputation",
+    "area": "Cosave Persistence, Reputation, Wearables & BOLO",
+    "label": "offline-only",
+    "summary": "In-game session does not yet persist GTASIM1 sidecars or populate live cash/Honor/wearable/BOLO snapshot fields."
+  },
+  {
+    "id": "vs2-gbuffer",
+    "area": "Native G-Buffer Soft-Tissue Deformation (VS2)",
+    "label": "offline-only",
+    "summary": "HLSL compute prototype exists offline; no live RAGE G-buffer hook yet."
+  },
+  {
+    "id": "vs3-fidevice",
+    "area": "VFS fiDevice Asset Mounting & XML Deltas (VS3)",
+    "label": "offline-only",
+    "summary": "backlot-vfs builds virtual mounts & XML deltas offline; no fiDevice hook installs it into the game yet."
+  },
+  {
+    "id": "vs4-world",
+    "area": "World, Euphoria & Event Primitives (VS4)",
+    "label": "offline-only",
+    "summary": "Most world/law/Euphoria operations forward to the recording stub (wanted level is wired-but-unverified)."
+  },
+  {
+    "id": "gta6-rage9",
+    "area": "GTA VI (RAGE 9)",
+    "label": "planned",
+    "summary": "Blocked on GTA VI PC release; all RAGE 9 signatures are placeholders."
+  }
+]

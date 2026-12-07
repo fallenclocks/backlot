@@ -1,0 +1,12 @@
+{
+  "release": "0.1.0-preview",
+  "abiVersion": "v0.12",
+  "abiMinor": 12,
+  "vtableFunctions": 39,
+  "hookKinds": 27,
+  "luaHostApis": 93,
+  "cliSubcommands": 32,
+  "schemaCount": 5,
+  "crateCount": 15,
+  "liveCapabilities": 7
+}

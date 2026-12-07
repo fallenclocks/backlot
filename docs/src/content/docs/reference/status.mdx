@@ -1,0 +1,50 @@
+---
+title: Project Status Matrix
+description: Single source of truth for offline-only, wired-but-unverified, and live-verified status across Backlot subsystems.
+---
+
+import statusRows from '../../../data/status.json';
+import metrics from '../../../data/metrics.json';
+import StatusBadge from '../../../components/StatusBadge.astro';
+
+Backlot tracks every subsystem with strict honesty rules defined in the [Roadmap & Stage Tracker](/contributing/roadmap/#status-labels):
+
+- <StatusBadge label="offline-only" /> — Implemented and tested against headless mocks (`MockBridge`), or the live backend forwards to a recording stub.
+- <StatusBadge label="wired-but-unverified" /> — A code path into the live game exists, but dedicated per-feature in-game verification is not yet recorded.
+- <StatusBadge label="live-verified" /> — Dated per-feature in-game evidence is committed and cited.
+- <StatusBadge label="planned" /> — Blocked on external target availability (such as GTA VI PC).
+
+:::note[2026-12-06 Unattended RDR2 `live cycle` Harness]
+An unattended `backlot-cli live cycle` run against retail Steam `RDR2.exe` Story Mode passed **10/10** cycle steps (`5/5` `live smoke` checks, `dx12_readback` screenshot, `boot selftest` 10/10 in `4.3 ms`, clean quit) at commit `5f84c03` ([archived report & summary](https://github.com/fallenclocks/backlot/tree/main/docs-internal/evidence/2026-12-06-rdr2-live-cycle)). Individual gameplay and animation features remain labelled `wired-but-unverified` or `offline-only` until verified per feature.
+:::
+
+## Subsystem Status (`{metrics.release}` · C-ABI `{metrics.abiVersion}`)
+
+<table>
+  <thead>
+    <tr>
+      <th>Subsystem / Track</th>
+      <th>Status</th>
+      <th>Current Reality</th>
+    </tr>
+  </thead>
+  <tbody>
+    {statusRows.map((row) => (
+      <tr>
+        <td><strong>{row.area}</strong></td>
+        <td><StatusBadge label={row.label} /></td>
+        <td>
+          {row.summary}
+          {row.evidence && (
+            <>
+              {' '}
+              (<a href={`https://github.com/fallenclocks/backlot/blob/main/${row.evidence}`}>evidence</a>)
+            </>
+          )}
+        </td>
+      </tr>
+    ))}
+  </tbody>
+</table>
+
+For the full stage-by-stage checklist and known gaps list, see [Roadmap & Stage Tracker](/contributing/roadmap/).

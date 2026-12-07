@@ -1,0 +1,9 @@
+---
+interface Props {
+  label: 'offline-only' | 'wired-but-unverified' | 'live-verified' | 'planned';
+}
+
+const { label } = Astro.props;
+---
+
+<span class={`status-pill status-pill--${label}`}>{label}</span>

@@ -1,0 +1,13 @@
+---
+import metrics from '../data/metrics.json';
+---
+
+<div class="metrics-strip" aria-label="Backlot SDK metrics">
+  <span class="metric-chip"><span>Release</span><strong>{metrics.release}</strong></span>
+  <span class="metric-chip"><span>C-ABI</span><strong>{metrics.abiVersion}</strong> ({metrics.vtableFunctions} fns)</span>
+  <span class="metric-chip"><span>Lua Sandbox</span><strong>{metrics.luaHostApis}</strong> host.* APIs</span>
+  <span class="metric-chip"><span>Hooks</span><strong>{metrics.hookKinds}</strong> HookKinds</span>
+  <span class="metric-chip"><span>CLI</span><strong>{metrics.cliSubcommands}</strong> subcommands</span>
+  <span class="metric-chip"><span>Schemas</span><strong>{metrics.schemaCount}</strong> JSON schemas</span>
+  <span class="metric-chip"><span>Workspace</span><strong>{metrics.crateCount}</strong> crates</span>
+</div>

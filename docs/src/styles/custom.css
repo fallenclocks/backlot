@@ -1,0 +1,107 @@
+:root {
+  --sl-color-accent-low: #2b2110;
+  --sl-color-accent: #e09f3e;
+  --sl-color-accent-high: #f6d598;
+}
+
+:root[data-theme='light'] {
+  --sl-color-accent-low: #f7ead1;
+  --sl-color-accent: #9a5b0c;
+  --sl-color-accent-high: #472804;
+}
+
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.16rem 0.58rem;
+  border-radius: 999px;
+  font-size: 0.76rem;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+
+.status-pill--offline-only {
+  background: rgba(148, 163, 184, 0.14);
+  color: #cbd5e1;
+  border-color: rgba(148, 163, 184, 0.35);
+}
+
+:root[data-theme='light'] .status-pill--offline-only {
+  color: #334155;
+  background: rgba(148, 163, 184, 0.22);
+}
+
+.status-pill--wired-but-unverified {
+  background: rgba(245, 158, 11, 0.15);
+  color: #fcd34d;
+  border-color: rgba(245, 158, 11, 0.4);
+}
+
+:root[data-theme='light'] .status-pill--wired-but-unverified {
+  color: #92400e;
+  background: rgba(245, 158, 11, 0.18);
+}
+
+.status-pill--live-verified {
+  background: rgba(34, 197, 94, 0.15);
+  color: #86efac;
+  border-color: rgba(34, 197, 94, 0.4);
+}
+
+:root[data-theme='light'] .status-pill--live-verified {
+  color: #166534;
+  background: rgba(34, 197, 94, 0.18);
+}
+
+.status-pill--planned {
+  background: rgba(96, 165, 250, 0.14);
+  color: #93c5fd;
+  border-color: rgba(96, 165, 250, 0.35);
+}
+
+:root[data-theme='light'] .status-pill--planned {
+  color: #1e40af;
+  background: rgba(96, 165, 250, 0.18);
+}
+
+.metrics-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.65rem;
+  margin: 1.25rem 0 1.75rem;
+}
+
+.metric-chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.4rem;
+  padding: 0.4rem 0.78rem;
+  border-radius: 0.55rem;
+  background: var(--sl-color-bg-nav);
+  border: 1px solid var(--sl-color-hairline-light);
+  font-size: 0.85rem;
+}
+
+.metric-chip strong {
+  color: var(--sl-color-accent-high);
+  font-weight: 700;
+}
+
+.mermaid-shell {
+  margin: 1.25rem 0;
+  padding: 1rem;
+  border-radius: 0.65rem;
+  background: var(--sl-color-bg-nav);
+  border: 1px solid var(--sl-color-hairline-light);
+  overflow-x: auto;
+}
+
+pre.mermaid {
+  background: transparent;
+  border: none;
+  margin: 0;
+  text-align: center;
+}

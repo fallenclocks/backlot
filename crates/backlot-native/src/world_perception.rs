@@ -1,6 +1,6 @@
 //! RAGE 8 `WorldPerceptionProvider` adapter (`Rage8WorldPerceptionScanner`).
 //!
-//! Engine-agnostic two-tier live world perception (see `docs/ARCHITECTURE_V2_ALGORITHMS.md` §6):
+//! Engine-agnostic two-tier live world perception (see `docs-internal/adr/ARCHITECTURE_V2_ALGORITHMS.md` §6):
 //!
 //! * **Fast per-tick tier (60 Hz):** up to 5 downward ground rays
 //!   ([`WorldProbeMask::GROUND_DEFAULT`]) per active scene actor — pelvis, `SKEL_L_Foot`,

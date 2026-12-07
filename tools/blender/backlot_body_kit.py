@@ -144,7 +144,7 @@ MORPH_CHANNELS: Tuple[str, ...] = (
 )
 
 # ---------------------------------------------------------------------------
-# Rectovaginal Septum Clearance (docs/CUSTOM_BODY_AND_MORPH_CONTRACT.md section 4)
+# Rectovaginal Septum Clearance (docs/src/content/docs/animators/custom-body-and-morph-contract.md section 4)
 # ---------------------------------------------------------------------------
 # The septum is the tissue wall between the vaginal and anal canals. Its clearance is the
 # smallest vertex-to-vertex distance between the two canal surfaces of the unposed mesh,
