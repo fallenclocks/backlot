@@ -1840,7 +1840,7 @@ fn euler_xyz_deg_to_quat(deg: [f32; 3]) -> Quat {
 }
 
 /// Audit prop-socket radius declarations and manual `offset_local` / `prop_attach` offsets
-/// against calibrated `PH_{L,R}_Hand` / [`PropGeometry`] contracts.
+/// against calibrated `PH_{L,R}_Hand` / [`backlot_bridge::PropGeometry`] contracts.
 pub fn audit_prop_contracts(packs: &[PackManifest]) -> Vec<PropContractIssue> {
     const MAX_RADIUS_DIFF_MM: f32 = 5.0;
     const MAX_AXIS_TO_PH_MM: f32 = 15.0;

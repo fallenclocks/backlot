@@ -28,10 +28,10 @@ use crate::cr_skeleton::{
     apply_live_pelvis_offset, apply_live_six_dof_effectors_with_swivels,
     apply_live_two_bone_ik_pins, compute_live_rest_object_rotations,
     resolve_arm_torso_self_collision, RageTransformV, SelfCollisionArmIndices,
-    Stage2SkeletonApplyResult, CR_FRAME_SENTINEL_RESERVE_BYTES,
+    Stage2SkeletonApplyResult, CR_FRAME_SENTINEL_RESERVE_BYTES, MAX_ELBOW_TWIST_MILLIDEG,
+    SIX_DOF_WRIST_CLAMPED_TOTAL,
 };
 pub(crate) use crate::cr_skeleton::live_object_rot_to_canonical_world_rot;
-use crate::cr_skeleton::{MAX_ELBOW_TWIST_MILLIDEG, SIX_DOF_WRIST_CLAMPED_TOTAL};
 use crate::{
     cr_skeleton::{
         CrFrameLayoutSpec, CrSkeletonWriteQueue, LiveRestBone, RageMat34V, SkeletonLayoutSpec,
