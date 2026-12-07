@@ -16,11 +16,11 @@ if ($Build) {
     Push-Location $RepoRoot
     try {
         if ($Profile -eq "release") {
-            cargo build --release -p backlot-asi -p backlot-loader -p backlot-cli
+            cargo build --release -p backlot-asi -p backlot-core -p backlot-loader -p backlot-cli
         } elseif ($Profile -eq "dev-fast") {
-            cargo build --profile dev-fast -p backlot-asi -p backlot-loader -p backlot-cli
+            cargo build --profile dev-fast -p backlot-asi -p backlot-core -p backlot-loader -p backlot-cli
         } else {
-            cargo build -p backlot-asi -p backlot-loader -p backlot-cli
+            cargo build -p backlot-asi -p backlot-core -p backlot-loader -p backlot-cli
         }
     } finally {
         Pop-Location
@@ -40,6 +40,13 @@ if (-not (Test-Path $AsiSrc)) {
 }
 Copy-Item $AsiSrc (Join-Path $BacklotDir "Backlot.asi") -Force
 Write-Host "[backlot-deploy] Installed Backlot\Backlot.asi" -ForegroundColor Green
+
+$CoreSrc = Join-Path $ReleaseDir "backlot_core.dll"
+if (-not (Test-Path $CoreSrc)) {
+    throw "Missing $CoreSrc. Run with -Build or build backlot-core first."
+}
+Copy-Item $CoreSrc (Join-Path $BacklotDir "BacklotCore.dll") -Force
+Write-Host "[backlot-deploy] Installed Backlot\BacklotCore.dll" -ForegroundColor Green
 
 if (-not $NoLoader) {
     $LoaderSrc = Join-Path $ReleaseDir "backlot_loader.dll"

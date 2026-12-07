@@ -17,7 +17,7 @@ if (-not $SkipBuild) {
     Write-Host "[iterate] Building ($ProfileName)..." -ForegroundColor Cyan
     Push-Location $RepoRoot
     try {
-        $args = @("build", "--profile", $ProfileName, "-p", "backlot-asi", "-p", "backlot-loader", "-p", "backlot-cli")
+        $args = @("build", "--profile", $ProfileName, "-p", "backlot-asi", "-p", "backlot-core", "-p", "backlot-loader", "-p", "backlot-cli")
         if ($Offline) { $args += "--offline" }
         & cargo @args
         if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }

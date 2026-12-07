@@ -1250,6 +1250,16 @@ const CUSTOM_BODY_DRAW_GRACE_TICKS: u64 = 8;
 /// Headless-testable runtime composition root hosting `GameBridge`, `ManifestManager`,
 /// `SceneRunner` (sync main tick), an off-thread `ActorSim` (1Hz over `SnapshotWriter` +
 /// `CommandConsumer`), `HookDispatcher`, `AlignmentNudgeStore`, and zero-alloc `CrashRingBuffer`.
+/// Control mode for Backlot's live unlocked scripted camera.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveCameraMode {
+    /// Free 6-DoF fly camera (`WASD`/`QE` + mouse/arrows look).
+    FreeFly,
+    /// Orbit camera anchored to the active scene actors' midpoint (`Mouse`/`Arrows` orbit,
+    /// `Scroll`/`PgUp`/`PgDn` zoom, `WASD`/`QE` pan focus offset).
+    Orbit,
+}
+
 #[derive(Debug)]
 pub struct RuntimeHost<B: GameBridge> {
     pub bridge: B,
@@ -1386,10 +1396,20 @@ pub struct RuntimeHost<B: GameBridge> {
     #[cfg(feature = "menu")]
     last_nudge_dy_mm: f32,
     live_freecam_active: bool,
+    live_freecam_mode: LiveCameraMode,
+    live_freecam_auto_owned: bool,
+    scene_camera_auto_unlock: bool,
+    scene_camera_suppressed_for_scene: bool,
     live_freecam_pos: [f32; 3],
     live_freecam_rot_deg: [f32; 3],
     live_freecam_fov_deg: f32,
+    live_freecam_orbit_target: [f32; 3],
+    live_freecam_orbit_target_seeded: bool,
+    live_freecam_orbit_pan: [f32; 3],
+    live_freecam_orbit_radius: f32,
+    live_freecam_wheel_accum: i32,
     live_freecam_held_keys: BTreeSet<u32>,
+    scene_cam_actor_scratch: Vec<EntityHandle>,
     bridge_anim_names_synced: bool,
     #[cfg(feature = "menu")]
     last_nudge_dz_mm: f32,
@@ -1641,10 +1661,20 @@ impl<B: GameBridge> RuntimeHost<B> {
             #[cfg(feature = "menu")]
             last_nudge_dy_mm: 0.0,
             live_freecam_active: false,
+            live_freecam_mode: LiveCameraMode::FreeFly,
+            live_freecam_auto_owned: false,
+            scene_camera_auto_unlock: true,
+            scene_camera_suppressed_for_scene: false,
             live_freecam_pos: [0.0, 0.0, 0.0],
             live_freecam_rot_deg: [0.0, 0.0, 0.0],
             live_freecam_fov_deg: 65.0,
+            live_freecam_orbit_target: [0.0, 0.0, 0.0],
+            live_freecam_orbit_target_seeded: false,
+            live_freecam_orbit_pan: [0.0, 0.0, 0.0],
+            live_freecam_orbit_radius: 2.6,
+            live_freecam_wheel_accum: 0,
             live_freecam_held_keys: BTreeSet::new(),
+            scene_cam_actor_scratch: Vec::with_capacity(8),
             bridge_anim_names_synced: false,
             #[cfg(feature = "menu")]
             last_nudge_dz_mm: 0.0,
@@ -4696,6 +4726,17 @@ impl<B: GameBridge> RuntimeHost<B> {
         let _ = push_sys_item(
             &mut self.menu_host,
             MenuItem {
+                id_hash: hash_canonical_str("backlot.sys.camera.auto_unlock"),
+                tab_id_hash: tab_health,
+                owner_id: owner,
+                label: "Unlock Camera During Scenes".to_string(),
+                value: MenuValue::Toggle(self.scene_camera_auto_unlock),
+                priority: 995,
+            },
+        );
+        let _ = push_sys_item(
+            &mut self.menu_host,
+            MenuItem {
                 id_hash: hash_canonical_str("backlot.sys.action.safe_mode_next_boot"),
                 tab_id_hash: tab_health,
                 owner_id: owner,
@@ -4939,6 +4980,23 @@ impl<B: GameBridge> RuntimeHost<B> {
                 ToastSeverity::Info,
                 "Perf HUD",
                 if on { "Overlay enabled." } else { "Overlay hidden." },
+            );
+            return;
+        }
+        if item_id_hash == hash_canonical_str("backlot.sys.camera.auto_unlock") {
+            let on = self
+                .menu_host
+                .get_toggle(item_id_hash)
+                .unwrap_or(!self.scene_camera_auto_unlock);
+            self.set_scene_camera_auto_unlock(on);
+            let _ = self.push_toast(
+                ToastSeverity::Info,
+                "Scene Camera",
+                if on {
+                    "Auto-unlock camera during animations enabled."
+                } else {
+                    "Auto-unlock camera during animations disabled."
+                },
             );
             return;
         }
@@ -8323,15 +8381,13 @@ impl<B: GameBridge> RuntimeHost<B> {
                     ([0.0, -3.5, 1.8], [0.0, 0.0, 0.0])
                 };
                 self.live_freecam_active = true;
+                self.live_freecam_mode = LiveCameraMode::FreeFly;
+                self.live_freecam_auto_owned = false;
+                self.scene_camera_suppressed_for_scene = false;
+                self.live_freecam_wheel_accum = 0;
                 self.live_freecam_pos = pos;
                 self.live_freecam_rot_deg = rot_deg;
                 self.live_freecam_fov_deg = fov.clamp(25.0, 120.0);
-                #[cfg(feature = "menu")]
-                {
-                    let _ = self
-                        .menu_host
-                        .set_toggle(hash_canonical_str("poc.freecam.enabled"), true);
-                }
                 let out_cmds = if in_tick {
                     &mut self.cmd_scratch
                 } else {
@@ -8345,16 +8401,17 @@ impl<B: GameBridge> RuntimeHost<B> {
                 }));
                 self.push_toast_success(
                     "Freecam ON",
-                    "WASD/QE move | Arrows look | Shift fast | F2 exit",
+                    "WASD/QE move | Mouse/Arrows look | C Orbit | Shift fast | F2 exit",
                 );
             } else {
+                let had_active_scene = self.runner.active_count() > 0;
                 self.live_freecam_active = false;
+                self.live_freecam_auto_owned = false;
+                self.live_freecam_orbit_target_seeded = false;
+                self.live_freecam_wheel_accum = 0;
                 self.live_freecam_held_keys.clear();
-                #[cfg(feature = "menu")]
-                {
-                    let _ = self
-                        .menu_host
-                        .set_toggle(hash_canonical_str("poc.freecam.enabled"), false);
+                if had_active_scene {
+                    self.scene_camera_suppressed_for_scene = true;
                 }
                 let out_cmds = if in_tick {
                     &mut self.cmd_scratch
@@ -8372,31 +8429,308 @@ impl<B: GameBridge> RuntimeHost<B> {
         }
     }
 
-    /// Update live flyable Freecam pose from held WndProc keys without pausing Story Mode.
-    fn step_live_freecam(&mut self) {
+    /// Enable or disable automatic camera unlocking when a scene animation starts.
+    pub fn set_scene_camera_auto_unlock(&mut self, enabled: bool) {
+        self.scene_camera_auto_unlock = enabled;
+        if !enabled && self.live_freecam_active && self.live_freecam_auto_owned {
+            self.disable_unlocked_camera(false);
+        }
+    }
+
+    /// Whether automatic camera unlocking during scenes is enabled.
+    pub fn scene_camera_auto_unlock(&self) -> bool {
+        self.scene_camera_auto_unlock
+    }
+
+    /// Whether the live unlocked camera (scene orbit or manual freecam) is currently active.
+    pub fn is_live_camera_unlocked(&self) -> bool {
+        self.live_freecam_active
+    }
+
+    /// Current control mode (`Orbit` vs `FreeFly`) of the live unlocked camera.
+    pub fn live_camera_mode(&self) -> LiveCameraMode {
+        self.live_freecam_mode
+    }
+
+    /// Current world-space position of the live unlocked camera.
+    pub fn live_camera_pos(&self) -> [f32; 3] {
+        self.live_freecam_pos
+    }
+
+    /// Current Euler rotation `[pitch, roll, yaw]` in degrees of the live unlocked camera.
+    pub fn live_camera_rot_deg(&self) -> [f32; 3] {
+        self.live_freecam_rot_deg
+    }
+
+    /// Current orbit radius (meters) when in [`LiveCameraMode::Orbit`].
+    pub fn live_camera_orbit_radius(&self) -> f32 {
+        self.live_freecam_orbit_radius
+    }
+
+    /// Accumulate a mouse-wheel delta (Windows `WHEEL_DELTA` units, 120 per detent) for camera zoom.
+    pub fn push_live_camera_wheel_delta(&mut self, wheel_delta: i32) {
+        if self.live_freecam_active {
+            self.live_freecam_wheel_accum =
+                self.live_freecam_wheel_accum.saturating_add(wheel_delta);
+        }
+    }
+
+    /// Toggle between [`LiveCameraMode::Orbit`] and [`LiveCameraMode::FreeFly`] while unlocked.
+    pub fn toggle_live_camera_mode(&mut self) {
+        if !self.live_freecam_active {
+            return;
+        }
+        match self.live_freecam_mode {
+            LiveCameraMode::Orbit => {
+                self.live_freecam_mode = LiveCameraMode::FreeFly;
+                self.push_toast_info(
+                    "Camera: Free-Fly",
+                    "WASD/QE fly | Mouse/Arrows look | Scroll FOV | C Orbit",
+                );
+            }
+            LiveCameraMode::FreeFly => {
+                let focus = self.compute_scene_camera_focus();
+                self.live_freecam_orbit_target = focus;
+                self.live_freecam_orbit_target_seeded = true;
+                self.live_freecam_orbit_pan = [0.0, 0.0, 0.0];
+                self.seed_orbit_from_eye(self.live_freecam_pos, focus);
+                self.live_freecam_mode = LiveCameraMode::Orbit;
+                self.push_toast_info(
+                    "Camera: Orbit",
+                    "Mouse/Arrows orbit | Scroll zoom | WASD/QE pan | X reset | C Free-Fly",
+                );
+            }
+        }
+    }
+
+    /// Reset orbit pan offset and radius back to the default framing around the actors.
+    pub fn reset_live_camera_orbit(&mut self) {
+        if !self.live_freecam_active || self.live_freecam_mode != LiveCameraMode::Orbit {
+            return;
+        }
+        self.live_freecam_orbit_pan = [0.0, 0.0, 0.0];
+        self.live_freecam_orbit_radius = 2.6;
+        self.push_toast_info("Camera Reset", "Recentered orbit on scene actors");
+    }
+
+    /// Disable the live unlocked camera and restore RAGE's gameplay camera.
+    fn disable_unlocked_camera(&mut self, suppress_current_scene: bool) {
+        self.live_freecam_active = false;
+        self.live_freecam_auto_owned = false;
+        self.live_freecam_orbit_target_seeded = false;
+        self.live_freecam_wheel_accum = 0;
+        self.live_freecam_held_keys.clear();
+        if suppress_current_scene {
+            self.scene_camera_suppressed_for_scene = true;
+        }
+        // Strip any pre-tick UpdateFreeCamPose / SuppressGameControls queued before the scene
+        // ended on this same tick so they can never resurrect the script camera or lock controls.
+        self.pending_init_cmds.retain(|cmd| {
+            !matches!(
+                cmd,
+                SceneCommand::CameraInput(CameraInputCommand::UpdateFreeCamPose { .. })
+                    | SceneCommand::SuppressGameControls { all: true, .. }
+            )
+        });
+        self.pending_init_cmds
+            .push(SceneCommand::CameraInput(CameraInputCommand::EnableFreeCam {
+                enabled: false,
+                position: self.live_freecam_pos,
+                rotation_deg: self.live_freecam_rot_deg,
+                fov_deg: self.live_freecam_fov_deg,
+            }));
+    }
+
+    /// Compute the world-space chest midpoint of all actors participating in active scenes,
+    /// falling back to the player actor or origin. Zero heap allocations after warmup.
+    fn compute_scene_camera_focus(&mut self) -> [f32; 3] {
+        self.scene_cam_actor_scratch.clear();
+        self.runner
+            .active_scene_actors(&mut self.scene_cam_actor_scratch);
+        let mut sum = [0.0f32; 3];
+        let mut count = 0u32;
+        for &handle in &self.scene_cam_actor_scratch {
+            if let Some(actor) = self.main_snapshot.actors.iter().find(|a| a.handle == handle) {
+                sum[0] += actor.root.position[0];
+                sum[1] += actor.root.position[1];
+                sum[2] += actor.root.position[2] + 0.95;
+                count += 1;
+            }
+        }
+        if count > 0 {
+            let inv = 1.0 / (count as f32);
+            return [sum[0] * inv, sum[1] * inv, sum[2] * inv];
+        }
+        if let Some(player) = self
+            .main_snapshot
+            .actors
+            .iter()
+            .find(|a| a.handle == self.main_snapshot.player_handle)
+            .or_else(|| self.main_snapshot.actors.first())
+        {
+            return [
+                player.root.position[0],
+                player.root.position[1],
+                player.root.position[2] + 0.95,
+            ];
+        }
+        [0.0, 0.0, 1.0]
+    }
+
+    /// Seed orbit yaw, pitch, and radius from an existing camera eye looking toward `focus`.
+    fn seed_orbit_from_eye(&mut self, eye: [f32; 3], focus: [f32; 3]) {
+        let dx = focus[0] - eye[0];
+        let dy = focus[1] - eye[1];
+        let dz = focus[2] - eye[2];
+        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+        if dist.is_finite() && (0.6..=18.0).contains(&dist) {
+            let inv = 1.0 / dist;
+            let dir = [dx * inv, dy * inv, dz * inv];
+            let pitch_deg = dir[2]
+                .clamp(-0.98, 0.98)
+                .asin()
+                .to_degrees()
+                .clamp(-75.0, 80.0);
+            let yaw_deg = (-dir[0]).atan2(dir[1]).to_degrees().rem_euclid(360.0);
+            self.live_freecam_rot_deg = [pitch_deg, 0.0, yaw_deg];
+            self.live_freecam_orbit_radius = dist.clamp(0.6, 18.0);
+        } else {
+            self.live_freecam_rot_deg = [-10.0, 0.0, 0.0];
+            self.live_freecam_orbit_radius = 2.6;
+        }
+    }
+
+    /// Automatically engage an unlocked orbit camera when an animation scene starts, and
+    /// cleanly restore the gameplay camera when all scenes finish.
+    fn sync_scene_unlocked_camera(&mut self) {
+        let active_scenes = self.runner.active_count();
+        if active_scenes == 0 {
+            self.scene_camera_suppressed_for_scene = false;
+            if self.live_freecam_active && self.live_freecam_auto_owned {
+                self.disable_unlocked_camera(false);
+                self.push_toast_info("Scene Camera Locked", "Restored gameplay camera");
+            }
+            return;
+        }
+
+        if !self.scene_camera_auto_unlock
+            || self.scene_camera_suppressed_for_scene
+            || self.live_freecam_active
+            || self.fp_stabilizer_enabled
+        {
+            return;
+        }
+
+        let focus = self.compute_scene_camera_focus();
+        self.live_freecam_orbit_target = focus;
+        self.live_freecam_orbit_target_seeded = true;
+        self.live_freecam_orbit_pan = [0.0, 0.0, 0.0];
+        self.live_freecam_wheel_accum = 0;
+
+        if let Some(listener) = self.main_snapshot.listener_transform {
+            self.seed_orbit_from_eye(listener.position, focus);
+        } else {
+            self.live_freecam_rot_deg = [-10.0, 0.0, 0.0];
+            self.live_freecam_orbit_radius = 2.6;
+        }
+
+        let fov = if self.main_snapshot.camera_fov_deg >= 25.0
+            && self.main_snapshot.camera_fov_deg <= 120.0
+        {
+            self.main_snapshot.camera_fov_deg
+        } else {
+            55.0
+        };
+        self.live_freecam_fov_deg = fov;
+
+        let pitch = self.live_freecam_rot_deg[0].to_radians();
+        let yaw = self.live_freecam_rot_deg[2].to_radians();
+        let cp = pitch.cos();
+        let fwd = [-yaw.sin() * cp, yaw.cos() * cp, pitch.sin()];
+        self.live_freecam_pos = [
+            focus[0] - fwd[0] * self.live_freecam_orbit_radius,
+            focus[1] - fwd[1] * self.live_freecam_orbit_radius,
+            focus[2] - fwd[2] * self.live_freecam_orbit_radius,
+        ];
+
+        self.live_freecam_active = true;
+        self.live_freecam_mode = LiveCameraMode::Orbit;
+        self.live_freecam_auto_owned = true;
+
+        self.pending_init_cmds
+            .push(SceneCommand::CameraInput(CameraInputCommand::EnableFreeCam {
+                enabled: true,
+                position: self.live_freecam_pos,
+                rotation_deg: self.live_freecam_rot_deg,
+                fov_deg: self.live_freecam_fov_deg,
+            }));
+        self.push_toast_success(
+            "Scene Camera Unlocked",
+            "Mouse/Arrows orbit | Scroll zoom | WASD/QE pan | C Free-Fly | X reset",
+        );
+    }
+
+    /// Update live unlocked camera (Orbit or Free-Fly) from mouse/gamepad/keyboard/wheel
+    /// inputs without pausing Story Mode.
+    pub fn step_live_freecam(&mut self) {
+        self.sync_scene_unlocked_camera();
         if !self.live_freecam_active {
             return;
         }
         let dt = self.main_snapshot.delta_sec.clamp(0.004, 0.1);
         #[cfg(feature = "menu")]
-        let (speed_mps, fov_deg, ui_blocks_movement) = (
+        let (speed_mps, menu_fov_override, ui_blocks_movement) = (
             self.menu_host
                 .get_slider(hash_canonical_str("poc.freecam.speed"))
                 .unwrap_or(6.0),
-            self.menu_host
-                .get_slider(hash_canonical_str("poc.freecam.fov"))
-                .unwrap_or(self.live_freecam_fov_deg),
+            if self.live_freecam_auto_owned {
+                None
+            } else {
+                self.menu_host
+                    .get_slider(hash_canonical_str("poc.freecam.fov"))
+            },
             self.menu_host.is_open() || self.ui_ctrl.creator.visible,
         );
         #[cfg(not(feature = "menu"))]
-        let (speed_mps, fov_deg, ui_blocks_movement) = (6.0f32, self.live_freecam_fov_deg, false);
+        let (speed_mps, menu_fov_override, ui_blocks_movement) = (6.0f32, None, false);
 
-        self.live_freecam_fov_deg = fov_deg.clamp(25.0, 120.0);
+        if let Some(fov_deg) = menu_fov_override {
+            self.live_freecam_fov_deg = fov_deg.clamp(25.0, 120.0);
+        }
+
+        let wheel_ticks = (self.live_freecam_wheel_accum as f32) / 120.0;
+        self.live_freecam_wheel_accum = 0;
+
+        if self.live_freecam_mode == LiveCameraMode::Orbit {
+            let target = self.compute_scene_camera_focus();
+            if !self.live_freecam_orbit_target_seeded {
+                self.live_freecam_orbit_target = target;
+                self.live_freecam_orbit_target_seeded = true;
+            } else {
+                let alpha = (dt * 12.0).clamp(0.05, 1.0);
+                for i in 0..3 {
+                    self.live_freecam_orbit_target[i] +=
+                        (target[i] - self.live_freecam_orbit_target[i]) * alpha;
+                }
+            }
+        }
 
         if !ui_blocks_movement {
             let held = |vk: u32| self.live_freecam_held_keys.contains(&vk);
             let look_yaw_deg_s = 90.0f32;
             let look_pitch_deg_s = 70.0f32;
+            let pitch_min = if self.live_freecam_mode == LiveCameraMode::Orbit {
+                -75.0
+            } else {
+                -85.0
+            };
+            let pitch_max = if self.live_freecam_mode == LiveCameraMode::Orbit {
+                80.0
+            } else {
+                85.0
+            };
+
+            // Keyboard arrow look
             if held(0x25) {
                 self.live_freecam_rot_deg[2] =
                     (self.live_freecam_rot_deg[2] + look_yaw_deg_s * dt).rem_euclid(360.0);
@@ -8407,55 +8741,133 @@ impl<B: GameBridge> RuntimeHost<B> {
             }
             if held(0x26) {
                 self.live_freecam_rot_deg[0] =
-                    (self.live_freecam_rot_deg[0] + look_pitch_deg_s * dt).clamp(-85.0, 85.0);
+                    (self.live_freecam_rot_deg[0] + look_pitch_deg_s * dt)
+                        .clamp(pitch_min, pitch_max);
             }
             if held(0x28) {
                 self.live_freecam_rot_deg[0] =
-                    (self.live_freecam_rot_deg[0] - look_pitch_deg_s * dt).clamp(-85.0, 85.0);
+                    (self.live_freecam_rot_deg[0] - look_pitch_deg_s * dt)
+                        .clamp(pitch_min, pitch_max);
             }
+
+            // Mouse / gamepad right-stick look
+            let [look_lr, look_ud] = self.main_snapshot.camera_look_xy;
+            let look_axis_deg_s = 180.0f32;
+            if look_lr.abs() > 0.01 {
+                self.live_freecam_rot_deg[2] =
+                    (self.live_freecam_rot_deg[2] - look_lr * look_axis_deg_s * dt)
+                        .rem_euclid(360.0);
+            }
+            if look_ud.abs() > 0.01 {
+                self.live_freecam_rot_deg[0] =
+                    (self.live_freecam_rot_deg[0] - look_ud * look_axis_deg_s * dt)
+                        .clamp(pitch_min, pitch_max);
+            }
+
+            // Keyboard WASD/QE + analog gamepad left-stick (when WASD not held)
+            let any_wasd = held(0x57) || held(0x53) || held(0x41) || held(0x44);
+            let mut fwd_axis = 0.0f32;
+            let mut right_axis = 0.0f32;
+            let mut up_axis = 0.0f32;
+            if any_wasd {
+                if held(0x57) {
+                    fwd_axis += 1.0;
+                }
+                if held(0x53) {
+                    fwd_axis -= 1.0;
+                }
+                if held(0x44) {
+                    right_axis += 1.0;
+                }
+                if held(0x41) {
+                    right_axis -= 1.0;
+                }
+            } else {
+                let [move_lr, move_ud] = self.main_snapshot.camera_move_xy;
+                if move_lr.abs() > 0.05 {
+                    right_axis = move_lr.clamp(-1.0, 1.0);
+                }
+                if move_ud.abs() > 0.05 {
+                    // RAGE INPUT_MOVE_UD is -1 forward, +1 backward.
+                    fwd_axis = (-move_ud).clamp(-1.0, 1.0);
+                }
+            }
+            if held(0x45) || held(0x20) {
+                up_axis += 1.0;
+            }
+            if held(0x51) || held(0x11) || held(0xA2) {
+                up_axis -= 1.0;
+            }
+
+            let mult = if held(0x10) || held(0xA0) || held(0xA1) {
+                3.0
+            } else if held(0x12) || held(0xA4) || held(0xA5) {
+                0.3
+            } else {
+                1.0
+            };
 
             let pitch = self.live_freecam_rot_deg[0].to_radians();
             let yaw = self.live_freecam_rot_deg[2].to_radians();
             let cp = pitch.cos();
             let fwd = [-yaw.sin() * cp, yaw.cos() * cp, pitch.sin()];
+            let horiz_fwd = [-yaw.sin(), yaw.cos(), 0.0];
             let right = [yaw.cos(), yaw.sin(), 0.0];
 
-            let mult = if held(0x10) || held(0xA0) || held(0xA1) {
-                3.0
-            } else {
-                1.0
-            };
-            let step = speed_mps.max(0.5) * mult * dt;
-            let mut move_vec = [0.0f32; 3];
-            if held(0x57) {
-                for i in 0..3 {
-                    move_vec[i] += fwd[i] * step;
+            match self.live_freecam_mode {
+                LiveCameraMode::Orbit => {
+                    let zoom_key = if held(0x21) {
+                        1.0f32
+                    } else if held(0x22) {
+                        -1.0f32
+                    } else {
+                        0.0f32
+                    };
+                    self.live_freecam_orbit_radius = (self.live_freecam_orbit_radius
+                        - wheel_ticks * 0.35
+                        - zoom_key * 2.5 * dt)
+                        .clamp(0.6, 18.0);
+
+                    let pan_step = (speed_mps.max(0.5) * 0.45) * mult * dt;
+                    for i in 0..3 {
+                        self.live_freecam_orbit_pan[i] +=
+                            (horiz_fwd[i] * fwd_axis + right[i] * right_axis) * pan_step;
+                    }
+                    self.live_freecam_orbit_pan[2] += up_axis * pan_step;
+                    for p in &mut self.live_freecam_orbit_pan {
+                        *p = p.clamp(-6.0, 6.0);
+                    }
+                }
+                LiveCameraMode::FreeFly => {
+                    if wheel_ticks.abs() > 1e-4 {
+                        self.live_freecam_fov_deg =
+                            (self.live_freecam_fov_deg - wheel_ticks * 2.5).clamp(25.0, 120.0);
+                    }
+                    let step = speed_mps.max(0.5) * mult * dt;
+                    for i in 0..3 {
+                        self.live_freecam_pos[i] +=
+                            (fwd[i] * fwd_axis + right[i] * right_axis) * step;
+                    }
+                    self.live_freecam_pos[2] += up_axis * step;
                 }
             }
-            if held(0x53) {
-                for i in 0..3 {
-                    move_vec[i] -= fwd[i] * step;
-                }
-            }
-            if held(0x44) {
-                for i in 0..3 {
-                    move_vec[i] += right[i] * step;
-                }
-            }
-            if held(0x41) {
-                for i in 0..3 {
-                    move_vec[i] -= right[i] * step;
-                }
-            }
-            if held(0x45) || held(0x20) {
-                move_vec[2] += step;
-            }
-            if held(0x51) || held(0x11) || held(0xA2) {
-                move_vec[2] -= step;
-            }
-            for i in 0..3 {
-                self.live_freecam_pos[i] += move_vec[i];
-            }
+        }
+
+        if self.live_freecam_mode == LiveCameraMode::Orbit {
+            let pitch = self.live_freecam_rot_deg[0].to_radians();
+            let yaw = self.live_freecam_rot_deg[2].to_radians();
+            let cp = pitch.cos();
+            let fwd = [-yaw.sin() * cp, yaw.cos() * cp, pitch.sin()];
+            let focus = [
+                self.live_freecam_orbit_target[0] + self.live_freecam_orbit_pan[0],
+                self.live_freecam_orbit_target[1] + self.live_freecam_orbit_pan[1],
+                self.live_freecam_orbit_target[2] + self.live_freecam_orbit_pan[2],
+            ];
+            self.live_freecam_pos = [
+                focus[0] - fwd[0] * self.live_freecam_orbit_radius,
+                focus[1] - fwd[1] * self.live_freecam_orbit_radius,
+                focus[2] - fwd[2] * self.live_freecam_orbit_radius,
+            ];
         }
 
         self.pending_init_cmds.push(SceneCommand::CameraInput(
@@ -10393,6 +10805,11 @@ impl<B: GameBridge> RuntimeHost<B> {
             timing.overlay_us = timing
                 .overlay_us
                 .saturating_add(t_overlay0.elapsed().as_micros() as u64);
+
+            // Re-sync auto-unlocked scene camera after all scene starts/aborts/completions on
+            // this tick so teardown happens on the exact same tick with zero stale freecam pose
+            // or control-suppression commands leaking to the bridge.
+            self.sync_scene_unlocked_camera();
 
             let t_brg_exec = std::time::Instant::now();
             let pre_len = pre_tick_pending_len.min(self.pending_init_cmds.len());
@@ -12355,6 +12772,12 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                         }
                         backlot_native::OverlayPointerKind::LeftUp => {}
                     }
+                } else if !handled_by_creator
+                    && !self.host.menu_host.is_open()
+                    && ptr.kind == backlot_native::OverlayPointerKind::Wheel
+                {
+                    self.host
+                        .push_live_camera_wheel_delta(i32::from(ptr.wheel_delta));
                 }
             }
         }
@@ -12364,6 +12787,7 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
         for ev in keys {
             if ev.focus_lost {
                 self.host.live_freecam_held_keys.clear();
+                self.host.live_freecam_wheel_accum = 0;
                 #[cfg(feature = "menu")]
                 {
                     self.host.ui_ctrl.arbiter.on_focus_lost();
@@ -12411,6 +12835,25 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                     // VK_F10: toggle live resmon Perf HUD
                     self.host.toggle_perf_hud();
                     continue;
+                }
+                if is_fresh_press && self.host.is_live_camera_unlocked() {
+                    #[cfg(feature = "menu")]
+                    let cam_ui_open =
+                        self.host.menu_host.is_open() || self.host.ui_ctrl.creator.visible;
+                    #[cfg(not(feature = "menu"))]
+                    let cam_ui_open = false;
+                    if !cam_ui_open {
+                        if ev.vk == 0x43 {
+                            // 'C': toggle Orbit <-> Free-Fly while camera is unlocked
+                            self.host.toggle_live_camera_mode();
+                            continue;
+                        }
+                        if ev.vk == 0x58 && self.host.live_camera_mode() == LiveCameraMode::Orbit {
+                            // 'X': reset orbit pan & radius back onto the scene actors
+                            self.host.reset_live_camera_orbit();
+                            continue;
+                        }
+                    }
                 }
                 #[cfg(feature = "menu")]
                 {
@@ -21085,5 +21528,210 @@ target_bone = "pelvis_corridor"
             .body_profiles_mut()
             .resolve_for_actor(actor_b, key_b, skel, &[]);
         assert_ne!(prof_cleared.directional_mm.chest_anterior_mm, 165);
+    }
+
+    #[test]
+    fn unlocked_scene_camera_auto_engages_orbits_zooms_switches_mode_and_restores() {
+        let pack = parse_manifest_toml(SAMPLE_PACK).unwrap();
+        let mut bridge = MockBridge::default();
+        bridge.enable_trace_recording();
+        let a = bridge.spawn_actor(
+            101,
+            TransformPod {
+                position: [10.0, 20.0, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+            SkeletonMetrics::preset_average(),
+            true,
+        );
+        let b = bridge.spawn_actor(
+            202,
+            TransformPod {
+                position: [10.0, 20.8, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+
+        let mut host = RuntimeHost::new(bridge, std::slice::from_ref(&pack));
+        assert!(host.scene_camera_auto_unlock());
+        assert!(!host.is_live_camera_unlocked());
+
+        // Seed listener transform 3.0m behind the two actors' midpoint ([10.0, 20.4, 0.95]).
+        host.main_snapshot.delta_sec = 1.0 / 60.0;
+        host.main_snapshot.listener_transform = Some(TransformPod {
+            position: [10.0, 17.4, 1.55],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+        });
+        host.main_snapshot.camera_fov_deg = 52.0;
+
+        // Tick once before any scene starts: camera stays locked.
+        assert!(host.guarded_tick(1));
+        host.step_live_freecam();
+        assert!(!host.is_live_camera_unlocked());
+
+        // Start a 2-actor scene: camera auto-unlocks on the exact same tick inside guarded_tick
+        // into Orbit mode around the actors' midpoint.
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".into(), a);
+        roles.insert("target".into(), b);
+        let scene_hash = hash_canonical_str("acme.grappling-core:cqc_wall_pin");
+        let sid = host.start_scene(scene_hash, roles, None).unwrap();
+        assert!(host.guarded_tick(2));
+        assert!(host.is_live_camera_unlocked());
+        assert_eq!(host.live_camera_mode(), LiveCameraMode::Orbit);
+        let initial_radius = host.live_camera_orbit_radius();
+        assert!(
+            (0.6..=18.0).contains(&initial_radius),
+            "orbit radius must be in valid range, got {initial_radius}"
+        );
+        let initial_yaw = host.live_camera_rot_deg()[2];
+
+        // Orbit around the actors with mouse/gamepad look_xy.
+        host.main_snapshot.delta_sec = 0.05;
+        host.main_snapshot.camera_look_xy = [1.0, 0.0];
+        host.step_live_freecam();
+        let orbited_yaw = host.live_camera_rot_deg()[2];
+        assert_ne!(
+            orbited_yaw, initial_yaw,
+            "look_xy must orbit yaw around actors"
+        );
+        host.main_snapshot.camera_look_xy = [0.0, 0.0];
+
+        // Zoom in with mouse wheel (2 detents = 240).
+        host.push_live_camera_wheel_delta(240);
+        host.step_live_freecam();
+        let zoomed_radius = host.live_camera_orbit_radius();
+        assert!(
+            zoomed_radius < initial_radius - 0.3,
+            "positive wheel delta must zoom closer: initial={initial_radius}, zoomed={zoomed_radius}"
+        );
+
+        // Reset orbit restores default radius (2.6m) and zeroes pan.
+        host.reset_live_camera_orbit();
+        assert!((host.live_camera_orbit_radius() - 2.6).abs() < 1e-4);
+
+        // Toggle to Free-Fly mode and verify WASD moves the camera freely.
+        host.toggle_live_camera_mode();
+        assert_eq!(host.live_camera_mode(), LiveCameraMode::FreeFly);
+        let pos_before_fly = host.live_camera_pos();
+        host.live_freecam_held_keys.insert(0x57); // 'W'
+        host.step_live_freecam();
+        host.live_freecam_held_keys.remove(&0x57);
+        let pos_after_fly = host.live_camera_pos();
+        let moved_sq = (0..3)
+            .map(|i| {
+                let d = pos_after_fly[i] - pos_before_fly[i];
+                d * d
+            })
+            .sum::<f32>();
+        assert!(
+            moved_sq > 0.01,
+            "Free-Fly mode must translate camera on W press"
+        );
+
+        // Toggle back to Orbit mode seamlessly.
+        host.toggle_live_camera_mode();
+        assert_eq!(host.live_camera_mode(), LiveCameraMode::Orbit);
+
+        // Simulate pre-tick step_live_freecam queuing UpdateFreeCamPose + SuppressGameControls,
+        // then aborting the scene on the same tick: guarded_tick must strip those stale commands
+        // and immediately flush EnableFreeCam(false) to restore the gameplay camera.
+        host.step_live_freecam();
+        assert!(host.abort_scene(sid));
+        assert!(host.guarded_tick(3));
+        assert!(
+            !host.is_live_camera_unlocked(),
+            "auto-owned scene camera must disengage on the exact tick the scene ends"
+        );
+        let last_frame = host
+            .bridge
+            .trace_recorder()
+            .expect("trace recorder active")
+            .frames()
+            .last()
+            .expect("abort tick recorded");
+        assert!(
+            last_frame.commands.iter().any(|c| matches!(
+                c.command,
+                SceneCommand::CameraInput(CameraInputCommand::EnableFreeCam { enabled: false, .. })
+            )),
+            "disengaging scene camera must flush EnableFreeCam(false) on the same tick"
+        );
+        assert!(
+            !last_frame.commands.iter().any(|c| matches!(
+                c.command,
+                SceneCommand::CameraInput(CameraInputCommand::UpdateFreeCamPose { .. })
+                    | SceneCommand::SuppressGameControls { all: true, .. }
+            )),
+            "teardown tick must strip pre-tick UpdateFreeCamPose and SuppressGameControls(all=true)"
+        );
+    }
+
+    #[test]
+    fn unlocked_scene_camera_respects_auto_unlock_toggle_and_manual_suppression() {
+        let pack = parse_manifest_toml(SAMPLE_PACK).unwrap();
+        let mut bridge = MockBridge::default();
+        let a = bridge.spawn_actor(101, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+        let b = bridge.spawn_actor(
+            202,
+            TransformPod {
+                position: [0.0, 0.6, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+        let mut host = RuntimeHost::new(bridge, std::slice::from_ref(&pack));
+        host.set_scene_camera_auto_unlock(false);
+
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".into(), a);
+        roles.insert("target".into(), b);
+        let scene_hash = hash_canonical_str("acme.grappling-core:cqc_wall_pin");
+        let sid1 = host.start_scene(scene_hash, roles.clone(), None).unwrap();
+        assert!(host.guarded_tick(1));
+        host.step_live_freecam();
+        assert!(
+            !host.is_live_camera_unlocked(),
+            "camera must remain locked when auto_unlock is disabled"
+        );
+
+        // Re-enabling auto_unlock while a scene is active unlocks immediately on next step.
+        host.set_scene_camera_auto_unlock(true);
+        host.step_live_freecam();
+        assert!(host.is_live_camera_unlocked());
+
+        // Manually locking via topic_freecam="off" suppresses re-unlock for this scene.
+        host.apply_deferred_actions_into(
+            vec![DeferredPluginAction::EmitCustomEvent {
+                sender_hash: 0,
+                topic_hash: hash_canonical_str("poc:freecam_state"),
+                actor_handle: 0,
+                payload_hash: hash_canonical_str("off"),
+            }],
+            2,
+            false,
+        );
+        assert!(!host.is_live_camera_unlocked());
+        host.step_live_freecam();
+        assert!(
+            !host.is_live_camera_unlocked(),
+            "manual lock must stay suppressed for the remainder of the current scene"
+        );
+
+        // Ending scene 1 clears suppression so scene 2 auto-unlocks again.
+        assert!(host.abort_scene(sid1));
+        assert!(host.guarded_tick(3));
+        host.step_live_freecam();
+
+        let _sid2 = host.start_scene(scene_hash, roles, None).unwrap();
+        assert!(host.guarded_tick(4));
+        host.step_live_freecam();
+        assert!(
+            host.is_live_camera_unlocked(),
+            "new scene must auto-unlock after previous scene ended"
+        );
     }
 }

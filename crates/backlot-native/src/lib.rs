@@ -7319,6 +7319,29 @@ impl Rage9NativeOps for Win32Rage9Ops {
             out.camera_fov_deg = cam_fov;
         }
 
+        // Sample mouse/gamepad look & move axes only while an unlocked scripted camera is active
+        // so normal gameplay pays zero extra native calls.
+        if self.freecam_handle != 0 {
+            let sample_axis = |control_hash: u32| -> f32 {
+                self.call_native_readonly(
+                    rdr2_natives::GET_DISABLED_CONTROL_NORMAL,
+                    &[arg_i32(0), u64::from(control_hash)],
+                )
+                .map(|r| f32::from_bits(r[0] as u32))
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0)
+                .clamp(-10.0, 10.0)
+            };
+            out.camera_look_xy = [
+                sample_axis(rdr2_natives::INPUT_LOOK_LR),
+                sample_axis(rdr2_natives::INPUT_LOOK_UD),
+            ];
+            out.camera_move_xy = [
+                sample_axis(rdr2_natives::INPUT_MOVE_LR),
+                sample_axis(rdr2_natives::INPUT_MOVE_UD),
+            ];
+        }
+
         let delta_sec = self
             .call_native_readonly(rdr2_natives::GET_FRAME_TIME, &[])
             .map(|r| f32::from_bits(r[0] as u32))
@@ -10944,6 +10967,23 @@ impl Rage9NativeOps for Win32Rage9Ops {
         if !enabled {
             let cam = self.freecam_handle;
             self.freecam_handle = 0;
+            if cam != 0 {
+                let _ = self.call_native_readonly(
+                    rdr2_natives::SET_CAM_ACTIVE,
+                    &[arg_i32(cam), arg_bool(false)],
+                );
+            }
+            // Clear any lingering scene scripted cameras so gameplay camera regains exclusive control.
+            let stale_cams: Vec<i32> = self.active_cam_handles.values().copied().collect();
+            self.active_cam_handles.clear();
+            for sc in &stale_cams {
+                if *sc != 0 {
+                    let _ = self.call_native_readonly(
+                        rdr2_natives::SET_CAM_ACTIVE,
+                        &[arg_i32(*sc), arg_bool(false)],
+                    );
+                }
+            }
             let _ = self.call_native_readonly(
                 rdr2_natives::RENDER_SCRIPT_CAMS,
                 &[
@@ -10957,17 +10997,22 @@ impl Rage9NativeOps for Win32Rage9Ops {
             );
             if cam != 0 {
                 let _ = self.call_native_readonly(
-                    rdr2_natives::SET_CAM_ACTIVE,
-                    &[arg_i32(cam), arg_bool(false)],
-                );
-                let _ = self.call_native_readonly(
                     rdr2_natives::DESTROY_CAM,
                     &[arg_i32(cam), arg_bool(false)],
                 );
             }
+            for sc in stale_cams {
+                if sc != 0 && sc != cam {
+                    let _ = self.call_native_readonly(
+                        rdr2_natives::DESTROY_CAM,
+                        &[arg_i32(sc), arg_bool(false)],
+                    );
+                }
+            }
             return;
         }
 
+        let mut just_created = false;
         if self.freecam_handle == 0 {
             let name_ptr = self.push_cstr_ptr("DEFAULT_SCRIPTED_CAMERA");
             if let Some(res) = self.call_native_readonly(
@@ -10986,6 +11031,7 @@ impl Rage9NativeOps for Win32Rage9Ops {
                 ],
             ) {
                 self.freecam_handle = res[0] as i32;
+                just_created = self.freecam_handle != 0;
             }
         }
         if self.freecam_handle != 0 {
@@ -11013,18 +11059,21 @@ impl Rage9NativeOps for Win32Rage9Ops {
                 rdr2_natives::SET_CAM_FOV,
                 &[c, arg_f32(fov_deg.clamp(10.0, 140.0))],
             );
-            let _ = self.call_native_readonly(rdr2_natives::SET_CAM_ACTIVE, &[c, arg_bool(true)]);
-            let _ = self.call_native_readonly(
-                rdr2_natives::RENDER_SCRIPT_CAMS,
-                &[
-                    arg_bool(true),
-                    arg_bool(false),
-                    arg_i32(0),
-                    arg_bool(true),
-                    arg_bool(false),
-                    0,
-                ],
-            );
+            if just_created {
+                let _ = self
+                    .call_native_readonly(rdr2_natives::SET_CAM_ACTIVE, &[c, arg_bool(true)]);
+                let _ = self.call_native_readonly(
+                    rdr2_natives::RENDER_SCRIPT_CAMS,
+                    &[
+                        arg_bool(true),
+                        arg_bool(false),
+                        arg_i32(0),
+                        arg_bool(true),
+                        arg_bool(false),
+                        0,
+                    ],
+                );
+            }
         }
     }
 
@@ -11391,6 +11440,7 @@ pub struct Rage9Bridge<O: Rage9NativeOps = StubNativeOps> {
     dict_states: BTreeMap<AnimDictHash, AnimDictStatus>,
     active_cameras: BTreeSet<SceneInstanceId>,
     cleared_camera_ticks: BTreeMap<SceneInstanceId, TickId>,
+    freecam_enabled: bool,
     pairwise_no_collision: BTreeSet<(EntityHandle, EntityHandle)>,
     interception_pipeline: EventInterceptionPipeline,
     inbound_events: Vec<InterceptedGameEvent>,
@@ -11423,6 +11473,7 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
             dict_states: BTreeMap::new(),
             active_cameras: BTreeSet::new(),
             cleared_camera_ticks: BTreeMap::new(),
+            freecam_enabled: false,
             pairwise_no_collision: BTreeSet::new(),
             interception_pipeline: EventInterceptionPipeline::default(),
             inbound_events: Vec::new(),
@@ -12443,6 +12494,7 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
                     rotation_deg,
                     fov_deg,
                 } => {
+                    self.freecam_enabled = *enabled;
                     self.ops
                         .set_freecam(*enabled, *position, *rotation_deg, *fov_deg);
                 }
@@ -12451,6 +12503,10 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
                     rotation_deg,
                     fov_deg,
                 } => {
+                    if !self.freecam_enabled {
+                        *dropped += 1;
+                        return;
+                    }
                     self.ops
                         .set_freecam(true, *position, *rotation_deg, *fov_deg);
                 }

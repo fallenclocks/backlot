@@ -1644,6 +1644,14 @@ pub struct WorldSnapshot {
     /// Live vertical camera FOV in degrees (0.0 = unspecified, runtime uses default).
     #[serde(default)]
     pub camera_fov_deg: f32,
+    /// Normalized look input `[lr, ud]` (mouse delta / gamepad right-stick) sampled while an
+    /// unlocked scripted camera is active (`+lr` = right, `+ud` = down).
+    #[serde(default)]
+    pub camera_look_xy: [f32; 2],
+    /// Normalized move input `[lr, ud]` (WASD / gamepad left-stick) sampled while an unlocked
+    /// scripted camera is active (`+lr` = right, `+ud` = back/down).
+    #[serde(default)]
+    pub camera_move_xy: [f32; 2],
     pub beat_bpm: f32,
     pub beat_phase: f32,
     pub actors: Vec<ActorSnapshot>,
@@ -1706,6 +1714,8 @@ impl WorldSnapshot {
         self.interior_id = 0;
         self.listener_transform = None;
         self.camera_fov_deg = 0.0;
+        self.camera_look_xy = [0.0, 0.0];
+        self.camera_move_xy = [0.0, 0.0];
         self.beat_bpm = 0.0;
         self.beat_phase = 0.0;
         self.actors.clear();
