@@ -3,9 +3,19 @@ title: "Custom Body & Animation Framework Developer Guide (V2.1)"
 description: "Zero-fork custom body, auxiliary helper bone, elliptical corridor, and XPBD soft-tissue integration guide."
 ---
 
-This guide is for **third-party body-mod authors, custom-anatomy riggers, and animation framework developers** building on Backlot V2 / V2.1. It explains how to plug custom body meshes, auxiliary helper skeletons, custom anatomical landmarks, elliptical soft-tissue corridors, multi-part contact synthesis, and `.bsdf` signed-distance volumes into Backlot's engine-agnostic runtime **without forking core engine code**.
+This guide is for **custom-body riggers and animation framework authors** building on Backlot V2 / V2.1. It covers `@role:aux.*` helper skeletons, `[custom_landmarks]`, `[soft_tissue_profiles]`, elliptical corridors, multi-part contact synthesis, and how Tier 0 / Tier 1 / Tier 2 fall back gracefully.
 
-For architecture details and solver equations, see [`ARCHITECTURE_V2_ALGORITHMS.md`](https://github.com/fallenclocks/backlot/blob/main/docs-internal/adr/ARCHITECTURE_V2_ALGORITHMS.md) and [`ARCHITECTURE_V2_1_UNIVERSAL_ANATOMY.md`](https://github.com/fallenclocks/backlot/blob/main/docs-internal/adr/ARCHITECTURE_V2_1_UNIVERSAL_ANATOMY.md). For quick zero-code body & wardrobe overrides, see [`body-wardrobe-override-guide.md`](/animators/body-wardrobe-override-guide/).
+:::caution[Offline-Only Features & Debug Cutaway Warning]
+- **Offline tools & pose path:** Landmarks, `@role:aux.*` bone bindings, and IK/corridor solvers run offline (`audit`, `sim`, Blender) and push bone poses to RDR2 (`wired-but-unverified`).
+- **Not live in-game yet (`offline-only`):** **Tier 2 GPU vertex deformation (`VS2` `DeformFieldPod`)** and **VS3 `BacklotFiDevice` VFS / `.ymt` / modular `.ydd` NPC grafting** have no live G-buffer or `fiDevice` hook yet. Custom `.bmesh` bodies currently render in RDR2 on **DirectX 12 only as a post-Present `DebugCutawayOnly` QA overlay** (not in native game lighting).
+:::
+
+Looking for a quicker zero-code `body_profile.toml`, `[[spring_bones]]`, `[garment_states]`, or `.bsdf` walkthrough? Start with [Body & Wardrobe Overrides](/animators/body-wardrobe-override-guide/). For solver math and ADRs, see [`ARCHITECTURE_V2_ALGORITHMS.md`](https://github.com/fallenclocks/backlot/blob/main/docs-internal/adr/ARCHITECTURE_V2_ALGORITHMS.md) and [`ARCHITECTURE_V2_1_UNIVERSAL_ANATOMY.md`](https://github.com/fallenclocks/backlot/blob/main/docs-internal/adr/ARCHITECTURE_V2_1_UNIVERSAL_ANATOMY.md).
+
+### How the 22 / 46 / 62 Bone Tiers Fit Together
+- **22 Core Bones:** Base `rage9_biped_v1` torso/head/arms/legs supported everywhere (`audit`, Studio, vanilla peds).
+- **46 Tier-1 Kit Bones:** `22` core + `24` standardized anatomical helper bones (`backlot_body_kit.py`: `FACIAL_*`, `AUX_*` chest/belly/pelvis/probe).
+- **62 Extended Canonical Bones:** `22` core + `2` hand prop sockets (`PH_L_Hand`, `PH_R_Hand`) + `38` finger phalanges (`blender-rig-spec.md`). Any extra `@role:aux.*` bones ride on top up to `256` tracks per `.bclip`.
 
 ---
 
@@ -71,7 +81,7 @@ Map your custom skeleton's bone names to canonical `@role:aux.*` tokens under `[
 | `@role:aux.wing_l`, `@role:aux.wing_r` | Appendage | Left/right wing roots/chains for fantasy morphologies. |
 | `@role:aux.cloth_hair` | Secondary Physics | Preserved cloth/hair helper bones excluded from aggressive overwrite masks. |
 
-> **Hard Unity Scale Invariant:** Backlot strictly enforces `local_scale: None` (`scale_uniform == 1.0`) on all animated facial and soft-tissue bone overrides to prevent RAGE skeleton shear/detachment artifacts. All tissue stretching uses translation/rotation on Tier 1 helper bones plus Tier 2 GPU `DeformFieldPod` vertex displacement.
+> **Unity Scale Rule:** Keep bone scale at `1.0` (`no per-frame scaling`) on all animated facial and soft-tissue bone overrides to prevent RAGE skeleton shear/detachment artifacts. Tissue stretching uses translation/rotation on Tier 1 helper bones (plus Tier 2 GPU vertex displacement once `VS2` is hooked live).
 
 ### 2.2 Declaring `[custom_landmarks.<name>]`
 
@@ -99,55 +109,9 @@ Each `[soft_tissue_profiles.<name>]` (`SoftTissueProfileSpec`) configures `Anato
   - `tier2_bulge_gain` *(default `1.0`)*: Gain multiplier for Tier 2 GPU `DeformFieldPod` (`RadialStretch` + `CorridorBulge`).
 - **Explicit Cluster Bindings (`clusters`):** Each entry (`SoftTissueClusterBinding`) binds a `role_token` (`@role:aux.*` or bone name) with `axis_local`, `max_displacement_m`, `max_rotation_deg`, `rotation_axis_local`, `gain`, and `phase_delay_sec`.
 
-### 2.4 Complete `body_profile.toml` Example
+### 2.4 Custom Anatomy Example (`body_profile.toml`)
 
-```toml
-#:schema ../../schemas/body_profile.schema.json
-schema_version = 1
-
-[body]
-id = "acme.universal-body-v2"
-name = "Acme Universal Custom Body"
-version = "2.1.0"
-
-[aux_bones]
-"@role:aux.chest_l" = "AUX_chest_L"
-"@role:aux.chest_r" = "AUX_chest_R"
-"@role:aux.glute_l" = "AUX_glute_L"
-"@role:aux.glute_r" = "AUX_glute_R"
-"@role:aux.belly" = "AUX_belly_C"
-"@role:aux.pelvis_ring_top" = "AUX_pelvis_orifice_T"
-"@role:aux.pelvis_ring_bot" = "AUX_pelvis_orifice_B"
-"@role:aux.pelvis_ring_l" = "AUX_pelvis_orifice_L"
-"@role:aux.pelvis_ring_r" = "AUX_pelvis_orifice_R"
-"@role:aux.labia_l" = "AUX_labia_L"
-"@role:aux.labia_r" = "AUX_labia_R"
-"@role:aux.sphincter_ring" = "AUX_sphincter_ring"
-"@role:aux.perineum" = "AUX_perineum"
-"@role:aux.genital_chain" = "AUX_genital_01"
-
-[custom_landmarks."acme.pelvic_entry"]
-parent_bone = "SKEL_Pelvis"
-offset_local_m = [0.0, -0.055, -0.095]
-forward_local = [0.0, 0.25, 0.968]
-up_local = [0.0, -0.968, 0.25]
-default_opening_radii_m = [0.018, 0.032]
-
-[soft_tissue_profiles.pelvic_primary]
-preset = "pelvic_vaginal"
-entry_radii_m = [0.018, 0.032]
-yield_threshold = 0.14
-compliance = 0.62
-viscoelastic_creep_sec = 0.28
-viscoelastic_rebound_sec = 0.40
-tier2_bulge_gain = 1.0
-clusters = [
-  { role_token = "@role:aux.labia_l", axis_local = [1.0, 0.0, 0.0], max_displacement_m = 0.014, max_rotation_deg = 12.0, rotation_axis_local = [0.0, 1.0, 0.0], gain = 1.0, phase_delay_sec = 0.02 },
-  { role_token = "@role:aux.labia_r", axis_local = [-1.0, 0.0, 0.0], max_displacement_m = 0.014, max_rotation_deg = -12.0, rotation_axis_local = [0.0, 1.0, 0.0], gain = 1.0, phase_delay_sec = 0.02 },
-  { role_token = "@role:aux.pelvis_ring_top", axis_local = [0.0, -1.0, 0.0], max_displacement_m = 0.012, max_rotation_deg = 0.0, gain = 0.9, phase_delay_sec = 0.0 },
-  { role_token = "@role:aux.perineum", axis_local = [0.0, 0.6, -0.8], max_displacement_m = 0.010, max_rotation_deg = 0.0, gain = 0.85, phase_delay_sec = 0.04 },
-]
-```
+See [Body & Wardrobe Overrides](/animators/body-wardrobe-override-guide/#2-standalone-drop-in-body_profiletoml--offline-mesh-calibration) for the full copy-pasteable `body_profile.toml` template (`[metrics_mm]`, `[aux_bones]`, `[custom_landmarks."acme.pelvic_entry"]`, `[soft_tissue_profiles.pelvic_primary]`, `[garment_refit]`). When authoring custom V2.1 bodies, map all orifice/perineal helper bones under `[aux_bones]` (including `@role:aux.pelvis_ring_*`, `@role:aux.labia_l/r`, `@role:aux.sphincter_ring`, and `@role:aux.perineum`) and define cluster bindings in `[soft_tissue_profiles.<name>]`.
 
 ---
 
@@ -210,86 +174,49 @@ Declare `contact_archetype` on `[sockets.<name>]` to activate specialized multi-
 
 ### 4.2 XPBD Chain Collision & Secondary Spring Settings
 
-Multi-bone appendage and soft-tissue chains (`@role:aux.genital_chain`, `@role:aux.tail_chain`, `@role:aux.chest_l/r`, `@role:aux.glute_l/r`) combine second-order `[[spring_bones]]` dynamics with XPBD distance/bending projection against actor torso, pelvis, and thigh capsules/ellipsoids so chains never clip through thighs or the pelvis during deep crouches or paired poses:
-
-```toml
-[[spring_bones]]
-id = "chest_left_soft"
-bone = "@role:aux.chest_l"
-target_role = "receiver"
-freq_hz = 4.2
-damping = 0.52
-max_offset_mm = 18.0
-max_rot_deg = 12.0
-soft_clamp = true
-adaptive_damping = true
-coupled_with = "@role:aux.chest_r"
-coupling_strength = 0.35
-```
+Multi-bone appendage and soft-tissue chains (`@role:aux.genital_chain`, `@role:aux.tail_chain`, `@role:aux.chest_l/r`, `@role:aux.glute_l/r`) combine second-order `[[spring_bones]]` dynamics with XPBD distance/bending projection against actor torso, pelvis, and thigh capsules/ellipsoids so chains never clip through thighs or the pelvis during crouches or paired poses (see [Body & Wardrobe Overrides](/animators/body-wardrobe-override-guide/) for the copy-pasteable `[[spring_bones]]` block):
 
 - Always set `target_role` on role-specific springs and `[[contact_drivers]]` so multi-actor scenes never bleed one actor's secondary motion onto another.
-- Use `soft_clamp = true` for smooth asymptotic `tanh` compression near `max_offset_mm`, and `adaptive_damping = true` to suppress high-frequency chatter during fast transitions.
-- Leave `squash_strength = 0.0` (default) on facial/orifice bones to uphold the unity-scale invariant (`local_scale: None`).
+- Use `soft_clamp = true` for smooth compression near `max_offset_mm`, and `adaptive_damping = true` to suppress high-frequency chatter during fast transitions.
+- Leave `squash_strength = 0.0` (default) on facial/orifice bones so bone scale stays at `1.0`.
 
 ---
 
-## 5. Baking `.bsdf` Local SDFs & Tier 1 Rigs in Blender (`backlot_body_kit.py`)
+## 5. Baking `.bsdf` Local SDFs & Tier 1 Rigs (`backlot_body_kit.py`)
 
-Use **`tools/blender/backlot_body_kit.py`** (both a Blender 4.x/5.3+ N-Panel add-on and a pure-Python headless CLI) to build, skin, and bake custom body packs:
-
-1. **Install in Blender:** `Edit -> Preferences -> Add-ons -> Install from Disk...` -> `tools/blender/backlot_body_kit.py`, then open **View3D -> Sidebar (`N`) -> Backlot Body Kit**.
-2. **1-Click Operators:**
-   - **Build Tier 1 Rig (`backlot.build_tier1_rig`):** Spawns the canonical `rage9_biped_v1` skeleton plus standardized Tier 1 facial and pelvic/chest/glute/chain helper bones.
-   - **Build Tier 1 Test Mannequin (`backlot.build_tier1_mannequin`):** Generates a smooth test mannequin (`dual`, `receiver`, or `initiator` variant) with recessed oral and pelvic corridors for rapid solver QA.
-   - **Bind Tier 1 Weights (`backlot.bind_tier1_weights`):** Transfers smooth C2 Wendland capsule-falloff skinning weights strictly normalized to RAGE's **4-bone/vertex limit** (`sum(w) == 1.0`, zero unweighted vertices).
-   - **Export Tier 1 Body Pack (`backlot.export_tier1_body_pack`):** Auto-measures directional `metrics_mm`, bakes binary `4,136`-byte `.bsdf` v1 grids (`sdfs/head_oral.bsdf`, `sdfs/pelvis_corridor.bsdf`) with FNV-1a-64 checksums, and writes a lint-clean `body_profile.toml`.
-3. **Headless CLI Mode:**
-   ```bash
-   python3 tools/blender/backlot_body_kit.py --build-test-pack /tmp/tier1_body_pack --variant dual
-   cargo run -p backlot-cli -- lint /tmp/tier1_body_pack/body_profile.toml --format json
-   ```
+For Blender add-on installation and headless CLI generation (`--build-test-pack`), see [Body & Wardrobe Overrides](/animators/body-wardrobe-override-guide/#generate-body_profiletoml--tier-1-rigs-automatically-zero-manual-measurement) and [tools/blender/README.md](https://github.com/fallenclocks/backlot/blob/main/tools/blender/README.md).
 
 ---
 
 ## 6. Graceful Tier 0 -> Tier 1 -> Tier 2 Degradation
 
-Every framework pack works across vanilla RAGE peds, partially rigged custom bodies, and full Tier 1 anatomical rigs without separate scene branches:
-
-| Tier | Rig Capabilities Present | Runtime Behavior |
+| Tier | Rig Capabilities Present | Behavior (Offline / Future `VS2`) |
 | :--- | :--- | :--- |
-| **Tier 0 (Vanilla / Base)** | Standard RAGE biped skeleton only (no custom `@role:aux.*` bones). | Corridor alignment, elliptical pre-entry funnel, keep-out hyperplane, whole-body IK, and CoM balance run at full fidelity; Tier 1 aux bindings gracefully no-op while Tier 2 GPU `DeformFieldPod` supplies smooth vertex-level stretch, bulge, indent, and drag. |
-| **Tier 1 (Auxiliary Helper Rig)** | Skeleton provides `@role:aux.*` ring/spreader/chain bones (or facial `sub1` bones). | `AnatomicalSoftTissueSolver` drives multi-bone parting, hinging, viscoelastic creep/rebound, and XPBD chain collision; Tier 2 GPU primitives automatically attenuate (`DEFORM_FLAG_MICRO_SURFACE_ONLY`) to micro-surface detail so Tier 1 + Tier 2 never double-deform. |
-| **Tier 2 (GPU Vertex Deform)** | Exact 64-byte `DeformFieldPod` (`backlot_tier2_deform.hlsl`, DXIL/SPIR-V) with `DEFORM_FLAG_ANISOTROPIC_ELLIPSE` (`1 << 2`). | Bit-matched CPU/GPU `RadialStretch` (`aux_vec = [inner_radius_m, rx_ratio, rz_ratio]`), `CorridorBulge`, `SurfaceIndent`, and `SurfaceDrag` deform the live mesh smoothly at 60–120 Hz. |
+| **Tier 0 (Vanilla / Base)** | Standard RAGE biped skeleton only (no custom `@role:aux.*` bones). | Corridor alignment, elliptical funnel, keep-out hyperplane, and whole-body IK run; Tier 1 aux bindings no-op. Tier 2 GPU `DeformFieldPod` vertex deform is **`offline-only`** until `VS2` G-buffer hook lands. |
+| **Tier 1 (Auxiliary Helper Rig)** | Skeleton provides `@role:aux.*` ring/spreader/chain bones (or facial `sub1` bones). | `AnatomicalSoftTissueSolver` drives bone-level parting, hinging, creep/rebound, and XPBD chain collision; bone overrides push live (`wired-but-unverified`). |
+| **Tier 2 (GPU Vertex Deform — `offline-only`)** | 64-byte `DeformFieldPod` (`backlot_tier2_deform.hlsl`, DXIL/SPIR-V). | Evaluates `RadialStretch`, `CorridorBulge`, `SurfaceIndent`, and `SurfaceDrag` in offline compute tests (`global_deform_queue()` has no live RAGE G-buffer reader yet — see [#20](https://github.com/fallenclocks/backlot/issues/20)). |
 
 ---
 
 ## 7. Validation & Conformance Checklist
 
-Before publishing a custom body or framework pack:
+```powershell
+# 1. Lint body_profile.toml and manifest.toml
+cargo run -p backlot-cli -- lint packs\<your.pack>\body_profile.toml --format json; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+cargo run -p backlot-cli -- lint packs\<your.pack>\manifest.toml --format json; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-1. **Lint `body_profile.toml` and `manifest.toml`:**
-   ```bash
-   cargo run -p backlot-cli -- lint packs/<your.pack>/body_profile.toml --format json
-   cargo run -p backlot-cli -- lint packs/<your.pack>/manifest.toml --format json
-   ```
-2. **Audit across body-size stress matrix (`5'0" Skinny` to `6'5" Heavy`):**
-   ```bash
-   cargo run -p backlot-cli -- audit packs/<your.pack> --matrix fast --render-sheet /tmp/audit_sheets --format json
-   ```
-3. **Verify in 3D Live Studio or Live Game (`[F9]`):** Preview corridor splines, keep-out planes, elliptical openings, and `GarmentRefitMode` compression via `backlot-cli studio` (`127.0.0.1:7878`) or the in-game `[F9]` Body Calibrator.
+# 2. Audit across body-size stress matrix (5'0" Skinny to 6'5" Heavy)
+cargo run -p backlot-cli -- audit packs\<your.pack> --matrix fast --render-sheet .\out\audit_sheets --format json
+```
+
+Preview 22-bone proxy rigs & `GarmentRefitMode` in 3D Live Studio (`cargo run -p backlot-cli -- studio --packs-dir .\packs`), or test `.bmesh`/morphs in Blender OpenGL and in-game DX12 `DebugCutawayOnly` (`[F9]`).
 
 ---
 
-## 8. VS3 Live `fiDevice` VFS, NPC Surface Inspection & Zero-Graft Native Mode
+## 8. Planned VS3 `fiDevice` VFS & NPC Grafting (`offline-only`)
 
-Backlot **VS3** (`crates/backlot-vfs`, `crates/backlot-stage::npc_graft`) preserves every NPC's native head, hair, face, voice, and outer wardrobe while dynamically equipping or binding modular anatomical corridors:
+Backlot **VS3** (`crates/backlot-vfs`, `crates/backlot-stage::npc_graft`, currently `offline-only` pending [#21](https://github.com/fallenclocks/backlot/issues/21)) is designed to layer custom bodies onto vanilla NPCs without touching `.rpf` archives:
+1. Preloaded immutable RSC7 overrides (`BacklotFiDevice`) + lazy XML delta patching for `metapeds.ymt`.
+2. CPU-side staged `bodies_lower` / `bodies_upper` surface inspection + skin-matched modular grafting (or automatic `ZeroGraftNativeBind` when a target mesh already models >= 12 corridor vertices).
 
-1. **Zero-Alloc `BacklotFiDevice` & Lazy Tree-Preserving `.ymt` Patching:**
-   - Mounted `.ydd`/`.yft`/`.ytd` RSC7 overrides (`parse_rsc7_header`) are preloaded on mount into immutable `Arc<[u8]>` buffers so RAGE `pgStreamer` `read_bulk` calls perform **zero** file opens or heap allocations.
-   - `[[meta_patches]]` targeting unmounted vanilla files (such as `common:/data/metapeds.ymt`) are stored as `PendingMetaPatchRule` entries and composed lazily at `BacklotFiDevice::open_with_base` via `patch_rage_xml_preserving_tree`, preserving attributes, comments, and nested `<Item>` subtrees without shadowing base game files.
-2. **Dynamic Nearby NPC Surface Inspection (`inspect_npc_surface_from_staged_mesh`):**
-   - Inspects CPU-staged `bodies_lower` / `bodies_upper` vertices captured at `fiDevice`/`RSC7` stream-in (never loose `lowr` trousers or synchronous DX12 VRAM readbacks) in `SKEL_Pelvis`-local coordinates alongside `crSkeleton` `sub1` mouth landmarks in `SKEL_Head`-local space.
-   - Extracts `pelvis_anterior_m`, `pelvis_posterior_m`, `pelvis_half_width_m`, `perineal_z_offset_m`, `proportion_scale`, and `oral_mouth_center_head_local`.
-3. **Skin-Matched Modular `.ydd` Grafting vs. GTA VI Zero-Graft Binding (`plan_npc_modular_graft`):**
-   - For unmodified RDR2 NPCs lacking interior corridors, attaches `ModularGraftComponentSpec` modules inheriting `PedNativeSkinShaderBinding` (`palette_hash`, `tint0..2`, `albedo_tex_hash`, `normal_tex_hash`, `material_tex_hash`, `wetness_norm`) directly from the ped's live shader state.
-   - When `native_corridor_vertex_count >= NATIVE_MODELED_CORRIDOR_MIN_VERTICES` (12) — e.g. GTA VI RAGE 9 native modeled bodies — or when a Tier 1 custom body is already bound, automatically returns `ModularGraftDecision::ZeroGraftNativeBind` so VS2 GPU deformers and corridors bind directly onto native vertices.
+For implementation details, see [Universal Architecture](/contributing/architecture/) and [Native Deformation (VS2)](/contributing/native-deformation-and-rendering/).

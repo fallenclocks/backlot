@@ -5,8 +5,8 @@ description: "Complete per-function Lua 5.4 host.* API reference (93 functions) 
 
 > **SDK Version:** `v0.12` (93 `host.*` APIs · 27 hooks) · **Runtime:** Hardened Lua 5.4 (`mlua`) · **IDE Autocomplete:** [`types/backlot.lua`](https://github.com/fallenclocks/backlot/blob/main/types/backlot.lua)
 >
-> Looking for copy-pasteable examples? See the **[Lua 5.4 Modder Cookbook](/plugins/lua-cookbook/)** (`11` CI-tested genre recipes).  
-> Looking for C-ABI v0.12 / C++17 / Rust bindings or sandbox security details? See the [Plugin SDK Guide](/plugins/plugin-sdk-guide/).  
+> Looking for copy-pasteable examples? See the **[Lua 5.4 Modder Cookbook](/plugins/lua-cookbook/)** (`14` CI-tested genre recipes).  
+> Looking for C-ABI v0.12 / C++17 / Rust bindings, `plugin.toml` / `menu.toml`, or storage tradeoffs? See the [Plugin SDK Guide](/plugins/plugin-sdk-guide/).  
 > Looking for zero-code body/wardrobe override packs & `.bsdf` baking? See [Body & Wardrobe Overrides](/animators/body-wardrobe-override-guide/).
 
 ---
@@ -21,9 +21,10 @@ Install the **Lua Language Server (LuaLS)** extension and drop [`types/backlot.l
 
 * **Available stdlibs:** `table`, `string` *(excluding pattern functions `find`/`match`/`gmatch`/`gsub`)*, `utf8`, `math`.
 * **Disabled globals:** `io`, `os`, `package`, `debug`, `coroutine`, `require`, `dofile`, `loadfile`, `load`, `collectgarbage`, `pcall`, `xpcall`, `warn`, plus `__gc` / `__close` metamethods. Use `host.import("rel/file.lua")` for multi-file plugins.
+* **Working without `pcall` and `string.match`:** Use `host.intern` hashes for exact ID/topic comparisons, `string.sub` / `string.byte` / `string.lower` for plain string slicing, and `if x then ... end` checks instead of `pcall`. (If a runtime error occurs, Backlot's circuit breaker catches it cleanly and rolls back staged actions.)
 * **Budgets & Caps:** `4 MiB` Lua heap limit · per-tier instruction budgets (**`50,000`** for `on_tick_1hz` & event hooks, **`10,000`** for 20 Hz `on_tick_sim`, **`3,000`** for opt-in `on_frame` requiring `capabilities = ["on_frame"]` in `plugin.toml`) · `64` staged actions per callback (`MAX_STAGED_ACTIONS`) · `1,024` bytes max key length (`MAX_INTERN_KEY_LEN`) · `4,096` bytes max cosave value.
 * **Transactional Rollback:** All mutating/UI calls (`queue_trigger_scene`, `set_custom_meter`, `register_*`, `acquire_lease`, etc.) are **staged** and only committed if the chunk or hook returns cleanly without error or budget exhaustion.
-* **Hook Return Values:** Return `"handled"` to stop lower-priority plugins from receiving the event, or `"pass_through"` (or `nil`) to continue propagation. Pre-resolution mutable event hooks (`on_actor_damaged`, `on_melee_impact`, `on_weapon_fired`, `on_shocking_event`) also accept `"allow"`, `"modify"`, or `"cancel"` (or a field-override table).
+* **Hook Return Values:** Return `"handled"` to stop lower-priority plugins from receiving the event, or `"pass_through"` (or `nil`) to continue propagation. Pre-resolution mutable event hooks (`on_actor_damaged`, `on_melee_impact`, `on_weapon_fired`, `on_shocking_event`) also accept `"allow"`, `"modify"`, or `"cancel"` (or a field-override table — see [Mutable Event Interception](#mutable-event-interception-fields--verdicts)).
 * **Tick Epoch Guard:** Every hook receives `ev` (`ev.tick`, `ev.scene_handle`, `ev.actor_handle`, `ev.param_hash`, `ev.payload_hash`, `ev.delta_sec`, `ev.delta_ms`). Never cache `ev` across ticks—reading a stale `ev` raises an error.
 
 ---
@@ -37,8 +38,8 @@ Install the **Lua Language Server (LuaLS)** extension and drop [`types/backlot.l
 | `host.log(level, msg)` | `level: string`, `msg: string` | `boolean` | Writes a non-transactional structured log entry (`"debug"`, `"info"`, `"warn"`, `"error"`) to `logs/backlot.log` (preserved even if the callback errors/rolls back). |
 | `host.verify_view_epoch(view_tick)` | `view_tick: integer` | `boolean` | Explicitly asserts `view_tick` matches the currently executing hook tick; throws a runtime error on stale ticks. |
 | `host.import(rel_path)` | `rel_path: string` | `any` | Loads and evaluates a sibling Lua file inside your plugin directory (`<= 2 MiB`, text-only, path-traversal blocked, circular imports rejected). |
-| `host.get_save_data(key)` | `key: string` | `string \| nil` | Reads a string from this plugin's isolated namespace in the current save slot's `GTASIM1` sidecar file. |
-| `host.set_save_data(key, value)` | `key: string`, `value: string` (`<= 4096 B`) | `boolean` | Persists a string in this plugin's `GTASIM1` cosave namespace (up to 256 keys per plugin). Returns `false` on empty key or oversized value. |
+| `host.get_save_data(key)` | `key: string` | `string \| nil` | Reads a string from this plugin's isolated namespace in the current save slot's `GTASIM1` sidecar file. *(Offline-only live today: the in-game session does not write or load `GTASIM1` sidecars yet, so saved values last until game exit; for disk persistence today, use `host.setting_get` / `host.write_mod_file`.)* |
+| `host.set_save_data(key, value)` | `key: string`, `value: string` (`<= 4096 B`) | `boolean` | Stores a string in this plugin's `GTASIM1` cosave namespace (up to 256 keys per plugin; `false` on empty key or oversized value). *(Offline-only live today: lasts only for the current process until sidecar save/load is wired.)* |
 | `host.emit_event(topic, actor?, payload?)` | `topic: string`, `actor?: integer`, `payload?: string \| integer` | `boolean` | Publishes an async inter-plugin event dispatched to all plugins defining `on_custom_event(ev)` (`ev.param_hash` = topic hash, `ev.payload_hash` = payload hash). |
 | `host.export(fn_name, callback)` | `fn_name: string`, `callback: function` | `boolean` | Registers a synchronous host-mediated RPC export callable by other plugins via `host.call_export`. |
 | `host.call_export(plugin_id, fn_name, payload?)` | `plugin_id, fn_name: string \| integer`, `payload?: string` | `boolean, string \| nil, string` | Calls another plugin's exported RPC synchronously (`ok, result_or_nil, status_str`). Re-entrant cycles return `"busy"`. |
@@ -115,14 +116,14 @@ end
 | `host.direct_touch_impulse(scene_handle, actor_handle, bone_name, ix, iy, iz)` | `scene_handle: integer`, `actor_handle: integer`, `bone_name: string`, `ix, iy, iz: number` | `boolean` | Injects a bounded linear impulse (`N*s`) via Direct Touch, triggering Euphoria compliance above threshold. |
 | `host.upsert_tether(scene_handle, tether_id, actor_handle, bone_name, ax, ay, az, max_length_m, compliance?, unilateral?, rope_slot?)` | `scene_handle: integer`, `tether_id: integer`, `actor_handle: integer`, `bone_name: string`, `ax, ay, az, max_length_m: number` | `boolean` | Creates or updates an XPBD distance tether constraining `bone_name` to `[ax, ay, az]`. |
 | `host.remove_tether(scene_handle, tether_id)` | `scene_handle: integer`, `tether_id: integer` | `boolean` | Removes an active XPBD tether constraint by ID. |
-| `host.get_environment()` | — | `{ weather_hash, precipitation, wetness, time_of_day_sec, ambient_light, interior_id, ground_material_hash }` | Reads live weather, precipitation/wetness, time-of-day, lighting, interior, and ground surface telemetry (`VS4`). |
-| `host.trigger_euphoria(actor_handle, preset_str, duration_ms, stiffness?)` | `actor_handle: integer`, `preset_str: string`, `duration_ms: integer`, `stiffness?: number` | `boolean` | Triggers a NaturalMotion / Euphoria stiffness preset (`1..=30000` ms, `stiffness` default `0.45`). |
-| `host.apply_actor_impulse(actor_handle, ix, iy, iz, bone_name?)` | `actor_handle: integer`, `ix, iy, iz: number`, `bone_name?: string` | `boolean` | Applies a safety-clamped (`<= 120 N*s`) linear impulse to an actor or specific bone. |
-| `host.set_wanted_level(level)` | `level: integer` (`0..=6`) | `boolean` | Requests escalating or clearing the active RAGE police wanted level (`0..=6`). |
-| `host.emit_shocking_event(event_type_str, x, y, z, radius_m, source_actor?)` | `event_type_str: string`, `x, y, z, radius_m: number`, `source_actor?: integer` | `boolean` | Emits a composable shocking/awareness event at `[x, y, z]` (`radius_m in 0..=250`). |
-| `host.instruct_ped_reaction(actor_handle, reaction_str, target_actor?)` | `actor_handle: integer`, `reaction_str: string`, `target_actor?: integer` | `boolean` | Instructs an NPC to enter a named reaction (`"flee"`, `"investigate"`, `"dialogue"`, `"calm"`). |
-| `host.get_world_reputation()` | — | `integer` | Returns the live player / world reputation (Honor) score (`-320..=320`). |
-| `host.adjust_world_reputation(delta)` | `delta: integer` (`-1000..=1000`, non-zero) | `boolean` | Adjusts the live player / world reputation (Honor) score. |
+| `host.get_environment()` | — | `{ weather_hash, precipitation, wetness, time_of_day_sec, ambient_light, interior_id, ground_material_hash }` | Reads weather, wetness, time-of-day, lighting, interior, and ground surface telemetry (`VS4`, see [RAGE World Primitives SDK](/plugins/rage-world-primitives-sdk/)). *(Offline-only live today: never populated by live capture.)* |
+| `host.trigger_euphoria(actor_handle, preset_str, duration_ms, stiffness?)` | `actor_handle: integer`, `preset_str: string`, `duration_ms: integer`, `stiffness?: number` | `boolean` | Triggers a NaturalMotion / Euphoria stiffness preset (`1..=30000` ms, `stiffness` default `0.45`). *(Offline-only live today: recording stub.)* |
+| `host.apply_actor_impulse(actor_handle, ix, iy, iz, bone_name?)` | `actor_handle: integer`, `ix, iy, iz: number`, `bone_name?: string` | `boolean` | Applies a safety-clamped (`<= 120 N*s`) linear impulse to an actor or specific bone (`VS4`). *(Offline-only live today.)* |
+| `host.set_wanted_level(level)` | `level: integer` (`0..=6`) | `boolean` | Requests escalating or clearing the active RAGE police wanted level (`0..=6`; RDR2 and GTA V clamp effective stars to `5`). *(Wired-but-unverified live.)* |
+| `host.emit_shocking_event(event_type_str, x, y, z, radius_m, source_actor?)` | `event_type_str: string`, `x, y, z, radius_m: number`, `source_actor?: integer` | `boolean` | Emits a composable shocking/awareness event at `[x, y, z]` (`radius_m in 0..=250`). *(Offline-only live today: recording stub.)* |
+| `host.instruct_ped_reaction(actor_handle, reaction_str, target_actor?)` | `actor_handle: integer`, `reaction_str: string`, `target_actor?: integer` | `boolean` | Instructs an NPC to enter a named reaction (`"flee"`, `"investigate"`, `"dialogue"`, `"calm"`). *(Offline-only live today: live no-op.)* |
+| `host.get_world_reputation()` | — | `integer` | Returns the world / Honor reputation score (`-320..=320`). *(Offline-only live today: always `0` because live capture does not read Honor yet.)* |
+| `host.adjust_world_reputation(delta)` | `delta: integer` (`-1000..=1000`, non-zero) | `boolean` | Adjusts the world / Honor reputation score. *(Offline-only live today: live no-op.)* |
 | `host.submit_scene_input(scene_handle, role, action)` | `scene_handle: integer`, `role: string`, `action: string` | `boolean` | Submits a branch/window action (e.g., `"melee_counter"`, `"escalate"`, `"break_free"`) matching an active scene edge or `branch_input` window. |
 | `host.jump_to_node(scene_handle, node_id, opts?)` | `scene_handle: integer`, `node_id: string`, `opts?: { match_mode?: "none" \| "best_pose" \| "match_phase" }` | `boolean` | Transitions an active scene directly to a specific node ID with crossfade blending and optional entry pose/phase matching. |
 | `host.set_scene_phase_warp(scene_handle, profile)` | `scene_handle: integer`, `profile: "linear" \| "snap_apex" \| "heavy_impact" \| "beat_synced" \| 0..3` | `boolean` | Sets the phase-warp cadence profile for an active scene. |
@@ -142,14 +143,14 @@ end
 | :--- | :--- | :--- | :--- |
 | `host.get_player()` | *(none)* | `integer \| nil` | Returns the player's opaque 64-bit `EntityHandle`. |
 | `host.get_lock_on_target()` | *(none)* | `integer \| nil` | Returns the NPC the player is currently focusing/targeting (L2 lock-on). |
-| `host.get_wanted_level()` | *(none)* | `integer` (`0..=5`) | Returns the player's current police wanted level. |
+| `host.get_wanted_level()` | *(none)* | `integer` (`0..=6`) | Returns the player's current police wanted level (`0..=5` in RDR2/GTA V). *(Offline-only live today: live capture reads `0`.)* |
 | `host.query_actor(actor_handle)` | `actor_handle: integer` | `ActorQueryResult \| nil` | Returns `{ actor_handle, health_norm, stamina_norm, in_scene, flags, region_hash, pos = { x, y, z } }`. `flags` bitmask: `1=IS_PLAYER`, `2=IN_COMBAT`, `4=RAGDOLL`, `8=IN_VEHICLE`, `16=DEAD`, `32=DOWNED`, `64=MASKED`, `128=LETHAL_PENDING`. |
 | `host.find_nearby_actors(x, y, z, radius_m)` | `x, y, z, radius_m: number` | `NearbyActorResult[]` | Returns up to **64** actors within `radius_m`, sorted closest-first. Each row has `{ actor_handle, dist_m, health_norm, stamina_norm, in_scene, flags, pos }`. |
-| `host.get_custom_meter(actor_handle, key)` | `actor_handle: integer`, `key: string` | `number \| nil` | Reads any `backlot-cast` custom meter (persisted across saves for Promoted/VIP actors). |
+| `host.get_custom_meter(actor_handle, key)` | `actor_handle: integer`, `key: string` | `number \| nil` | Reads any `backlot-cast` custom meter (`offline-only` for cross-save persistence today). |
 | `host.set_custom_meter(actor_handle, key, value, decay?, min?, max?)` | `actor_handle: integer`, `key: string`, `value: number`, `decay?: number`, `min?: number`, `max?: number` | `boolean` | Creates or updates a custom meter (`decay` defaults to `0.0`, `min = 0.0`, `max = 1.0`). Great for composure, stamina, warmth, intoxication, mana, or trust gauges. |
 | `host.get_core_meter(actor_handle, meter)` | `actor_handle: integer`, `meter: "health" \| "stamina" \| "comfort" \| "stress" \| "engagement" \| 0..4` | `number \| nil` | Reads a normalized core meter (`0.0..=1.0`) for `actor_handle`, or `nil` if absent. |
 | `host.get_vehicles()` | *(none)* | `VehicleQueryResult[]` | Lists vehicles in the current snapshot: `{ handle, model_hash, class_hash, seat_count, occupant_count, x, y, z, engine_running, locked }`. |
-| `host.get_game_clock()` | *(none)* | `number` | Continuous in-game clock in seconds (survives save/load and advances across sleep/time-skips). |
+| `host.get_game_clock()` | *(none)* | `number` | Continuous in-game clock in seconds. *(Offline-only live today: never written by live capture yet.)* |
 | `host.get_delta_sec()` | *(none)* | `number` | Returns the current tick's elapsed simulation delta in seconds (framerate-independent timing helper; also available as `ev.delta_sec` / `ev.delta_ms`). |
 | `host.get_world_tick()` | *(none)* | `integer` | Returns the current simulation world tick (`u64` bitcast to `i64`). |
 
@@ -165,7 +166,7 @@ end
 | `host.has_entity_tag(actor_handle, tag)` | `actor_handle: integer`, `tag: string` | `boolean` | Fast O(N) membership check for a specific entity/status tag. |
 | `host.get_wearables(actor_handle)` | `actor_handle: integer` | `WearablesResult \| nil` | Returns `{ bits, hat, glasses, mask, jacket, gloves, bag, exposed_torso, exposed_lower, uniform, outfit_hash, bolo_match }`. |
 | `host.set_wearable(actor_handle, wearable_name, equipped, prop_hash?)` | `actor_handle: integer`, `wearable_name: string`, `equipped: boolean`, `prop_hash?: integer` | `boolean` | Runtime toggle for `"hat"`, `"glasses"`, `"mask"`, `"jacket"`, `"gloves"`, `"bag"`, `"exposed_torso"`, `"exposed_lower"`, `"uniform"`. Removing described items immediately reduces police BOLO recognition. |
-| `host.get_police_bolo(actor_opt?)` | `actor_opt?: integer` | `PoliceBoloResult` | Returns `{ active, described_wearables, recognition_confidence, match_score }` for `actor_opt` (defaults to the player). |
+| `host.get_police_bolo(actor_opt?)` | `actor_opt?: integer` | `PoliceBoloResult` | Returns `{ active, described_wearables, recognition_confidence, match_score }` for `actor_opt` (defaults to the player). *(Offline-only live today: never populated by live capture.)* |
 | `host.trace_anim_layers(actor_handle)` | `actor_handle: integer` | `AnimLayerTraceEntry[]` | Debugging superpower: returns `{ pack_id, layer_id, slot, priority, matched, selected, reason }` explaining exactly why every `[[anim_layers]]` rule won or lost on this actor. |
 
 ---
@@ -205,24 +206,50 @@ end
 
 ---
 
-## 6C. Hook Callbacks Not Covered by a Recipe
+## 6C. Complete Hook Callback Reference (All `27` Hooks)
 
-A hook is a global function with the hook's name; define it and the sandbox calls it with `ev` (see **Tick Epoch Guard** above). There are `27` hooks. The [Lua 5.4 Modder Cookbook](/plugins/lua-cookbook/) shows the common ones in use; these seven appear in no recipe, so they are documented here. The full list with ids is in [`types/backlot.lua`](https://github.com/fallenclocks/backlot/blob/main/types/backlot.lua) and [`docs/llms-full.txt`](/llms-full.txt).
+A hook is a global function with the hook's name; define it and the sandbox calls it with `ev` (see **Tick Epoch Guard** above). Every `HookKind` (`0..=26`) is listed below with its runtime status today from `crates/backlot-runtime/src/lib.rs` and [`ROADMAP.md` — Known Gaps](/contributing/roadmap/#known-gaps). **No hook is `live-verified` yet.**
 
-The last column says what the runtime does today. It was read from the dispatch code in `crates/backlot-runtime/src/lib.rs` and the live backend, and uses the status labels defined in [`ROADMAP.md`](/contributing/roadmap/#status-labels). No hook has been verified in the running game.
+| Id | Callback | When it fires / `ev` payload | In the game today |
+| :---: | :--- | :--- | :--- |
+| `0` | `on_scene_start(ev)` | Scene enters active playback (`ev.scene_handle`, `ev.actor_handle`). | `wired-but-unverified` |
+| `1` | `on_scene_end(ev)` | Scene finishes or aborts (`ev.scene_handle`, `ev.actor_handle`). | `wired-but-unverified` |
+| `2` | `on_input_override(ev)` | Reserved input-override hook. No runtime dispatch site. | **Never fires today** |
+| `3` | `on_tick_1hz(ev)` | Fixed `1 Hz` periodic tick (`50,000` instr budget; `ev.delta_sec`). | `wired-but-unverified` |
+| `4` | `on_l2_prompt(ev)` | Focus/lock-on target changed (`ev.actor_handle` = new target or `0`). | `wired-but-unverified` |
+| `5` | `on_prompt_selected(ev)` | Player confirms a prompt (`ev.param_hash` = prompt ID hash). | `wired-but-unverified` |
+| `6` | `on_radial_selected(ev)` | Player picks a radial slice (`ev.param_hash` = action hash). | `wired-but-unverified` |
+| `7` | `on_menu_action(ev)` | User clicks action or edits toggle/slider in `BacklotMenu` (`ev.param_hash` = item ID hash). | `wired-but-unverified` |
+| `8` | `on_custom_event(ev)` | Dispatched when any plugin calls `host.emit_event` (`ev.param_hash` = topic, `ev.payload_hash` = payload). | `wired-but-unverified` |
+| `9` | `on_witness_alert(ev)` | Bystander (`ev.scene_handle`) spots `ev.actor_handle` within `30 m` (`ev.param_hash` = tag hash, 10s cooldown). | `offline-only` (live capture omits witnesses) |
+| `10` | `on_pre_death(ev)` | Actor hits lethal-interception floor (`LETHAL_PENDING` flag). | `offline-only` (flag set by `MockBridge` only) |
+| `11` | `on_consequence_resolve(ev)` | Winning consequence selected (`ev.param_hash` = consequence hash). | `offline-only` (requires `on_pre_death`) |
+| `12` | `on_handoff(ev)` | Winning consequence requests a `handoff_scene` (`ev.param_hash` = scene hash). | `offline-only` (requires `on_pre_death`) |
+| `13` | `on_game_timer(ev)` | Scheduled `host.set_game_timer` fires (`ev.param_hash` = key hash). | `offline-only` (`game_clock_sec` not captured live) |
+| `14` | `on_hotkey(ev)` | Registered `HotkeyRegistry` binding pressed (`ev.param_hash` = action ID hash). | `wired-but-unverified` |
+| `15` | `on_tick_sim(ev)` | Fixed `20 Hz` tick (`10,000` instr budget; `ev.delta_sec`, `ev.delta_ms`). | `wired-but-unverified` |
+| `16` | `on_frame(ev)` | Per-frame tick (`3,000` instr budget; requires `capabilities = ["on_frame"]` in `plugin.toml`). | `wired-but-unverified` |
+| `17` | `on_garment_state_changed(ev)` | Garment slot state transitions (`ev.param_hash` = slot/state encoding). | `wired-but-unverified` (scene garment ops only) |
+| `18` | `on_approach_failed(ev)` | Stage 1 far-actor approach times out or is blocked (`ev.scene_handle`). | `wired-but-unverified` |
+| `19` | `on_actor_damaged(ev)` | **Mutable** pre-damage event interception (see `MutableHookEventView` below). | `offline-only` (no live damage source yet) |
+| `20` | `on_melee_impact(ev)` | **Mutable** pre-melee-contact event interception. | `offline-only` (no live melee source yet) |
+| `21` | `on_weapon_fired(ev)` | **Mutable** pre-weapon-fire event interception. | `offline-only` (no live weapon source yet) |
+| `22` | `on_entity_created(ev)` | Actor first seen in snapshot (`ev.actor_handle`, `ev.param_hash` = model hash). | `wired-but-unverified` |
+| `23` | `on_entity_removed(ev)` | Actor leaves snapshot (`ev.actor_handle`). | `wired-but-unverified` |
+| `24` | `on_shocking_event(ev)` | **Mutable** AI/shocking event interception (`ev.event_type_hash`, `ev.radius_m`). | Fires only for plugin-injected events today |
+| `25` | `on_physical_impact(ev)` | Reserved since C-ABI v0.10 for physical bump impacts. No runtime dispatch site. | **Never fires today** |
+| `26` | `on_world_event(ev)` | Reserved since C-ABI v0.10 for world/witness/law events. No runtime dispatch site. | **Never fires today** |
 
-| Callback (`HookKind` id) | When it fires | `ev` payload | In the game today |
-| :--- | :--- | :--- | :--- |
-| `on_input_override(ev)` (`2`) | Reserved for intercepting a player input action. The runtime tick has no dispatch site for it; it runs only when an embedder dispatches the hook directly through `RuntimeHost::dispatch_hook`, as tests do. | Whatever the dispatcher passes. By convention `ev.param_hash` is the input action hash. | Never fires. |
-| `on_l2_prompt(ev)` (`4`) | Once each time the player's lock-on / interaction focus target changes, including the change to "no target". Prompt pagination returns to the first page at the same moment. | `ev.actor_handle` is the newly focused actor, or `0` when focus was lost. `ev.scene_handle` and `ev.param_hash` are `0`. | wired-but-unverified: the live snapshot fills the focus target. |
-| `on_witness_alert(ev)` (`9`) | When the 1 Hz cast simulation reports that a bystander saw an actor in an active scene that carries a witness tag. The witness must have line of sight, be within `30 m`, not be a participant in the scene, and not be the player, dead, downed or ragdolled. The same witness, subject and tag are not reported again for `10 s`. | `ev.scene_handle` is the **witness** actor handle (this hook reuses the field; it is not a scene id). `ev.actor_handle` is the subject actor handle. `ev.param_hash` is the witness tag hash. | offline-only: the live snapshot never supplies witness records, so it fires on the mock bridge only. |
-| `on_entity_created(ev)` (`22`) | On a tick where an actor handle is in the world snapshot and was not in the previous one. Dispatched only while at least one plugin listens; actors that appeared before then are not replayed. | `ev.actor_handle` is the new actor. `ev.param_hash` is its archetype (model) hash. `ev.scene_handle` is `0`. | wired-but-unverified |
-| `on_entity_removed(ev)` (`23`) | On a tick where an actor handle from the previous snapshot is no longer present. | `ev.actor_handle` is the removed actor. `ev.param_hash` and `ev.scene_handle` are `0`. | wired-but-unverified |
-| `on_physical_impact(ev)` (`25`) | Reserved since C-ABI v0.10 for actor contact / bump impacts. A plugin can register it, but the runtime has no dispatch site. | Not defined yet. | Never fires. |
-| `on_world_event(ev)` (`26`) | Reserved since C-ABI v0.10 for world, witness, law and atmosphere events. A plugin can register it, but the runtime has no dispatch site. | Not defined yet. | Never fires. |
+### Mutable Event Interception Fields & Verdicts
+
+The four mutable hooks (`on_actor_damaged`, `on_melee_impact`, `on_weapon_fired`, `on_shocking_event`) receive a `MutableHookEventView` userdata `ev`:
+
+* **Read-only fields:** `ev.tick`, `ev.kind`, `ev.actor_handle` (alias for `target_actor` or `source_actor`), `ev.scene_handle` (`0`), `ev.param_hash` (alias for `event_type_hash`), `ev.payload_hash` (alias for `payload_u64`).
+* **Mutable fields:** `ev.event_type_hash`, `ev.flags`, `ev.source_actor`, `ev.target_actor`, `ev.payload_u64`, `ev.radius_m` (`>= 0`), `ev.amount`, `ev.pos = { x = ..., y = ..., z = ... }`.
+* **Return verdicts:** Return `"allow"` (or `"pass_through"`), `"cancel"` (or `"drop"` / `"handled"` to veto), `"modify"` (commit direct mutations on `ev.*`), or return a partial override table (e.g., `{ verdict = "modify", amount = ev.amount * 0.5, radius_m = 4.0 }`). See **Recipe 12** in the [Lua 5.4 Modder Cookbook](/plugins/lua-cookbook/).
 
 ---
 
 ## Next: Complete Genre Cookbook
 
-Ready to copy-paste working patterns? See the **[Lua 5.4 Modder Cookbook](/plugins/lua-cookbook/)** for `11` CI-tested Lua 5.4 recipes covering dynamic scene triggers, defeat handoffs, custom meters, wearables/BOLO, VIP companions, 20 Hz ticks, corridor grappling, body/wardrobe overrides, and native hold prompts.
+Ready to copy-paste working patterns? See the **[Lua 5.4 Modder Cookbook](/plugins/lua-cookbook/)** for `14` CI-tested Lua 5.4 recipes covering dynamic scene triggers, defeat handoffs, custom meters, wearables/BOLO, VIP companions, 20 Hz ticks, corridor grappling, body/wardrobe overrides, native hold prompts, mutable damage interception, sync RPC, and direct clips + 3D audio.

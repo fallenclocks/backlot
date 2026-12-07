@@ -1,5 +1,5 @@
 ---@meta
---- Backlot Lua 5.4 Plugin SDK Type Definitions (C-ABI v0.11 / SDK v0.11)
+--- Backlot Lua 5.4 Plugin SDK Type Definitions (C-ABI v0.12 / SDK v0.12)
 --- Drop this file into your editor workspace (VS Code / Cursor / Neovim with LuaLS)
 --- for full autocomplete, inline hover documentation, and static type checking.
 ---

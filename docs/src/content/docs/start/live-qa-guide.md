@@ -1,44 +1,62 @@
 ---
 title: "Live QA Guide"
-description: "Running a Backlot build in RDR2 Story Mode, backlot-cli live commands, native trace reading, and evidence recording."
+description: "Building Backlot.asi + version.dll for RDR2 Story Mode, backlot-cli live commands, native trace reading, and automated live cycle."
 ---
 
-How to run a Backlot build inside RDR2 Story Mode, drive it from the command line, and record what you saw. `backlot-cli live cycle` automates these steps (with an initial `10/10` pass archived in [`docs-internal/evidence/2026-12-06-rdr2-live-cycle/`](https://github.com/fallenclocks/backlot/tree/main/docs-internal/evidence/2026-12-06-rdr2-live-cycle)).
+How to build and deploy Backlot into **RDR2 Story Mode (`RDR2.exe`)**, drive it from `backlot-cli live`, run the unattended `live cycle` runner, and record verifiable evidence. For reverse-engineering signatures, live struct-diff probing, and the 10-domain RAGE hook map, see the [Discovery Playbook](/contributing/discovery-playbook/).
 
-Everything here is **single-player only**. Backlot issues no game call until its safety gate has confirmed a Story Mode session, and a session that looks online trips the gate for the rest of the process.
+> **Archived `live cycle` pass:** An unattended `10/10` pass (`5/5` `live smoke` checks, `dx12_readback` screenshot, `boot selftest` 10/10) against retail Steam `RDR2.exe` Story Mode on `2026-12-06` is archived in [`docs-internal/evidence/2026-12-06-rdr2-live-cycle/`](https://github.com/fallenclocks/backlot/tree/main/docs-internal/evidence/2026-12-06-rdr2-live-cycle).
+>
+> Everything here is **single-player only**. Backlot issues no game call until its safety gate has confirmed Story Mode, and a session that looks online trips the gate permanently for that process.
 
 ---
 
-## 1. Build and Deploy
+## 1. Prerequisites, Build and Deploy
 
-The game must be closed while files are copied.
+### Prerequisites
+- **Windows 10/11 (x64)** with **Rust (stable)** and **Visual Studio Build Tools** (*Desktop development with C++* + Windows SDK, required by `crates/backlot-native/build.rs` for `seh_shim.c` and `dx12_overlay_renderer.cpp`).
+- **RDR2 Graphics API:** Set RDR2 to **DirectX 12** in in-game Graphics settings (DX12 is required for `live screenshot` readback and custom-body cutaway rendering; Vulkan has overlay-only support without readback/custom bodies).
+- **Disable competing overlays while diagnosing:** Temporarily turn off Discord, GeForce Experience, Steam Overlay, or RivaTuner if a build crashes on hook install.
+- **DirectRage vs. ScriptHookRDR2:** `Win32Rage9Ops` supports both `ScriptHookRDR2.dll` (classic script fiber) and `DirectRage` (no ScriptHook required; Backlot hooks its own fiber). `DirectRage` arms and uninstalls graphics hooks on a single thread; `ScriptHookRdr2` has a known teardown race ([Known Gaps](/contributing/roadmap/#known-gaps)).
+
+### Build and Copy Files (Game Must Be Closed)
+
+Use `--profile dev-fast` for fast local iteration, or `--release` for shipping/cycle runs:
 
 ```powershell
-cargo build --release -p backlot-asi
+cargo build --profile dev-fast -p backlot-asi -p backlot-loader -p backlot-cli; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+# (Use target\dev-fast\ below, or swap --profile dev-fast for --release -> target\release\)
 ```
 
-| Copy from | To |
-| :--- | :--- |
-| `target\release\backlot_asi.dll` | `<GAME_ROOT>\Backlot\Backlot.asi` |
-| A pack folder, for example `showcase\phase1-pocs\tonic-care\packs\backlot.poc.tonic-care` | `<GAME_ROOT>\Backlot\packs\` |
-| A plugin folder, for example `showcase\phase1-pocs\tonic-care\plugins\tonic-care` | `<GAME_ROOT>\Backlot\plugins\` |
+| Copy from (`target\dev-fast\` or `target\release\`) | To | Required? |
+| :--- | :--- | :--- |
+| `backlot_loader.dll` | `<GAME_ROOT>\version.dll` | **Yes** (unless another ASI loader is already loading `<GAME_ROOT>\Backlot\Backlot.asi`) |
+| `backlot_asi.dll` | `<GAME_ROOT>\Backlot\Backlot.asi` | **Yes** |
+| Showcase pack, e.g. `showcase\phase1-pocs\tonic-care\packs\backlot.poc.tonic-care` | `<GAME_ROOT>\Backlot\packs\` | Optional |
+| Showcase plugin, e.g. `showcase\phase1-pocs\tonic-care\plugins\tonic-care` | `<GAME_ROOT>\Backlot\plugins\` | Optional |
 
-The folder layout is described in the [Player Guide](/start/player-guide/).
+See the [Player Guide](/start/player-guide/#2-installing-backlot--mods) for the full folder layout.
+
+---
 
 ## 2. Launch and Wait for the Gate
 
-1. Start the game and choose **Story**.
+1. Start **RDR2** and load **Story Mode**.
 2. Poll until the snapshot reports `single_player_safe`:
 
 ```powershell
-cargo run --release -p backlot-cli -- live status
+cargo run --profile dev-fast -p backlot-cli -- live status
 ```
 
-The gate needs 30 consecutive clean probes. Before that, only the script-fiber foothold is installed; the crash handler, graphics hooks and skeleton hooks arm afterwards. If `status` cannot connect, the runtime is not loaded or the IPC port (default `7879`) is in use.
+The gate needs **30 consecutive clean probes**. Before that, only the script-fiber foothold is installed; the crash handler, graphics hooks, and skeleton hooks arm afterwards.
+
+If `live status` fails with connection refused, inspect **`<GAME_ROOT>\BacklotLoader.log`** first to verify `version.dll` loaded `Backlot.asi`, and confirm IPC port `7879` is free.
+
+---
 
 ## 3. Commands
 
-All commands are `backlot-cli live <command>` and accept `--port` and `--format human|json`.
+All commands follow `backlot-cli live <command>` (`--port 7879`, `--format human|json`). Run either `cargo run --profile dev-fast -p backlot-cli -- live ...` or `target\dev-fast\backlot-cli.exe live ...`:
 
 | Command | What it does |
 | :--- | :--- |
@@ -47,24 +65,26 @@ All commands are `backlot-cli live <command>` and accept `--port` and `--format 
 | `screenshot` | One frame to `target/live-screenshots` (`--out-dir`, `--max-width`). |
 | `capture --out-dir <dir> [--frames 60] [--fps 15] [--max-width 960]` | A frame sequence. `capture-status` and `capture-stop` manage a capture started with `--no-wait`. |
 | `trace [--limit 32]` | The most recent entries of the native trace (Section 4). |
-| `key <F2\|F4\|F7\|F8\|F9\|F10\|ESC\|0x..>` | Sends a key press to the runtime's hotkey queue. Any virtual-key code works as hex. |
+| `key <F2\|F4\|F7\|F8\|F9\|F10\|ESC\|0x..>` | Sends a key press to the runtime's hotkey queue. Use hex (`0x74` for `F5`, `0x7A` for `F11`) for keys without a named alias. |
 | `start-scene <scene_id> [--actors <h1,h2>]`, `stop-scene` | Starts or stops a scene without a hotkey. |
-| `call-native <NAME_OR_HASH> [args...]` | Calls one game native on the script fiber. Arguments are typed by prefix: `i:` integer, `f:` float, `b:` boolean, `s:` string. `call-native-batch --call "..."` runs up to 32 in one tick. |
+| `call-native <NAME_OR_HASH> [args...]` | Calls one game native on the script fiber (`i:` int, `f:` float, `b:` bool, `s:` string). `call-native-batch --call "..."` runs up to 32 in one tick. |
 | `skeleton` | Compares the skeleton Backlot reads from memory with the game's bone natives. |
 | `reload` | Hot-reloads packs and plugins. |
 | `direct-touch`, `tether`, `compose` | Drive Direct Touch grabs, XPBD tethers and the Pose Composer. |
 | `export-rig-calibration`, `custom-body` | Rig calibration export and the debug custom-body overlay. |
-| `cycle` | Unattended build, deploy, launch, check and quit (`10/10` pass archived in `docs-internal/evidence/2026-12-06-rdr2-live-cycle/`). |
+| `cycle` | Unattended build, deploy, launch, check and quit (Section 7). |
 
-The showcase plugins register these hotkeys, which `live key` can send:
+Showcase hotkeys (`showcase/phase1-pocs/`):
 
-| Key | Code | Showcase |
+| Key | Hex for `live key` | Showcase |
 | :--- | :--- | :--- |
-| `F2` | `0x71` | Freecam |
-| `F5` | `0x74` | Corridor QA |
-| `F7` | `0x76` | Floss emote |
-| `F8` | `0x77` | Gameplay sandbox |
-| `F11` | `0x7A` | Tonic care |
+| `F2` | `F2` (`0x71`) | Freecam (`showcase/phase1-pocs/freecam`) |
+| `F5` | `0x74` | Corridor QA (`showcase/phase1-pocs/corridor-qa`) |
+| `F7` | `F7` (`0x76`) | Floss emote (`showcase/phase1-pocs/floss-emote`) |
+| `F8` | `F8` (`0x77`) | Gameplay sandbox (`showcase/phase1-pocs/gameplay-sandbox`) |
+| `F11` | `0x7A` | Tonic care (`showcase/phase1-pocs/tonic-care`) |
+
+---
 
 ## 4. Reading the Native Trace
 
@@ -85,25 +105,55 @@ Other entries are named after the command they record (`APPLY_GARMENT_ACTION`, `
 
 A healthy two-actor prop scene reads, in order: approach, attach, optionally one re-attach, a settle for the non-player actor, and a detach at the end.
 
+---
+
 ## 5. What the Game's Natives Cannot Tell You
 
 - **Bone natives report the game's own pose, not Backlot's.** Backlot writes the pose into the skeleton after the game has animated it, so a native that returns a bone position returns the pose from before the override. Do not use one to measure an overridden limb.
 - **Attached props do follow the override.** A prop's world position is a usable stand-in for the hand it is attached to.
-- **Judge the pose from frames.** Use `capture`, and a scripted camera set through `call-native` for close-ups. Restore the camera afterwards.
+- **Judge poses from frames (close-up camera pattern):** Use `live capture` alongside a temporary scripted camera or Freecam (`F2`). Toggle Freecam (`backlot-cli live key F2`) or use `call-native` with `CREATE_CAM` / `SET_CAM_COORD` / `POINT_CAM_AT_ENTITY` / `RENDER_SCRIPT_CAMS` and restore with `RENDER_SCRIPT_CAMS false` + `DESTROY_CAM` afterwards:
 
-## 6. When the Game Exits
+```powershell
+# Example: check live camera/pose status around a close-up, then release scripted cams
+backlot-cli live key F2
+backlot-cli live capture --out-dir target\live-capture --frames 45 --fps 15
+backlot-cli live call-native RENDER_SCRIPT_CAMS b:false b:false i:0 b:true b:false
+```
 
-- The exit code is in the Rockstar launcher's log under `Documents\Rockstar Games\Launcher`.
-- Minidumps are under `%LOCALAPPDATA%\Rockstar Games\Red Dead Redemption 2\CrashLogs`.
-- Backlot's own logs are under `%LOCALAPPDATA%\Backlot\logs`; `backlot-cli logs` tails them and `backlot-cli doctor --bundle` collects a redacted bundle.
-- Other overlays hook the same graphics entry points. A crash within seconds of reaching Story Mode, before any scene runs, points at hook installation; see [Troubleshooting](/start/troubleshooting/).
+---
 
-## 7. Recording the Result
+## 6. Troubleshooting and Logs
 
-A change is not live-verified because someone watched it work. The labels and the promotion rule are in [`ROADMAP.md` — Status Labels](/contributing/roadmap/#status-labels).
+Check logs in this exact order when diagnosing a live session:
+1. **`<GAME_ROOT>\BacklotLoader.log`** — Confirms `version.dll` loaded `Backlot.asi` and shows early anti-cheat / loader checks.
+2. **`%LOCALAPPDATA%\Backlot\logs\backlot.log` and `crash_*.json`** — Runtime session logs and VEH crash blame (`backlot-cli logs` tails them; `backlot-cli doctor --game-root "<GAME_ROOT>" --bundle support.zip` collects a redacted archive).
+3. **Launcher & RDR2 logs** — Rockstar Launcher exit code under `Documents\Rockstar Games\Launcher`; game minidumps under `%LOCALAPPDATA%\Rockstar Games\Red Dead Redemption 2\CrashLogs`.
+4. **Hook & overlay crashes:** If the game crashes within seconds of entering Story Mode before any scene starts, test with Discord/Steam/RTSS overlays off, or check [Pack & QA Troubleshooting](/animators/lint-and-audit-reference/#2-pack-and-qa-troubleshooting) and [Player Troubleshooting](/start/troubleshooting/).
 
-- In `CHANGELOG.md`, end the entry with what was actually done: "Offline tests only", or "seen in one live session on `<date>`" with what was observed.
-- Quote the trace lines that show the behaviour, as [the 2026-12-06 audit](https://github.com/fallenclocks/backlot/blob/main/docs-internal/audits/2026-12-06-animation-and-contact-audit.md#seen-in-the-game-on-2026-12-06) does.
-- To promote a roadmap row, commit dated evidence (a report, a trimmed trace, a screenshot) and cite it in the row.
-- Leave a GitHub issue that needs in-game verification open until that evidence exists.
-- Nothing under `.cache/` or `target/` is committed.
+---
+
+## 7. Automated `live cycle` & Recording Results
+
+`backlot-cli live cycle` automates **build -> deploy -> launch -> `wait_process` -> `wait_ipc` -> `wait_gate` -> `live smoke` -> `live screenshot` -> forced `quit` (`taskkill /T /F`)** into JSON reports.
+
+### Preparing RDR2 for Unattended `live cycle`
+- Turn **Landing Page = Off** inside RDR2's Settings -> Saving and Startup so the game boots straight into **Story Mode** without user input (otherwise `wait_gate` times out at the main menu).
+- Keep a dedicated Story Mode autosave/manual save slot you don't mind interrupting during forced quit.
+
+Create `%LOCALAPPDATA%\Backlot\user\live-cycle.toml` (or pass `--config <file.toml>`):
+
+```toml
+# Concrete Steam RDR2 Story Mode example (never pass online/multiplayer launch flags)
+game_root = "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Red Dead Redemption 2"
+launch = ["C:\\Program Files (x86)\\Steam\\steamapps\\firefox\\..\\..\\steam.exe", "-applaunch", "1174180"]
+process_name = "RDR2.exe"
+settle_sec = 5
+```
+
+*(Replace the `launch` path with your real `steam.exe` or Rockstar launcher executable; run `backlot-cli live cycle --dry-run` first to validate your plan without launching anything. See [Discovery Playbook — Section 5](/contributing/discovery-playbook/#5-live-checks--the-unattended-restart-loop-live-smoke-live-screenshot-live-cycle) for all flags and report fields.)*
+
+### Recording Verification Evidence
+A change is not `live-verified` because someone watched it work. Follow the promotion rules in [`ROADMAP.md` — Status Labels](/contributing/roadmap/#status-labels):
+- In `CHANGELOG.md`, end the entry with what ran (`"Offline tests only"`, or `"seen in one live session on <date>"` with exact trace quotes).
+- To promote a roadmap row to **`live-verified`**, commit dated evidence (trimmed report, trace, or screenshot) under `docs-internal/evidence/` and cite it on the row.
+- Keep GitHub issues requiring in-game checks open until that evidence is committed. Never commit `.cache/` or `target/`.

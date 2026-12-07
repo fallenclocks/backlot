@@ -1,49 +1,55 @@
-# Backlot Blender Exporter (`tools/blender/backlot_export.py`)
+# Backlot Blender Tooling (`tools/blender/`)
 
-Blender 4.x / 5.x add-on and headless CLI exporter for `rage9_biped_v1` armatures, `.bclip` binary keyframes (`BCLP` v1), IK pins, timeline markers, and `manifest.toml` packs.
+Python add-ons and headless CLI utilities for authoring Backlot animations, starter rigs, custom bodies, `.bclip` clips, and `.bsdf` SDF volumes in **Blender 4.2+ / 5.x** (tested on **Blender 5.3.0**).
 
-## Installation (Blender GUI)
+## Script Index
 
+| Script | Mode | Purpose |
+| :--- | :--- | :--- |
+| `backlot_export.py` | Blender N-panel add-on & CLI | Exports `manifest.toml`, `.bclip` v1 keyframes, `.bsdf` SDFs, IK pins, markers, and FBX/BVH retargets (`N-Panel -> Backlot`). |
+| `create_starter_rig.py` | Headless Blender CLI | Generates a clean `rage9_biped_v1` starter rig `.blend` (`-Y` forward, `+Z` up, `1.0m` scale, `30 fps`) with pre-wired sockets. |
+| `backlot_body_kit.py` | Blender N-panel add-on, library & pure-Python CLI | Authors Tier 1 46-bone rigs, 4-bone/vertex weights, 3-orifice `.bmesh` meshes, `.bsdf` SDFs, and `body_profile.toml` packs (`N-Panel -> Backlot Body Kit`). |
+| `build_studio_custom_bodies.py` | Blender CLI (`CC0 Human Base Meshes v1.4.1`) | Builds high-resolution custom studio character `.bmesh` / `.blend` assets with ray-occluded mouth bags, septum clearance guards, and offscreen OpenGL QA renders. |
+| `test_backlot_body_kit.py` | Offline `unittest` suite | Tests 15 morphs, 8 materials, rectovaginal septum clearance, `.bmesh`/`.bsdf` binary roundtrips, and tamper guards. |
+
+---
+
+## 1. Scene Pack Exporter (`backlot_export.py` & `create_starter_rig.py`)
+
+### Installation (Blender GUI)
 1. Open Blender **Edit → Preferences → Add-ons → Install from Disk...**
-2. Select `tools/blender/backlot_export.py` and enable **Backlot Scene Pack Exporter**.
-3. Follow [Blender Rig Spec](https://backlot-docs.clocks.workers.dev/animators/blender-rig-spec/) for armature naming (`22` canonical `rage9_biped_v1` bones), `z_up_rh` / `-Y` / `1.0m` unit scale, and `IKPIN_*` empties.
+2. Select `tools\blender\backlot_export.py` and enable **Backlot Scene Pack Exporter**.
+3. Follow the [Blender Rig Spec](https://backlot-docs.clocks.workers.dev/animators/blender-rig-spec/) (`rage9_biped_v1` bone naming, `z_up_rh` / `-Y` / `1.0m` scale, and `IKPIN_*` empties).
 
-## Headless Demo & Validation (No Blender Required)
+### Generate a Starter Rig & Run Headless Demo (Windows PowerShell)
 
-```bash
-python3 tools/blender/backlot_export.py --demo-export /tmp/backlot-blender-demo --lint
-cargo run -p backlot-cli -- inspect-clip /tmp/backlot-blender-demo/clips/pin_enter_initiator.bclip --time 0.5 --format json
+```powershell
+# Generate an offline starter rig .blend
+blender --background --python tools\blender\create_starter_rig.py -- --out .\out\starter_rig.blend
+
+# Headless demo export -> lint -> clip inspect (no Blender install needed)
+python tools\blender\backlot_export.py --demo-export .\out\blender-demo --lint; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+cargo run -p backlot-cli -- inspect-clip .\out\blender-demo\clips\pin_enter_initiator.bclip --time 0.5 --format json
 ```
 
 ---
 
-# Backlot 1-Click Tier 1 Body Kit (`tools/blender/backlot_body_kit.py`)
+## 2. Tier 1 Custom Body Kit (`backlot_body_kit.py`)
 
-Dual-mode pure-Python library/CLI and Blender 4.x / 5.3 add-on for authoring Tier 1 soft-tissue & anatomical corridor body packs (`rage9_biped_v1` + 24 canonical helper bones, smooth C2 Wendland 4-bone skinning weights, `.bsdf` v1 binary local SDF grids, and shared-base-body `body_profile.toml` manifests).
-
-## Installation (Blender GUI)
-
+### Installation (Blender GUI)
 1. Open Blender **Edit → Preferences → Add-ons → Install from Disk...**
-2. Select `tools/blender/backlot_body_kit.py` and enable **Backlot Tier 1 Body Kit**.
-3. Open **View3D → Sidebar (`N`) → Backlot Body Kit** for 1-click operators:
-   - **Build Tier 1 Rig (46 Bones)** — creates the 22 `rage9_biped_v1` core bones plus 24 standardized Tier 1 helper bones (`FACIAL_*` oral/cheek/jaw/throat, `AUX_chest_*`/`AUX_belly_*`, `AUX_glute_*`/`AUX_pelvis_anterior`, receiving corridor ring `AUX_pelvis_orifice_*` + `AUX_pelvis_canal_01/02`, and 3-segment probe chain `AUX_genital_01..03`).
-   - **Build Tier 1 Test Mannequin** — builds a smooth anatomical mannequin (`dual`, `receiver`, or `initiator` variant) with real recessed oral & pelvic corridors and optional 3-segment probe geometry, auto-bound to the rig.
-   - **1-Click Bind Tier 1 Weights (Max 4)** — transfers smooth C2 Wendland capsule-falloff weights strictly normalized to RAGE's 4-bone/vertex limit (`sum(w) == 1.0`, zero unweighted vertices).
-   - **1-Click Export Tier 1 Body Pack** — auto-measures directional `metrics_mm`, bakes binary `sdfs/head_oral.bsdf` (`SKEL_Head`) and `sdfs/pelvis_corridor.bsdf` (`SKEL_Pelvis`), and writes a complete lint-clean `body_profile.toml` including `[body_swap]` for shared-base-body NPC component swapping.
+2. Select `tools\blender\backlot_body_kit.py` and enable **Backlot Tier 1 Body Kit**.
+3. Open **View3D → Sidebar (`N`) → Backlot Body Kit** for 1-click operators (**Build Tier 1 Rig**, **Build Tier 1 Test Mannequin**, **Bind Tier 1 Weights**, **Export Tier 1 Body Pack**).
 
-## Headless Blender 5.3 Execution
+### Headless Blender 5.3 & Pure-Python CLI Tests (Windows PowerShell)
 
 ```powershell
+# Inside Blender (full 8 materials, UVMap & 15 live Shape Keys)
 & "C:\Program Files\Blender Foundation\Blender 5.3\blender.exe" --background `
   --python tools\blender\backlot_body_kit.py -- `
-  --build-test-pack out\tier1_body_pack `
-  --variant dual `
-  --save-blend out\tier1_body_pack\tier1_mannequin.blend
-```
+  --build-test-pack .\out\tier1_body_pack --variant dual --save-blend .\out\tier1_body_pack\tier1_mannequin.blend
 
-## Pure-Python CLI & Unit Tests (No Blender Required)
-
-```bash
-python tools/blender/backlot_body_kit.py --build-test-pack /tmp/tier1_body_pack --variant dual
-python -m unittest -v tools/blender/test_backlot_body_kit.py
+# Pure-Python headless build & unit tests (no Blender required)
+python tools\blender\backlot_body_kit.py --build-test-pack .\out\tier1_body_pack --variant dual; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+python tools\blender\test_backlot_body_kit.py
 ```

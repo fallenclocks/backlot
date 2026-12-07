@@ -1,72 +1,89 @@
 ---
 title: "Testing, Lint & Audit Diagnostic Reference"
-description: "Local backlot-cli verification loop (lint, audit, ik-probe, smooth-clip, studio), per-pack quarantine, and E0200-E1007 diagnostic codes."
+description: "Local backlot-cli verification loop (lint, audit, ik-probe, smooth-clip, studio), pack/QA troubleshooting, and E0200-E1007 diagnostic codes."
 ---
 
-Related guides: [Animator & Pack Creator Guide](/animators/animator-guide/) (`manifest.toml` schema) and [Blender Pipeline, Overrides & Layers](/animators/blender-and-overrides/).
+Related guides: [Animator & Pack Creator Guide](/animators/animator-guide/) (`manifest.toml` schema), [Blender Pipeline, Overrides & Layers](/animators/blender-and-overrides/), and [Player Troubleshooting](/start/troubleshooting/).
 
 ---
 
-## 1. Local Testing & Verification Loop
+## 1. Local Testing & Verification Loop (Windows PowerShell)
 
-Run all checks locally using `backlot-cli` (add `--format json` to any CLI command for machine-readable diagnostics):
+Run checks locally using `backlot-cli` (add `--format json` for machine-readable output; replace `cargo run -p backlot-cli --` with `backlot-cli` if using a prebuilt binary):
 
-```bash
+```powershell
 # 1. Lint a single pack manifest or an entire multi-pack directory
-cargo run --offline -p backlot-cli -- lint templates/sample-anim-pack --format human
-cargo run --offline -p backlot-cli -- lint templates --format json
+cargo run -p backlot-cli -- lint templates\sample-anim-pack --format human
+cargo run -p backlot-cli -- lint templates --format json
 
 # 2. Audit body-size retargeting across 5 canonical builds (fast=7 pairs, full=25 pairs) + 4-panel SVG contact sheets
-cargo run --offline -p backlot-cli -- audit templates/sample-anim-pack --matrix fast --profile auto --out-report /tmp/audit.json --render-sheet /tmp/audit_sheets --format json
+cargo run -p backlot-cli -- audit templates\sample-anim-pack --matrix fast --profile auto --out-report .\out\audit.json --render-sheet .\out\audit_sheets --format json
 
 # 3. Probe Two-Bone IK proportion alignment and export a 2D sagittal stick-figure SVG
-cargo run --offline -p backlot-cli -- ik-probe --preset skinny-to-heavy --sep 0.55 --svg /tmp/ik_probe.svg
+cargo run -p backlot-cli -- ik-probe --preset skinny-to-heavy --sep 0.55 --svg .\out\ik_probe.svg
 
 # 4. Run deterministic headless simulation (single pack or multi-pack directory)
-cargo run --offline -p backlot-cli -- sim --packs-dir templates --ticks 180 --out-trace /tmp/run.trace.jsonl --out-save /tmp/slot1.simstate --format json
+cargo run -p backlot-cli -- sim --packs-dir templates --ticks 180 --out-trace .\out\run.trace.jsonl --out-save .\out\slot1.simstate --format json
 
 # 5. Inspect saved NPC memory sidecar & diff deterministic traces
-cargo run --offline -p backlot-cli -- inspect-save /tmp/slot1.simstate --format human
-cargo run --offline -p backlot-cli -- diff /tmp/run.trace.jsonl /tmp/run.trace.jsonl --format json
+cargo run -p backlot-cli -- inspect-save .\out\slot1.simstate --format human
+cargo run -p backlot-cli -- diff .\out\run.trace.jsonl .\out\run.trace.jsonl --format json
 
 # 6. Launch 3D Backlot Live Studio (http://127.0.0.1:7878) with hot-reload, Stress Matrix & live-game IPC (port 7879)
-cargo run --offline -p backlot-cli -- studio --packs-dir templates --port 7878 --ipc-port 7879
+cargo run -p backlot-cli -- studio --packs-dir templates --port 7878 --ipc-port 7879
 
 # 7. Inspect an exported .bclip keyframe file (header, canonical + extra keyed bones, and sampled pose)
-cargo run --offline -p backlot-cli -- inspect-clip /tmp/backlot-blender-demo/clips/pin_enter_initiator.bclip --time 0.5 --format json
+cargo run -p backlot-cli -- inspect-clip .\out\blender-demo\clips\pin_enter_initiator.bclip --time 0.5 --format json
 ```
 
 ### Re-Fitting an Up-Sampled Clip (`smooth-clip`)
 
-Motion that was captured or exported at a low rate and then doubled by straight-line blending (30 fps to 60 fps, for example) changes speed abruptly at every original pose. It reads as stepped motion even though no frame is repeated.
+Motion exported at a low rate and doubled by straight-line blending (e.g., 30 fps doubled to 60 fps) changes speed abruptly at every original key and looks stepped even with no repeated frames:
 
-```bash
-# Detects the key spacing, re-fits the frames between keys with a smooth curve, keeps a backup when writing in place
-cargo run --offline -p backlot-cli -- smooth-clip pack/clips/dance_initiator.bclip --out pack/clips/dance_initiator.bclip
+```powershell
+# Detects key spacing, fits intermediate frames with Catmull-Rom splines, keeps a backup when overwriting
+cargo run -p backlot-cli -- smooth-clip pack\clips\dance_initiator.bclip --out pack\clips\dance_initiator.bclip
 
-# Name the spacing yourself to re-fit regardless of detection: every 2nd frame is a key
-cargo run --offline -p backlot-cli -- smooth-clip in.bclip --out out.bclip --key-stride 2
+# Or specify stride manually (every 2nd frame is a key)
+cargo run -p backlot-cli -- smooth-clip in.bclip --out out.bclip --key-stride 2
 ```
 
-The original key poses keep their exact values, and a looping clip is fitted around its seam. A clip that is not a straight-line up-sample is refused with `E0711` and nothing is written. The floss showcase clip was re-fitted this way.
+Original key poses keep their exact values, and looping clips smooth cleanly across the loop seam. Non-linearly-upsampled clips return `E0711` without overwriting.
 
-### Dual-Path `.bclip` + Native `.ycd` Clips, `BoneMaskSpec`, 3D Live Studio & `backlot-cli audit`
+### What `studio` & `audit` Preview vs. Blender OpenGL
 
-- **Dual-Path Custom Animations & 256-Track Passthrough:** Set `bclip_path = "clips/<node>_<role>.bclip"` on `[[scenes.nodes.clips]]` alongside `anim_dict` / `anim_clip` (and `[assets] clips_dir = "clips"`). Core humanoid spine/head/limb/finger chains export rotations only so 5'0"–6'5" rigs keep native limb lengths; `SKEL_ROOT`, `SKEL_Pelvis` (proportionally height-scaled via `BclipHeader::source_pelvis_height_mm`), facial (`FB_*`/`FACIAL_*`/`FACE_*`), and custom `AUX_*` bones preserve local translations. Up to **256** tracks per `.bclip` are supported (**62** canonical `rage9_biped_v1` core + prop-socket + finger bones plus deterministic `u16` IDs for extra keyed bones), `BoneMaskSpec` is enforced on `ApplyBonePoseOverrides` (a mask with `preserve_cloth_hair = true` drops finger and face tracks; see [`[bone_masks.<name>]`](/animators/animator-guide/#bone_masksname--pack-namespaced-references)), and looping `.bclip`s smoothly slerp across `frame[N-1] -> frame[0]` with an angular-velocity dead-blend guard (`<= 10.0 rad/s`).
-- **True 3D Bone-Space IK & `PropAttach`:** `RoleBone` IK pins resolve `target_bone` and optional `pole_hint_bone` from live 3D bone transforms (with asymmetric regional `SkeletonMetrics` surface fallback). `kind = "prop_attach"` with `params = { prop = "prop_bottle_01", bone = "SKEL_R_Hand" }` guarantees `DetachProp` teardown on node completion or abort.
-- **3D Body-Size Audit (`backlot-cli audit`):** Sweeps scenes across **5 canonical builds** (`5'0" Skinny`, `5'10" Average`, `6'2" Muscular`, `5'11" Heavy`, `6'5" Average`) in `--matrix fast` (7 extreme pairs) or `--matrix full` (25 pairs) using 22-bone 3D FK/IK + 16-volume watertight body proxies (3 torso ellipsoids + 13 limb/head capsules). Pass `--render-sheet <dir>` to export dark-themed 4-panel vector SVGs (Side, Front, Top-Down, 3/4 Isometric) with penetration witness arrows.
-- **3D Backlot Live Studio (`backlot-cli studio`):** 100% offline interactive 3D viewport (Orbit, Side, Front, Top-Down, Split 3D+Top) with real 22-bone rigs, translucent body volumes, red clipping markers, IK error vectors, 1-click **Body-Size Stress Matrix** tab (`POST /api/audit`), clickable SVG Scene State Graph, Parry/Branch triggers, Stamina/Tags/Wearables toggles, frame-exact `.bclip` stepper, compact AI JSON export, and persistent/live-game dX/dY/dZ/Yaw nudges (`.backlot_studio_nudges.json` & Studio IPC).
-
-Available `--preset` values for `ik-probe`: `6ft5-to-5ft0`, `5ft0-to-6ft5`, `avg-to-avg`, `skinny-to-heavy`, `heavy-to-skinny`, `muscular-to-skinny` (reports `torso_clearance` mm and `eff_sep` m).
+- **3D Backlot Live Studio (`studio --packs-dir <dir>`, or `--pack <manifest.toml>` for one pack):** Renders interactive **22-bone proxy rigs**, 16-volume body proxies, red clipping markers, IK error vectors, **Body-Size Stress Matrix**, SVG scene graphs, `.bclip` frame stepping, and alignment nudges (`.backlot_studio_nudges.json`).
+- **Custom `.bmesh` Meshes, 15 Corrective Morphs & `.bsdf` Deformation:** Previewed directly via **Blender OpenGL renders** (`tools/blender/build_studio_custom_bodies.py`) or in-game DX12 `DebugCutawayOnly` visualization — Studio itself uses 22-bone proxy rigs rather than custom `.bmesh` meshes.
+- **3D Body-Size Audit (`backlot-cli audit`):** Sweeps `5'0" Skinny` through `6'5" Heavy` in `--matrix fast` (7 pairs) or `--matrix full` (25 pairs) and exports dark-themed 4-panel SVG contact sheets with `--render-sheet`.
+- **Available `ik-probe --preset` values:** `6ft5-to-5ft0`, `5ft0-to-6ft5`, `avg-to-avg`, `skinny-to-heavy`, `heavy-to-skinny`, `muscular-to-skinny`.
 
 ### Per-Pack Quarantine vs. Strict `backlot-cli lint`
 
-* **In-Game Per-Pack Quarantine (`pack_loader`):** At runtime, Backlot isolates broken, malformed, or conflicting packs (and their dependents) instead of crashing healthy packs, logging diagnostics to `%LOCALAPPDATA%\Backlot\logs\`.
-* **Creator Gate (`backlot-cli lint`):** Before releasing a pack, always run `backlot-cli lint <pack-dir> --format json` (and `backlot-cli lint <packs-dir>`) to catch all `E0200`–`E0229` errors and resolve `W0201`–`W0206` warnings.
+* **In-Game Per-Pack Quarantine:** At runtime, Backlot isolates broken or conflicting packs (and their dependents) instead of crashing healthy packs, logging diagnostics to `%LOCALAPPDATA%\Backlot\logs\`.
+* **Creator Gate (`backlot-cli lint`):** Always run `backlot-cli lint <pack-dir> --format json` (and `backlot-cli lint <packs-dir>`) before releasing to catch all `E0200`–`E0229` errors and resolve `W0201`–`W0206` warnings.
 
 ---
 
-## 2. Lint, Pack-Loader & Audit Diagnostic Reference (`E0200`–`E0229`, `E1001`–`E1007`)
+## 2. Pack and QA Troubleshooting
+
+Symptoms seen while authoring packs and verifying scenes in RDR2 Story Mode (`D1`–`D4` and `F2`–`F10` reference the [2026-12-06 animation and contact audit](https://github.com/fallenclocks/backlot/blob/main/docs-internal/audits/2026-12-06-animation-and-contact-audit.md); see the [Live QA Guide](/start/live-qa-guide/) for reading native traces):
+
+| Symptom | Cause | What to do |
+| :--- | :--- | :--- |
+| Pack lints clean and scene starts, but no custom animation plays | `[assets] clips_dir` is omitted. The game session loads `.bclip` files only when `clips_dir` is set, and skips them silently otherwise (`D4`). | Add `clips_dir = "clips"` under `[assets]`. |
+| Body animation plays, but fingers and face stay frozen | Clip uses a `bone_mask` with `preserve_cloth_hair = true`, which drops every track outside the 22 core body bones (`D1`). | Omit `bone_mask` on the clip, or use a full-body mask with `preserve_cloth_hair = false`. See [`[bone_masks.<name>]`](/animators/animator-guide/#bone_masksname--pack-namespaced-references). |
+| Motion looks stepped / half frame rate | Linearly up-sampled `.bclip` (e.g., 30 fps doubled to 60 fps). | Run `backlot-cli smooth-clip clip.bclip --out clip.bclip`. |
+| Pose dips toward idle between two non-looping nodes | Consecutive non-looping nodes fade out and in separately against the game pose (`D3`). | Make the first node `looping = true` until the edge fires. |
+| Seated/lying scene floats or 3rd actor ignores alignment | Today only standing is supported (`F3`), and staging reads only roles 1–2 (`F2`). | Not fixable in pack data today ([What Works in the Game Today](/animators/animator-guide/#what-works-in-the-game-today)). |
+| Held prop sits partly inside the hand | Authored attach pose was narrower than the game's prop model. Backlot pushes it out by up to 45 mm. | Check `PROP_REATTACH` in `live trace`; if overlap exceeds 45 mm, adjust the pack's attach offset. |
+| Thumb hangs beside held prop or wrist bends sharply | Solver re-aims thumb sweep (`F10` / contact scenes only) and swivels the elbow for extreme hand targets. | Update build; check `r=` / `len=` on `PROP_ATTACH` in the native trace. |
+| Non-player actor walks off mid-scene | Game AI script gave them a new task. | Engine anchors the actor (`HOLD_SETTLE`); frequent `HOLD_REPIN` lines indicate an external script keeps taking control. |
+| Two characters overlap | Overlap is measured, not pushed apart (`F6`). | Adjust `pair_separation_m` or approach offsets. |
+| `live status` never reaches `single_player_safe` or `live smoke` fails `anim_stream_play_stop` | Gate needs 30 clean Story Mode probes (or tripped on Online), or default dictionary failed to stream. | Wait 3–5s in Story Mode (restart if tripped); pass `--dict` and `--clip` known to exist in RDR2. |
+
+---
+
+## 3. Lint, Pack-Loader & Audit Diagnostic Reference (`E0200`–`E0229`, `E1001`–`E1007`)
 
 | Code | Severity | Meaning & Fix |
 | :--- | :--- | :--- |
@@ -79,16 +96,16 @@ Available `--preset` values for `ik-probe`: `6ft5-to-5ft0`, `5ft0-to-6ft5`, `avg
 | `E0206` | Error | Clip references an undefined `bone_mask` key. Define `[bone_masks.<name>]` in `manifest.toml`. |
 | `E0207` | Error | IK pin with `target_kind = "role_bone"` is missing `target_role` or `target_bone`. |
 | `E0208` | Error | Invalid IK `weight_curve` point: timestamps must be monotonically non-decreasing within `[0, duration_sec]` and weights within `[0.0, 1.0]`. |
-| `E0209` | Error | Numeric range error: `max_knee_flex_deg` outside `[0, 90]`, `duration_sec <= 0` (or non-finite), or window has `start_sec >= end_sec` / `end_sec > duration_sec`. |
+| `E0209` | Error | Numeric range error: `max_knee_flex_deg` outside `[0, 90]`, `duration_sec <= 0` (or non-finite), `pair_separation_m` outside `[0.25, 3.0]`, or window has `start_sec >= end_sec` / `end_sec > duration_sec`. |
 | `E0210` | Error | Duplicate `scene.id`, duplicate `role.slot` within a scene, or duplicate `node.id` within a scene. |
-| `E0211` | Error | *(Legacy)* Cross-pack dependency/conflict issues now emit `E0220`–`E0224` via `resolve_pack_load_order` in both `lint_pack_set` and `load_packs_from_dir`. |
+| `E0211` | Error | *(Legacy)* Cross-pack dependency/conflict issues now emit `E0220`–`E0224` across both multi-pack lint and runtime pack loading. |
 | `E0215` | Error | Duplicate `overrides[i].id` within the same pack. |
 | `E0216` | Error | Invalid `overrides[i].target_scene`; must use `<pack.id>:<scene_id>` format (e.g., `acme.grappling-core:cqc_wall_pin`). |
 | `E0217` | Error | Empty `overrides[i].target_node`. |
 | `E0218` | Error | Empty `bone_mask` inside `overrides[i].clip_replacements`. |
-| `E0219` | Error | Invalid `bclip_path` (must be relative, non-empty, `.bclip` extension, no `..`), missing clip source (`bclip_path` or `anim_dict`+`anim_clip`), or `prop_attach` keyframe missing `prop` parameter. |
-| `E0220` | Error | Multi-pack loader (`load_packs_from_dir`): a pack's `[dependencies]` entry is missing from the packs directory. |
-| `E0221` | Error | Multi-pack loader: invalid SemVer version/requirement or installed dependency version does not satisfy the SemVer range. |
+| `E0219` | Error | Invalid `bclip_path` (must be relative, non-empty, `.bclip` extension, no `..`), missing clip source (`bclip_path` or `anim_dict`+`anim_clip`), or `prop_attach`/`garment_state` keyframe missing required fields. |
+| `E0220` | Error | Multi-pack loader: a pack's `[dependencies]` entry is missing from the packs directory. |
+| `E0221` | Error | Multi-pack loader: invalid SemVer requirement or installed dependency version does not satisfy the range. |
 | `E0222` | Error | Multi-pack loader: two installed packs match a `[conflicts]` SemVer range. |
 | `E0223` | Error | Multi-pack loader: duplicate `pack.id` across multiple pack subdirectories. |
 | `E0224` | Error | Multi-pack loader: circular `[dependencies]` cycle among packs. |
@@ -96,7 +113,7 @@ Available `--preset` values for `ik-probe`: `6ft5-to-5ft0`, `5ft0-to-6ft5`, `avg
 | `E0226` | Error | Invalid `[[distributions]]` rule (empty `id`, `chance` outside `[0.0, 1.0]`, invalid flag/wearable/archetype token, or empty `add_tags`). |
 | `E0227` | Error | Invalid `[[anim_layers]]` spec (empty `id`/clip/mask, non-positive `rate`, invalid condition operator/range, or nesting depth > 16). |
 | `E0228` | Error | Unknown `contact_profile` reference or invalid body-proxy part name in `[contact_profiles.<name>]` / `[[scenes.nodes.contact_rules]]`. |
-| `E0229` | Error | Invalid `[sockets.<name>]` definition (empty socket name/`parent_bone` or invalid `proxy_part`) or `kind = "bone_to_bone"` contact anchor missing `source_bone`/`target_bone`. Arbitrary non-canonical bone names and cross-pack socket references are allowed. |
+| `E0229` | Error | Invalid `[sockets.<name>]` definition (empty socket name/`parent_bone` or invalid `proxy_part`) or `kind = "bone_to_bone"` / `corridor_align` contact anchor error. |
 | `E1001` | Audit Error | `backlot-cli audit`: Unexpected inter-body penetration or over-budget `surface_contact` squish depth. |
 | `E1002` | Audit Error | `backlot-cli audit`: Ground sink violation (foot/pelvis penetrates below floor plane). |
 | `E1003` | Audit Error | `backlot-cli audit`: IK tracking error / hovering pin beyond tolerance. |
@@ -108,4 +125,4 @@ Available `--preset` values for `ik-probe`: `6ft5-to-5ft0`, `5ft0-to-6ft5`, `avg
 | `W0201` | Warning | Orphaned graph node unreachable from `entry_node` via `[[scenes.edges]]`. |
 | `W0202` | Warning | Non-standard `[blender]` convention (recommended: `coordinate_space = "z_up_rh"`, `forward_axis = "-Y"`). |
 | `W0205` | Warning | Override entry has an empty payload (no `clip_replacements`, `audio_cues`, `facial_expression`, or `camera_hint`). |
-| `W0206` | Warning | Bare `bone_mask` name collision across multiple loaded packs; qualify with `<pack.id>:<mask_name>` (e.g., `acme.shared-masks:upper_body_additive`). |
+| `W0206` | Warning | Bare `bone_mask` name collision across multiple loaded packs; qualify with `<pack.id>:<mask_name>`. |

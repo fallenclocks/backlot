@@ -1,32 +1,41 @@
 ---
 title: "Backlot RAGE World, Physics & Event Primitives SDK (`VS4`)"
-description: "Composable RAGE physics, law, shocking event, and environment primitives (VS4) over C-ABI and Lua 5.4."
+description: "Composable RAGE physics, law, shocking event, and environment primitives (VS4) in Lua 5.4."
 ---
 
-> **Architecture Rule — Platform, Not Hardcoded Behaviors:** Backlot core exposes safe, low-level RAGE engine primitives over C-ABI `v0.12` and Lua 5.4 (`host.*`). Game-specific rules (law escalation, fleeing/investigating reactions, wet-ground slip physics, camera shake) live in third-party Lua/native plugins—never hardcoded into `Backlot.asi`.
+:::caution[Offline-Only Preview & Lua-Only Primitives]
+Most **VS4** world, law, and Euphoria operations are **offline-only** today:
+- In **C-ABI `v0.12`**, world primitives are exposed in **Lua 5.4 (`host.*`) only** — `GtaHostApiVTable` does not expose `trigger_euphoria`, `apply_actor_impulse`, `set_wanted_level`, `emit_shocking_event`, `instruct_ped_reaction`, `get_environment`, or reputation calls.
+- In live `RDR2.exe` sessions today, only `host.set_wanted_level` is `wired-but-unverified`. `trigger_euphoria`, `instruct_ped_reaction`, and `inject_game_event` end in a recording stub or no-op, `host.adjust_world_reputation` is a live no-op, and `host.get_environment()` / `host.get_world_reputation()` are not yet populated by live snapshot capture.
+- Hooks `GTA_HOOK_ON_PHYSICAL_IMPACT` (`25`) and `GTA_HOOK_ON_WORLD_EVENT` (`26`) can be registered by a plugin, **but have no runtime dispatch site yet and never fire today**.
+:::
+
+> **Architecture Rule — Platform, Not Hardcoded Behaviors:** Backlot exposes low-level primitives over Lua 5.4 (`host.*`) so game-specific rules (law escalation, fleeing/investigating reactions, wet-ground slip physics) live in third-party plugins — never hardcoded into `Backlot.asi`.
 
 ---
 
 ## 1. Physics & Euphoria Primitives (`CFragInstNM` / `SceneCommand`)
 
-| Lua 5.4 API | Signature | Effect |
-| :--- | :--- | :--- |
-| `host.trigger_euphoria` | `(actor_handle, preset_str, duration_ms, stiffness?) -> boolean` | Queues `SceneCommand::SetEuphoriaStiffness` with bounded stiffness (`0.0..=1.0`, default `0.45`) and duration (`1..=30000` ms). |
-| `host.apply_actor_impulse` | `(actor_handle, ix, iy, iz, bone_name?) -> boolean` | Emits `PedCommand::ApplyImpulse` clamped safely to `<= 120.0 N*s` on the target bone (`resolve_bone_id`) or root body. |
-| `host.direct_touch_grab` / `impulse` / `release` | See [Lua API Reference](/plugins/lua-api-reference/) | Live operational-space admittance ODE grabs with opposing-actor momentum transfer (Epic `#26`, C-ABI `v0.10`). |
-| `OnPhysicalImpact` (`25`) | `on_physical_impact(ev)` / `GTA_HOOK_ON_PHYSICAL_IMPACT` | Fires when a physical contact or bump impact occurs on a tracked entity. |
+| Lua 5.4 API | Signature | In-Game Status Today | Effect |
+| :--- | :--- | :--- | :--- |
+| `host.trigger_euphoria` | `(actor_handle, preset_str, duration_ms, stiffness?) -> boolean` | `offline-only` (recording stub) | Queues `SceneCommand::SetEuphoriaStiffness` with bounded stiffness (`0.0..=1.0`, default `0.45`) and duration (`1..=30000` ms). |
+| `host.apply_actor_impulse` | `(actor_handle, ix, iy, iz, bone_name?) -> boolean` | `offline-only` | Emits `PedCommand::ApplyImpulse` clamped safely to `<= 120.0 N*s` on the target bone (`resolve_bone_id`) or root body. |
+| `host.direct_touch_grab` / `impulse` / `release` | See [Lua API Reference](/plugins/lua-api-reference/) | `wired-but-unverified` (C-ABI `v0.10+` & Lua) | Live operational-space admittance ODE grabs with opposing-actor momentum transfer (pose visible when `skeleton_pose` is supported). |
+| `OnPhysicalImpact` (`25`) | `on_physical_impact(ev)` / `GTA_HOOK_ON_PHYSICAL_IMPACT` | **Never fires today** (no dispatch site) | Reserved hook kind for physical contact or bump impacts. |
 
 ---
 
-## 2. RAGE Events, Witnesses & Law Interop (`CEvent` / `CShockingEvents` / `CWanted`)
+## 2. RAGE Events, Witnesses, Law & Reputation (`CEvent` / `CShockingEvents` / `CWanted`)
 
-| Primitive | Signature | Effect |
-| :--- | :--- | :--- |
-| `host.set_wanted_level` | `(level: 0..=6) -> boolean` | Dispatches `PedCommand::SetWantedLevel` into RAGE / `MockBridge`. |
-| `host.emit_shocking_event` | `(event_type_str, x, y, z, radius_m, source_actor?) -> boolean` | Emits `PedCommand::EmitShockingEvent` (`radius_m` in `0.0..=250.0` m). |
-| `host.instruct_ped_reaction` | `(actor_handle, reaction_str, target_actor?) -> boolean` | Sends `PedCommand::InstructReaction` (`"flee"`, `"investigate"`, `"dialogue"`, `"calm"`). |
-| `OnShockingEvent` (`24`) | `on_shocking_event(ev)` -> `"allow" \| "modify" \| "cancel"` | Mutable pre-resolution interception on incoming `EventInterceptionPipeline` events. |
-| `OnWorldEvent` (`26`) | `on_world_event(ev)` -> `"pass_through" \| "handled"` | Extensible seam for witness/law/reaction packs to layer cleanly onto Backlot without bloating the animation kernel. |
+| Primitive | Signature | In-Game Status Today | Effect |
+| :--- | :--- | :--- | :--- |
+| `host.set_wanted_level` | `(level: 0..=6) -> boolean` | `wired-but-unverified` | Dispatches `PedCommand::SetWantedLevel` into RAGE / `MockBridge` (RDR2/GTA V clamp effective stars to `5`). |
+| `host.emit_shocking_event` | `(event_type_str, x, y, z, radius_m, source_actor?) -> boolean` | `offline-only` (recording stub) | Emits `PedCommand::EmitShockingEvent` (`radius_m` in `0.0..=250.0` m). |
+| `host.instruct_ped_reaction` | `(actor_handle, reaction_str, target_actor?) -> boolean` | `offline-only` (no-op) | Sends `PedCommand::InstructReaction` (`"flee"`, `"investigate"`, `"dialogue"`, `"calm"`). |
+| `host.get_world_reputation` | `() -> integer` (`-320..=320`) | `offline-only` (reads `0` live) | Reads the current world/Honor reputation score. |
+| `host.adjust_world_reputation` | `(delta: -1000..=1000) -> boolean` | `offline-only` (no-op live) | Stages a non-zero world reputation / Honor delta. |
+| `OnShockingEvent` (`24`) | `on_shocking_event(ev)` -> `"allow" \| "modify" \| "cancel"` | Fires only on plugin-injected events | Mutable pre-resolution interception on incoming `EventInterceptionPipeline` events. |
+| `OnWorldEvent` (`26`) | `on_world_event(ev)` -> `"pass_through" \| "handled"` | **Never fires today** (no dispatch site) | Reserved seam for future world/witness/law reaction packs. |
 
 ---
 
@@ -46,21 +55,25 @@ function on_tick_1hz(ev)
 end
 ```
 
-`host.get_environment()` returns `{ weather_hash, precipitation, wetness, time_of_day_sec, ambient_light, interior_id, ground_material_hash }`, populated from `WorldSnapshot.environment` in [`crates/backlot-runtime/src/lib.rs`](https://github.com/fallenclocks/backlot/blob/main/crates/backlot-runtime/src/lib.rs).
+`host.get_environment()` returns `{ weather_hash, precipitation, wetness, time_of_day_sec, ambient_light, interior_id, ground_material_hash }`, populated from `WorldSnapshot.environment` in [`crates/backlot-runtime/src/lib.rs`](https://github.com/fallenclocks/backlot/blob/main/crates/backlot-runtime/src/lib.rs) *(tested on `MockBridge` today; not yet filled by live RDR2 capture)*.
 
 ---
 
-## 4. Native C++17 Hook Registration (`include/backlot_sdk.hpp`)
+## 4. Mutable Interception & Planned Native C++17 Hook Registration
+
+Today, `OnShockingEvent` (`24`) and `OnActorDamaged` (`19`) intercept events in C++17 via `register_mutable_hook` (while `GTA_HOOK_ON_PHYSICAL_IMPACT` `25` and `GTA_HOOK_ON_WORLD_EVENT` `26` register cleanly without a live dispatch site yet):
 
 ```cpp
-uint32_t on_impact(void*, const GtaHookEvent* ev) {
-    // React to physical bump / world event telemetry cleanly via GtaHookKind 25 / 26.
-    return GTA_HOOK_PASS_THROUGH;
+#include "backlot_sdk.hpp"
+
+uint32_t on_shocking_event(void*, GtaMutableHookEvent* ev) {
+    // Halve reaction radius on incoming shocking events (fires for plugin-injected events today)
+    ev->radius_m *= 0.5f;
+    return GTA_VERDICT_MODIFY;
 }
 
 void init_vs4(const GtaHostApiVTable* vt) {
-    backlot::HostApi host(vt);
-    host.register_hook(GTA_HOOK_ON_PHYSICAL_IMPACT, 50, &on_impact);
-    host.register_hook(GTA_HOOK_ON_WORLD_EVENT, 50, &on_impact);
+    if (!vt || !vt->register_mutable_hook) return;
+    vt->register_mutable_hook(vt->host_ctx, GTA_HOOK_ON_SHOCKING_EVENT, 50, &on_shocking_event, nullptr);
 }
 ```

@@ -5,6 +5,21 @@ description: "Definitions of content, staging, runtime, and verification terms u
 
 Short definitions of the terms the guides use. Where a term has a fuller description, the entry links to it.
 
+## Player & Installation
+
+| Term | Meaning |
+| :--- | :--- |
+| **`.asi` (`Backlot.asi`)** | A native Windows plugin DLL loaded into the game at startup by an ASI loader. |
+| **ASI / Proxy Loader (`version.dll`)** | A small DLL placed in the game's root folder that loads `.asi` frameworks like `Backlot.asi` when the game starts. |
+| **FOMOD** | Standard guided installer archive format supported by Vortex and Mod Organizer 2 (MO2). |
+| **USVFS** | Mod Organizer 2's virtual filesystem that lets mods stack cleanly without copying files over the base game. |
+| **MCM (`[F4]` Menu)** | Mod Configuration Menu — Backlot's pause drawer for toggling packs, changing mod sliders, and resolving hotkeys. |
+| **`overrides.toml`** | The player's non-destructive settings file in `%LOCALAPPDATA%\Backlot\user\` for disabling packs/scenes or changing override priorities. |
+| **Quarantine** | Isolating a single broken or conflicting pack/plugin at startup so the rest of your mods still run. |
+| **Safe Mode** | Startup recovery mode (auto-triggered after 3 launch crashes) that skips third-party mods so you can still enter Story Mode. |
+| **SemVer** | Semantic Versioning (`MAJOR.MINOR.PATCH`), used in `[dependencies]` so mods declare which versions they need. |
+| **AddressLib (`BLAL`)** | Version-resilient table mapping game updates to internal memory addresses so plugins avoid breaking on minor patches. |
+
 ## Content
 
 | Term | Meaning |
@@ -41,6 +56,9 @@ Short definitions of the terms the guides use. Where a term has a fuller descrip
 | **Scene hold** | The engine keeping a scene actor other than the player at the place the scene left them. |
 | **Root motion** | Movement of the whole character carried in the clip, as opposed to movement of its limbs. |
 | **Soft tissue / deform field** | The surface deformation computed from contact. Not yet visible on the game's own bodies. |
+| **DLS / XPBD** | Physics/IK solvers Backlot uses for full-body reach (Damped Least Squares IK) and elastic tethers/spring chains (Extended Position Based Dynamics). |
+| **LuGre / C2 Wendland** | Mathematical models used for surface skin friction/drag (`LuGre`) and smooth automatic Blender bone-weight falloff (`Wendland`). |
+| **SPID / OAR / CBPC** | Popular Skyrim modding patterns Backlot mirrors declaratively: rule-based tag distribution (`SPID`), conditional animation layering (`OAR`), and spring-bone collision physics (`CBPC`). |
 
 ## Runtime
 

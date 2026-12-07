@@ -11,22 +11,24 @@ Copy any template below to start a new animation pack, conditional override, men
 | `sample-plugin-rust/` | Rust `cdylib` Plugin | Zero-dep Rust plugin using `backlot-plugin-abi` + `src/backlot_wrapper.rs` (C-ABI `v0.12`). |
 | `sample-menu-mod/` | Standalone Menu Mod | C++17 `.asi` targeting `include/backlot_menu.h` (`BacklotMenu.asi`). |
 
-## Verification Commands
+## Verification Commands (Windows PowerShell 5.1)
 
-```bash
+```powershell
 # Lint & audit all pack templates across body builds, then simulate together
-cargo run -p backlot-cli -- lint templates --format json
-cargo run -p backlot-cli -- audit templates --matrix fast --format json
-cargo run -p backlot-cli -- sim --packs-dir templates --ticks 120 --format json
+cargo run -p backlot-cli -- lint templates --format json; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+cargo run -p backlot-cli -- audit templates --matrix fast --format json; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+cargo run -p backlot-cli -- sim --packs-dir templates --ticks 120 --format json; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 # Verify Lua plugin conformance
-cargo run -p backlot-cli -- conformance templates/sample-plugin-lua/plugin.lua --format json
+cargo run -p backlot-cli -- conformance templates/sample-plugin-lua/plugin.lua --format json; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-# Build & verify Rust plugin template (macOS)
-cargo build --manifest-path templates/sample-plugin-rust/Cargo.toml
-cargo run -p backlot-cli -- conformance templates/sample-plugin-rust/target/debug/libsample_plugin_rust.dylib --format json
+# Build & verify Rust plugin template (Windows x64)
+cargo build --manifest-path templates/sample-plugin-rust/Cargo.toml; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+cargo run -p backlot-cli -- conformance templates/sample-plugin-rust/target/debug/sample_plugin_rust.dll --format json; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-# Build & verify C++17 plugin template (macOS / Windows)
-clang++ -std=c++17 -shared -fPIC -I include templates/sample-plugin-cpp/plugin.cpp -o /tmp/sample_cpp_plugin.dylib
-cargo run -p backlot-cli -- conformance /tmp/sample_cpp_plugin.dylib --format json
+# Build & verify C++17 plugin template (Windows x64 MSVC Developer Prompt)
+cl /nologo /LD /std:c++17 /Iinclude templates\sample-plugin-cpp\plugin.cpp /Fe:sample_cpp_plugin.dll; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+cargo run -p backlot-cli -- conformance sample_cpp_plugin.dll --format json; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 ```
+
+On macOS/Linux (offline CI/dev testing), build `.dylib` / `.so` outputs instead (`clang++ -std=c++17 -shared -fPIC -I include templates/sample-plugin-cpp/plugin.cpp -o /tmp/sample_cpp_plugin.dylib` on macOS, or `.so` on Linux) and check `templates/sample-plugin-rust/target/debug/libsample_plugin_rust.dylib` (`.so` on Linux).

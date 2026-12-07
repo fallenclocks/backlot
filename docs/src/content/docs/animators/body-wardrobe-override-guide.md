@@ -5,7 +5,12 @@ description: "Zero-code manifest.toml overrides for typed sockets, .bsdf SDF gri
 
 Author custom body proportions, typed sockets, `.bsdf` local signed-distance grids, reactive bone drivers, spring bones, and semantic garment state transitions in a **data-only `manifest.toml` pack** — zero Lua or C++ required.
 
-Because Backlot resolves `[sockets.<name>]`, `[[contact_drivers]]`, `[[spring_bones]]`, and `[garment_states.<id>]` across loaded packs in dependency order (`E0203` explicitly permits socket-, driver-, spring-bone-, and garment-only packs), every animation pack and gameplay plugin adapts automatically to custom body meshes and outfits.
+:::caution[Offline vs. In-Game Status Today]
+- **Works in `lint`, `audit`, and `sim` today:** All `body_profile.toml`, `[sockets]`, `.bsdf`, `[[spring_bones]]`, and `[garment_states]` rules validate and simulate offline.
+- **In-game (`RDR2.exe` Story Mode) today:** Scene `wearable_state`, `component_swap`, and `remove_category` actions are `wired-but-unverified`. `expression_squash`, `sub_mesh_mask`, `VS3` `BacklotFiDevice` `.ymt`/`.ydd` virtual mounting, and `[F9]` soft-tissue visual deform are **`offline-only`** today (see [Known Gaps](/contributing/roadmap/#known-gaps)).
+:::
+
+Because Backlot resolves `[sockets.<name>]`, `[[contact_drivers]]`, `[[spring_bones]]`, and `[garment_states.<id>]` across loaded packs in dependency order (`E0203` explicitly permits socket-, driver-, spring-bone-, and garment-only packs), animation packs and plugins adapt automatically to custom body profiles.
 
 ---
 
@@ -201,30 +206,30 @@ default_mode = "natural"
 ### Generate `body_profile.toml` & Tier 1 Rigs Automatically (Zero Manual Measurement!)
 
 1. **Offline CLI Auto-Calibrator (`backlot-cli calibrate-mesh`):**
-   ```bash
+   ```powershell
    # From any Wavefront .obj mesh (auto-detects Y-up vs Z-up and cm vs meters) or JSON skeleton/bounds dump:
-   cargo run -p backlot-cli -- calibrate-mesh path/to/custom_body.obj \
-     --body-id acme.athletic-v1 --name "Acme Athletic Body" \
-     --out packs/acme.athletic/body_profile.toml
+   cargo run -p backlot-cli -- calibrate-mesh path\to\custom_body.obj `
+     --body-id acme.athletic-v1 --name "Acme Athletic Body" `
+     --out packs\acme.athletic\body_profile.toml; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
    # Lint standalone body_profile.toml files directly:
-   cargo run -p backlot-cli -- lint packs/acme.athletic/body_profile.toml --format json
+   cargo run -p backlot-cli -- lint packs\acme.athletic\body_profile.toml --format json
    ```
 2. **Blender 1-Click Export (`N-Panel -> Backlot -> Export body_profile.toml`):** Measures the selected character mesh along canonical `SKEL_*` bones (95th-percentile anterior/posterior/lateral/limb slices), auto-classifies `@role:aux.*` bones, and writes a lint-clean `body_profile.toml`.
-3. **Blender Tier 1 Body Kit (`tools/blender/backlot_body_kit.py`):** Install as a Blender add-on (**View3D -> Sidebar (`N`) -> Backlot Body Kit**) or run headlessly from Python to generate a 46-bone Tier 1 rig (`backlot.build_tier1_rig`), recessed-corridor test mannequin (`backlot.build_tier1_mannequin`), smooth C2 Wendland 4-bone/vertex skinning weights (`backlot.bind_tier1_weights`), and a complete lint-clean pack with baked `.bsdf` grids and `body_profile.toml` (`backlot.export_tier1_body_pack`):
-   ```bash
-   python3 tools/blender/backlot_body_kit.py --build-test-pack /tmp/tier1_body_pack --variant dual
+3. **Blender Tier 1 Body Kit (`tools/blender/backlot_body_kit.py`):** Install as a Blender add-on (**View3D -> Sidebar (`N`) -> Backlot Body Kit**) or run headlessly from Python to generate a 46-bone Tier 1 rig (`backlot.build_tier1_rig`), recessed-corridor test mannequin (`backlot.build_tier1_mannequin`), smooth 4-bone/vertex skinning weights (`backlot.bind_tier1_weights`), and a complete lint-clean pack with baked `.bsdf` grids and `body_profile.toml`:
+   ```powershell
+   python tools\blender\backlot_body_kit.py --build-test-pack .\out\tier1_body_pack --variant dual
    ```
 4. **Offline 3D Live Studio (`backlot-cli studio`):** Preview asymmetric directional volumes & live `GarmentRefitMode` (`Natural / Compressed / Squished / RigidArmor`), then click **Export `body_profile.toml`** in the left sidebar.
 
 ---
 
-## 3. Live In-Game `[F9]` Body Calibrator
+## 3. In-Game `[F9]` Body Calibrator
 
-Press **`[F9]`** in-game to open Backlot's **27-row Creator Overlay & Live Body Calibrator** (`crates/backlot-menu/src/creator_overlay.rs`):
-* Toggle **Body Proxy Wireframe** and **Corridor Debug Wireframe** directly over live RAGE actors.
+Press **`[F9]`** in-game (`wired-but-unverified`) to open Backlot's **27-row Creator Overlay & Live Body Calibrator**:
+* Toggle **Body Proxy Wireframe** and **Corridor Debug Wireframe** overlay graphics.
 * Adjust 6 anatomical regions live in **5 mm increments**: `Chest Ant`, `Chest Post`, `Belly Ant`, `Pelvis Ant`, `Hip Width`, and `Limb Radius`.
-* Click **Save User Calibration** to persist per-anatomy overrides cleanly to `%LOCALAPPDATA%\Backlot\user\overrides.toml` (Tier 1 highest precedence), or **Export Author `body_profile.toml`** to emit a redistributable profile file for your body mod!
+* Click **Save User Calibration** to persist per-anatomy overrides cleanly to `%LOCALAPPDATA%\Backlot\user\overrides.toml`, or **Export Author `body_profile.toml`** to emit a redistributable profile file for your body mod.
 
 ---
 
@@ -234,26 +239,20 @@ For complex face/jaw, torso, or prop surfaces where coarse ellipsoids/capsules a
 
 1. In Blender (`tools/blender/backlot_export.py` enabled), select your mesh and a `SOCKET_*` Empty.
 2. Open **3D Viewport -> Sidebar (`N`) -> Backlot -> Bake Local SDF**.
-3. Blender samples a bone-local 3D signed-distance grid (default `16 × 16 × 16` quantized `i8` at `1.0 mm` precision = **4,136 bytes** including 32-byte header and 8-byte FNV-1a-64 checksum) into `sdfs/<socket_name>.bsdf` and populates `sdf_path` on the socket.
+3. Blender samples a bone-local 3D signed-distance grid (`4,136` bytes — see [Binary Formats](/reference/binary-formats/)) into `sdfs/<socket_name>.bsdf` and populates `sdf_path` on the socket.
 
 ---
 
-## 5. Validate & Hot-Reload
+## 5. Validate, Package & Check `VS3` Design Notes
 
-```bash
+```powershell
 # Validate pack manifest syntax, socket bounds, garment flags, and relative .bsdf paths
-cargo run -p backlot-cli -- lint packs/<your.pack>/manifest.toml --format json
+cargo run -p backlot-cli -- lint packs\<your.pack>\manifest.toml --format json; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 # Validate a standalone body_profile.toml
-cargo run -p backlot-cli -- lint packs/<your.pack>/body_profile.toml --format json
+cargo run -p backlot-cli -- lint packs\<your.pack>\body_profile.toml --format json
 ```
 
-During live testing, click **Hot-Reload Packs** in Backlot Live Studio (or send `HotReloadPacks` over Studio IPC) to reload your pack in-place.
+When ready to share, package with `backlot-cli package` (see [Packaging & Publishing Your Mod](/start/packaging-your-mod/)).
 
----
-
-## 6. VS3 Native Wardrobe Layering, MetaPed Slots & Cache Safety
-
-- **`BodySwapSlotMapping` MetaPed Hashes:** In addition to `component_id` / `drawable_id`, slots accept `metaped_drawable_hash`, `metaped_albedo_hash`, `metaped_normal_hash`, `metaped_material_hash`, `metaped_palette_hash`, and `bare_body_fallback_hash` so Stage 1 trouser removal pairs cleanly with a bare `bodies_lower` slot without hollow culled hips/thighs.
-- **`GarmentActionKind::ExpressionSquash` & `SubMeshMask`:** Tracked natively per `(ped, expression_id)` and `(ped, slot_id)` (`hide_chunk_bits`) in `Win32Rage9Ops` (and automatically cleared on `restore_outfit_snapshot`) so coats/boots shrink or mask occluded chunks without clothing poke-through.
-- **Skeleton Pointer Invalidation on Flush:** Every `flush_ped_variation` (`UPDATE_PED_VARIATION`) immediately invalidates `live_skeleton_cache[ped]` so worker-thread `crSkeleton` hooks re-resolve fresh `CPedDrawable` / `crSkeleton*` pointers safely.
+> **Planned VS3 Wardrobe Features (`offline-only` today):** MetaPed category swaps (`[body_swap]` slots for bare lower/upper fallbacks), `expression_squash`, and `sub_mesh_mask` chunk hiding are parsed and tested offline, waiting on the live `fiDevice` VFS hook (`#21`) to reach `RDR2.exe`.

@@ -8,7 +8,7 @@ use backlot_plugin_abi::{
     XPBD_TETHER_FLAG_HAS_ROPE_SLOT, XPBD_TETHER_FLAG_UNILATERAL_SLACK,
 };
 
-/// Safe idiomatic Rust wrapper over `HostApiVTable` v0.11 for native `.dll` plugins.
+/// Safe idiomatic Rust wrapper over `HostApiVTable` v0.12 (`v0.11` methods + v0.12 raw vtable access) for native `.dll` plugins.
 pub struct HostApi<'a> {
     vt: &'a HostApiVTable,
 }

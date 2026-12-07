@@ -30,22 +30,22 @@ backlot-cli auto-sig <pe_dump> <rva_hex> --symbol <name> --out-blal <sig.blal>
 GameTargetProfile (AddressLib BLAL + NativeCrossmap BLCM + BoneIdMap)
 ```
 
-### Offline CLI Commands
+### Offline CLI Commands (Windows PowerShell)
 
-```sh
+```powershell
 # 1. Sweep all 10 RAGE domains in a dumped PE32+ module
-cargo run -p backlot-cli -- dump-anchors path/to/RDR2_dump.bin \
-  --base 0x7ff712340000 --domains all --out /tmp/anchors.json --format json
+cargo run -p backlot-cli -- dump-anchors path\to\RDR2_dump.bin `
+  --base 0x7ff712340000 --domains all --out .\out\anchors.json --format json; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 # 2. Synthesize the shortest unique wildcarded AoB signature at a target RVA
-cargo run -p backlot-cli -- auto-sig path/to/RDR2_dump.bin 0x123450 \
-  --symbol rdr2_cr_skeleton_update --out-blal /tmp/rdr2_sigs.blal --format json
+cargo run -p backlot-cli -- auto-sig path\to\RDR2_dump.bin 0x123450 `
+  --symbol rdr2_cr_skeleton_update --out-blal .\out\rdr2_sigs.blal --format json; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 # 3. Inspect or validate AddressLib / NativeCrossmap binaries
-cargo run -p backlot-cli -- addresslib /tmp/rdr2_sigs.blal --format json
+cargo run -p backlot-cli -- addresslib .\out\rdr2_sigs.blal --format json; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 # 4. Verify crSkeleton (Stage-2) and crFrame (Stage-1) hook symbols directly on an offline PE dump
-cargo run -p backlot-cli -- disasm-pe path/to/RDR2_dump.bin --verify-cr-skeleton --verify-cr-frame
+cargo run -p backlot-cli -- disasm-pe path\to\RDR2_dump.bin --verify-cr-skeleton --verify-cr-frame
 ```
 
 > **ASLR Rule:** Always pass `--base <runtime_image_base>` when running `dump-anchors` against a memory-mapped process dump, because MSVC `RTTICompleteObjectLocator` back-pointers and vtable method slots store relocated virtual addresses (`runtime_base + rva`), not the PE header's link-time `ImageBase`.
@@ -123,7 +123,7 @@ Keep every game-specific detail isolated behind `GameTargetProfile` and the `bac
 
 ## 5. Live Checks & the Unattended Restart Loop (`live smoke`, `live screenshot`, `live cycle`)
 
-`Backlot.asi` is pinned in the game process, so a runtime code change only takes effect after a full game restart. Three `backlot-cli live` subcommands cover that loop. All of them talk to the Studio IPC server (`127.0.0.1:7879`, override with `--port`), accept `--format json`, and exit non-zero on failure.
+`Backlot.asi` is pinned in the game process, so a runtime code change only takes effect after a full game restart. For day-to-day build/deploy setup, `version.dll` installation, DX12 setup, and a concrete Steam `live-cycle.toml` example, start with the **[Live QA Guide](/start/live-qa-guide/)**. All `backlot-cli live` subcommands talk to the Studio IPC server (`127.0.0.1:7879`, override with `--port`), accept `--format json`, and exit non-zero on failure.
 
 > **Verification status:** On `2026-12-06`, an unattended `live cycle` run passed `10/10` steps (`5/5` `live smoke` checks, `dx12_readback` screenshot, `boot selftest` 10/10, clean quit) against retail Steam `RDR2.exe` Story Mode ([archived evidence](https://github.com/fallenclocks/backlot/tree/main/docs-internal/evidence/2026-12-06-rdr2-live-cycle)). Individual gameplay and animation features remain `wired-but-unverified` or `offline-only` until verified per feature.
 

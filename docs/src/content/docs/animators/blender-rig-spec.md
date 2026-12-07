@@ -3,7 +3,9 @@ title: "Backlot Blender-to-RAGE 8/9 Rig & Export Spec (`rage9_biped_v1` — V2.1
 description: "Canonical rage9_biped_v1 skeleton, z_up_rh coordinate contract, timeline markers, and Blender export spec."
 ---
 
-This specification defines how animators and body-mod authors author multi-actor scenes in **Blender 4.x / 5.x** (tested on **Blender 5.3.0**, Windows & macOS) and export validated, 1:1 WYSIWYG `manifest.toml` packs for **Backlot V2.1** across **RDR2 (`RAGE 8`)** and **Grand Theft Auto VI (`RAGE 9`)**.
+This specification defines how animators and body-mod authors author multi-actor scenes in **Blender 4.2+ / 5.x** (tested on **Blender 5.3.0**, Windows & macOS) and export validated, 1:1 WYSIWYG `manifest.toml` packs for **Backlot V2.1** across **RDR2 (`RAGE 8`)** and **Grand Theft Auto VI (`RAGE 9`)**.
+
+> **Offline vs. In-Game Note:** Everything exported here validates in `backlot-cli` and **Live Studio**. For which posture, IK, finger/face track, and soft-tissue features actually reach RDR2 Story Mode today, see [Animator Guide — What Works in the Game Today](/animators/animator-guide/#what-works-in-the-game-today).
 
 See also: [`animator-guide.md`](/animators/animator-guide/), [`custom-body-framework-guide.md`](/animators/custom-body-framework-guide/), [`ARCHITECTURE_V2_ALGORITHMS.md`](https://github.com/fallenclocks/backlot/blob/main/docs-internal/adr/ARCHITECTURE_V2_ALGORITHMS.md), and [`ARCHITECTURE_V2_1_UNIVERSAL_ANATOMY.md`](https://github.com/fallenclocks/backlot/blob/main/docs-internal/adr/ARCHITECTURE_V2_1_UNIVERSAL_ANATOMY.md).
 
@@ -20,7 +22,7 @@ Every exported pack records its Blender coordinate contract in `[blender]` insid
 | Unit Scale | `1.0` (Meters) | `1 Blender unit = 1.0 m`. Non-`1.0` scales fail export validation. |
 | Frame Rate | `30` (or `24` / `60`) | `30 fps` recommended for RAGE clips; `backlot-stage` interpolates smoothly at any game tick rate. |
 | Rig Profile | `rage9_biped_v1` | Calibrated 62-bone extended canonical registry below. |
-| Root Motion Bone | `SKEL_ROOT` | Ground-projected root bone driving horizontal locomotion and anchor alignment. |
+| Root Motion Bone | `SKEL_ROOT` | Reserved root-motion bone *(note: no exporter writes root motion into `.bclip` yet; do not rely on root motion today)*. |
 
 ---
 
@@ -36,7 +38,7 @@ Backlot V2 / V2.1 shares one **62-bone extended canonical registry** (`RAGE9_BIP
   - **Right Leg:** `SKEL_R_Thigh` -> `SKEL_R_Calf` -> `SKEL_R_Foot` *(optional child: `SKEL_R_Toe0`)*
 - **2 Prop Hand Sockets (`RAGE9_BIPED_V1_PROP_SOCKETS`):** `PH_L_Hand` (`60309`) and `PH_R_Hand` (`28422`), parented to `SKEL_L_Hand` and `SKEL_R_Hand` for exact palm-frame prop attachment and grasp synthesis.
 - **38 Canonical Finger Phalanges (`RAGE9_BIPED_V1_FINGER_BONES`):** 19 per hand (`SKEL_{L,R}_Finger00..02` thumb + `10..13` index, `20..23` middle, `30..33` ring, `40..43` pinky).
-- **Cloth & Hair Preservation:** Secondary physics bones (`MH_*`, `CLOTH_*`, `HAIR_*`) remain unkeyed on standard animation layers; Backlot sets `preserve_cloth_hair = true` by default on bone masks so live RAGE cloth/hair simulation stays active.
+- **Cloth & Hair Preservation (Important Defect Warning `D1`):** Backlot sets `preserve_cloth_hair = true` by default on bone masks (`[bone_masks.*]`). **However**, today the mask filter treats only the 22 core body bones as body animation — when `preserve_cloth_hair = true`, every non-core track in the `.bclip` is dropped, including all **38 finger bones and facial bones**! See the workaround in [Animator Guide — `[bone_masks.<name>]`](/animators/animator-guide/#bone_masksname--pack-namespaced-references).
 
 ### Canonical `rage9_biped_v1` Core & Prop-Socket Bone IDs (`u16`)
 
@@ -113,7 +115,7 @@ Open **3D Viewport -> Sidebar (`N`) -> Backlot** (`VIEW3D_PT_backlot_export`). V
 * `backlot_anim_dict` *(string)*: Optional target RAGE anim dictionary name.
 * `backlot_bone_mask` *(string, default `full_body_locomotion`)*: Bone mask key.
 * `backlot_allow_pelvis_comp` *(bool, default `true`)*: Allow automatic height-delta pelvis drop.
-* `backlot_max_knee_flex_deg` *(float, default `48.0`)*: Maximum knee bend allowed during IK compensation.
+* `backlot_max_knee_flex_deg` *(float, default `45.0`)*: Maximum knee bend allowed during IK compensation.
 
 ### B. Timeline Markers
 * **Node boundary + posture tags:** `node:<id>:<posture_in>-><posture_out>[:loop]` (`standing`, `kneeling`, `seated`, `prone`, `wall`, `elevated`).
@@ -124,53 +126,16 @@ Open **3D Viewport -> Sidebar (`N`) -> Backlot** (`VIEW3D_PT_backlot_export`). V
 ### C. Contact-Pin (`IKPIN_*`) & Typed Socket (`SOCKET_*`) Empties
 * `IKPIN_<source_role>_<limb>_to_<target_role>_<target_bone>` with animated `backlot_weight` (`0.0..1.0`).
 * `SOCKET_<name>` with `backlot_socket_kind` (`point`, `corridor`, `chain`, `surface_patch`). Corridor sockets support `[[depth_waypoints]]`, `[biomechanics]` (`firmness`, `friction`, `responsiveness`), anisotropic funnel fields (`entry_radius_x_m`, `entry_radius_z_m`, `funnel_depth_m`, `funnel_flare_ratio`, `keep_out_normal_local`, `keep_out_clearance_m`, `entry_yield_threshold`), `anchor_landmark`, `contact_archetype`, and `soft_tissue_profile`.
-* During export, `extract_from_blender_scene` evaluates each node's frame range in a **unified single-pass loop** (calling `scene.frame_set` + `depsgraph.update` once per frame across root motion, `.bclip` tracks, auto contact anchors, IK pins, and socket transforms) and writes `SKEL_ROOT` displacement/speed/yaw telemetry into `rig_export_report.json`.
+* During export, `extract_from_blender_scene` evaluates each node's frame range in a unified single-pass loop (calling `scene.frame_set` + `depsgraph.update` once per frame across `.bclip` tracks, auto contact anchors, IK pins, and socket transforms) and writes `SKEL_ROOT` displacement/speed/yaw telemetry into `rig_export_report.json` *(root-motion `.bclip` table export itself is not emitted by exporters yet)*.
 
 ### D. Headless CLI / CI Mode (No Blender Required)
-```bash
-python3 tools/blender/backlot_export.py --demo-export /tmp/backlot-blender-demo --lint
-cargo run -p backlot-cli -- studio --pack /tmp/backlot-blender-demo/manifest.toml
+```powershell
+python tools\blender\backlot_export.py --demo-export .\out\blender-demo --lint; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+cargo run -p backlot-cli -- studio --packs-dir .\out
 ```
 
 ---
 
-## 5. Binary `.bclip` Keyframe Format (`BCLP` v1 — V2.1 Extensions)
+## 5. Binary Formats (`.bclip` v1 & `.bsdf` v1)
 
-In addition to RAGE `.ycd` dictionary references, `backlot_export.py` exports self-contained binary `.bclip` keyframe files into `clips/<node_id>_<role>.bclip`. All multi-byte integers are **little-endian**.
-
-### Layout Overview
-
-1. **Header (32 bytes):**
-   * `[0..4]` `magic`: `b"BCLP"`
-   * `[4..6]` `version`: `u16 = 1`
-   * `[6..8]` `flags`: `u16`:
-     - `bit 0` (`1 << 0`): `LOOPING`
-     - `bit 1` (`1 << 1`): `HAS_ROOT_MOTION`
-     - `bit 2` (`1 << 2`): `ADDITIVE`
-     - `bit 3` (`1 << 3`): `TPOSE_REFERENCE` — rotations are normalized to Backlot's Canonical T-Pose Reference (`L arm = +X`, `R arm = -X`, `legs = -Z`), matching the calibrated exporter and live RAGE 8/9 bijective retargeting.
-   * `[8..10]` `fps`: `u16` (`1..=240`, typically `30`)
-   * `[10..12]` `bone_count`: `u16` (`0..=256`)
-   * `[12..16]` `frame_count`: `u32` (`1..=18000`)
-   * `[16..18]` `marker_count`: `u16` (`0..=512`)
-   * `[18..20]` `reserved` (`source_pelvis_height_mm`): `u16` — authored pelvis rest height in millimeters (`300..=2000`; `0` = legacy unspecified `1.0x` fallback, preserving 100% wire compatibility). At runtime, `scale_pelvis_translation_for_metrics` proportionally scales `SKEL_Pelvis` local translation by `(target_pelvis_height_mm / source_pelvis_height_mm).clamp(0.65, 1.45)` so clips authored on one rig height translate cleanly across tall and short peds.
-   * `[20..24]` `duration_ms`: `u32`
-   * `[24..32]` `clip_id_hash`: `u64` (FNV-1a-64 hash of clip name)
-2. **Bone Track Descriptors (`bone_count * 4` bytes):**
-   * `bone_id: u16` (canonical `rage9_biped_v1` IDs for all 62 extended bones; deterministic folded FNV-1a `u16` IDs for extra keyed bones)
-   * `track_flags: u16` (`bit 0` = `has_translation`, `bit 1` = `has_rotation`). `SKEL_ROOT`, `SKEL_Pelvis`, facial (`FB_*`/`FACIAL_*`/`FACE_*`), and custom `AUX_*` bones may emit translations; core humanoid spine/limb/finger chains emit rotations only (`track_flags = 2`).
-3. **Bone Track Samples (in descriptor order):**
-   * If `has_translation`: `frame_count` x `[i16; 3]` (`tx, ty, tz` quantized in `0.5 mm` units: `round(meters * 2000.0).clamp(-32767, 32767)`).
-   * If `has_rotation`: `frame_count` x `[i16; 4]` (`qx, qy, qz, qw` normalized quaternion quantized via `round(component * 32767.0).clamp(-32767, 32767)`).
-4. **Root Motion Table (present only when `flags & 2 != 0`):**
-   * `frame_count` x `[i16; 4]` (`dx_half_mm, dy_half_mm, dz_half_mm, dyaw_centideg`).
-5. **Marker Table (`marker_count` entries):**
-   * `time_ms: u32`, `kind: u16` (`0`=event, `1`=audio_cue, `2`=hit, `3`=parry, `4`=prop_attach), `name_len: u16` (`<= 128`), followed by `name_len` UTF-8 bytes.
-6. **Trailer (8 bytes):**
-   * `checksum_fnv1a64: u64` computed over bytes `0..(len - 8)`.
-
-### Binary `.bsdf` Local SDF Format (v1, `4,136` Bytes)
-
-Custom body-mesh and prop-collision proxies bake signed distances in parent-bone local space to `sdfs/<proxy>.bsdf`:
-- **Header (`32` bytes):** magic `"BSDF"`, `version = 1`, `flags`, `dims = [16, 16, 16]`, `parent_bone_id`, `voxel_size_mm`, `origin_local: [f32; 3]`.
-- **Payload (`4,096` bytes):** `16 x 16 x 16` quantized `i8` signed-distance voxels.
-- **Trailer (`8` bytes):** FNV-1a-64 checksum over bytes `0..4128`. See [`body-wardrobe-override-guide.md`](/animators/body-wardrobe-override-guide/) and [`custom-body-framework-guide.md`](/animators/custom-body-framework-guide/).
+In addition to RAGE `.ycd` dictionary references, `backlot_export.py` exports self-contained binary `.bclip` keyframe tracks (`clips/<node_id>_<role>.bclip`) and quantized `4,136`-byte `.bsdf` local signed-distance grids (`sdfs/<proxy>.bsdf`). For the byte-by-byte header, track quantization, and FNV-1a-64 checksum layouts, see **[Binary Formats (`.bclip`, `.bsdf`, `.bmesh`)](/reference/binary-formats/)**.

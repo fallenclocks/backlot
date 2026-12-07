@@ -190,7 +190,7 @@ pub fn scaffold_project(
             write_entry(
                 "src/plugin.cpp",
                 format!(
-                    "// Starter Backlot C++17 C-ABI v0.11 plugin for `{canonical_id}`.\n\
+                    "// Starter Backlot C++17 C-ABI v0.12 plugin for `{canonical_id}`.\n\
                      #include \"backlot_sdk.hpp\"\n\
                      #include <cstring>\n\n\
                      static const char* kPluginId = \"{canonical_id}\";\n\n\
@@ -204,37 +204,50 @@ pub fn scaffold_project(
                      }}\n\n\
                      extern \"C\" {{\n\n\
                      GTA_PLUGIN_EXPORT uint32_t plugin_query_info(GtaPluginInfo* out_info, size_t out_size) {{\n\
-                     \tif (!out_info) return GTA_SDK_INVALID_HANDLE;\n\
-                     \tif (out_size < sizeof(GtaPluginInfo)) return GTA_SDK_BUFFER_TOO_SMALL;\n\
-                     \tGtaPluginInfo info{{}};\n\
-                     \tinfo.abi_major = GTA_SCENE_ABI_MAJOR;\n\
-                     \tinfo.abi_minor = GTA_SCENE_ABI_MINOR;\n\
-                     \tinfo.struct_size = static_cast<uint32_t>(sizeof(GtaPluginInfo));\n\
-                     \tinfo.plugin_id_hash = fnv1a_64(kPluginId);\n\
-                     \tinfo.name_utf8 = reinterpret_cast<const uint8_t*>(kPluginId);\n\
-                     \tinfo.name_len = std::strlen(kPluginId);\n\
-                     \t*out_info = info;\n\
-                     \treturn GTA_SDK_OK;\n\
+                     \ttry {{\n\
+                     \t\tif (!out_info) return GTA_SDK_INVALID_HANDLE;\n\
+                     \t\tif (out_size < sizeof(GtaPluginInfo)) return GTA_SDK_BUFFER_TOO_SMALL;\n\
+                     \t\tGtaPluginInfo info{{}};\n\
+                     \t\tinfo.abi_major = GTA_SCENE_ABI_MAJOR;\n\
+                     \t\tinfo.abi_minor = GTA_SCENE_ABI_MINOR;\n\
+                     \t\tinfo.struct_size = static_cast<uint32_t>(sizeof(GtaPluginInfo));\n\
+                     \t\tinfo.plugin_id_hash = fnv1a_64(kPluginId);\n\
+                     \t\tinfo.name_utf8 = reinterpret_cast<const uint8_t*>(kPluginId);\n\
+                     \t\tinfo.name_len = std::strlen(kPluginId);\n\
+                     \t\t*out_info = info;\n\
+                     \t\treturn GTA_SDK_OK;\n\
+                     \t}} catch (...) {{\n\
+                     \t\treturn GTA_SDK_INTERNAL_ERROR;\n\
+                     \t}}\n\
                      }}\n\n\
                      GTA_PLUGIN_EXPORT uint32_t plugin_init(const GtaHostApiVTable* host) {{\n\
-                     \tif (!host) return GTA_SDK_INVALID_HANDLE;\n\
-                     \tif (host->abi_major != GTA_SCENE_ABI_MAJOR || host->struct_size < sizeof(GtaHostApiVTable)) {{\n\
-                     \t\treturn GTA_SDK_ABI_MISMATCH;\n\
+                     \ttry {{\n\
+                     \t\tif (!host) return GTA_SDK_INVALID_HANDLE;\n\
+                     \t\tif (host->abi_major != GTA_SCENE_ABI_MAJOR || host->struct_size < sizeof(GtaHostApiVTable)) {{\n\
+                     \t\t\treturn GTA_SDK_ABI_MISMATCH;\n\
+                     \t\t}}\n\
+                     \t\treturn GTA_SDK_OK;\n\
+                     \t}} catch (...) {{\n\
+                     \t\treturn GTA_SDK_INTERNAL_ERROR;\n\
                      \t}}\n\
-                     \treturn GTA_SDK_OK;\n\
                      }}\n\n\
-                     GTA_PLUGIN_EXPORT void plugin_shutdown(void) {{}}\n\n\
+                     GTA_PLUGIN_EXPORT void plugin_shutdown(void) {{\n\
+                     \ttry {{\n\
+                     \t}} catch (...) {{}}\n\
+                     }}\n\n\
                      }} // extern \"C\"\n"
                 ),
             )?;
             write_entry(
                 "README.md",
                 format!(
-                    "# {slug} (C++17 C-ABI v0.11 Plugin)\n\n\
-                     Copy `include/plugin_sdk.h` and `include/backlot_sdk.hpp` from the Backlot repo (or build in-tree) and verify:\n\n\
-                     ```bash\n\
-                     cmake -B build && cmake --build build --config Release\n\
-                     backlot-cli conformance build/{dll_name} --format json\n\
+                    "# {slug} (C++17 C-ABI v0.12 Plugin)\n\n\
+                     Copy `include/plugin_sdk.h` and `include/backlot_sdk.hpp` from the Backlot repo (or build in-tree), copy the built DLL next to `plugin.toml`, and verify:\n\n\
+                     ```powershell\n\
+                     cmake -B build; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\n\
+                     cmake --build build --config Release; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\n\
+                     Copy-Item build/Release/{dll_name} .\n\
+                     backlot-cli conformance {dll_name} --format json\n\
                      ```\n"
                 ),
             )?;
@@ -256,7 +269,7 @@ pub fn scaffold_project(
                 "Cargo.toml",
                 format!(
                     "[package]\n\
-                     name = \"{slug}\"\n\
+                     name = \"{crate_ident}\"\n\
                      version = \"0.1.0\"\n\
                      edition = \"2021\"\n\n\
                      [lib]\n\
@@ -268,7 +281,7 @@ pub fn scaffold_project(
             write_entry(
                 "src/lib.rs",
                 format!(
-                    "//! Starter Rust `cdylib` plugin for Backlot C-ABI v0.11 (`{canonical_id}`).\n\
+                    "//! Starter Rust `cdylib` plugin for Backlot C-ABI v0.12 (`{canonical_id}`).\n\
                      #![allow(unsafe_code)]\n\n\
                      use backlot_plugin_abi::{{\n\
                      \thash_canonical_str, HostApiVTable, PluginInfo, SdkStatus, ABI_MAJOR, ABI_MINOR,\n\
@@ -280,19 +293,22 @@ pub fn scaffold_project(
                      /// `out_info` must be null or point to writable memory of `out_size` bytes.\n\
                      #[no_mangle]\n\
                      pub unsafe extern \"C\" fn plugin_query_info(out_info: *mut PluginInfo, out_size: usize) -> u32 {{\n\
-                     \tif out_info.is_null() {{ return SdkStatus::InvalidHandle as u32; }}\n\
-                     \tif out_size < std::mem::size_of::<PluginInfo>() {{ return SdkStatus::BufferTooSmall as u32; }}\n\
-                     \tunsafe {{\n\
-                     \t\tout_info.write(PluginInfo {{\n\
-                     \t\t\tabi_major: ABI_MAJOR,\n\
-                     \t\t\tabi_minor: ABI_MINOR,\n\
-                     \t\t\tstruct_size: std::mem::size_of::<PluginInfo>() as u32,\n\
-                     \t\t\tplugin_id_hash: hash_canonical_str(\"{canonical_id}\"),\n\
-                     \t\t\tname_utf8: PLUGIN_NAME.as_ptr(),\n\
-                     \t\t\tname_len: PLUGIN_NAME.len(),\n\
-                     \t\t}});\n\
-                     \t}}\n\
-                     \tSdkStatus::Ok as u32\n\
+                     \tstd::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{\n\
+                     \t\tif out_info.is_null() {{ return SdkStatus::InvalidHandle as u32; }}\n\
+                     \t\tif out_size < std::mem::size_of::<PluginInfo>() {{ return SdkStatus::BufferTooSmall as u32; }}\n\
+                     \t\tunsafe {{\n\
+                     \t\t\tout_info.write(PluginInfo {{\n\
+                     \t\t\t\tabi_major: ABI_MAJOR,\n\
+                     \t\t\t\tabi_minor: ABI_MINOR,\n\
+                     \t\t\t\tstruct_size: std::mem::size_of::<PluginInfo>() as u32,\n\
+                     \t\t\t\tplugin_id_hash: hash_canonical_str(\"{canonical_id}\"),\n\
+                     \t\t\t\tname_utf8: PLUGIN_NAME.as_ptr(),\n\
+                     \t\t\t\tname_len: PLUGIN_NAME.len(),\n\
+                     \t\t\t}});\n\
+                     \t\t}}\n\
+                     \t\tSdkStatus::Ok as u32\n\
+                     \t}}))\n\
+                     \t.unwrap_or(SdkStatus::InternalError as u32)\n\
                      }}\n\n\
                      /// Initialize plugin with the host vtable.\n\
                      ///\n\
@@ -300,20 +316,31 @@ pub fn scaffold_project(
                      /// `host` must point to a valid host-owned [`HostApiVTable`].\n\
                      #[no_mangle]\n\
                      pub unsafe extern \"C\" fn plugin_init(host: *const HostApiVTable) -> u32 {{\n\
-                     \tif host.is_null() {{ return SdkStatus::InvalidHandle as u32; }}\n\
-                     \tSdkStatus::Ok as u32\n\
+                     \tstd::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{\n\
+                     \t\tif host.is_null() {{ return SdkStatus::InvalidHandle as u32; }}\n\
+                     \t\tlet vt = unsafe {{ &*host }};\n\
+                     \t\tif vt.abi_major != ABI_MAJOR || (vt.struct_size as usize) < std::mem::size_of::<HostApiVTable>() {{\n\
+                     \t\t\treturn SdkStatus::AbiMismatch as u32;\n\
+                     \t\t}}\n\
+                     \t\tSdkStatus::Ok as u32\n\
+                     \t}}))\n\
+                     \t.unwrap_or(SdkStatus::InternalError as u32)\n\
                      }}\n\n\
                      #[no_mangle]\n\
-                     pub extern \"C\" fn plugin_shutdown() {{}}\n"
+                     pub extern \"C\" fn plugin_shutdown() {{\n\
+                     \tlet _ = std::panic::catch_unwind(|| {{}});\n\
+                     }}\n"
                 ),
             )?;
             write_entry(
                 "README.md",
                 format!(
-                    "# {slug} (Rust C-ABI v0.11 Plugin)\n\n\
-                     ```bash\n\
-                     cargo build --release\n\
-                     backlot-cli conformance target/release/{dll_name} --format json\n\
+                    "# {slug} (Rust C-ABI v0.12 Plugin)\n\n\
+                     Build the DLL, copy it next to `plugin.toml`, and verify:\n\n\
+                     ```powershell\n\
+                     cargo build --release; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\n\
+                     Copy-Item target/release/{dll_name} .\n\
+                     backlot-cli conformance {dll_name} --format json\n\
                      ```\n"
                 ),
             )?;
@@ -540,8 +567,17 @@ mod tests {
         // 4) cpp-plugin and rust-plugin emit expected build files & reject traversal names
         scaffold_project(ScaffoldTemplate::CppPlugin, "demo-cpp", &dir, false).unwrap();
         assert!(dir.join("demo-cpp/CMakeLists.txt").is_file());
-        scaffold_project(ScaffoldTemplate::RustPlugin, "demo-rust", &dir, false).unwrap();
-        assert!(dir.join("demo-rust/Cargo.toml").is_file());
+        let cpp_src = fs::read_to_string(dir.join("demo-cpp/src/plugin.cpp")).unwrap();
+        assert!(cpp_src.contains("try {"), "cpp scaffold must guard FFI exports");
+        scaffold_project(ScaffoldTemplate::RustPlugin, "acme.native-rust", &dir, false).unwrap();
+        let cargo_toml = fs::read_to_string(dir.join("acme.native-rust/Cargo.toml")).unwrap();
+        assert!(
+            cargo_toml.contains("name = \"acme_native_rust\""),
+            "rust scaffold must use valid crate ident: {cargo_toml}"
+        );
+        let rust_src = fs::read_to_string(dir.join("acme.native-rust/src/lib.rs")).unwrap();
+        assert!(rust_src.contains("catch_unwind"), "rust scaffold must guard FFI exports");
+        assert!(rust_src.contains("ABI_MAJOR"), "rust scaffold must validate ABI_MAJOR");
         assert!(scaffold_project(ScaffoldTemplate::LuaPlugin, "../bad", &dir, false).is_err());
 
         let _ = fs::remove_dir_all(&dir);

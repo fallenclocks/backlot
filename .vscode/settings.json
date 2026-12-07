@@ -1,6 +1,7 @@
 {
   "evenBetterToml.schema.associations": {
     "**/manifest.toml": "./schemas/manifest.schema.json",
+    "**/body_profile.toml": "./schemas/body_profile.schema.json",
     "**/plugin.toml": "./schemas/plugin.schema.json",
     "**/menu.toml": "./schemas/menu.schema.json"
   },

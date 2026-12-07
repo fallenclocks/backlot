@@ -8,28 +8,36 @@
 ## 1. Canonical File Map
 
 - **Guides (Humans & Agents — published from `docs/src/content/docs/`):**
-  - `docs/src/content/docs/contributing/architecture.md` — Master 4-layer platform architecture, red-team guardrails, 18-archetype mod coverage, NSFW/anatomy extensibility primitives, and phased execution tracker.
-  - `docs/src/content/docs/start/player-guide.md` — Installation (`Backlot.asi`, `BacklotMenu.asi`, `backlot-loader`), split paths, `overrides.toml`, `menu_settings.json`, logs/crash reports, `backlot-cli package`.
-  - `docs/src/content/docs/animators/animator-guide.md` — `manifest.toml` v1, regional body-volume retargeting, `[sockets.<name>]`, `[contact_profiles]`, `[scenes.nodes.contact_anchor]` (`bone_to_bone`), `[[scenes.nodes.contact_rules]]`, arbitrary bone lookup, and 256-track `.bclip`.
-  - `docs/src/content/docs/animators/blender-and-overrides.md` — 1-click Blender N-Panel, `[[overrides]]`, `[[distributions]]`, `[[anim_layers]]`, `import-motion`, and Live Pose Composer.
-  - `docs/src/content/docs/animators/lint-and-audit-reference.md` — `backlot-cli audit`, `smooth-clip`, 3D Live Studio, quarantine, and lint/audit codes `E0200`–`E0229` & `E1001`–`E1007`.
-  - `docs/src/content/docs/animators/blender-rig-spec.md` — `rage9_biped_v1` 22 canonical bone IDs, `z_up_rh` / `-Y` / `1.0m`, `tools/blender/backlot_export.py`.
-  - `docs/src/content/docs/start/quickstart-first-mod.md` — 5-minute quickstart: VS Code presets (`.luarc.json`/`.vscode`), `new`, `sim-plugin`, `watch`, `studio`, `[F4]`/`[F9]`/`[F10]`, `doctor --bundle`, `safe-mode`.
-  - `docs/src/content/docs/plugins/plugin-sdk-guide.mdx` — C-ABI `v0.12` (`39` vtable functions, `27` `HookKind`s: tiered ticks, mutable combat/event verdicts, lifecycle/garment/approach hooks, sync RPC), `93` Lua `host.*` APIs, `plugin.toml` (`capabilities`), `menu.toml`, `HotkeyRegistry`, C++17 / Rust wrappers.
-  - `docs/src/content/docs/plugins/lua-api-reference.md` — Per-function Lua 5.4 reference (exact parameter types, return table schemas).
-  - `docs/src/content/docs/plugins/lua-cookbook.md` — `11` CI-tested, copy-pasteable Lua 5.4 genre recipes.
-  - `docs/src/content/docs/animators/body-wardrobe-override-guide.md` — Zero-code body & wardrobe override packs and `.bsdf` local SDF bake workflow.
-  - `docs-internal/future/sdk-primitives-roadmap.md` — Historical Stage 10C SDK primitives blueprint and dual Human/AI docs strategy.
-  - `docs/src/content/docs/contributing/discovery-playbook.md` — Anchor-first RAGE 8 (`rdr2_testbed`) -> RAGE 9 (`gta6`) discovery, 10-domain hook map, `auto-sig`, `dump-anchors`, live Studio IPC struct-diff probe, and x64/skeleton invariants.
+  - `docs/src/content/docs/start/player-guide.md` — Prerequisites, Vortex/MO2/manual install (`Backlot.asi`, `version.dll`), split paths, `overrides.toml`, safety gate, crash triage, uninstall.
+  - `docs/src/content/docs/start/troubleshooting.md` — Player troubleshooting (launches, `F4`, Defender false positives, `version.dll` conflicts, Safe Mode).
+  - `docs/src/content/docs/start/quickstart-first-mod.md` — 5-minute quickstart: getting `backlot-cli`, VS Code presets (`.luarc.json`/`.vscode`), `new`, `sim-plugin`, `watch`, `studio`, install folders.
+  - `docs/src/content/docs/start/packaging-your-mod.md` — Pre-flight checks, `backlot-cli package` ZIP structure for Nexus/MO2/Vortex, conflict checking.
+  - `docs/src/content/docs/animators/animator-guide.md` — What works in-game today, minimal `manifest.toml`, regional body-volume retargeting, `[sockets.<name>]`, `[contact_profiles]`, `contact_anchor`, and 256-track `.bclip`.
+  - `docs/src/content/docs/animators/blender-and-overrides.md` — Offline-first Blender `create_starter_rig.py`, `[[overrides]]`, `[[distributions]]`, `[[anim_layers]]`, `import-motion`, and Live Pose Composer.
+  - `docs/src/content/docs/animators/lint-and-audit-reference.md` — `backlot-cli audit`, `smooth-clip`, 3D Live Studio, pack/QA troubleshooting (`D1`–`D4`, `PROP_REATTACH`), and codes `E0200`–`E0229` & `E1001`–`E1007`.
+  - `docs/src/content/docs/animators/body-wardrobe-override-guide.md` — Zero-code body & wardrobe override packs, `body_profile.toml`, `[[spring_bones]]`, `[garment_states]`, `.bsdf` bake workflow.
+  - `docs/src/content/docs/animators/custom-body-framework-guide.md` — V2.1 universal anatomy, `@role:aux.*` tokens, `[custom_landmarks]`, `[soft_tissue_profiles]`, elliptical funnels, Tier 0–2 degradation.
+  - `docs/src/content/docs/animators/custom-body-and-morph-contract.md` — `.bmesh` v1 bodies, 15 `MORPH_CHANNELS`, 8 semantic material slots, rectovaginal septum clearance (`>= 20 mm` / `>= 10 mm`).
+  - `docs/src/content/docs/animators/blender-rig-spec.md` — `rage9_biped_v1` 62 extended canonical bone IDs (22 core + 2 prop sockets + 38 fingers), `z_up_rh` / `-Y` / `1.0m`, `tools/blender/backlot_export.py`.
+  - `docs/src/content/docs/plugins/plugin-sdk-guide.mdx` — C-ABI `v0.12` (`39` vtable functions, `27` `HookKind`s), Lua vs Native parity, `plugin.toml` / `menu.toml`, storage decision table, C++17 / Rust templates.
+  - `docs/src/content/docs/plugins/lua-api-reference.md` — Per-function Lua 5.4 reference (all `93` Lua `host.*` APIs, complete 27-hook live-status table, `MutableHookEventView`).
+  - `docs/src/content/docs/plugins/lua-cookbook.md` — `14` CI-tested, copy-pasteable Lua 5.4 genre recipes with in-game status tags.
+  - `docs/src/content/docs/plugins/rage-world-primitives-sdk.md` — `VS4` composable physics, law, shocking event, reputation, and environment primitives (`offline-only` preview, Lua-only in `v0.12`).
+  - `docs/src/content/docs/reference/status.mdx` — Single source of truth Project Status Matrix (`docs/src/data/status.json`).
+  - `docs/src/content/docs/reference/binary-formats.md` — Wire-level binary layouts for `.bclip` v1, `.bsdf` v1, and `.bmesh` v1.
+  - `docs/src/content/docs/reference/ai-and-schemas.mdx` — Links to `/llms.txt`, `/llms-full.txt`, and the 5 JSON Schemas.
+  - `docs/src/content/docs/reference/glossary.md` — Short definitions of player, content, staging, runtime, and project terms.
+  - `docs/src/content/docs/contributing/getting-started.md` — Toolchain prerequisites, PowerShell build/test commands, guardrail tests, and 15-crate `T0`–`T5` DAG.
+  - `docs/src/content/docs/start/live-qa-guide.md` — Self-contained RDR2 Story Mode QA loop (`backlot-loader` -> `version.dll`, `Backlot.asi`, DX12, trace reading, `live cycle`).
+  - `docs/src/content/docs/contributing/architecture.md` — Master 4-layer platform architecture, red-team guardrails, 18-archetype mod coverage, and phased tracker.
+  - `docs/src/content/docs/contributing/roadmap.md` — Status labels, Vertical Slice epics, Known Gaps, and Historical Stage Archive.
+  - `docs/src/content/docs/contributing/discovery-playbook.md` — Anchor-first RAGE 8 (`rdr2_testbed`) -> RAGE 9 (`gta6`) discovery, 10-domain hook map, `auto-sig`, `dump-anchors`, `live cycle` CLI flags.
+  - `docs/src/content/docs/contributing/native-deformation-and-rendering.md` — `VS2` native RAGE G-buffer GPU deformation architecture (`offline-only`).
+  - `docs/src/content/docs/contributing/publishing.md` — Phase 1 (`0.1.0-preview`) & Phase 2 (`1.0.0`) maintainer release plan.
   - `docs/llms-full.txt` — Self-contained single-file AI context bundle covering manifests, contact profiles, Blender markers, `audit`, all `93` Lua APIs, `27` hooks, and C-ABI `v0.12` (`39` vtable functions).
   - `types/backlot.lua` — LuaLS `---@meta` type definitions for IDE autocomplete & AI type accuracy.
-  - `docs/src/content/docs/contributing/publishing.md` — Phase 1 (`0.1.0-preview`) & Phase 2 (`1.0.0` Nexus Mods + GitHub launch).
-  - `docs/src/content/docs/start/live-qa-guide.md` — Manual in-game loop: build, deploy, wait for the safety gate, `backlot-cli live` commands, reading the native trace (`PROP_ATTACH`, `PROP_REATTACH`, `HOLD_SETTLE`, `HOLD_REPIN`), and how to record a result.
-  - `docs/src/content/docs/start/troubleshooting.md` — Symptom, cause and fix tables for packs, props and hands, scene actors, and running in the game.
-  - `docs/src/content/docs/reference/glossary.md` — Short definitions of content, staging, runtime and project terms.
-  - `docs-internal/audits/` & `docs-internal/evidence/` — Dated audits, handoffs, and the 2026-12-06 unattended RDR2 `live cycle` evidence (`docs-internal/evidence/2026-12-06-rdr2-live-cycle/`).
-  - `CONTRIBUTING.md` — Ground rules, build and check commands, what the tests enforce, and how to state what was verified.
-  - `docs/src/content/docs/contributing/roadmap.md` — Stage tracker, status labels (**offline-only**, **wired-but-unverified**, **live-verified**), per-feature status tables, and Known Gaps.
+  - `AGENTS.md`, `CONTRIBUTING.md`, `crates/README.md` — Engineering guardrails, build/test rules, and 15-crate tier map.
+  - `docs-internal/audits/`, `docs-internal/evidence/`, `docs-internal/future/sdk-primitives-roadmap.md` — Dated audits, 2026-12-06 unattended RDR2 `live cycle` evidence, and archived Stage 10C blueprint.
 - **Machine-Readable Schemas (`5` total):**
   - `schemas/manifest.schema.json` (`manifest.toml`)
   - `schemas/plugin.schema.json` (`plugin.toml`)
@@ -44,6 +52,7 @@
 - **Starter Templates & Showcase:**
   - `templates/sample-anim-pack/`, `templates/sample-override-pack/`, `templates/sample-plugin-lua/`, `templates/sample-plugin-cpp/`, `templates/sample-plugin-rust/`, `templates/sample-menu-mod/`
   - `showcase/living-world/` (Flagship Living-World pack + Lua plugin using public SDK only)
+  - `showcase/phase1-pocs/` (`freecam`, `floss-emote`, `gameplay-sandbox`, `tonic-care`, `corridor-qa`, `custom-body-qa`)
 
 ---
 

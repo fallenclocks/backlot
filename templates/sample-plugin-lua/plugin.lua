@@ -1,4 +1,4 @@
--- Starter event-driven Lua 5.4 plugin for `backlot-sdk` v0.11 (`mlua` sandbox).
+-- Starter event-driven Lua 5.4 plugin for `backlot-sdk` v0.12 (`mlua` sandbox).
 -- Test directly with:
 --   cargo run -p backlot-cli -- conformance templates/sample-plugin-lua/plugin.lua --format json
 

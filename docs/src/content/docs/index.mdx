@@ -1,15 +1,15 @@
 ---
 title: Backlot Documentation
-description: Open-source single-player animation, soft-tissue biomechanics, and living-world modding platform for RAGE 8 / Grand Theft Auto VI (RAGE 9).
+description: Open-source single-player animation, biomechanics & living-world modding platform for Red Dead Redemption 2 (testbed) & Grand Theft Auto VI.
 template: splash
 hero:
-  tagline: Build multi-character scenes in Blender, give NPCs memory across sessions, and ship sandboxed Lua, C++, or Rust mods without touching game files.
+  tagline: Install one single-player framework for animations, NPC memory, MCM menus, and Lua/C++/Rust mods — or author packs in Blender without touching game files.
   actions:
-    - text: Build Your First Mod
-      link: /start/quickstart-first-mod/
-      icon: right-arrow
     - text: Player Install Guide
       link: /start/player-guide/
+      icon: right-arrow
+    - text: Build Your First Mod
+      link: /start/quickstart-first-mod/
       variant: secondary
     - text: Lua 5.4 Reference
       link: /plugins/lua-api-reference/
@@ -20,51 +20,51 @@ import { Card, CardGrid } from '@astrojs/starlight/components';
 import MetricsBar from '../../components/MetricsBar.astro';
 import StatusBadge from '../../components/StatusBadge.astro';
 
-<MetricsBar />
-
 :::caution[Pre-Release Status]
-Backlot is in **`0.1.0-preview`**. Offline tooling (`lint`, `audit`, `sim`, `conformance`, 3D Live Studio, Blender exporter) works today without a game. Much of the runtime is wired into the **RDR2 Story Mode (`rage8`)** testbed—including a 10/10 unattended `live cycle` run on 2026-12-06—but **no feature is labelled `live-verified` yet**. See the [Project Status Matrix](/reference/status/) for exact per-area status.
+Backlot is in **`0.1.0-preview`** targeting **Grand Theft Auto VI (PC)**, which is not released yet. Offline authoring tools (`lint`, `audit`, `sim`, `conformance`, 3D Live Studio, Blender exporter) work today without a game. Live runtime wiring currently targets the **Red Dead Redemption 2 (`RDR2.exe`) Story Mode** testbed — with a `10/10` unattended `live cycle` run on 2026-12-06, though **no feature is labelled `live-verified` yet** and no public player release zip is published yet. See the [Project Status Matrix](/reference/status/).
 :::
 
 ## Pick Your Track
 
 <CardGrid>
   <Card title="Players & Modpack Curators" icon="rocket">
-    Install `Backlot.asi` or standalone `BacklotMenu.asi` with Vortex/MO2, split portable packs from `%LOCALAPPDATA%\Backlot`, and customize non-destructively via `overrides.toml`.
+    Understand what works today, check prerequisites (Windows x64, DX12, Vortex/MO2 root install), customize cleanly via `overrides.toml`, and troubleshoot or uninstall safely.
 
-    [Player & Modpack Guide →](/start/player-guide/)
+    [Player & Modpack Guide →](/start/player-guide/) · [Troubleshooting →](/start/troubleshooting/)
   </Card>
   <Card title="Animators & Pack Creators" icon="pencil">
-    Author `manifest.toml` scenes, 256-track `.bclip` animations, regional body-volume retargeting, `.bsdf` corridors, conditional overrides, and custom bodies in Blender 4.x/5.x.
+    Author `manifest.toml` scenes, 256-track `.bclip` animations, regional body-volume retargeting, `.bsdf` corridors, conditional overrides, and custom bodies in Blender 4.2+/5.x.
 
     [Animator Guide →](/animators/animator-guide/) · [Blender & Overrides →](/animators/blender-and-overrides/) · [Lint & Audit →](/animators/lint-and-audit-reference/)
   </Card>
   <Card title="Lua & Native Plugin Developers" icon="seti:lua">
     Extend gameplay with **93** sandboxed Lua 5.4 `host.*` APIs, **27** priority hooks, sync RPC, declarative `menu.toml`, or native **C++17 / Rust C-ABI `v0.12`** (`39` vtable functions).
 
-    [Plugin SDK Guide →](/plugins/plugin-sdk-guide/) · [Lua Reference →](/plugins/lua-api-reference/) · [11 Cookbook Recipes →](/plugins/lua-cookbook/)
+    [Plugin SDK Guide →](/plugins/plugin-sdk-guide/) · [Lua Reference →](/plugins/lua-api-reference/) · [14 Cookbook Recipes →](/plugins/lua-cookbook/)
   </Card>
-  <Card title="Core Contributors & AI Agents" icon="setting">
-    Explore the 15-crate acyclic workspace, RAGE 8 → RAGE 9 discovery playbook, G-buffer deformation architecture, JSON Schemas, and `/llms.txt`.
+  <Card title="Contributors, Live QA & AI Agents" icon="setting">
+    Clone and build the 15-crate workspace, run `Backlot.asi` + `version.dll` in RDR2 Story Mode, inspect Known Gaps, or pull `/llms.txt` and JSON Schemas.
 
-    [Universal Architecture →](/contributing/architecture/) · [AI Index & Schemas →](/reference/ai-and-schemas/)
+    [Contributor Guide →](/contributing/getting-started/) · [Live QA Guide →](/start/live-qa-guide/) · [Known Gaps →](/contributing/roadmap/#known-gaps) · [AI Index →](/reference/ai-and-schemas/)
   </Card>
 </CardGrid>
+
+<MetricsBar />
 
 ## How It Fits Together
 
 ```mermaid
 flowchart LR
-    A["Blender 4.x / 5.x<br/>(clips, IK pins, .bsdf)"] --> P["/packs<br/>manifest.toml + overrides"]
-    L["/plugins<br/>Lua 5.4 / C++17 / Rust"] --> R["Backlot Runtime<br/>scenes, 6-DoF IK, NPC cast, hooks"]
-    P --> R
-    R --> G["RAGE 8 Testbed / GTA VI<br/>(Single-Player Only)"]
+    A["Blender 4.2+ / 5.x<br/>(clips, IK pins, .bsdf)"] --> P["/packs<br/>manifest.toml + overrides"]
+    L["/plugins<br/>Lua 5.4 / C++17 / Rust"] --> R
+    P --> R["Backlot Runtime<br/>scenes, 6-DoF IK, NPC cast, hooks"]
+    R --> G["RDR2 Testbed / GTA VI<br/>(Single-Player Only)"]
     R --> S["Live Studio + CLI<br/>preview, lint, audit, sim"]
 ```
 
 ## Core Safety & Isolation Guarantees
 
-- **Single-player fail-closed gate:** Backlot stays inert (`Unknown` → `Confirmed` after `30` clean probes → latched `Tripped`) and shuts down for the session if Online or anti-cheat signals appear.
+- **Single-player fail-closed gate:** Backlot stays inert (`Unknown` → `Confirmed` after `30` clean probes → latched `Tripped`) and shuts down for the session if Online or anti-cheat signals appear. *(Always remove/disable `version.dll` before launching Online.)*
 - **Zero game file overwrites:** Packs stack side by side with SemVer `[dependencies]` and `[conflicts]`, keeping native `.rpf` and Rockstar saves untouched.
 - **Contained plugin faults:** Lua memory/instruction budgets (`4 MiB`, tiered `50k`/`10k`/`3k` instructions) and circuit breakers isolate failing callbacks with transactional rollback.
 

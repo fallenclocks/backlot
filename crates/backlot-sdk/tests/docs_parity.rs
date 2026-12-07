@@ -312,16 +312,6 @@ fn lua_cookbook_recipes_load_and_execute_cleanly() {
             } else {
                 player_handle
             };
-            let ev = HookEvent::new(kind, 10, 42, actor, param_hash);
-            let mut ctx = HookDispatchContext::with_shared_query_state(vec![42], Arc::clone(&query));
-            sb.invoke_hook(&ev, &mut ctx).unwrap_or_else(|st| {
-                panic!(
-                    "cookbook recipe {} failed on {:?}: {:?}",
-                    idx + 1,
-                    kind,
-                    st
-                )
-            });
             if matches!(
                 kind,
                 HookKind::OnActorDamaged
@@ -346,6 +336,18 @@ fn lua_cookbook_recipes_load_and_execute_cleanly() {
                 sb.invoke_mutable_hook(&mut mev, &mut mctx).unwrap_or_else(|st| {
                     panic!(
                         "cookbook recipe {} failed mutable hook {:?}: {:?}",
+                        idx + 1,
+                        kind,
+                        st
+                    )
+                });
+            } else {
+                let ev = HookEvent::new(kind, 10, 42, actor, param_hash);
+                let mut ctx =
+                    HookDispatchContext::with_shared_query_state(vec![42], Arc::clone(&query));
+                sb.invoke_hook(&ev, &mut ctx).unwrap_or_else(|st| {
+                    panic!(
+                        "cookbook recipe {} failed on {:?}: {:?}",
                         idx + 1,
                         kind,
                         st

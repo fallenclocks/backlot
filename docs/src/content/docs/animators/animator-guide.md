@@ -3,9 +3,9 @@ title: "Backlot Animator & Pack Creator Guide"
 description: "Author, export, override, and verify drop-in Backlot animation packs from Blender 4.x/5.x through Live Studio and backlot-cli."
 ---
 
-This guide walks animators and pack creators through authoring, exporting, overriding, and testing drop-in animation packs for **Backlot** (`schema_version = 1`), from Blender 4.x/5.x authoring through local verification in **Backlot Live Studio** and `backlot-cli`.
+This guide walks animators and pack creators through authoring, exporting, overriding, and testing drop-in animation packs for **Backlot** (`schema_version = 1`), from a minimal working `manifest.toml` through Blender 4.2+/5.x authoring, local verification in **Backlot Live Studio**, and `backlot-cli`.
 
-Related pages: [Troubleshooting](/start/troubleshooting/) for symptoms and fixes, the [Glossary](/reference/glossary/) for terms, and the [Live QA Guide](/start/live-qa-guide/) for running a pack in the game.
+Related pages: [Blender Pipeline, Overrides & Layers](/animators/blender-and-overrides/), [Testing, Lint & Audit Reference](/animators/lint-and-audit-reference/), [Packaging & Publishing Your Mod](/start/packaging-your-mod/), and the [Live QA Guide](/start/live-qa-guide/) for running a pack in RDR2 Story Mode.
 
 ---
 
@@ -39,9 +39,68 @@ The manifest accepts all of the following, and `backlot-cli lint` passes them, b
 
 ---
 
+## Minimal Working Animation Pack (`manifest.toml`)
+
+If you just want a single clean starting file before diving into IK, sockets, and corridors below, save this as `<GAME_ROOT>\Backlot\packs\acme.hello-scene\manifest.toml` (with your `.bclip` inside `clips\`) or generate one with `backlot-cli new anim-pack acme.hello-scene --dir .\mods`:
+
+```toml
+schema_version = 1
+
+[pack]
+id = "acme.hello-scene"
+name = "Acme Hello Scene"
+version = "0.1.0"
+authors = ["Your Name"]
+min_framework_version = "0.1.0"
+tags = ["social"]
+
+[blender]
+coordinate_space = "z_up_rh"
+forward_axis = "-Y"
+unit_scale = 1.0
+fps = 30
+rig_profile = "rage9_biped_v1"
+
+[assets]
+clips_dir = "clips"                 # Required so the live game loads .bclip files
+
+[bone_masks.full_body]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+preserve_cloth_hair = false         # false keeps finger & face tracks until defect D1 is fixed
+
+[[scenes]]
+id = "wave_hello"
+display_name = "Wave Hello"
+entry_node = "wave"
+
+[[scenes.roles]]
+slot = "initiator"
+required = true
+
+[[scenes.nodes]]
+id = "wave"
+duration_sec = 2.0
+looping = false
+
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  bclip_path = "clips/wave_hello.bclip"
+  bone_mask = "full_body"
+
+[[scenes.edges]]
+from = "wave"
+to = "wave"
+trigger = "on_complete"
+conditions = []
+```
+
+---
+
 ## 1. Pack Folder Structure & Metadata
 
-Backlot discovers packs from `<GTA6_ROOT>/Backlot/packs/` (or any `--packs-dir` passed to `backlot-cli`) where each pack lives in its own subdirectory containing a `manifest.toml`:
+Backlot discovers packs from `<GAME_ROOT>/Backlot/packs/` (or any `--packs-dir` passed to `backlot-cli`) where each pack lives in its own subdirectory containing a `manifest.toml`:
 
 ```text
 Backlot/
@@ -77,7 +136,7 @@ tags = ["combat", "grappling"]
 "legacy.incompatible-pack" = ">=0.1.0"
 ```
 
-When loading a multi-pack directory (`load_packs_from_dir`), `backlot-stage::pack_loader` validates unique `pack.id` values, checks `[dependencies]` and `[conflicts]` SemVer ranges, detects dependency cycles, and topologically sorts packs deterministically so dependencies always load before dependents.
+When loading a multi-pack directory, Backlot validates unique `pack.id` values, checks `[dependencies]` and `[conflicts]` SemVer ranges, detects dependency cycles, and sorts packs deterministically so dependencies always load before dependents.
 
 ---
 
@@ -228,7 +287,7 @@ Backlot automatically retargets scenes authored once on the canonical `rage9_bip
   See [`body-wardrobe-override-guide.md`](/animators/body-wardrobe-override-guide/) for a complete zero-code body & wardrobe override pack template.
 
 * **Smooth Transitions & Phase Matching (`entry_match`, `inertialize_half_life_sec`, `warp_duration_sec`):**
-  Every `[[scenes.nodes]]` and `[[scenes.edges]]` supports `entry_match = "none" | "best_pose" | "match_phase"` (30 Hz `.bclip` pose-feature matching) and `inertialize_half_life_sec` (default `0.15` s critically damped spring decay, eliminating mid-clip transition pops and tracking bone velocities for Euphoria handoff). `[scenes.approach]` also accepts `warp_duration_sec` (default `0.25` s) to spread Stage 2 capture-zone root-motion deltas smoothly while Foot IK grounds feet.
+  Every `[[scenes.nodes]]` and `[[scenes.edges]]` supports `entry_match = "none" | "best_pose" | "match_phase"` (30 Hz `.bclip` pose-feature matching) and `inertialize_half_life_sec` (default `0.15` s critically damped spring decay, eliminating mid-clip transition pops and tracking bone velocities for Euphoria handoff). `[scenes.approach]` also accepts `warp_duration_sec` (defaults to `0.25` s for Stage 2 capture-zone approach warp, or `0.35` s when `pair_align_facing = true` blends both actors into place) to spread root-motion deltas smoothly while Foot IK grounds feet.
 
 * **Multi-Chain Full-Body IK (`[[scenes.nodes.effectors]]`, CoM Balance & `yield_weight`):**
   In addition to Two-Bone Limb `ik_pins`, nodes can declare 6-DoF `[[scenes.nodes.effectors]]` targeting any bone or socket (`align_mode = "position_only" | "align_normal" | "full6_do_f"`, `position_weight_curve`, `orientation_weight_curve`). Backlot's prioritized Task-Priority Levenberg-Marquardt DLS solver distributes reach across `SKEL_Spine0..3`, clavicles, `SKEL_Neck_1`, and `SKEL_Head` with anatomical swing-twist limits, Priority 2.5 Center-of-Mass support-polygon projection (`<= 0.08 m` smooth pelvis bias inside grounded feet/knees), continuous null-space self/partner collision repulsion, and paired `RoleSpec.yield_weight` (`0.0..=1.0`, default `0.5`).
@@ -237,7 +296,7 @@ Backlot automatically retargets scenes authored once on the canonical `rage9_bip
   `[sockets.<name>]` supports `kind = "point"` (default), `"corridor"`, `"chain"`, and `"surface_patch"`, plus optional `sdf_path = "sdfs/<proxy>.bsdf"`, `anchor_landmark` (built-in `"face.mouth_center"`, `"pelvis.corridor_entry"`, or any `[custom_landmarks.<name>]`), `soft_tissue_profile`, `grasp_archetype` (`"cylinder_wrap"`, `"pinch_neck"`, `"handle_grip"`, `"palm_cup"`), and `contact_archetype` (`"hand_body_wrap"`, `"limb_capsule_wrap"`, `"surface_press"`, `"surface_slide"`, `"orifice_seal"`). Corridor sockets support Cubic Hermite `[[depth_waypoints]]`, 3-knob `[biomechanics]` (`firmness`, `friction`, `responsiveness`), and V2.1 anisotropic elliptical pre-entry funnels (`entry_radius_x_m`, `entry_radius_z_m`, `funnel_depth_m`, `funnel_flare_ratio`, `keep_out_normal_local`, `keep_out_clearance_m`, `entry_yield_threshold`). See [`custom-body-framework-guide.md`](/animators/custom-body-framework-guide/) for full details.
 
 * **Reactive Drivers (`[[contact_drivers]]`), Spring Bones (`[[spring_bones]]`), Micro-Life & Semantic Garments (`[garment_states.*]`):**
-  - `[[contact_drivers]]` maps live corridor/volume telemetry (`depth_m`, `radial_strain`, `radial_offset_x/z`, `penetration_mm`, `impact_velocity_mps`) through piecewise-linear curves onto role-scoped facial/body bones (`target_role` prevents cross-actor bleed; `local_scale` remains strictly `None` on facial/soft-tissue bones).
+  - `[[contact_drivers]]` maps live corridor/volume telemetry (`depth_m`, `radial_strain`, `radial_offset_x/z`, `penetration_mm`, `impact_velocity_mps`) through piecewise-linear curves onto role-scoped facial/body bones (`target_role` prevents cross-actor bleed; bone scale stays strictly locked to `1.0` on facial and soft-tissue bones).
   - `[[spring_bones]]` runs framerate-independent second-order dynamics + XPBD chain collision projection (`soft_clamp`, `adaptive_damping`, `coupled_with`); `garment:*` sockets resolve automatically from `SkeletonMetrics`.
   - `[garment_states.<id>]` maps `slot` + `worn_drawable_id` to `open` / `displaced` / `removed` variants with `GarmentActionKind` and `GarmentRefitMode` (`natural`, `compressed`, `squished`, `rigid_armor`), triggered via `kf:garment_state:<role>:<slot>:<state>` markers.
   - Living `micro_life` (`GazeArbiter`, `AffectState`, `FullChainBreathingState`) runs automatically and yields cleanly whenever authored tracks or leases take over. Optional `content_rating = "sfw" | "mature"` and `categories = [...]` on `[pack]` / `[[scenes]]` let players filter packs cleanly.

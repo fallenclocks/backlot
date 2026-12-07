@@ -1,59 +1,56 @@
 ---
 title: "Blender Pipeline, Overrides & Layers"
-description: "Authoring scenes in Blender 4.x/5.x, conditional [[overrides]], SPID [[distributions]], OAR [[anim_layers]], and Tier 3 motion import."
+description: "Authoring scenes in Blender 4.2+/5.x, conditional [[overrides]], SPID [[distributions]], OAR [[anim_layers]], and Tier 3 motion import."
 ---
 
-See the [Animator & Pack Creator Guide](/animators/animator-guide/) for `manifest.toml` fundamentals, sockets, and contact profiles, and the [Lint & Audit Reference](/animators/lint-and-audit-reference/) for verification and error codes.
+See the [Animator & Pack Creator Guide](/animators/animator-guide/) for `manifest.toml` fundamentals, sockets, and contact profiles, and the [Lint & Audit Reference](/animators/lint-and-audit-reference/) for verification, Studio preview, and error codes.
+
+> **Getting the Blender scripts:** All scripts (`backlot_export.py`, `create_starter_rig.py`, `backlot_body_kit.py`) live in `tools\blender\` inside [the Backlot repository](https://github.com/fallenclocks/backlot/tree/main/tools/blender). Download a ZIP from [GitHub Releases](https://github.com/fallenclocks/backlot/releases) (or clone the repo) before installing into Blender.
 
 ---
 
-## 1. Blender 4.x / 5.x V2.1 WYSIWYG Pipeline
+## 1. Offline-First Blender 4.2+ / 5.x Authoring Pipeline
 
-Instead of hand-writing `[[scenes.nodes]]`, `ik_pins`, and `windows`, author scenes in **Blender 4.x / 5.x** (tested on **Blender 5.3.0**) using `tools/blender/backlot_export.py` and the **calibrated 62-bone `rage9_biped_v1` rig** documented in [`BLENDER_RIG_SPEC.md`](/animators/blender-rig-spec/).
+Author scenes visually in **Blender 4.2+ / 5.x** (tested on **Blender 5.3.0**) using `tools/blender/backlot_export.py` and the canonical `rage9_biped_v1` rig documented in [Blender Rig & Export Spec](/animators/blender-rig-spec/).
 
-### 1-Click V2.1 Workflow Inside Blender (`N-Panel -> Backlot`)
+### Step-by-Step Offline Workflow (`N-Panel -> Backlot`)
 
-1. **Install & Pull Live Calibration:**
-   - Install and enable `tools/blender/backlot_export.py` via **Edit -> Preferences -> Add-ons -> Install...** (**Backlot Scene Pack Exporter**), then open **3D Viewport -> Sidebar (`N`) -> Backlot**.
-   - Click **1-Click Live Calibration Pull** (connects over IPC `127.0.0.1:7879` to your running RDR2/GTA VI session, or loads a saved `rig_calibration.json` from `backlot-cli live export-rig-calibration`) to spawn/sync the exact **62-bone calibrated `rage9_biped_v1` deform rig** (22 core biped bones + `PH_L_Hand`/`PH_R_Hand` prop sockets + 38 canonical finger phalanges).
+1. **Install the Add-on & Spawn an Offline Starter Rig:**
+   - Install `tools\blender\backlot_export.py` via **Edit -> Preferences -> Add-ons -> Install from Disk...** (**Backlot Scene Pack Exporter**), then open **3D Viewport -> Sidebar (`N`) -> Backlot**.
+   - To start completely offline with no running game, generate the starter rig `.blend` first:
+     ```powershell
+     blender --background --python tools\blender\create_starter_rig.py -- --out .\starter_rig.blend
+     ```
+     This builds a ready-to-animate `rage9_biped_v1` armature (`-Y` forward, `+Z` up, `1.0` m scale, `30` fps) with pre-wired `SOCKET_chest_center`, `SOCKET_oral_cavity`, and `SOCKET_pelvic_probe` empties.
+   - *(Optional, when iterating against a live game session: click **Pull Live Rig Calibration** to connect over `127.0.0.1:7879` or load an exported `rig_calibration.json` to sync exact live bone rest frames.)*
 2. **Animate with Layered IK/FK Controls (`CTRL_*`) or Retarget External Clips:**
-   - **Layered Calibrated IK/FK Control Rig (`CTRL_*`):** Generate a non-destructive `CTRL_*` animator control layer over the 62-bone deform rig so you pose with IK hands/feet, pole targets, and spine/head FK while exports sample the exact calibrated deform bones.
-   - **1-Click External Rig Retarget & Bake (`backlot.import_animation` / `backlot.quick_pack_from_fbx`):** Import and retarget **Rigify, Mixamo, DAZ, Cascadeur, Rokoko, or generic `.fbx`/`.bvh`** animations straight onto the calibrated 62-bone rig with automatic Y-up/cm normalization, 3/4-spine + finger mapping, loop detection, and foot-lock markers.
-3. **Author Metadata & Visualize Interactive 3D Viewport Gizmos:**
-   - **Interactive 3D Viewport Gizmos:** Preview corridor Cubic Hermite splines, anisotropic `(entry_radius_x_m, entry_radius_z_m)` elliptical openings, pre-entry funnels, keep-out clearance hyperplanes, and live `anchor_landmark` frames directly in Blender's 3D Viewport.
-   - **1-Click Metadata Tools:** **Setup Actor Role**, **Export `body_profile.toml`**, **Add Contact Pin**, **Add Mesh Socket** (`point`, `corridor`, `chain`, `surface_patch`), **Bake Local SDF** (`.bsdf`), **Set Contact Anchor**, **Mark Node**, **Add Action Window**, and **Add Event Keyframe**.
-4. **Preflight Parity Check, Export & 1-Click Live Push:**
-   - **Preflight Check (`backlot.preflight_check`):** Validates unit scale, FPS, rig completeness, `.bsdf` checksums, loop-seam continuity, and `validate_export_against_calibration()` (**`< 1 mm` position error / `< 0.5 deg` orientation error**).
-   - **Export & Lint Pack:** Exports exact calibrated swing+roll `.bclip` tracks (`BclipFlags::TPOSE_REFERENCE`, `source_pelvis_height_mm` stamped in `BclipHeader::reserved` for runtime `0.65x..=1.45x` pelvis height retargeting, rotation-only core limbs, and preserved local translations on `SKEL_ROOT`, `SKEL_Pelvis`, facial `FB_*`/`FACIAL_*`/`FACE_*`, and custom `AUX_*` bones), `manifest.toml`, and `rig_export_report.json`.
-   - **1-Click Live Push & Hot-Reload / Preview in Studio:** Pushes `HotReloadPacks` over IPC `127.0.0.1:7879` directly into your running game session, or launches/hot-reloads offline Backlot Live Studio (`http://127.0.0.1:7878`).
-   - **Import Studio Nudges (`backlot.import_studio_nudges`):** Pulls `.backlot_studio_nudges.json` alignment fixes back onto your Blender `IKPIN_*` Empties.
+   - **Layered IK/FK Control Rig (`CTRL_*`):** Generate a non-destructive animator control layer over the 62-bone deform rig so you pose with IK hands/feet, pole targets, and spine/head FK while exports sample the deform bones.
+   - **1-Click External Rig Retarget & Bake (`backlot.import_animation` / `backlot.quick_pack_from_fbx`):** Import **Rigify, Mixamo, DAZ, Cascadeur, Rokoko, or generic `.fbx`/`.bvh`** clips straight onto `rage9_biped_v1` with automatic Y-up/cm normalization, loop detection, and foot-lock markers.
+3. **Author Scene Markers, Pins & Sockets:**
+   - Preview corridor curves, elliptical openings, keep-out planes, and landmarks directly in the 3D Viewport.
+   - Use 1-click N-panel tools for **Setup Actor Role**, **Add Contact Pin**, **Add Mesh Socket**, **Bake Local SDF** (`.bsdf`), **Set Contact Anchor**, **Mark Node**, **Add Action Window**, and **Add Event Keyframe**.
+4. **Preflight Check, Export & Preview in Live Studio:**
+   - Run **Preflight Check (`backlot.preflight_check`)** to verify scale, FPS, rig completeness, `.bsdf` checksums, loop seams, and `< 1 mm` / `< 0.5 deg` parity.
+   - Export `.bclip` tracks (rotation-only core spine/limbs/fingers with preserved local translations on `SKEL_Pelvis` + facial/aux bones), `manifest.toml`, and `rig_export_report.json`.
+   - Preview offline in **Backlot Live Studio** (`http://127.0.0.1:7878`), or push hot-reloads to a running RDR2 QA session (`127.0.0.1:7879`) and pull `.backlot_studio_nudges.json` tweaks back via **Import Studio Nudges**.
 
-### Golden Starter Rig & CLI BVH Conversion
+### Headless CLI Export & BVH Conversion (No Blender Window Required)
 
-- **Generate the Golden Starter Rig:** Run `blender --background --python tools/blender/create_starter_rig.py -- --out starter_rig.blend` to create a ready-to-animate `rage9_biped_v1` armature (`-Y` forward, `+Z` up, `1.0` m scale, `30` fps) with pre-wired `SOCKET_chest_center`, `SOCKET_oral_cavity`, and `SOCKET_pelvic_probe` empties.
-- **Convert `.bvh` Headlessly from CLI:**
+```powershell
+# Convert a .bvh clip directly into a pack folder
+python tools\blender\backlot_export.py --convert-bvh path\to\anim.bvh --out .\out\bvh-pack; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-```bash
-python3 tools/blender/backlot_export.py --convert-bvh path/to/anim.bvh --out /tmp/bvh-pack
-```
-
-### Headless Demo Export (No Blender Required)
-
-Test the exporter -> linter pipeline directly from the command line:
-
-```bash
-python3 tools/blender/backlot_export.py --demo-export /tmp/backlot-blender-demo --lint
+# Test the headless exporter -> linter pipeline using the built-in demo export
+python tools\blender\backlot_export.py --demo-export .\out\blender-demo --lint
 ```
 
 ---
 
 ## 2. Conditional Partial Override Packs (`[[overrides]]`)
 
-To customize an existing scene node without duplicating or overwriting another creator's pack, ship an override-only pack using `[[overrides]]` (`PartialOverrideSpec`) and declare a SemVer `[dependencies]` entry on the base pack.
+To customize an existing scene node without duplicating or overwriting another creator's pack, ship an override-only pack using `[[overrides]]` and declare a SemVer `[dependencies]` entry on the base pack.
 
-Override packs can replace clips for specific roles (`clip_replacements`), append timed audio cues (`audio_cues`), override `facial_expression`, and override `camera_hint`. When multiple overrides match the same `<pack.id>:<scene_id>` and `target_node` whose `conditions` all evaluate true, `resolve_active_override` selects the highest-`priority` override (`0..=255`).
-
-Below is a copy-pasteable example matching `templates/sample-override-pack/manifest.toml`:
+Override packs can swap clips (`clip_replacements`), add timed audio cues (`audio_cues`), override `facial_expression`, and override `camera_hint`. When multiple overrides match the same `<pack.id>:<scene_id>` and `target_node`, the highest-`priority` match (`0..=255`) wins:
 
 ```toml
 schema_version = 1
@@ -106,30 +103,21 @@ conditions = [
 
 ---
 
-## 3. Declarative Entity Tagging (`[[distributions]]`), Conditional Layers (`[[anim_layers]]`) & Living-World Coexistence
+## 3. Conditional Entity Tagging (`[[distributions]]`) & Layering (`[[anim_layers]]`)
 
-* **`[[distributions]]` (SPID-Style Entity Tagging):** Assign runtime tags (`add_tags`) with provenance (`pack_id`, `rule_id`) to actors matching `match_archetypes`, `match_flags` (supports `!` negation), `match_wearables`, and `match_regions` with deterministic `chance` (`0.0..=1.0`). Backlot also emits built-in `rage9.native` tags for `wearable:*`, `bolo:recognized`, and `bolo:disguise_reduced`.
-* **`[[anim_layers]]` (OAR-Style Always-On Conditional Layers):** Layer `.bclip` or native clips onto slots (`idle_full`, `idle_upper`, `locomotion`, `seated`, `vehicle_passenger`, `custom`) using nested `and` / `or` / `not` boolean condition trees (`has_tag`, `wearable_present`, `flag_set`, `flag_clear`, `meter_gte`, `meter_lte`, `weather_in`, `wanted_gte`, `wanted_lte`, `bolo_match_gte`, `bolo_match_lte`, `time_range`). Conditional layers automatically yield when an actor enters an active `SceneRunner` scene, and `host.trace_anim_layers` exposes structured per-layer pass/fail traces.
-* **Coexistence (`EntityLeaseRegistry` & `ConsequenceRegistry`):** Plugins coordinate control over NPCs via scoped TTL leases (`observe_only`, `gaze_and_speech`, `upper_body_gesture`, `full_body_scene`, `vehicle_seat`, `appearance`) with `EmergencyReleaseMask` auto-release, and resolve defeat/outcome handoffs cleanly via prioritized/weighted `ConsequenceRegistry` bids.
-
-### Packaging a Clean `.zip` for Distribution
-
-Package your release archive so players and mod managers can extract it directly into `<GTA6_ROOT>/` with zero manual folder nesting:
-
-```text
-acme-grappling-core-v1.0.0.zip
-└── Backlot/
-    └── packs/
-        └── acme.grappling-core/
-            ├── manifest.toml
-            └── clips/              # Only if [assets].clips_dir is used
-```
-
-Exclude `.blend` source files, `.git/`, and temporary test traces from the release `.zip`.
+* **`[[distributions]]` (rule-based entity tagging, like Skyrim SPID):** Assign runtime tags (`add_tags`) to actors matching `match_archetypes`, `match_flags` (`!` negates), `match_wearables`, and `match_regions` with deterministic `chance` (`0.0..=1.0`). Backlot also emits built-in tags for `wearable:*`, `bolo:recognized`, and `bolo:disguise_reduced`. *(Note: wearable and BOLO snapshot fields are `offline-only` today in live RDR2 captures.)*
+* **`[[anim_layers]]` (conditional idle/locomotion layers, like Skyrim OAR):** Layer `.bclip` or native clips onto slots (`idle_full`, `idle_upper`, `locomotion`, `seated`, `vehicle_passenger`, `custom`) using `and` / `or` / `not` conditions (`has_tag`, `wearable_present`, `flag_set`, `flag_clear`, `meter_gte`, `meter_lte`, `weather_in`, `wanted_gte`, `wanted_lte`, `bolo_match_gte`, `bolo_match_lte`, `time_range`). Layers yield automatically during active scenes, and plugins can inspect why a layer won or lost via `host.trace_anim_layers`.
+* *Need NPC control leases or defeat-outcome arbitration? Those are plugin APIs documented in the [Plugin SDK Guide](/plugins/plugin-sdk-guide/).*
 
 ---
 
-## 4. Contact-Aware Motion Import & In-Game Live Pose Composer (Tier 3)
+## 4. Packaging & Distribution
 
-- **Headless Motion Import (`backlot-cli import-motion`):** Converts `.bvh` or SMPL / video-pose `.json` captures onto `rage9_biped_v1` with automatic `YUpRh -> ZUpRh` transform, unit scaling (`m`/`cm`/`mm`), floor/hand contact detection, analytic 2-bone leg IK foot-skate elimination, physiological ROM clamping, and Interaction-Mesh synthesis (`backlot-cli import-motion capture.bvh -o pack/clips/out.bclip --emit-manifest pack/manifest.toml`).
-- **Live Pose & Spline Composer (`backlot-cli live compose`):** Poser workflow over Studio IPC (`127.0.0.1:7879`) pairing Direct Touch IK grabs (`backlot-cli live direct-touch grab ...`) with live keyframe capture, Catmull-Rom + SLERP timeline scrubbing, and atomic export to `.bclip` + `manifest.toml` + `<clip_id>.composer.json` for 1-click Blender round-trip (`backlot-cli live compose start|keyframe|scrub|export`).
+Ready to share your animation or override pack? Package it cleanly with `backlot-cli package --pack .\mods\<pack> --out .\dist --zip` so players don't accidentally double-nest `Backlot\packs\` folders. See **[Packaging & Publishing Your Mod](/start/packaging-your-mod/)** for the full release & conflict checklist.
+
+---
+
+## 5. Contact-Aware Motion Import & Live Pose Composer (Tier 3)
+
+- **Headless Motion Import (`backlot-cli import-motion`):** Converts `.bvh` or SMPL / video-pose `.json` captures onto `rage9_biped_v1` with automatic Y-up to Z-up conversion, unit scaling (`m`/`cm`/`mm`), floor/hand contact detection, 2-bone leg IK foot-skate cleanup, joint ROM clamping, and Interaction-Mesh synthesis (`backlot-cli import-motion capture.bvh -o pack\clips\out.bclip --emit-manifest pack\manifest.toml`). *(Offline tool — passes clips cleanly to the runtime.)*
+- **Live Pose & Spline Composer (`backlot-cli live compose`):** In-game poser workflow (`wired-but-unverified` over Studio IPC `127.0.0.1:7879`) pairing Direct Touch IK grabs with keyframe capture, Catmull-Rom + SLERP scrubbing, and atomic export to `.bclip` + `manifest.toml` + `<clip_id>.composer.json` (`backlot-cli live compose start|keyframe|scrub|export`).

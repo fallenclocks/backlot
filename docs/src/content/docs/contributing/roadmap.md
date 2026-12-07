@@ -5,8 +5,7 @@ description: "Status label definitions, Vertical Slice epics (VS1-VS4), Next-Gen
 
 > **Master Spec:** See [Universal Architecture](/contributing/architecture/) for the updated 4-layer Universal Game Bridge architecture, adversarial guardrails, 18-archetype mod coverage, and Phase 0–4 execution checklist.
 
-**Baseline Commit:** `bfc2858` + **Phase 3.5, Phases A–F & Epic #17 implemented and tested offline; Epic #18 (V2.1 Universal Anatomy & Blender 1:1 WYSIWYG) In Progress**. No row is labelled live-verified: see [Status Labels](#status-labels). (Specs: [`ARCHITECTURE_V2_ALGORITHMS.md`](https://github.com/fallenclocks/backlot/blob/main/docs-internal/adr/ARCHITECTURE_V2_ALGORITHMS.md), [`ARCHITECTURE_V2_1_UNIVERSAL_ANATOMY.md`](https://github.com/fallenclocks/backlot/blob/main/docs-internal/adr/ARCHITECTURE_V2_1_UNIVERSAL_ANATOMY.md), and [Universal Architecture](/contributing/architecture/))
-**Master Spec:** See [Universal Architecture](/contributing/architecture/) for current Phase 0–4 checklists, CI baselines, and Phase 1 PoCs ([`showcase/phase1-pocs/`](https://github.com/fallenclocks/backlot/blob/main/showcase/phase1-pocs/README.md)).
+**Baseline Commit:** `bfc2858` + **Phase 3.5, Phases A–F & Epic #17 implemented and tested offline; Epic #18 (V2.1 Universal Anatomy & Blender 1:1 WYSIWYG) In Progress**. No row is labelled live-verified: see [Status Labels](#status-labels). (Specs: [`ARCHITECTURE_V2_ALGORITHMS.md`](https://github.com/fallenclocks/backlot/blob/main/docs-internal/adr/ARCHITECTURE_V2_ALGORITHMS.md), [`ARCHITECTURE_V2_1_UNIVERSAL_ANATOMY.md`](https://github.com/fallenclocks/backlot/blob/main/docs-internal/adr/ARCHITECTURE_V2_1_UNIVERSAL_ANATOMY.md), [Universal Architecture](/contributing/architecture/), and [`showcase/phase1-pocs/`](https://github.com/fallenclocks/backlot/blob/main/showcase/phase1-pocs/README.md))
 **Checkbox Legend:** `[x]` Implemented, offline tests pass (says nothing about the running game) · `[-]` In Progress · `[ ]` Planned  
 
 > **Maintenance Rule:** Update the checkboxes, the status tables and the baseline commit above as each stage or sprint lands so any new session can resume immediately with full context. A checkbox records that code exists; only the status label says how far it reaches into the game.
@@ -22,6 +21,7 @@ This is the single definition. `ARCHITECTURE.md`, `README.md`, `AGENTS.md`, `CLA
 | **offline-only** | Implemented and tested against mocks/fakes. No code path reaches the live game, or the live backend forwards the call to a recording stub. Offline tools (CLI, Blender, linters, docs) also carry this label: they make no in-game claim. |
 | **wired-but-unverified** | A code path to the live game exists (a native call, a hook, or code that runs inside the injected process), but the repository holds no recorded in-game verification. |
 | **live-verified** | An in-game verification is recorded in the repository: a dated log, screenshot or QA note that can be cited. |
+| **planned** | Blocked on an unstarted phase or external target release (such as GTA VI PC launch). |
 
 - **No feature is labelled live-verified today.** The repository holds a `2026-12-06` manual RDR2 Story Mode audit note ([`2026-12-06-animation-and-contact-audit.md`](https://github.com/fallenclocks/backlot/blob/main/docs-internal/audits/2026-12-06-animation-and-contact-audit.md#seen-in-the-game-on-2026-12-06)) and an unattended `10/10` `live cycle` boot-smoke-screenshot-quit pass archived under [`docs-internal/evidence/2026-12-06-rdr2-live-cycle/`](https://github.com/fallenclocks/backlot/tree/main/docs-internal/evidence/2026-12-06-rdr2-live-cycle). Per-feature rows remain `wired-but-unverified` or `offline-only` until each feature has dedicated in-game evidence. A commit subject that mentions a live run (`ced86cb`, "8/8 live QA") left no such record in the tree, so it does not count.
 - **Labels come from the code, not from this prose.** A row was labelled by reading the live backend (`Win32Rage9Ops` in `crates/backlot-native/src/lib.rs`), the entrypoint (`crates/backlot-asi/src/win32_entry.rs`) and the callers of each function. Where a row mixes parts, each part gets its own label. Where the evidence was unclear the weaker label was chosen.
@@ -51,6 +51,42 @@ Each epic below ends with its status. All nine issues stay open.
 
 ---
 
+## Known Gaps
+
+Each entry was confirmed in the code at commit `ad9c3a1`. None is tracked as a separate checkbox below.
+
+**Safety and teardown**
+
+- **A gate trip does not undo anything.** When the safety gate trips, `RuntimeHost::halt_without_native_output` aborts scenes in memory, discards queued commands and clears `active_custom_bodies`. It issues no native call, by design: once Online or anti-cheat has been seen, a restore would itself be a write into a protected session. The cost is that a hidden vanilla ped stays hidden and nothing else Backlot changed in the game is reverted.
+- **The VEH crash handler allocates and has no panic guard.** `veh_handler` (`crates/backlot-runtime/src/diagnostics.rs`) builds strings, a `Vec` and a `PathBuf` inside the exception handler and is not wrapped in `catch_unwind`. The extern-entry lint allowlists it with that reason.
+- **ScriptHookRDR2 mode can leave graphics hooks installed after teardown.** `arm_process_hooks` installs them from the bootstrap thread while the session teardown uninstalls them from the script fiber. No lock or closed flag is shared, so an install can finish after the uninstall. The DirectRage path arms and uninstalls on one thread.
+- **A stub-fallback session can switch mode late.** It calls `Win32Rage9Ops::auto_connected()`, which looks for ScriptHookRDR2 again. If ScriptHookRDR2 loaded in the meantime, the backend switches to that mode and binds the bootstrap thread as the script fiber.
+- **The session cannot be asked to quit.** The IPC protocol has no quit or shutdown request; `backlot-cli live cycle` ends the game with `taskkill /T /F`.
+
+**Calls that report more than they do**
+
+- **Plugin `set_garment_state` changes nothing in the game.** The live backend records the value and returns `Unsupported`; clothing changes only happen through scene garment actions.
+- **Seven plugin calls return `Ok` without a capability check:** `direct_touch_grab`, `direct_touch_release`, `direct_touch_impulse`, `upsert_xpbd_tether`, `remove_xpbd_tether`, `set_spring_bone_scale` and `set_scene_phase_warp`.
+- **These live-backend operations end in the recording stub:** `set_euphoria_stiffness`, `set_euphoria_velocity_handoff`, `set_facial_expression`, `set_playback_rate`, `trigger_witness_alert`, `trigger_audio_cue`, `swap_variation`, `inject_cloth_colliders`, `set_wearable_prop`, `set_lethal_interception`, `set_bidirectional_pacify`, `set_first_person_head_visibility` and `inject_game_event`. These are trait-default no-ops on the live backend: `adjust_world_reputation`, `follow_entity`, `guard_position`, `sandbox_scenario`, `exit_vehicle`, `set_blip`, `remove_blip` and `set_door_locked`. `PedCommand::InstructReaction` is a no-op.
+
+**Data the live snapshot does not provide**
+
+- **Wearables are always empty** (`WearableFlags::empty()`), `outfit_hash` is the model hash, `stamina_norm` is `1.0`, and `interior_id` and `active_weapon_hash` are `0`.
+- **Never written by the live capture:** `world_reputation`, `player_cash_cents`, `time_of_day_sec`, `weather_hash`, `wanted_level`, `game_clock_sec`, `environment`, `witnesses`, `police_bolo` and `venue_tag`. The F4/F9 inspector therefore shows zero cash and Honor, and game-clock timers never fire.
+- **Eleven of the 27 hooks cannot fire in the game today, and a twelfth fires only on plugin request.** The runtime never dispatches `on_input_override`, `on_physical_impact` or `on_world_event`. `on_witness_alert` needs `witnesses`, and `on_game_timer` needs the game clock. `on_pre_death`, `on_consequence_resolve` and `on_handoff` need the `LETHAL_PENDING` flag, which only the mock bridge sets. `on_actor_damaged`, `on_melee_impact` and `on_weapon_fired` have no event source on the live bridge. `on_shocking_event` fires only for an event that a plugin injects.
+- **Cast state is not persisted.** The live session never calls `save_cast_sidecar`, `load_cast_sidecar` or `recover_after_load`; NPC memory, `plugin_data` and the chronicle last only as long as the process.
+
+**Rendering and assets**
+
+- **Custom bodies draw on DX12 only.** `custom_mesh_renderer_ready` is true only for the DX12 backend; the Vulkan overlay has no custom-mesh code. The draw is post-Present with its own depth buffer and defaults to `DebugCutawayOnly`.
+- **Tier 2 deformation never reaches a native ped.** Nothing in the game's render path reads `global_deform_queue()`. The deform compute shader runs only on a custom `.bmesh` body inside the post-Present DX12 draw; the velocity and material-feedback shaders are compiled in but bound to no pipeline.
+- **No `fiDevice` or streaming hook exists.** `Rage9Bridge::set_vfs_snapshot` has no caller and `33` signature entries have empty pattern lists, so mounted assets and lazy XML patches never reach the game.
+- **Standalone `BacklotMenu.asi` draws nothing.** It has no render or input hook.
+- **A tether is not a rope.** No RAGE rope native is bound.
+- **World primitives are Lua-only.** The C-ABI vtable carries the hook ids for them and nothing else.
+
+---
+
 ## Locked Architectural & Product Decisions
 
 - **Identity:** Open-source (`MIT OR Apache-2.0`), single-player modding platform for Grand Theft Auto VI (RAGE 9, Windows `x86_64`) launching with a flagship Living-World showcase built strictly on Backlot's own public SDK and pack format.
@@ -71,6 +107,9 @@ Each epic below ends with its status. All nine issues stay open.
 - **RAGE 9 Appearance & Police BOLO Alignment:** First-class `WearableFlags` (hat, glasses, mask, jacket, gloves, etc.) and `PoliceBoloSnapshot` recognition matching so removing/swapping distinctive wearables seamlessly integrates with GTA VI's police description system and drives conditional animations/tags.
 
 ---
+
+<details>
+<summary>Historical Stage Archive (Stages 1–10C, Epics #17–#18)</summary>
 
 ## Completed Foundations (Stages 1–5 & Hardening)
 
@@ -316,41 +355,7 @@ The title's "Live RAGE 8/9 Parity" names the goal. The code is wired to the game
 | Phase D documentation | offline-only | Documents. |
 | Phase E | planned | Not started. This is the phase that would produce live-verified rows. |
 
----
-
-## Known Gaps
-
-Each entry was confirmed in the code at commit `ad9c3a1`. None is tracked as a separate checkbox above.
-
-**Safety and teardown**
-
-- **A gate trip does not undo anything.** When the safety gate trips, `RuntimeHost::halt_without_native_output` aborts scenes in memory, discards queued commands and clears `active_custom_bodies`. It issues no native call, by design: once Online or anti-cheat has been seen, a restore would itself be a write into a protected session. The cost is that a hidden vanilla ped stays hidden and nothing else Backlot changed in the game is reverted.
-- **The VEH crash handler allocates and has no panic guard.** `veh_handler` (`crates/backlot-runtime/src/diagnostics.rs`) builds strings, a `Vec` and a `PathBuf` inside the exception handler and is not wrapped in `catch_unwind`. The extern-entry lint allowlists it with that reason.
-- **ScriptHookRDR2 mode can leave graphics hooks installed after teardown.** `arm_process_hooks` installs them from the bootstrap thread while the session teardown uninstalls them from the script fiber. No lock or closed flag is shared, so an install can finish after the uninstall. The DirectRage path arms and uninstalls on one thread.
-- **A stub-fallback session can switch mode late.** It calls `Win32Rage9Ops::auto_connected()`, which looks for ScriptHookRDR2 again. If ScriptHookRDR2 loaded in the meantime, the backend switches to that mode and binds the bootstrap thread as the script fiber.
-- **The session cannot be asked to quit.** The IPC protocol has no quit or shutdown request; `backlot-cli live cycle` ends the game with `taskkill /T /F`.
-
-**Calls that report more than they do**
-
-- **Plugin `set_garment_state` changes nothing in the game.** The live backend records the value and returns `Unsupported`; clothing changes only happen through scene garment actions.
-- **Seven plugin calls return `Ok` without a capability check:** `direct_touch_grab`, `direct_touch_release`, `direct_touch_impulse`, `upsert_xpbd_tether`, `remove_xpbd_tether`, `set_spring_bone_scale` and `set_scene_phase_warp`.
-- **These live-backend operations end in the recording stub:** `set_euphoria_stiffness`, `set_euphoria_velocity_handoff`, `set_facial_expression`, `set_playback_rate`, `trigger_witness_alert`, `trigger_audio_cue`, `swap_variation`, `inject_cloth_colliders`, `set_wearable_prop`, `set_lethal_interception`, `set_bidirectional_pacify`, `set_first_person_head_visibility` and `inject_game_event`. These are trait-default no-ops on the live backend: `adjust_world_reputation`, `follow_entity`, `guard_position`, `sandbox_scenario`, `exit_vehicle`, `set_blip`, `remove_blip` and `set_door_locked`. `PedCommand::InstructReaction` is a no-op.
-
-**Data the live snapshot does not provide**
-
-- **Wearables are always empty** (`WearableFlags::empty()`), `outfit_hash` is the model hash, `stamina_norm` is `1.0`, and `interior_id` and `active_weapon_hash` are `0`.
-- **Never written by the live capture:** `world_reputation`, `player_cash_cents`, `time_of_day_sec`, `weather_hash`, `wanted_level`, `game_clock_sec`, `environment`, `witnesses`, `police_bolo` and `venue_tag`. The F4/F9 inspector therefore shows zero cash and Honor, and game-clock timers never fire.
-- **Eleven of the 27 hooks cannot fire in the game today, and a twelfth fires only on plugin request.** The runtime never dispatches `on_input_override`, `on_physical_impact` or `on_world_event`. `on_witness_alert` needs `witnesses`, and `on_game_timer` needs the game clock. `on_pre_death`, `on_consequence_resolve` and `on_handoff` need the `LETHAL_PENDING` flag, which only the mock bridge sets. `on_actor_damaged`, `on_melee_impact` and `on_weapon_fired` have no event source on the live bridge. `on_shocking_event` fires only for an event that a plugin injects.
-- **Cast state is not persisted.** The live session never calls `save_cast_sidecar`, `load_cast_sidecar` or `recover_after_load`; NPC memory, `plugin_data` and the chronicle last only as long as the process.
-
-**Rendering and assets**
-
-- **Custom bodies draw on DX12 only.** `custom_mesh_renderer_ready` is true only for the DX12 backend; the Vulkan overlay has no custom-mesh code. The draw is post-Present with its own depth buffer and defaults to `DebugCutawayOnly`.
-- **Tier 2 deformation never reaches a native ped.** Nothing in the game's render path reads `global_deform_queue()`. The deform compute shader runs only on a custom `.bmesh` body inside the post-Present DX12 draw; the velocity and material-feedback shaders are compiled in but bound to no pipeline.
-- **No `fiDevice` or streaming hook exists.** `Rage9Bridge::set_vfs_snapshot` has no caller and `33` signature entries have empty pattern lists, so mounted assets and lazy XML patches never reach the game.
-- **Standalone `BacklotMenu.asi` draws nothing.** It has no render or input hook.
-- **A tether is not a rope.** No RAGE rope native is bound.
-- **World primitives are Lua-only.** The C-ABI vtable carries the hook ids for them and nothing else.
+</details>
 
 ---
 

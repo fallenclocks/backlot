@@ -18,6 +18,15 @@ Backlot tracks every subsystem with strict honesty rules defined in the [Roadmap
 An unattended `backlot-cli live cycle` run against retail Steam `RDR2.exe` Story Mode passed **10/10** cycle steps (`5/5` `live smoke` checks, `dx12_readback` screenshot, `boot selftest` 10/10 in `4.3 ms`, clean quit) at commit `5f84c03` ([archived report & summary](https://github.com/fallenclocks/backlot/tree/main/docs-internal/evidence/2026-12-06-rdr2-live-cycle)). Individual gameplay and animation features remain labelled `wired-but-unverified` or `offline-only` until verified per feature.
 :::
 
+## At a Glance (Players & Creators)
+
+| Question | Answer Today (`{metrics.release}`) |
+| :--- | :--- |
+| **Is GTA VI PC supported yet?** | No — GTA VI PC is not released (`planned`). Active live-backend testing targets RDR2 Story Mode. |
+| **Do offline authoring tools work today?** | Yes — Blender exporter, `lint`, `audit`, `sim`, `conformance`, and 3D **Live Studio** run without the game. |
+| **Can I run animations & plugins in RDR2 Story Mode?** | Partially (`wired-but-unverified`): solo standing clips, 2-actor standing held props, `F4`/`F9` overlays, and safe Lua/C++ plugins are wired in. |
+| **What does NOT run in-game yet?** | Custom-body native shading (`VS2`), virtual `.rpf` / XML patching (`VS3`), Euphoria/world events (`VS4`), cosave sidecar saves, Honor/cash/BOLO capture, and seated/prone/3+ actor scenes. |
+
 ## Subsystem Status (`{metrics.release}` · C-ABI `{metrics.abiVersion}`)
 
 <table>

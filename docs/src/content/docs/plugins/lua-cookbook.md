@@ -1,16 +1,20 @@
 ---
 title: "Lua 5.4 Modder Cookbook"
-description: "11 CI-tested, copy-pasteable Lua 5.4 plugin recipes for scenes, handoffs, meters, wearables, companions, corridors, and native prompts."
+description: "14 CI-tested, copy-pasteable Lua 5.4 plugin recipes for scenes, handoffs, meters, wearables, companions, corridors, mutable hooks, RPC, and native prompts."
 ---
 
 > **SDK Version:** `v0.12` · **Per-Function API Signatures:** [Lua 5.4 API Reference](/plugins/lua-api-reference/) · **SDK & Sandbox Rules:** [Plugin SDK Guide](/plugins/plugin-sdk-guide/)
+
+:::note[Offline `MockBridge` vs. In-Game Status]
+Every recipe below passes `backlot-cli conformance` and runs in CI against Backlot's headless `MockBridge`. However, several live RDR2 subsystems are still `offline-only` today (cosave sidecars, `game_clock_sec`, `police_bolo`, `LETHAL_PENDING` / defeat handoffs, bare `set_garment_state`, and native damage events — see [Known Gaps](/contributing/roadmap/#known-gaps)). Check the status tag on each recipe before expecting it to fire in a live game session.
+:::
 
 ## 1. Genre Cookbook: "Which Primitive Should I Use?"
 
 Every recipe below uses **only APIs shipped in SDK v0.12 today** and passes `backlot-cli conformance`.
 
 ### Recipe 1: Dynamic Pack-Agnostic Scene Trigger (Social, Choreographed, or Combat)
-*Never hardcode another author's pack ID—query installed packs by tags and anchor so any compatible pack works automatically.*
+*Status: `wired-but-unverified` (in-game) · Never hardcode another author's pack ID—query installed packs by tags and anchor so any compatible pack works automatically.*
 
 ```lua
 local PROMPT_ID = "my_mod:greet_or_interact"
@@ -44,7 +48,7 @@ end
 ```
 
 ### Recipe 2: Defeat / Surrender Handoff Without Mod Conflicts
-*Multiple defeat, arrest, and robbery mods can coexist cleanly using `set_lethal_interception` + `propose_consequence` + `set_pacified`.*
+*Status: `offline-only` in-game (`on_pre_death` / `on_consequence_resolve` require `LETHAL_PENDING`, currently set only on `MockBridge`) · Multiple defeat, arrest, and robbery mods can coexist cleanly using `set_lethal_interception` + `propose_consequence` + `set_pacified`.*
 
 ```lua
 local CONSEQ_MUG = host.intern("street_mug_handoff")
@@ -89,7 +93,7 @@ end
 ```
 
 ### Recipe 3: Survival / Status Effect Driven by Custom Meters + `[[anim_layers]]`
-*Combine `set_custom_meter` (automatic decay), `add_status_tag`, and a `manifest.toml` `[[anim_layers]]` rule so injured or exhausted actors automatically limp/shiver without fighting active scenes.*
+*Status: `wired-but-unverified` (`set_custom_meter` / `set_hud_meter` / `add_status_tag`) · Combine `set_custom_meter`, `add_status_tag`, and a `manifest.toml` `[[anim_layers]]` rule so injured or exhausted actors automatically limp/shiver without fighting active scenes.*
 
 ```lua
 function on_tick_1hz(ev)
@@ -113,7 +117,7 @@ end
 ```
 
 ### Recipe 4: Disguise / Police BOLO Evasion via Wearables + Hotkey
-*Use `get_police_bolo`, `get_wearables`, and `set_wearable` so ditching a described hat/mask/jacket drops police recognition.*
+*Status: `offline-only` in-game (`get_police_bolo` and `get_wearables` flags are not yet populated by live capture) · Use `get_police_bolo`, `get_wearables`, and `set_wearable` so ditching a described hat/mask/jacket drops police recognition.*
 
 ```lua
 local ACTION_DROP_DISGUISE = "disguise:drop_heat"
@@ -139,7 +143,7 @@ end
 ```
 
 ### Recipe 5: Persistent VIP Companion + Multi-Day In-Game Timer
-*Promote a memorable NPC to VIP so their profile never evicts, store custom state in cosave, and schedule an in-game clock callback that survives save/load and sleep time-skips.*
+*Status: `offline-only` in-game (`game_clock_sec` and `GTASIM1` cosave sidecars are not wired live yet; use `host.setting_*` for persistent config today) · Promote a memorable NPC to VIP so their profile never evicts, store custom state in cosave, and schedule an in-game clock callback.*
 
 ```lua
 local TIMER_CHECKIN = "companion:daily_checkin"
@@ -164,7 +168,7 @@ end
 ```
 
 ### Recipe 6: Responsive 20 Hz Simulation Logic (`on_tick_sim` + `ev.delta_sec`)
-*Use `on_tick_sim` (fixed 20 Hz, `10,000` instruction budget) for responsive cooldowns, stamina regen, or smooth scene intensity ramping—keeping heavy ambient loops on `on_tick_1hz`. If you ever need true per-frame `on_frame` (`3,000` budget), opt in via `capabilities = ["on_frame"]` in `plugin.toml`.*
+*Status: `wired-but-unverified` (`on_tick_sim` fires at 20 Hz in-game; `set_scene_intensity` affects playback progression) · Use `on_tick_sim` (`10,000` instruction budget) for responsive cooldowns or scene intensity ramping, keeping heavy ambient loops on `on_tick_1hz`.*
 
 ```lua
 local active_scene = 0
@@ -196,7 +200,7 @@ end
 ```
 
 ### Recipe 7: Dynamic Melee / Grappling (Corridor + Inertializer + Euphoria Handoff)
-*Use `host.get_contact_telemetry` to drive melee clinch pressure, `host.set_spring_bone_scale` for impact recoil, and `host.propose_consequence` when a grapple breaks into a Euphoria/ragdoll handoff.*
+*Status: `wired-but-unverified` (scene telemetry) / `offline-only` (`on_consequence_resolve` handoff) · Use `host.get_contact_telemetry` to drive melee clinch pressure, `host.set_spring_bone_scale` for impact recoil, and `host.propose_consequence` when a grapple breaks.*
 
 ```lua
 local clinch_scene = 0
@@ -230,7 +234,7 @@ end
 ```
 
 ### Recipe 8: Close-Contact / Adult Interaction (Corridor + Phase Warp + Garment State + Snapshot/Restore)
-*Combine `host.set_scene_phase_warp`, `host.get_contact_telemetry`, `host.jump_to_node` (`match_mode = "match_phase"`), and `host.set_garment_state` with clean garment restore on `on_scene_end`.*
+*Status: `wired-but-unverified` (corridor telemetry / jump) · `offline-only` (`garment_state` is unsupported in-game today, so guard it with `host.supports("garment_state")`)*
 
 ```lua
 local contact_scene = 0
@@ -239,7 +243,7 @@ local saved_top_state = "worn"
 function on_scene_start(ev)
     contact_scene = ev.scene_handle
     local player = host.get_player()
-    if player then
+    if player and host.supports("garment_state") then
         saved_top_state = host.get_garment_state(player, "top") or "worn"
         host.set_save_data("prev_top_state", saved_top_state)
         host.set_garment_state(player, "top", "open")
@@ -267,7 +271,7 @@ end
 function on_scene_end(ev)
     if ev.scene_handle == contact_scene then
         local player = host.get_player()
-        if player then
+        if player and host.supports("garment_state") then
             local restore = host.get_save_data("prev_top_state") or saved_top_state
             host.set_garment_state(player, "top", restore)
         end
@@ -278,7 +282,7 @@ end
 ```
 
 ### Recipe 9: Body / Wardrobe Override Pack Integration
-*Inspect live `[[anim_layers]]` traces (`host.trace_anim_layers`), wearables (`host.get_wearables`), and garment states (`host.get_garment_state`) alongside zero-code override packs (see [`body-wardrobe-override-guide.md`](/animators/body-wardrobe-override-guide/)).*
+*Status: `wired-but-unverified` (`trace_anim_layers`) · `offline-only` (`bolo_match` and `garment_state` in-game) · Inspect live `[[anim_layers]]` traces alongside zero-code override packs (see [Body & Wardrobe Overrides](/animators/body-wardrobe-override-guide/)).*
 
 ```lua
 function on_tick_1hz(ev)
@@ -287,7 +291,7 @@ function on_tick_1hz(ev)
 
     local traces = host.trace_anim_layers(player)
     local wear = host.get_wearables(player)
-    if wear and wear.bolo_match > 0.8 then
+    if wear and wear.bolo_match > 0.8 and host.supports("garment_state") then
         host.set_garment_state(player, "outerwear", "removed")
     end
     if #traces > 0 and traces[1].selected then
@@ -298,7 +302,7 @@ end
 ```
 
 ### Recipe 10: Far-Actor Rendezvous + Approach Fallback (`on_approach_failed`)
-*Handle `on_approach_failed(ev)` when a far-actor Stage 1 approach times out or is blocked by geometry, emitting a clean fallback event and aborting the stalled scene.*
+*Status: `wired-but-unverified` (in-game) · Handle `on_approach_failed(ev)` when a far-actor Stage 1 approach times out or is blocked by geometry, emitting a clean fallback event and aborting the stalled scene.*
 
 ```lua
 local RENDEZVOUS_PROMPT = host.intern("my_mod:rendezvous")
@@ -324,7 +328,7 @@ end
 ```
 
 ### Recipe 11: Native Hold Prompt + Live MCM Settings + Custom Event Injection
-*Combine `host.register_native_prompt` (`"hold"` mode attached to the lock-on NPC), live MCM menu getters (`host.get_menu_toggle`, `host.get_menu_slider`), and `host.inject_game_event`.*
+*Status: `wired-but-unverified` (`register_native_prompt` / `get_menu_*`) · `offline-only` (`inject_game_event` ends in a recording stub live today) · Combine `host.register_native_prompt` (`"hold"` mode attached to the lock-on NPC), live MCM menu getters, and `host.inject_game_event`.*
 
 ```lua
 local PROMPT_GREET = "alerts:greet_npc"
@@ -365,12 +369,80 @@ function on_prompt_selected(ev)
 end
 ```
 
+### Recipe 12: Mutable Event Interception (`on_actor_damaged`)
+*Status: `offline-only` in-game (`on_actor_damaged` has no live damage source yet; tested via `MockBridge` / `EventInterceptionPipeline`) · Scale incoming damage down or cancel friendly fire before resolution.*
+
+```lua
+function on_actor_damaged(ev)
+    local player = host.get_player()
+    if not player then return "allow" end
+
+    -- Halve damage dealt to the player, or cancel self-inflicted hits
+    if ev.target_actor == player then
+        if ev.source_actor == player then
+            return "cancel"
+        end
+        ev.amount = ev.amount * 0.5
+        return "modify"
+    end
+    return "allow"
+end
+```
+
+### Recipe 13: Synchronous Inter-Mod RPC (`host.export` / `host.call_export`)
+*Status: `wired-but-unverified` (in-game RPC bus) · Expose a clean synchronous API to other Lua or C++/Rust plugins without sharing pointers or writing custom IPC.*
+
+```lua
+local PROVIDER_ID = "acme.needs_core"
+
+host.export("get_fatigue_tier", function(payload)
+    return "rested"
+end)
+
+function on_tick_1hz(ev)
+    if host.has_export(PROVIDER_ID, "get_fatigue_tier") then
+        local ok, tier, status = host.call_export(PROVIDER_ID, "get_fatigue_tier", "")
+        if ok and tier then
+            host.log("debug", "provider fatigue tier=" .. tier .. " status=" .. status)
+        end
+    end
+    return "pass_through"
+end
+```
+
+### Recipe 14: One-Line Direct Clip, 3D Audio & Per-Mod `settings.toml`
+*Status: `wired-but-unverified` (`play_clip` guarded by `host.supports("skeleton_pose")` + persistent `host.setting_*` under `%LOCALAPPDATA%\Backlot\user\mods\<id>\settings.toml`) · Ideal for standalone emotes and voiced reactions with zero `manifest.toml` boilerplate.*
+
+```lua
+local EMOTE_KEY = "acme:wave"
+local EMOTE_HASH = host.intern(EMOTE_KEY)
+
+host.register_hotkey(EMOTE_KEY, "Wave Emote", 0x4A, { "ctrl" }, false) -- Ctrl+J
+
+function on_hotkey(ev)
+    if ev.param_hash ~= EMOTE_HASH then return "pass_through" end
+    local player = host.get_player()
+    if not player then return "pass_through" end
+
+    local play_count = (host.setting_get("wave_count") or 0) + 1
+    host.setting_set("wave_count", play_count)
+    host.setting_save()
+
+    if host.supports("skeleton_pose") then
+        host.play_clip(player, "wave_friendly", { looping = false, blend_in_sec = 0.2 })
+        host.play_audio("sfx/wave_chime.ogg", { actor_handle = player, volume = 0.8 })
+        return "handled"
+    end
+    return "pass_through"
+end
+```
+
 ---
 
 ## 2. Verify Every Lua Plugin Before Launching the Game
 
 Run the Backlot conformance suite locally (or let your AI coding agent run it with `--format json`):
 
-```bash
+```powershell
 cargo run -p backlot-cli -- conformance path/to/your-plugin/plugin.lua --format json
 ```

@@ -1,111 +1,123 @@
 ---
 title: "Backlot Player Guide"
-description: "Installing Backlot.asi or standalone BacklotMenu.asi, split storage layout, overrides.toml, and single-player safety gate."
+description: "Installing Backlot, folder layout, Vortex & MO2 tips, non-destructive overrides.toml, single-player safety, and clean uninstall."
 ---
 
-This guide covers installing **Backlot** for **Grand Theft Auto VI (PC, Single-Player)**, organizing packs and plugins using the split storage layout, customizing behavior non-destructively with `overrides.toml`, and understanding Backlot's per-pack quarantine and safety guarantees.
+:::caution[Pre-Release Status — Can I Play With This Today?]
+Backlot is currently **`0.1.0-preview`** targeting **Grand Theft Auto VI (PC, Single-Player)**, which has not released yet.
+- **Today:** Backlot runs offline tools and an early **Red Dead Redemption 2 (`RDR2.exe`) Story Mode** testbed. No feature is `live-verified` yet, and there is no turnkey Nexus Mods player release zip yet.
+- **How to get a build today:** Watch [GitHub Releases](https://github.com/fallenclocks/backlot/releases) for preview `.zip` drops, or follow the [Live QA Guide](/start/live-qa-guide/) if you are comfortable building from source for RDR2 Story Mode.
+- **What is not active in-game yet:** Per-save NPC memory persistence (`*.simstate` sidecars + rolling backups), automatic pre-scene outfit restoration on abort, and standalone `BacklotMenu.asi` rendering are still `offline-only` today (see [What Works Today](/reference/status/)).
+:::
+
+**Backlot** is a single-player framework you install once so other people's animation packs, custom-body profiles, gameplay plugins, and in-game pause menus work together without editing game archives (similar to **SKSE + Address Library + SkyUI** for Skyrim).
 
 ---
 
-## 1. Installing Backlot: Full `Backlot.asi` vs. Standalone `BacklotMenu.asi`
+## 1. Requirements & Choosing a Module
 
-Backlot ships in two modular `.asi` configurations so you only install what you need:
+### Prerequisites
+- **OS:** Windows 10 / 11 (64-bit).
+- **Game:** Single-Player Story Mode only (`RDR2.exe` testbed today; `GTA VI` PC once launched).
+- **Graphics API:** **DirectX 12** recommended (debug custom-body cutaway visuals only render on DX12 today, not Vulkan).
+- **Antivirus note:** Because mod loaders use a proxy `version.dll` to load `.asi` mods, Windows Defender or third-party antivirus software may flag it as a false positive. Download only from official [GitHub Releases](https://github.com/fallenclocks/backlot/releases) (verify `SHA256SUMS.txt`) and add an exclusion if needed.
+
+### Full `Backlot.asi` vs. Standalone `BacklotMenu.asi`
 
 | Module | What It Includes | Best For |
 | :--- | :--- | :--- |
-| **`Backlot.asi`** *(Full Runtime)* | Complete scene & IK engine (`backlot-stage`), ambient NPC simulation (`backlot-cast`), C-ABI/Lua plugin host (`backlot-sdk`), and Pause Menu / settings drawer (`backlot-menu` + auto-saved `menu_settings.json`). | Players running animation packs, Living-World mods, and gameplay plugins. |
-| **`BacklotMenu.asi`** *(Standalone Menu)* | Lightweight Pause Menu / MCM settings drawer (`NativeDatabindingMenuBackend` + `InputArbiter`), radial wheel, and interaction prompt host (`backlot-menu` only — zero simulation or Lua dependencies). | Players and modders who **only** want the Pause Menu / settings UI for menu-driven mods. |
-
-### Installing with Vortex (Recommended — "Install From File")
-1. Download **`Backlot-AllInOne-FOMOD.zip`** from the GitHub Release (or Nexus Mods once public).
-2. In **Vortex**, go to **Mods** and drag **`Backlot-AllInOne-FOMOD.zip`** onto the **"Drop File(s)"** area (or click **Install From File**).
-3. In the FOMOD installer wizard:
-   - **Runtime Selection:** Keep **Backlot Core Platform (Recommended)** checked.
-   - **ASI Proxy Loader:** Choose **Install Backlot Proxy Loader (`version.dll`)** if you don't already have an ASI loader, or **Skip Proxy Loader** if you already use ScriptHook / another loader.
-   - **Optional Modules:** Check **Flagship Living World Showcase** to include the sample encounters and chronicle.
-4. Click **Enable** and **Deploy Mods** in Vortex, then launch **Single-Player Story Mode**.
-
-### Manual Installation Steps
-1. Place `Backlot.asi` (or `BacklotMenu.asi`) in your `<GAME_ROOT>/Backlot/` folder alongside a compatible ASI loader or Backlot's proxy loader (`version.dll` + optional `BacklotLoader.toml` in `<GAME_ROOT>/`).
-2. Create (or extract mod archives into) `<GAME_ROOT>/Backlot/packs/` and `<GAME_ROOT>/Backlot/plugins/`.
-3. Launch **Single-Player Story Mode**.
-
-:::note
-**Using Both Together:** If you already have `BacklotMenu.asi` installed and later add `Backlot.asi`, `Backlot.asi` automatically detects the already-loaded `BacklotMenu.asi` at runtime and attaches to it rather than spawning a duplicate menu host.
-:::
+| **`Backlot.asi`** *(Full Runtime)* | Complete animation & scene engine, NPC memory & simulation, Lua/C++/Rust plugin host, `[F4]` Pause Menu & hotkeys. | Players installing animation packs, Living-World mods, and gameplay plugins. |
+| **`BacklotMenu.asi`** *(Menu API Only)* | Lightweight C menu API (`backlot-menu` only). **Note:** Today `BacklotMenu.asi` exports the C menu API only and installs no render or input hook on its own — use **`Backlot.asi`** to see the `[F4]` menu in-game. | Future lightweight menu-only mod setups. |
 
 ---
 
-## 2. Canonical Split Folder Layout
+## 2. Installing Backlot & Mods
 
-Backlot separates **portable mod files** (installed in your game directory) from **persistent player data** (stored in `%LOCALAPPDATA%\Backlot`):
+### Option A — Vortex (`Backlot-AllInOne-FOMOD.zip`, when published)
+1. Download **`Backlot-AllInOne-FOMOD.zip`** from [GitHub Releases](https://github.com/fallenclocks/backlot/releases) (or Nexus Mods once public).
+2. Drag the archive into **Vortex -> Mods -> Drop File(s)** (or click **Install From File**).
+3. In the installer wizard:
+   - Keep **Backlot Core Platform** checked.
+   - Choose **Install Backlot Proxy Loader (`version.dll`)** unless you already have a working ASI loader / `version.dll` (such as Lenny's Mod Loader's loader — **do not overwrite an existing `version.dll`** without checking compatibility).
+4. Click **Enable** and **Deploy Mods** (if Vortex manages only sub-folders, ensure root deployment is enabled or copy `version.dll` into `<GAME_ROOT>/` manually).
+
+### Option B — Mod Organizer 2 (MO2)
+1. Install mod packs and plugins normally in MO2: any mod archive structured as `Backlot/packs/<id>/` or `Backlot/plugins/<id>/` maps cleanly inside MO2's virtual filesystem (check **Set as data directory** if MO2 asks).
+2. Because `version.dll` and `BacklotLoader.toml` sit directly next to the game `.exe`, either use MO2's **Root Builder** plugin or copy `version.dll`, `BacklotLoader.toml`, and `Backlot/Backlot.asi` manually into `<GAME_ROOT>/`.
+
+### Option C — Manual Installation & Extracting Mod Archives
+1. Place **`version.dll`** (or another compatible ASI loader) and optional **`BacklotLoader.toml`** in **`<GAME_ROOT>/`** (the folder containing `RDR2.exe` / future `GTA6.exe`).
+   *(Note: If you use ScriptHook's `dinput8.dll` without Backlot's `version.dll`, check your ASI loader's documentation — some `dinput8.dll` loaders only scan `<GAME_ROOT>/` or `scripts/`, not `<GAME_ROOT>/Backlot/`.)*
+2. Place **`Backlot.asi`** inside **`<GAME_ROOT>/Backlot/Backlot.asi`**.
+3. Create **`<GAME_ROOT>/Backlot/packs/`** and **`<GAME_ROOT>/Backlot/plugins/`**.
+4. **How to extract community mods:**
+   - **Packs** have a `manifest.toml` (animations, overrides, body profiles). **Plugins** have a `plugin.toml` or `.lua`/`.dll` (gameplay scripts, hotkeys, HUDs).
+   - If a `.zip` contains a top-level **`Backlot/`** folder, extract it directly into **`<GAME_ROOT>/`** (so it lands in `<GAME_ROOT>/Backlot/packs/<mod>/`).
+   - If a `.zip` only contains `<mod_name>/manifest.toml` (no `Backlot/` folder), place that folder inside **`<GAME_ROOT>/Backlot/packs/`** (or `plugins/` for `plugin.toml`).
+
+### Expected Folder Layout & Split Storage
+
+Backlot keeps mod files inside your game folder and saves your settings and logs separately under `%LOCALAPPDATA%\Backlot\` so reinstalling a mod never wipes your preferences and Windows OneDrive never locks active logs:
 
 ```text
-<GTA6_ROOT>/
-├── version.dll                          # Proxy loader (or another ASI loader)
-├── BacklotLoader.toml                   # Optional loader allow/deny & AC config
+<GAME_ROOT>/                             # e.g., ...\Red Dead Redemption 2\ (future GTA VI)
+├── version.dll                          # Proxy ASI loader (or your existing loader)
+├── BacklotLoader.toml                   # Optional loader configuration
 └── Backlot/
-    ├── Backlot.asi                      # Full runtime (or BacklotMenu.asi for menu-only)
-    ├── packs/                           # Drop-in animation & override packs (1-click extract)
+    ├── Backlot.asi                      # Full Backlot runtime
+    ├── packs/                           # Animation, override & body packs
     │   ├── acme.grappling-core/
     │   │   └── manifest.toml
     │   └── acme.combat-overrides/
     │       └── manifest.toml
-    ├── plugins/                       # Drop-in C-ABI (.dll) or Lua (.lua) plugins
+    ├── plugins/                       # Gameplay mods (Lua scripts or native .dll)
     │   └── acme.my-plugin/
     │       ├── plugin.toml
-    │       ├── menu.toml              # Optional declarative menu & hotkeys
+    │       ├── menu.toml                # Optional Pause Menu settings & hotkeys
     │       └── plugin.lua
-    └── assets/                        # Optional shared pack assets
+    └── assets/                          # Optional shared pack assets
 
-%LOCALAPPDATA%\Backlot\                # (Linux/macOS fallback: $HOME/.local/share/Backlot)
-├── user\                              # User overrides, menu settings & IK alignment nudges
+%LOCALAPPDATA%\Backlot\
+├── user\                                # Your overrides, keybinds & UI settings
 │   ├── overrides.toml
 │   └── menu_settings.json
-├── saves\                             # Checksummed GTASIM1 JSON sidecars (*.simstate)
-├── cache\                             # Cached PE offset tables & AddressLib data
-└── logs\                              # Rotating backlot.log, crash_<ts>.json & crash_<ts>.dmp
+├── saves\                               # Planned sidecar save folder (offline-only today)
+├── cache\                               # Cached game offset tables
+└── logs\                                # backlot.log, crash_<ts>.json & crash_<ts>.dmp
 ```
 
-> **Diagnostics & Profiling:** Fatal crashes produce `crash_<timestamp_unix_ms>.json` (with lock-free VEH breadcrumbs, stack frames, and `blamed_source`) plus `.dmp` minidumps. You can inspect live per-plugin hook latency anytime via `backlot-cli profile`.
-
-### Why Split Storage?
-- **1-Click Mod Archive Drop-In:** Well-packaged mod `.zip` archives mirror `Backlot/packs/<pack-name>/` and `Backlot/plugins/<plugin-name>/`, so extracting directly into `<GTA6_ROOT>/` works out of the box with manual installs and mod managers.
-- **Survives Game & Mod Reinstalls:** Your `overrides.toml`, IK nudges, and `*.simstate` NPC memory sidecars live in `%LOCALAPPDATA%\Backlot\`, so updating or reinstalling packs in `<GTA6_ROOT>/Backlot/` never wipes your settings or save state.
-- **Zero OneDrive File Locks:** Avoiding `Documents\` prevents Windows OneDrive sync locks and file-corruption races on active logs and sidecars.
-- **Native Saves Untouched:** Backlot never modifies GTA VI's native save files. NPC memory and custom meters are stored in atomic, checksummed JSON sidecars in `%LOCALAPPDATA%\Backlot\saves\` synchronized with your native save slots.
+### First Launch Verification
+1. Launch **Single-Player Story Mode** and load into free roam.
+2. Wait **3–5 seconds** for the single-player check to finish.
+3. Press **`F4`** to open the Backlot Pause Menu drawer. You should see built-in tabs (**Mods & Packs**, **Keybinds & Conflicts**, **Health & Diagnostics**) alongside any installed mod tabs.
 
 ---
 
 ## 3. Non-Destructive Customization (`overrides.toml`)
 
-Never edit a creator's `manifest.toml` inside `<GTA6_ROOT>/Backlot/packs/`—your edits will be lost when the pack updates. Instead, customize packs and plugins non-destructively in:
+For everyday toggling, you can enable/disable packs and fix hotkey conflicts right inside the **`[F4]` -> Mods & Packs** menu. If you want fine-grained control without editing any creator's `manifest.toml` (which gets overwritten on updates), edit:
 
 `%LOCALAPPDATA%\Backlot\user\overrides.toml`
 
-### Supported Fields
-
 | Key | Type | Purpose |
 | :--- | :--- | :--- |
-| `disabled_packs` | `string[]` | List of `pack.id` values to disable completely without deleting files from `Backlot/packs/`. |
-| `disabled_scenes` | `string[]` | List of `<pack.id>:<scene_id>` entries to turn off specific scenes while keeping the rest of the pack active. |
-| `override_priority_deltas` | `table<string, int>` | Signed priority adjustments keyed by `<pack.id>:<override_id>` (or `<override_id>`) to resolve or flip precedence between competing `[[overrides]]` packs. |
-| `plugin_config` | `table<string, table>` | Per-plugin configuration tables (e.g., `[plugin_config."acme.my-plugin"]`) preserved across plugin updates. |
-
-### Example `overrides.toml`
+| `disabled_packs` | `string[]` | Pack IDs (`id` inside the pack's `manifest.toml`) to disable without deleting files. |
+| `disabled_scenes` | `string[]` | Specific `<pack_id>:<scene_id>` scenes to skip while keeping the rest of the pack on. |
+| `override_priority_deltas` | `table<string, int>` | Signed priority tweaks keyed by `<pack_id>:<override_id>` (open the mod's `manifest.toml` to copy the exact `id` strings) to break ties between two override mods. |
+| `plugin_config` | `table<string, table>` | Per-plugin settings (matching `[plugin_config."<plugin_id>"]`) preserved across mod updates. |
 
 ```toml
-# Disable an entire pack without removing its folder
+# Disable an entire pack without deleting its folder
 disabled_packs = [
   "acme.experimental-pack",
 ]
 
-# Turn off a specific scene inside an active pack
+# Turn off one scene inside an active pack
 disabled_scenes = [
   "acme.grappling-core:cqc_wall_pin",
 ]
 
-# Adjust priority between competing conditional override packs
+# Flip priority between two competing override packs
 [override_priority_deltas]
 "acme.combat-overrides:low_stamina_wall_pin" = 25
 "other.combat-tweaks:low_stamina_wall_pin" = -10
@@ -118,45 +130,51 @@ fatigue_multiplier = 1.25
 
 ---
 
-## 4. Per-Pack Quarantine
+## 4. Per-Pack Quarantine (Broken Mods Don't Crash Everything)
 
-If you install a broken, outdated, or conflicting pack into `<GTA6_ROOT>/Backlot/packs/`, Backlot does **not** crash the game or disable your entire load order. Instead, `backlot-stage::pack_loader` performs **per-pack quarantine**:
+If a pack or plugin is broken, outdated, or missing a required dependency:
 
-1. **Isolation:** Any pack with a malformed `manifest.toml`, lint error (`E0200`–`E0229`), missing `[dependencies]` requirement (`E0220`), SemVer mismatch (`E0221`), `[conflicts]` collision (`E0222`), duplicate `pack.id` (`E0223`), or dependency cycle (`E0224`) is quarantined along with any packs that depend on it.
-2. **Healthy Packs Keep Running:** All remaining valid packs are topologically sorted and loaded normally. Menu toggles, sliders, and hotkey overrides auto-save atomically to `%LOCALAPPDATA%\Backlot\user\menu_settings.json`.
-3. **Clear Diagnostics:** Quarantine reasons and exact error codes are logged to `%LOCALAPPDATA%\Backlot\logs\` (and surfaced in the Pause Menu / Backlot Live Studio) so you can see exactly which pack was quarantined and why, or disable it in `overrides.toml`.
+1. Backlot isolates only that broken mod (and any mod that depends on it) — healthy mods keep loading in deterministic order.
+2. You will see a **`[QUARANTINED]`** badge in **`[F4]` -> Mods & Packs** along with the reason in `%LOCALAPPDATA%\Backlot\logs\backlot.log`.
+3. Look for missing dependencies (`E0220` — install the required mod listed in the log), version mismatches (`E0221` — update the outdated mod), or duplicate IDs (`E0223` — remove the duplicate copy).
 
 ---
 
 ## 5. Single-Player Safety Gate & Clean Teardown
 
-### Single-Player Safety Gate (Fail-Closed)
-Backlot is strictly a **single-player** framework. Its safety gate has three states and treats "cannot tell" as unsafe:
+### Going Online / Anti-Cheat Warning
+:::caution[Never Leave `version.dll` in Your Game Folder When Playing Online]
+Backlot includes an internal **Single-Player Safety Gate**, **but anti-cheat systems inspect game directories before any mod runs.** Before launching Red Dead Online or GTA Online, **always** switch to a clean Vortex/MO2 profile or move `version.dll` out of `<GAME_ROOT>/`.
+:::
 
-- **Unknown (the starting state).** Only the script-fiber foothold is installed. Backlot asks the game's three session natives each tick and does nothing else: no plugins run, no commands are sent, and the crash handler, graphics hooks and skeleton hooks are not installed.
-- **Confirmed.** All three session natives have answered "not online" for 30 consecutive ticks and no anti-cheat module is loaded. Only now are the remaining hooks installed and the runtime started. If a native later stops answering, the gate drops back to Unknown and Backlot pauses until proof is re-established.
-- **Tripped.** An Online session or anti-cheat module was seen. This is permanent until the game restarts. Every hook becomes a pass-through on its next call, queued commands are discarded, and Backlot issues **no** native calls, not even to restore actors it had changed.
+### How the Single-Player Safety Gate Works (Fail-Closed)
+Backlot treats "cannot tell" as unsafe and runs in three states (`wired-but-unverified` in boot tests; the Online-trip recovery path is offline-tested only):
+- **Unknown (startup):** Backlot checks the game's session status each tick and issues zero gameplay calls — plugins do not run and graphics/skeleton hooks stay off.
+- **Confirmed:** After **30 clean consecutive ticks** in Story Mode with no anti-cheat module loaded, hooks arm and mods start.
+- **Tripped (permanent until game restart):** If an Online session or anti-cheat module is detected, Backlot halts immediately for the rest of the process and issues zero further game calls.
 
-The Studio/CLI status field `single_player_safe` reports the gate: it is `true` only while the gate is Confirmed.
-
-### Clean Teardown & State Restoration
-Whenever a scene finishes, is aborted by combat/ragdoll/wanted escalation, loses an actor to despawn, or transitions across a save/load boundary, Backlot executes a guaranteed cleanup sequence:
-- **Outfits & Variations:** Restores each actor's pre-scene wardrobe and props (`final_unclosed_outfits == 0`).
-- **Animation Dictionaries:** Releases all scene-retained streaming references via `AnimStreamLedger` (`final_leaked_dicts == 0`).
-- **AI & Collisions:** Unlocks ambient ped AI and clears pairwise collision suppression.
-- **Camera & IK:** Clears any active spring-arm `SetCinematicCamera` override, IK pins, and Euphoria stiffness overrides.
+### Clean Teardown & Save Safety
+- **Native saves stay untouched:** Backlot never writes to your Rockstar save files. *(Note: Separate per-save NPC memory sidecars in `saves\` and rolling `.simstate.bak*` backups are implemented offline but are not written live yet — NPC memory resets when you exit the game today.)*
+- **Clean scene exit:** When a scene ends, aborts, or gets interrupted by combat, Backlot releases AI locks, animations, collisions, and camera overrides. *(Note: exact pre-scene outfit snapshot restoration is still open work, and when the safety gate trips Backlot stops making game calls entirely.)*
 
 ---
 
-## 6. In-Game Pause Menu (`F4`), Toasts, Safe Mode & Support Bundles
+## 6. Pause Menu (`F4`), Crashes, Safe Mode & Uninstall
 
-- **Built-in Pause Menu Tabs (`F4`):** Press `F4` (or use mouse click / scroll wheel / XInput D-Pad & A/B/LB/RB) to browse mod menus alongside three built-in Backlot tabs:
-  - **Mods & Packs:** Toggle installed packs on/off (persisted in `overrides.toml`), view `[QUARANTINED]` or `[DISABLED]` badges, and trigger hot-reloads.
-  - **Keybinds & Conflicts:** Inspect colliding mod keybinds and click **Auto-Resolve Conflicts** or **Reset Keybind Overrides**.
-  - **Health & Diagnostics:** View Safe Mode status, `boot_selftest` checks, `.simstate.bak*` recovery state, toggle **Perf HUD (`F10`)**, reopen the **Welcome Guide**, or arm Safe Mode for the next boot.
-  - Press `/` inside the `[F4]` drawer to live-filter options cleanly.
-- **In-Game Toasts & Rolling Save Recovery:** Self-healing toast alerts notify you on quarantined packs, tripped plugin circuit breakers, hotkey collisions, `AddressLib` build mismatches, and automatic fallback through up to **5 rolling cosave backups** (`.simstate.bak`..`.simstate.bak.5`).
-- **Safe Mode, Uninstalling & Redacted Support Bundles:**
-  - After 3 consecutive unclean boots, Backlot automatically enters **Safe Mode** cleanly skipping third-party packs and plugins, or manage Safe Mode & O(log N) mod bisection anytime via `backlot-cli safe-mode <status|on|off|bisect-start|bisect-good|bisect-bad>`.
-  - Cleanly remove an installed mod with `backlot-cli uninstall <mod_id> --game-root "<GAME_DIR>"`.
-  - Generate a privacy-redacted ZIP bundle for bug reports with `backlot-cli doctor --game-root "<GAME_DIR>" --bundle support.zip`.
+### Built-In Pause Menu (`F4`)
+Press **`F4`** (supports mouse, scroll wheel, `/` search filter, and controller D-Pad + A/B/LB/RB) to access mod settings plus three built-in tabs:
+- **Mods & Packs:** Toggle packs on/off, spot `[QUARANTINED]` / `[DISABLED]` mods, and hot-reload changes.
+- **Keybinds & Conflicts:** Resolve overlapping mod hotkeys with one click or reset defaults.
+- **Health & Diagnostics:** View startup health checks, toggle the **Perf HUD (`F10`)**, reopen the Welcome Guide, or arm **Safe Mode** for your next launch.
+
+### Crashes & Finding the Blamed Mod
+- If the game crashes, Backlot writes a readable report to `%LOCALAPPDATA%\Backlot\logs\crash_<timestamp>.json` (and `.dmp`).
+- Open the newest `crash_*.json` file in Notepad and look at **`"blamed_source"`** — it names the mod or module that was active when the crash happened so you can disable that mod in `[F4]` or remove its folder.
+- **Automatic Safe Mode:** After **3 crashes in a row on startup**, Backlot boots into **Safe Mode** (skipping all third-party packs and plugins so you can reach Story Mode). Once you've removed the bad mod, turn Safe Mode off in **`[F4]` -> Health & Diagnostics** (or delete the `safe_mode` flag file under `%LOCALAPPDATA%\Backlot\user\`).
+- **Getting help:** When reporting a bug, zip the recent logs inside `%LOCALAPPDATA%\Backlot\logs\` (plus `<GAME_ROOT>\BacklotLoader.log` if the game crashed before Story Mode) and attach them to your issue. *(If you have `backlot-cli` installed, `backlot-cli doctor --game-root "<GAME_ROOT>" --bundle support.zip` automates this with paths redacted.)*
+
+### Complete Uninstall
+Removing Backlot leaves zero edits to your game or story saves:
+1. Close the game completely.
+2. Delete `<GAME_ROOT>/version.dll` (keep it only if another mod installed its own `version.dll` — in that case only remove Backlot below), `<GAME_ROOT>/BacklotLoader.toml`, and the entire `<GAME_ROOT>/Backlot/` folder. *(Or disable Backlot in Vortex/MO2.)*
+3. *(Optional)* Delete `%LOCALAPPDATA%\Backlot\` if you also want to clear your settings and logs.

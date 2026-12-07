@@ -7,6 +7,17 @@ import { Tabs, TabItem } from '@astrojs/starlight/components';
 
 Backlot (`backlot-sdk`) provides a versioned C-ABI (`include/plugin_sdk.h`) for native plugins (**C++17** and **Rust `cdylib`**) alongside a hardened **Lua 5.4** (`mlua`) sandbox for event-driven gameplay scripting, declarative UI/HUD registration, and automatic `/plugins` directory loading.
 
+### Lua vs. Native C-ABI: When to Choose Which
+
+| Language | Surface | Best For | Key Differences |
+| :--- | :--- | :--- | :--- |
+| **Lua 5.4 (`host.*`)** | `93` high-level functions + `27` hooks | Gameplay mods, quests, NPC reactions, HUD/prompts, settings/storage, audio, `VS4` world primitives | Zero compile step, strict `4 MiB` sandbox, hot-reloadable. Exposes high-level actor/world/wearable/storage/VS4 APIs not in the C-ABI vtable. |
+| **C++17 / Rust (`cdylib`)** | `39` vtable fns (`v0.12`) + `27` hooks | Native-speed micro-solvers, custom body surface pushes, `AddressLib` / `NativeCrossmap` RAGE interop, RPC providers | Zero-overhead FFI (`resolve_address_id`, `resolve_native_hash`, `register_micro_solve_hooks`, `upsert_appearance_surface`). Can call/export sync RPC with Lua plugins. |
+
+:::note[Standalone `BacklotMenu.asi` Note]
+`BacklotMenu.asi` (`include/backlot_menu.h` `v0.2`) currently exports the C menu API only — it does not install a render or input hook on its own yet (use full `Backlot.asi` for the live `[F4]` menu).
+:::
+
 ---
 
 ## 1. Versioned C-ABI Overview (`include/plugin_sdk.h` & `backlot-plugin-abi`)
@@ -87,6 +98,11 @@ GTA_PLUGIN_EXPORT void plugin_shutdown(void); /* optional (v0.3+) */
 | `upsert_appearance_surface` | `uint32_t (*)(void* ctx, const GtaAppearanceSurfaceDesc* desc)` | Pushes dynamic directional body surface metrics & up to 8 bone-relative socket overrides for an actor into `BodyProfileRegistry` (v0.12+). |
 | `clear_appearance_surface` | `uint32_t (*)(void* ctx, uint64_t actor_handle)` | Clears any runtime companion body surface override for `actor_handle` and invalidates its `BodyProfileRegistry` cache entry (v0.12+). |
 | `register_micro_solve_hooks` | `uint32_t (*)(void* ctx, const GtaMicroSolveHookDesc* desc)` | Registers priority-ordered zero-allocation two-phase micro-solver callbacks (`on_scene_intent`, `on_pre_ik`, `on_post_ik`) executed directly on the script fiber (v0.12+). |
+
+#### C-ABI `v0.12` Companion Body & Micro-Solve Descriptors (`include/plugin_sdk.h`)
+
+- **`GtaAppearanceSurfaceDesc`**: `{ struct_size, flags, actor_handle, chest_anterior_mm, chest_posterior_mm, chest_width_mm, belly_anterior_mm, belly_posterior_mm, waist_width_mm, pelvis_anterior_mm, pelvis_posterior_mm, hip_width_mm, age_norm, muscle_mass, body_fat, breast_volume, garment_support, socket_count, sockets[8] }` (`GtaSocketPoseDesc`). Call `clear_appearance_surface` when unloading or reverting an override.
+- **`GtaMicroSolveHookDesc`**: `{ struct_size, priority, user_ctx, on_scene_intent, on_pre_ik, on_post_ik }`. Each callback runs synchronously with `const GtaMicroSolveContext* ctx` (`scene_handle`, `node_hash`, `actor_a_handle`, `actor_b_handle`, `socket_hash`, `dt_sec`, `intensity`, `lod_tier`, `posture_in`, `posture_out`, `phase_event`); `on_pre_ik` may also fill `GtaPreIkAlignmentHint* out_hint` (`has_pelvis_delta`, `pelvis_delta_mm[3]`, `pelvis_pitch_delta_rad`, `contact_override_count`, `contact_overrides[4]`). All callbacks must obey script-fiber safety rules (zero heap allocations, no blocking I/O, no unwinding).
 
 ### Fixed-Width Status Codes (`GtaSdkStatus` / `SdkStatus`)
 
@@ -179,9 +195,9 @@ Entity handles are packed into 64-bit integers (`(gen << 32) | raw`) via `pack_o
 
 - **Tier 1 (`OnTick1Hz = 3`, `1 Hz`):** Survival/needs decay, economy, rumors, and slow ambient logic (`50,000` Lua instruction budget). The off-thread `backlot-cast` ambient NPC sim remains at `1 Hz`.
 - **Tier 2 (`OnTickSim = 15`, `20 Hz` default, configurable `10–30 Hz` via `RuntimeHost::set_sim_tick_hz`):** Fixed-timestep gameplay loop for combat parries, spell charging, telekinesis, dodge windows, and active companion micro-AI (`10,000` Lua instruction budget). Uses a hitch-clamped accumulator (`delta.min(0.1s)`) firing **at most 1 dispatch per frame** to prevent spiral-of-death catch-up bursts.
-- **Tier 3 (`OnFrame = 16`, `60+ Hz`):** Per-frame hook always available to native C++/Rust/C# plugins and opt-in for Lua plugins declaring `capabilities = ["on_frame"]` in `plugin.toml` (`3,000` Lua instruction budget).
+- **Tier 3 (`OnFrame = 16`, `60+ Hz`):** Per-frame hook always available to native C++/Rust plugins and opt-in for Lua plugins declaring `capabilities = ["on_frame"]` in `plugin.toml` (`3,000` Lua instruction budget).
 - **Zero-Cost Idle Skipping & Hot-Path Query Refresh:** Lua plugins only register hook callbacks they actually define, and `HookDispatcher::has_active_listeners(kind)` skips `HookQueryState` construction and dispatch completely when no active listeners exist. On `OnTickSim` and `OnFrame`, `RuntimeHost` shares an `Arc<HookQueryState>` across plugins and updates hot fields (`world_tick`, `delta_sec`, `player_handle`, `lock_on_target`, `wanted_level`, `police_bolo`, and live `actors`) in place without cloning cold scene catalogs, entity tags, or layer traces.
-- **Framerate-Independent Timing:** Periodic tick events pack quantized elapsed microseconds into `HookEvent::param_hash` (`ev.delta_sec()` / `gta_hook_event_delta_sec(&ev)` / `backlot::event_delta_sec(ev)` / `ev.DeltaSec` in native code; `ev.delta_sec`, `ev.delta_ms`, and `host.get_delta_sec()` in Lua).
+- **Framerate-Independent Timing:** Periodic tick events pack quantized elapsed microseconds into `HookEvent::param_hash` (`ev.delta_sec()` / `gta_hook_event_delta_sec(&ev)` / `backlot::event_delta_sec(ev)` in native code; `ev.delta_sec`, `ev.delta_ms`, and `host.get_delta_sec()` in Lua).
 
 ### `PassThrough` vs. `Handled`
 
@@ -221,52 +237,79 @@ Native plugins invoke these functions during `plugin_init` or inside hook callba
 - **`register_hotkey(host_ctx, &GtaHotkeyDesc)`** (`HotkeyDesc` in Rust, v0.6+):
   - Fields: `action_id_hash`, `default_vk`, `modifiers` (`1=Shift, 2=Ctrl, 4=Alt`), `label_utf8` / `label_len`, `allow_conflict`, `_pad`.
 
-### Declarative `menu.toml` & Settings Persistence (`schemas/menu.schema.json`)
+### Declarative `menu.toml` & `plugin.toml` Examples
 
-Plugins can place an optional `menu.toml` alongside `plugin.toml` to declare a Pause Menu tab, items (`toggle`, `slider`, `choice`, `action`, `read_only`), and `[[hotkeys]]` with zero code. `HotkeyRegistry` arbitrates collisions deterministically, and user changes persist atomically to `%LOCALAPPDATA%\Backlot\user\menu_settings.json`.
+Place `plugin.toml` and (optionally) `menu.toml` in your plugin folder (`<GAME_ROOT>/Backlot/plugins/<mod_id>/`). Both files are validated by `schemas/plugin.schema.json` and `schemas/menu.schema.json`:
 
-### Lua 5.4 Host API Reference (93 `host.*` Functions)
+<Tabs syncKey="lang">
+  <TabItem label="plugin.toml">
+```toml
+id = "acme.sample-lua-plugin"
+name = "Sample Lua Plugin"
+version = "0.3.0"
+entry = "plugin.lua"   # or "acme_native.dll" with kind = "native"
+kind = "lua"
+enabled = true
+dependencies = []
+# capabilities = ["on_frame"]  # opt-in for 60+ Hz on_frame(ev) in Lua
 
-> **Full Per-Function Reference, Cookbook & IDE Autocomplete:** See the [Lua 5.4 API Reference](/plugins/lua-api-reference/) for exact parameter types and return table schemas, the [Lua 5.4 Modder Cookbook](/plugins/lua-cookbook/) for `11` CI-tested genre recipes, and drop [`types/backlot.lua`](https://github.com/fallenclocks/backlot/blob/main/types/backlot.lua) into VS Code / Cursor / Neovim (LuaLS) for inline docs and autocomplete.
+[default_config]
+greeting_mode = "friendly"
+```
+  </TabItem>
+  <TabItem label="menu.toml">
+```toml
+[tab]
+id = "acme.sample_lua.tab"
+title = "Sample Lua Mod"
+priority = 10
 
-- **Core / Config / Events / RPC / Cosave:**
-  - `host.intern(s)`, `host.get_config(key)`, `host.log(level, msg)`, `host.verify_view_epoch(view_tick)`, `host.import(rel_path)` *(sandboxed to plugin dir, `<= 2 MiB`; `log` persists even on error rollback)*
-  - `host.get_save_data(key)`, `host.set_save_data(key, value)` *(namespaced `GTASIM1` cosave)*
-  - `host.emit_event(topic_str, actor_opt?, payload_opt?)` *(inter-plugin `OnCustomEvent` bus forwarding `payload_hash`)*
-  - `host.export(fn_name, callback)`, `host.call_export(plugin_id, fn_name, payload?)`, `host.has_export(plugin_id, fn_name)` *(synchronous host-mediated RPC with `Busy` cycle protection)*
-  - `host.supports(name)` *(live backend capability check by name, e.g. `"skeleton_pose"` or `"garment_state"`; the names are the ones in [Live Backend Capabilities](#live-backend-capabilities-query_capability-v011); unknown names return `false`, never an error)*
-  - `host.inject_game_event(event_hash, opts?)` *(native/custom RAGE shocking or AI event injection via `Rage9Bridge`)*
-- **UI, Menu & Hotkeys:**
-  - `host.register_prompt(id_str, scene_id_str, label, input_hint?, priority)`
-  - `host.register_native_prompt(id_str, label, opts?)` *(Press/Release/Hold/Mash mode, `target_entity`, `group_id`, `tab_index`, `radius_m`, `visible`, `enabled`)*
-  - `host.remove_prompt(id_str)`, `host.set_prompt_state(id_str, visible, enabled)`
-  - `host.register_radial(id_str, category_str, action_str, label, priority)`
-  - `host.set_hud_meter(id_str, meter_key_str, label, value_norm, visible)`
-  - `host.register_menu_tab(tab_id_str, title, priority)`
-  - `host.register_menu_toggle(tab_id_str, item_id_str, label, default_bool, priority)`
-  - `host.register_menu_slider(tab_id_str, item_id_str, label, default_val, min_val, max_val, step_val, priority)`
-  - `host.register_menu_action(tab_id_str, item_id_str, label, priority)`
-  - `host.get_menu_toggle(item_id)`, `host.get_menu_slider(item_id)`, `host.get_menu_choice(item_id)` *(live `MenuHost` values reflected on ticks & menu actions)*
-  - `host.register_hotkey(action_id, label, vk_code, modifiers_opt?, allow_conflict_opt?)`
-- **Scene Control & Queries:**
-  - `host.queue_abort_scene(scene_handle)`, `host.queue_trigger_scene(scene_id_str, actor_handle_or_tbl, anchor_str_opt?)`
-  - `host.query_scenes(filter?)`, `host.set_scene_intensity(scene_handle, intensity)`, `host.submit_scene_input(scene_handle, role, action)`
-  - `host.jump_to_node(scene_handle, node_id, opts?)`, `host.set_scene_phase_warp(scene_handle, profile)`, `host.get_contact_telemetry(scene_handle, socket_id)`, `host.set_spring_bone_scale(scene_handle, scale)`
-  - `host.set_garment_state(actor, slot, state)`, `host.get_garment_state(actor, slot)` *(`set_garment_state` returns `false` and stages nothing when the live backend lacks `garment_state`)*
-  - `host.play_clip(actor, clip_ref, opts?)`, `host.stop_clip(actor, blend_out_sec?)`, `host.is_playing_clip(actor, clip_filter?)` *(`play_clip` returns `false` and stages nothing when the live backend lacks `skeleton_pose` / `game_commands`)*
-- **World, Actors, Vehicles & Meters:**
-  - `host.query_actor(actor_handle)`, `host.get_core_meter(actor_handle, meter)`, `host.get_custom_meter(actor_handle, key_str)`, `host.set_custom_meter(actor_handle, key, value, decay_opt?, min_opt?, max_opt?)`
-  - `host.get_player()`, `host.get_lock_on_target()`, `host.get_wanted_level()`, `host.find_nearby_actors(x, y, z, radius_m)`
-  - `host.get_vehicles()`, `host.get_game_clock()`, `host.get_delta_sec()`, `host.get_world_tick()`
-- **Tags, Wearables, Police BOLO & Layer Traces:**
-  - `host.add_status_tag(actor_handle, tag, duration_opt?)`, `host.remove_status_tag(actor_handle, tag)`
-  - `host.get_entity_tags(actor_handle)`, `host.has_entity_tag(actor_handle, tag_str)`
-  - `host.get_wearables(actor_handle)`, `host.set_wearable(actor_handle, wearable_name, equipped, prop_hash_opt?)`, `host.get_police_bolo(actor_opt?)`, `host.trace_anim_layers(actor_handle)`
-- **Living-World Guardrails (Leases, Consequences, Pacify, VIP, Timers):**
-  - `host.acquire_lease(actor_handle, scope_val, priority_opt?, ttl_opt?, mask_opt?)`, `host.release_leases()`
-  - `host.propose_consequence(target_actor, category, consequence, priority, weight, handoff_scene_opt?)`
-  - `host.set_lethal_interception(actor_handle, enabled, floor_opt?)`, `host.set_pacified(actor_a, actor_b, pacified, clear_combat_opt?)`
-  - `host.promote_actor_vip(actor_handle, alias_opt?)`, `host.set_game_timer(actor_handle, key, delay_game_sec, repeat_opt?)`
+[[items]]
+id = "acme.sample_lua.enabled"
+label = "Enable Sample Mod"
+kind = "toggle"
+default_bool = true
+
+[[items]]
+id = "acme.sample_lua.intensity"
+label = "Default Intensity"
+kind = "slider"
+default_f32 = 0.75
+min = 0.0
+max = 1.0
+step = 0.05
+
+[[hotkeys]]
+id = "acme.sample_lua.quick_toggle"
+label = "Quick Toggle (F6)"
+vk = 0x75
+modifiers = ["ctrl"]
+```
+  </TabItem>
+</Tabs>
+
+User edits to `menu.toml` controls persist atomically to `%LOCALAPPDATA%\Backlot\user\menu_settings.json` (`HotkeyRegistry` arbitrates key collisions deterministically).
+
+### Choosing Config, Settings & Save Storage
+
+| Mechanism | File Location | Written By | In-Game Status | Best For |
+| :--- | :--- | :--- | :--- | :--- |
+| `plugin.toml` `[default_config]` + `host.get_config` | `plugins/<mod>/plugin.toml` overridden by `%LOCALAPPDATA%\Backlot\user\overrides.toml` | Mod author / user text edit | `wired-but-unverified` | Read-only mod defaults & user overrides. |
+| `menu.toml` / `register_menu_*` + `host.get_menu_*` | `%LOCALAPPDATA%\Backlot\user\menu_settings.json` | Player via `[F4]` Pause Menu | `wired-but-unverified` | Global user toggles, sliders, choices & hotkeys. |
+| `host.setting_get` / `setting_set` / `setting_save` | `%LOCALAPPDATA%\Backlot\user\mods\<id>\settings.toml` | Plugin code (Lua `settings.*`) | `wired-but-unverified` | Persistent typed plugin state across launches. |
+| `host.read_mod_file` / `host.write_mod_file` | `<mod_storage>/files/<rel_path>` (`<= 1 MiB` UTF-8) | Plugin code (Lua) | `wired-but-unverified` | Arbitrary JSON/CSV/text blobs isolated per mod. |
+| `host.get_save_data` / `host.set_save_data` | `%LOCALAPPDATA%\Backlot\saves\*.simstate` (`GTASIM1`) | Plugin code (Lua, `<= 4 KiB`/key) | `offline-only` live today | Per-save-slot state *(currently in-memory only until live cosave I/O is wired)*. |
+
+### Lua 5.4 Host API Categories (`93` `host.*` Functions)
+
+> **Full Per-Function Reference, Cookbook & IDE Autocomplete:** See the [Lua 5.4 API Reference](/plugins/lua-api-reference/) for every signature and return schema across all `93` `host.*` APIs, the [Lua 5.4 Modder Cookbook](/plugins/lua-cookbook/) for `14` CI-tested recipes, the [RAGE World Primitives SDK](/plugins/rage-world-primitives-sdk/) for `VS4` details, and [`types/backlot.lua`](https://github.com/fallenclocks/backlot/blob/main/types/backlot.lua) for LuaLS autocomplete.
+
+- **Section 1 — Core, Config, Imports, RPC & Capabilities:** `host.intern`, `host.get_config`, `host.log`, `host.verify_view_epoch`, `host.import`, `host.get_save_data` / `set_save_data`, `host.emit_event`, `host.export` / `call_export` / `has_export`, `host.supports`, `host.inject_game_event`.
+- **Section 2 — UI, Pause Menu & Hotkeys:** `host.register_prompt` / `register_native_prompt` / `remove_prompt` / `set_prompt_state`, `host.register_radial`, `host.set_hud_meter`, `host.register_menu_*` / `get_menu_*`, `host.register_hotkey`.
+- **Section 3 — Scenes, Direct Touch, Tethers & World (`VS4`):** `host.query_scenes`, `queue_trigger_scene` / `abort_scene`, `set_scene_intensity`, `submit_scene_input`, `jump_to_node`, `set_scene_phase_warp`, `get_contact_telemetry`, `set_spring_bone_scale`, `set_garment_state` / `get_garment_state`, `play_clip` / `stop_clip` / `is_playing_clip`, `direct_touch_*`, `upsert_tether` / `remove_tether`, plus `VS4` environment/Euphoria/law/reputation helpers.
+- **Section 4 — World, Actors, Vehicles & Meters:** `host.get_player`, `get_lock_on_target`, `get_wanted_level`, `query_actor`, `find_nearby_actors`, `get_custom_meter` / `set_custom_meter`, `get_core_meter`, `get_vehicles`, `get_game_clock`, `get_delta_sec`, `get_world_tick`.
+- **Section 5 — Tags, Wearables, Police BOLO & Layer Traces:** `host.add_status_tag` / `remove_status_tag` / `get_entity_tags` / `has_entity_tag`, `get_wearables` / `set_wearable`, `get_police_bolo`, `trace_anim_layers`.
+- **Section 6 & 6B — Living-World Guardrails, Audio, Settings & Console:** `host.acquire_lease` / `release_leases`, `propose_consequence`, `set_lethal_interception`, `set_pacified`, `promote_actor_vip`, `set_game_timer`, `play_audio` / `stop_audio` / `set_radio_station`, `setting_get` / `set` / `save`, `read_mod_file` / `write_mod_file`, `console_print`, `register_console_command`, `ask_text` / `get_text_prompt_result`.
 
 Lua UI and menu calls are staged per script load or callback (`staged_prompts`, `staged_radial`, `staged_meters`, `staged_menu_tabs`, `staged_menu_items`) and committed only when the chunk or hook finishes cleanly without error or budget exhaustion. Hosts drain dynamic updates via `LoadedPluginSet::drain_all_ui_into` and `LoadedPluginSet::drain_all_menu_into`. When `RuntimeHost` drains menu actions in `guarded_tick`, it automatically persists updated values to `%LOCALAPPDATA%\Backlot\user\menu_settings.json` and refreshes `HookQueryState.menu_values`, while `sync_ui_prompts_into` diffs `UiRegistry` to emit `SyncNativePrompt` / `RemoveNativePrompt` commands cleanly.
 
@@ -289,16 +332,16 @@ Lua UI and menu calls are staged per script load or callback (`staged_prompts`, 
 ### Starter Lua 5.4 Example (`templates/sample-plugin-lua/plugin.lua`)
 
 ```lua
-local METER_KEY = host.intern("needs:composure")
+local PROMPT_HASH = host.intern("acme.sample:greet")
 
 function on_scene_start(ev)
     host.verify_view_epoch(ev.tick)
     return "pass_through"
 end
 
-function on_input_override(ev)
+function on_prompt_selected(ev)
     host.verify_view_epoch(ev.tick)
-    if ev.param_hash == METER_KEY then
+    if ev.param_hash == PROMPT_HASH then
         return "handled"
     end
     return "pass_through"
@@ -320,22 +363,32 @@ Plugins and external tools can manipulate active scene bones mid-scene while con
 host.direct_touch_grab(scene, actor, "SKEL_R_Hand", x, y, z, 1.2)
 host.direct_touch_impulse(scene, actor, "SKEL_Spine3", ix, iy, iz)
 host.direct_touch_release(scene, actor, "SKEL_R_Hand")
-host.upsert_tether({ scene = scene, actor = actor, bone = "SKEL_R_Hand", anchor = { x, y, z } })
-host.remove_tether(scene, tether_id)
+host.upsert_tether(scene, 1, actor, "SKEL_R_Hand", x, y, z, 0.85, 0.002, true)
+host.remove_tether(scene, 1)
 ```
   </TabItem>
-  <TabItem label="C++17 / Rust">
+  <TabItem label="C++17">
 ```cpp
-// C++17 (include/backlot_sdk.hpp) / Rust (HostApi)
+// C++17 (include/backlot_sdk.hpp -> backlot::HostApi)
 api.direct_touch_grab(scene, actor, "SKEL_R_Hand", {x, y, z}, 1.2f);
 api.direct_touch_impulse(scene, actor, "SKEL_Spine3", {ix, iy, iz});
 api.direct_touch_release(scene, actor, "SKEL_R_Hand");
-api.upsert_xpbd_tether(&tether_desc);
-api.remove_xpbd_tether(scene, tether_id);
+api.upsert_xpbd_tether(scene, 1, actor, "SKEL_R_Hand", {x, y, z}, 0.85f, 0.002f, true);
+api.remove_xpbd_tether(scene, 1);
+```
+  </TabItem>
+  <TabItem label="Rust (cdylib)">
+```rust
+// Rust (templates/sample-plugin-rust/src/backlot_wrapper.rs -> HostApi)
+api.direct_touch_grab(scene, actor, "SKEL_R_Hand", [x, y, z], 1.2);
+api.direct_touch_impulse(scene, actor, "SKEL_Spine3", [ix, iy, iz]);
+api.direct_touch_release(scene, actor, "SKEL_R_Hand");
+api.upsert_xpbd_tether(scene, 1, actor, "SKEL_R_Hand", [x, y, z], 0.85, 0.002, true, None);
+api.remove_xpbd_tether(scene, 1);
 ```
   </TabItem>
   <TabItem label="Live Studio CLI">
-```bash
+```powershell
 backlot-cli live direct-touch grab --scene 1 --actor 2 --bone SKEL_R_Hand --pos 0,0,1.2
 backlot-cli live direct-touch release --scene 1 --actor 2 --bone SKEL_R_Hand
 backlot-cli live tether set --scene 1 --actor 2 --bone SKEL_R_Hand
@@ -374,8 +427,8 @@ function on_tick_1hz(ev)
 end
 ```
 
-```bash
-cargo run --offline -p backlot-cli -- conformance templates/sample-plugin-lua/plugin.lua --format json
+```powershell
+cargo run -p backlot-cli -- conformance templates/sample-plugin-lua/plugin.lua --format json
 ```
   </TabItem>
   <TabItem label="C++17">
@@ -390,14 +443,13 @@ extern "C" GTA_PLUGIN_EXPORT uint32_t plugin_init(const GtaHostApiVTable* host) 
 }
 ```
 
-```bash
-# Windows (MSVC Developer Command Prompt)
-cl /nologo /LD /std:c++17 /Iinclude templates\sample-plugin-cpp\plugin.cpp /Fe:sample_cpp_plugin.dll
-cargo run --offline -p backlot-cli -- conformance sample_cpp_plugin.dll --format json
-
-# macOS / Linux
-clang++ -std=c++17 -shared -fPIC -I include templates/sample-plugin-cpp/plugin.cpp -o /tmp/sample_cpp_plugin.dylib
+```powershell
+# Windows x64 (MSVC Developer Command Prompt)
+cl /nologo /LD /std:c++17 /Iinclude templates\sample-plugin-cpp\plugin.cpp /Fe:sample_cpp_plugin.dll; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+cargo run -p backlot-cli -- conformance sample_cpp_plugin.dll --format json
 ```
+
+On macOS (`clang++ ... -o /tmp/sample_cpp_plugin.dylib`) or Linux (`g++ ... -o /tmp/sample_cpp_plugin.so`), pass the resulting `.dylib`/`.so` to `conformance` for offline CI verification.
   </TabItem>
   <TabItem label="Rust (cdylib)">
 Depends only on zero-dependency `backlot-plugin-abi` (`templates/sample-plugin-rust/src/lib.rs`):
@@ -410,10 +462,13 @@ pub unsafe extern "C" fn plugin_init(host: *const HostApiVTable) -> u32 {
 }
 ```
 
-```bash
-cargo build --manifest-path templates/sample-plugin-rust/Cargo.toml --offline
-cargo run --offline -p backlot-cli -- conformance templates/sample-plugin-rust/target/debug/sample_plugin_rust.dll --format json
+```powershell
+# Windows x64
+cargo build --manifest-path templates/sample-plugin-rust/Cargo.toml; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+cargo run -p backlot-cli -- conformance templates/sample-plugin-rust/target/debug/sample_plugin_rust.dll --format json
 ```
+
+On macOS/Linux, check `target/debug/libsample_plugin_rust.dylib` (macOS) or `libsample_plugin_rust.so` (Linux).
   </TabItem>
 </Tabs>
 
@@ -421,18 +476,18 @@ cargo run --offline -p backlot-cli -- conformance templates/sample-plugin-rust/t
 
 ## 7. Verifying Plugins with `backlot-cli`
 
-Use `abi-check` and `conformance` before distributing any plugin:
+Use `abi-check` and `conformance` before distributing any plugin (and see [Packaging & Publishing Your Mod](/start/packaging-your-mod/) when ready to zip for users):
 
-```bash
-# Host ABI layout check + verify a Lua or native (.dylib/.dll/.so) plugin loads & inits cleanly
-cargo run --offline -p backlot-cli -- abi-check /tmp/sample_cpp_plugin.dylib --format json
-cargo run --offline -p backlot-cli -- abi-check templates/sample-plugin-lua/plugin.lua --format json
+```powershell
+# Host ABI layout check + verify a Lua or native (.dll/.dylib/.so) plugin loads & inits cleanly
+cargo run -p backlot-cli -- abi-check sample_cpp_plugin.dll --format json
+cargo run -p backlot-cli -- abi-check templates/sample-plugin-lua/plugin.lua --format json
 
 # Full conformance suite (ABI major-mismatch rejection, priority chaining, stale-handle
 # rejection, panic circuit breaker, Lua sandbox hardening + budget trap, and user plugin verification)
-cargo run --offline -p backlot-cli -- conformance /tmp/sample_cpp_plugin.dylib --format json
-cargo run --offline -p backlot-cli -- conformance templates/sample-plugin-rust/target/debug/libsample_plugin_rust.dylib --format json
-cargo run --offline -p backlot-cli -- conformance templates/sample-plugin-lua/plugin.lua --format json
+cargo run -p backlot-cli -- conformance sample_cpp_plugin.dll --format json
+cargo run -p backlot-cli -- conformance templates/sample-plugin-rust/target/debug/sample_plugin_rust.dll --format json
+cargo run -p backlot-cli -- conformance templates/sample-plugin-lua/plugin.lua --format json
 ```
 
 ### Diagnostic Codes (`abi-check` & `conformance`)
