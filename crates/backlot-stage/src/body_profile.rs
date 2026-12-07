@@ -11,7 +11,7 @@ use std::{
 };
 
 use backlot_bridge::{
-    bones::bone_name_to_id, quantize_mm_5, AnatomyIdentityKey, SkeletonMetrics,
+    bones::bone_name_to_id, quantize_mm_5, AnatomyIdentityKey, EntityHandle, SkeletonMetrics,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -1134,9 +1134,34 @@ impl ResolvedBodyProfile {
     }
 }
 
+/// Bone-relative dynamic socket pose pushed at runtime by a companion body framework (C-ABI v0.12).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RuntimeSocketOverride {
+    pub socket_hash: u64,
+    pub parent_bone_id: u16,
+    pub offset_local_m: [f32; 3],
+    pub normal_local: [f32; 3],
+    pub opening_radius_m: f32,
+}
+
+/// Per-actor dynamic directional body surface metrics & scalar parameters ingested at runtime
+/// from a companion body framework (`HostApiVTable::upsert_appearance_surface`, C-ABI v0.12).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RuntimeAppearanceSurface {
+    pub directional_mm: DirectionalBodyMetricsMm,
+    pub age_norm: f32,
+    pub muscle_mass: f32,
+    pub body_fat: f32,
+    pub breast_volume: f32,
+    pub garment_support: f32,
+    pub sockets: Vec<RuntimeSocketOverride>,
+    pub revision: u64,
+}
+
 /// 4-tier actor-scoped body profile registry with bounded LRU cache keyed by [`AnatomyIdentityKey`].
 ///
 /// Precedence cascade:
+/// 0. `RuntimeAppearanceSurface` (companion body-framework live surface push, C-ABI v0.12)
 /// 1. `UserCalibration` (explicit per-anatomy user override)
 /// 2. `AuthorBodyProfile` (`body_profile.toml` matched by specificity score)
 /// 3. `AutoCapsuleCalibration` (cached live mesh/capsule scan)
@@ -1146,8 +1171,11 @@ pub struct BodyProfileRegistry {
     user_calibrations: BTreeMap<AnatomyIdentityKey, BodyProfileSpec>,
     author_profiles: Vec<BodyProfileSpec>,
     auto_calibrations: BTreeMap<AnatomyIdentityKey, BodyMetricsMmSpec>,
+    runtime_surfaces: BTreeMap<EntityHandle, RuntimeAppearanceSurface>,
+    actor_runtime_cache: BTreeMap<(EntityHandle, AnatomyIdentityKey, u64, u64), Arc<ResolvedBodyProfile>>,
     cache: BTreeMap<(AnatomyIdentityKey, u64), (u64, Arc<ResolvedBodyProfile>)>,
     lru_clock: u64,
+    runtime_revision: u64,
     max_cache_entries: usize,
 }
 
@@ -1163,10 +1191,99 @@ impl BodyProfileRegistry {
             user_calibrations: BTreeMap::new(),
             author_profiles: Vec::new(),
             auto_calibrations: BTreeMap::new(),
+            runtime_surfaces: BTreeMap::new(),
+            actor_runtime_cache: BTreeMap::new(),
             cache: BTreeMap::new(),
             lru_clock: 0,
+            runtime_revision: 0,
             max_cache_entries: max_cache_entries.max(1),
         }
+    }
+
+    /// Upsert a runtime companion body-framework surface override for `actor`, invalidating
+    /// any cached resolved profile for `actor` immediately.
+    pub fn upsert_runtime_surface(
+        &mut self,
+        actor: EntityHandle,
+        mut surface: RuntimeAppearanceSurface,
+    ) {
+        self.runtime_revision = self.runtime_revision.wrapping_add(1).max(1);
+        surface.revision = self.runtime_revision;
+        self.runtime_surfaces.insert(actor, surface);
+        self.actor_runtime_cache.retain(|&(a, _, _, _), _| a != actor);
+    }
+
+    /// Clear any runtime companion body-framework surface override for `actor`, invalidating
+    /// its cached resolved profile. Returns `true` if an override existed.
+    pub fn clear_runtime_surface(&mut self, actor: EntityHandle) -> bool {
+        let removed = self.runtime_surfaces.remove(&actor).is_some();
+        if removed {
+            self.actor_runtime_cache.retain(|&(a, _, _, _), _| a != actor);
+        }
+        removed
+    }
+
+    /// Inspect an active runtime companion body-framework surface override for `actor`.
+    pub fn runtime_surface(&self, actor: EntityHandle) -> Option<&RuntimeAppearanceSurface> {
+        self.runtime_surfaces.get(&actor)
+    }
+
+    /// Actor-scoped profile resolution layering any active [`RuntimeAppearanceSurface`] pushed
+    /// via C-ABI v0.12 on top of the 4-tier [`Self::resolve`] cascade with O(1) cache hit on
+    /// steady-state ticks.
+    pub fn resolve_for_actor(
+        &mut self,
+        actor: EntityHandle,
+        key: AnatomyIdentityKey,
+        fallback_skel: SkeletonMetrics,
+        extra_bone_names: &[&str],
+    ) -> Arc<ResolvedBodyProfile> {
+        let base = self.resolve(key, fallback_skel, extra_bone_names);
+        let Some(surf) = self.runtime_surfaces.get(&actor) else {
+            return base;
+        };
+        let subkey = Self::cache_subkey(fallback_skel, extra_bone_names);
+        let cache_key = (actor, key, subkey, surf.revision);
+        if let Some(hit) = self.actor_runtime_cache.get(&cache_key) {
+            return Arc::clone(hit);
+        }
+        let mut merged = (*base).clone();
+        let mut d = merged.directional_mm;
+        if surf.directional_mm.chest_anterior_mm > 0 {
+            d.chest_anterior_mm = surf.directional_mm.chest_anterior_mm;
+        }
+        if surf.directional_mm.chest_posterior_mm > 0 {
+            d.chest_posterior_mm = surf.directional_mm.chest_posterior_mm;
+        }
+        if surf.directional_mm.chest_width_mm > 0 {
+            d.chest_width_mm = surf.directional_mm.chest_width_mm;
+        }
+        if surf.directional_mm.belly_anterior_mm > 0 {
+            d.belly_anterior_mm = surf.directional_mm.belly_anterior_mm;
+        }
+        if surf.directional_mm.belly_posterior_mm > 0 {
+            d.belly_posterior_mm = surf.directional_mm.belly_posterior_mm;
+        }
+        if surf.directional_mm.waist_width_mm > 0 {
+            d.waist_width_mm = surf.directional_mm.waist_width_mm;
+        }
+        if surf.directional_mm.pelvis_anterior_mm > 0 {
+            d.pelvis_anterior_mm = surf.directional_mm.pelvis_anterior_mm;
+        }
+        if surf.directional_mm.pelvis_posterior_mm > 0 {
+            d.pelvis_posterior_mm = surf.directional_mm.pelvis_posterior_mm;
+        }
+        if surf.directional_mm.hip_width_mm > 0 {
+            d.hip_width_mm = surf.directional_mm.hip_width_mm;
+        }
+        merged.directional_mm = d;
+        merged.effective_metrics = d.apply_to_skeleton_metrics(merged.effective_metrics, None);
+        let arc = Arc::new(merged);
+        if self.actor_runtime_cache.len() >= self.max_cache_entries {
+            self.actor_runtime_cache.clear();
+        }
+        self.actor_runtime_cache.insert(cache_key, Arc::clone(&arc));
+        arc
     }
 
     pub fn cache_len(&self) -> usize {

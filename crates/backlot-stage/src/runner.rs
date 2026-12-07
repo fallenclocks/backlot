@@ -36,11 +36,12 @@ use crate::{
         AUX_ROLE_GENITAL_CHAIN, AUX_ROLE_GLUTE_L, AUX_ROLE_GLUTE_R,
     },
     body_proxy::{
-        build_actor_torso_ellipsoids, build_actor_torso_ellipsoids_with_directional,
-        check_actor_pair_penetrations,
-        effective_contact_rule_for_pair, limb_part_names, push_limb_pole_out_of_torso,
-        refine_contact_with_local_sdf, resolve_body_volume_for_actor, resolve_node_contact_rules,
-        target_bone_to_proxy_parts, ActorBodyVolume, OrientedEllipsoid, VolumePairContact,
+        apply_contact_rules_to_expected, build_actor_torso_ellipsoids,
+        build_actor_torso_ellipsoids_with_directional, check_actor_pair_penetrations,
+        compute_bidirectional_yield_pushout, effective_contact_rule_for_pair, limb_part_names,
+        push_limb_pole_out_of_torso, refine_contact_with_local_sdf, resolve_body_volume_for_actor,
+        resolve_node_contact_rules, target_bone_to_proxy_parts, ActorBodyVolume, OrientedEllipsoid,
+        VolumePairContact,
     },
     body_swap::{ActorBodySwapRecord, BodySwapPlanner, BodySwapSlot},
     contact_driver::{warp_phase, ContactDriverRuntime, PhaseWarpProfile},
@@ -74,10 +75,10 @@ use crate::{
     },
     grasp::{synthesize_grasp_calibrated, GraspRequest},
     grounding::{
-        compute_obstacle_avoidance_pole_bias, root_snap_needs_cloth_reset,
-        should_disable_native_leg_ik, solve_kneeling_terrain_adaptation,
-        solve_obstacle_free_paired_staging, solve_paired_slope_placement, ActorGroundingState,
-        FootLockCache,
+        compute_obstacle_avoidance_pole_bias, compute_posture_surface_support,
+        root_snap_needs_cloth_reset, should_disable_native_leg_ik,
+        solve_kneeling_terrain_adaptation, solve_obstacle_free_paired_staging,
+        solve_paired_slope_placement, ActorGroundingState, FootLockCache,
     },
     ik::{
         compute_pair_torso_separation_delta_m, compute_pole_pushout_offset_for_pair_m,
@@ -460,6 +461,95 @@ struct EmittedBclipLayer {
     overrides: Vec<BonePoseOverride>,
 }
 
+/// Held outgoing `.bclip` layers cross-fading into a successor stage so combined clip weight
+/// stays `1.0` across non-looping stage boundaries with zero dip toward the game's base pose.
+#[derive(Debug, Clone)]
+struct OutgoingBclipCrossfade {
+    duration_sec: f32,
+    elapsed_sec: f32,
+    layers: BTreeMap<(EntityHandle, InternedId), EmittedBclipLayer>,
+}
+
+fn blend_bone_pose_overrides(
+    from: &[BonePoseOverride],
+    to: &[BonePoseOverride],
+    alpha: f32,
+) -> Vec<BonePoseOverride> {
+    let a = alpha.clamp(0.0, 1.0);
+    if a <= 1e-5 {
+        return from.to_vec();
+    }
+    if a >= 1.0 - 1e-5 {
+        return to.to_vec();
+    }
+    let from_map: BTreeMap<u16, &BonePoseOverride> = from.iter().map(|b| (b.bone_id, b)).collect();
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(to.len().max(from.len()));
+    for dst in to {
+        seen.insert(dst.bone_id);
+        if let Some(src) = from_map.get(&dst.bone_id) {
+            let local_translation = match (src.local_translation, dst.local_translation) {
+                (Some(t0), Some(t1)) => {
+                    Some(Vec3::from_array(t0).lerp(Vec3::from_array(t1), a).to_array())
+                }
+                (Some(t0), None) => Some(Vec3::from_array(t0).lerp(Vec3::ZERO, a).to_array()),
+                (None, Some(t1)) => Some(Vec3::ZERO.lerp(Vec3::from_array(t1), a).to_array()),
+                (None, None) => None,
+            };
+            let local_rotation = match (src.local_rotation, dst.local_rotation) {
+                (Some(r0), Some(r1)) => {
+                    let q0 = Quat::from_xyzw(r0[0], r0[1], r0[2], r0[3]).normalize();
+                    let mut q1 = Quat::from_xyzw(r1[0], r1[1], r1[2], r1[3]).normalize();
+                    if q0.dot(q1) < 0.0 {
+                        q1 = -q1;
+                    }
+                    Some(q0.slerp(q1, a).normalize().to_array())
+                }
+                (Some(r0), None) => {
+                    let q0 = Quat::from_xyzw(r0[0], r0[1], r0[2], r0[3]).normalize();
+                    let q1 = if q0.w < 0.0 { -Quat::IDENTITY } else { Quat::IDENTITY };
+                    Some(q0.slerp(q1, a).normalize().to_array())
+                }
+                (None, Some(r1)) => {
+                    let q1 = Quat::from_xyzw(r1[0], r1[1], r1[2], r1[3]).normalize();
+                    let q0 = if q1.w < 0.0 { -Quat::IDENTITY } else { Quat::IDENTITY };
+                    Some(q0.slerp(q1, a).normalize().to_array())
+                }
+                (None, None) => None,
+            };
+            let local_scale = match (src.local_scale, dst.local_scale) {
+                (Some(s0), Some(s1)) => {
+                    Some(Vec3::from_array(s0).lerp(Vec3::from_array(s1), a).to_array())
+                }
+                (Some(s0), None) => Some(Vec3::from_array(s0).lerp(Vec3::ONE, a).to_array()),
+                (None, Some(s1)) => Some(Vec3::ONE.lerp(Vec3::from_array(s1), a).to_array()),
+                (None, None) => None,
+            };
+            out.push(BonePoseOverride {
+                bone_id: dst.bone_id,
+                local_translation,
+                local_rotation,
+                local_scale,
+                weight: (src.weight * (1.0 - a) + dst.weight * a).clamp(0.0, 1.0),
+            });
+        } else {
+            let mut copy = *dst;
+            copy.weight = (copy.weight * a).clamp(0.0, 1.0);
+            out.push(copy);
+        }
+    }
+    for src in from {
+        if !seen.contains(&src.bone_id) {
+            let mut copy = *src;
+            copy.weight = (copy.weight * (1.0 - a)).clamp(0.0, 1.0);
+            if copy.weight > 1e-4 {
+                out.push(copy);
+            }
+        }
+    }
+    out
+}
+
 /// Detached post-scene pose & IK fade-out that immediately hands AI/locomotion/IK/camera
 /// ownership back to the native game engine while smoothly decaying residual `.bclip` Stage-1
 /// `crFrame` overrides and foot IK pins (`C^2` quintic smootherstep) directly against the live
@@ -621,10 +711,11 @@ pub struct ActiveScene {
     pub warp_initial_delta: BTreeMap<EntityHandle, ([f32; 3], f32)>,
     pair_align_blend: Option<PairAlignBlend>,
     pub corridor_telemetry: BTreeMap<String, CorridorContactTelemetry>,
+    corridor_pair_telemetry: BTreeMap<(EntityHandle, EntityHandle, String), CorridorContactTelemetry>,
     corridor_owners: BTreeMap<String, (EntityHandle, EntityHandle, CorridorBodyRegion, u16)>,
     corridor_selected_targets: BTreeMap<usize, String>,
     active_corridor_layers: BTreeSet<(EntityHandle, InternedId, InternedId)>,
-    pub prev_corridor_depths: BTreeMap<String, f32>,
+    pub prev_corridor_depths: BTreeMap<(EntityHandle, EntityHandle, String), f32>,
     pub phase_warp_profile: PhaseWarpProfile,
     pub spring_bone_scale: f32,
     pub actor_garments: ActorGarmentMap,
@@ -636,7 +727,8 @@ pub struct ActiveScene {
     active_garment_variants: BTreeMap<(EntityHandle, GarmentSlot), GarmentVariantSpec>,
     active_garment_refit: BTreeMap<(EntityHandle, GarmentSlot), GarmentRefitMode>,
     last_composite_wearables: BTreeMap<EntityHandle, WearableFlags>,
-    corridor_hysteresis: BTreeMap<String, CorridorHysteresisState>,
+    corridor_hysteresis: BTreeMap<(EntityHandle, EntityHandle, String), CorridorHysteresisState>,
+    staged_surface_height_m: f32,
     soft_tissue_state: AnatomicalSoftTissueState,
     micro_life_states: BTreeMap<EntityHandle, ActorMicroLifeState>,
     contact_friction_states: BTreeMap<(EntityHandle, String), LuGreFrictionState>,
@@ -654,6 +746,7 @@ pub struct ActiveScene {
     prev_pair_penetrations: BTreeMap<(EntityHandle, EntityHandle, &'static str, &'static str), f32>,
     active_driver_expressions: BTreeMap<EntityHandle, BTreeSet<InternedId>>,
     last_emitted_bclips: BTreeMap<(EntityHandle, InternedId), EmittedBclipLayer>,
+    outgoing_bclip_crossfade: Option<OutgoingBclipCrossfade>,
     last_emitted_foot_pins: EmittedFootPinMap,
     last_emitted_pelvis_offsets: BTreeMap<EntityHandle, ([f32; 3], f32)>,
     active_auto_transition: Option<ActiveAutoTransition>,
@@ -662,6 +755,89 @@ pub struct ActiveScene {
     direct_touch: DirectTouchAdmittanceSolver,
     xpbd_tethers: Vec<XpbdTetherConstraint>,
     last_tether_telemetry: Vec<TetherSolveTelemetry>,
+    last_micro_intent_sig: Option<(String, u32)>,
+}
+
+/// Semantic scene interaction flag bits mirroring `backlot-plugin-abi` v0.12 `INTERACT_FLAG_*`.
+pub const MICRO_INTERACT_STRIP_UPPER: u32 = 1 << 0;
+pub const MICRO_INTERACT_STRIP_LOWER: u32 = 1 << 1;
+pub const MICRO_INTERACT_CONTACT_CHEST: u32 = 1 << 2;
+pub const MICRO_INTERACT_CONTACT_ORAL: u32 = 1 << 3;
+pub const MICRO_INTERACT_CONTACT_VAGINAL: u32 = 1 << 4;
+pub const MICRO_INTERACT_CONTACT_ANAL: u32 = 1 << 5;
+pub const MICRO_INTERACT_OVERRIDE_MICRO: u32 = 1 << 6;
+pub const MICRO_INTERACT_FOREPLAY_ONLY: u32 = 1 << 7;
+
+/// Phase event discriminants mirroring `backlot-plugin-abi` v0.12 `MICRO_PHASE_*`.
+pub const MICRO_PHASE_STAGE_ENTER: u8 = 0;
+pub const MICRO_PHASE_STAGE_CHANGE: u8 = 1;
+pub const MICRO_PHASE_GARMENT_CHANGE: u8 = 2;
+pub const MICRO_PHASE_SCENE_EXIT: u8 = 3;
+pub const MICRO_PHASE_TICK: u8 = 4;
+
+/// Maximum per-axis pelvis delta (meters) a companion plugin `on_pre_ik` hook may request (`±40 mm`).
+pub const PRE_IK_MAX_PELVIS_DELTA_M: f32 = 0.040;
+/// Maximum pelvis pitch delta (radians) a companion plugin `on_pre_ik` hook may request (`±0.21 rad`).
+pub const PRE_IK_MAX_PELVIS_PITCH_RAD: f32 = 0.21;
+
+/// Pure-Rust representation of a dynamic socket pose returned by a companion `on_pre_ik` hook.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct MicroSolveSocketPose {
+    pub socket_hash: u64,
+    pub parent_bone_id: u16,
+    pub offset_local_m: [f32; 3],
+    pub normal_local: [f32; 3],
+    pub opening_radius_m: f32,
+}
+
+/// Pure-Rust read-only context passed into [`MicroSolveHooks`] callbacks on the script fiber.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct MicroSolveIntent {
+    pub interaction_flags: u32,
+    pub scene_id: SceneInstanceId,
+    pub node_hash: u64,
+    pub actor_a: EntityHandle,
+    pub actor_b: EntityHandle,
+    pub socket_hash: u64,
+    pub dt_sec: f32,
+    pub intensity: f32,
+    pub lod_tier: u8,
+    pub posture_in: u8,
+    pub posture_out: u8,
+    pub phase_event: u8,
+}
+
+/// Pure-Rust stack output returned by [`MicroSolveHooks::on_pre_ik`] (clamped by `SceneRunner`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct MicroSolvePreIkHint {
+    pub has_pelvis_delta: bool,
+    pub pelvis_delta_mm: [f32; 3],
+    pub pelvis_pitch_delta_rad: f32,
+    pub contact_override_count: u8,
+    pub contact_overrides: [MicroSolveSocketPose; 4],
+}
+
+/// Zero-allocation host callback interface invoked by [`SceneRunner`] for companion body/micro-solve
+/// plugins (C-ABI v0.12) without coupling `backlot-stage` to `backlot-sdk` or `backlot-plugin-abi`.
+pub trait MicroSolveHooks {
+    fn on_scene_intent(&self, intent: &MicroSolveIntent);
+    fn on_pre_ik(&self, intent: &MicroSolveIntent) -> MicroSolvePreIkHint;
+    fn on_post_ik(&self, intent: &MicroSolveIntent);
+}
+
+#[inline]
+const fn posture_state_to_u8(p: PostureState) -> u8 {
+    match p {
+        PostureState::Standing => 0,
+        PostureState::Kneeling => 1,
+        PostureState::Seated => 2,
+        PostureState::Prone => 3,
+        PostureState::Wall => 4,
+        PostureState::Elevated => 5,
+        PostureState::Supine => 6,
+        PostureState::AllFours => 7,
+        PostureState::SideLying => 8,
+    }
 }
 
 /// Lightweight read-only summary of a currently active scene instance.
@@ -778,9 +954,11 @@ fn static_garment_proxy_part(name: &str) -> Option<&'static str> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_actor_body_volume(
     role: &str,
     actor: &ActorSnapshot,
+    posture: PostureState,
     profile: Option<&ResolvedBodyProfile>,
     actor_garments: &ActorGarmentMap,
     active_garment_refit: &BTreeMap<(EntityHandle, GarmentSlot), GarmentRefitMode>,
@@ -797,7 +975,7 @@ fn build_actor_body_volume(
         role: role.to_string(),
         actor: actor.handle,
         root: actor.root,
-        posture: PostureState::Standing,
+        posture,
         bones: bone_vec,
         ik_pins_applied: Vec::new(),
         pelvis_offset_m: [0.0; 3],
@@ -922,10 +1100,11 @@ fn actor_anatomy_key(actor: &ActorSnapshot) -> AnatomyIdentityKey {
 
 fn part_name_to_bone_id(part: &str) -> u16 {
     match part {
-        "pelvis" => SKEL_PELVIS,
+        "pelvis" | "l_glute" | "r_glute" => SKEL_PELVIS,
         "belly" => SKEL_SPINE1,
-        "chest" => SKEL_SPINE3,
+        "chest" | "l_breast" | "r_breast" => SKEL_SPINE3,
         "head" => SKEL_HEAD,
+        "neck" => SKEL_NECK_1,
         "l_upper_arm" => SKEL_L_UPPER_ARM,
         "l_forearm" => SKEL_L_FOREARM,
         "l_hand" => SKEL_L_HAND,
@@ -1487,7 +1666,7 @@ impl SceneRunner {
         for &actor_h in roles.values() {
             if let Some(actor_snap) = world.actors.iter().find(|a| a.handle == actor_h) {
                 let key = actor_anatomy_key(actor_snap);
-                let prof = body_profiles.resolve(key, actor_snap.skeleton, &[]);
+                let prof = body_profiles.resolve_for_actor(actor_h, key, actor_snap.skeleton, &[]);
                 resolved.insert(actor_h, prof);
             }
         }
@@ -1666,9 +1845,34 @@ impl SceneRunner {
         scene_id: SceneInstanceId,
         socket_id: &str,
     ) -> Option<CorridorContactTelemetry> {
+        let scene = self.active.get(&scene_id)?;
+        if let Some(exact) = scene.corridor_telemetry.get(socket_id) {
+            return Some(exact.clone());
+        }
+        scene
+            .corridor_telemetry
+            .iter()
+            .find_map(|(k, v)| {
+                k.rsplit_once(':')
+                    .is_some_and(|(_, bare)| bare == socket_id)
+                    .then(|| v.clone())
+            })
+    }
+
+    /// Look up corridor telemetry for a specific `(source_actor, target_actor, socket_id)` triple
+    /// in N-actor scenes where multiple receivers share the same socket name.
+    pub fn corridor_telemetry_for_pair(
+        &self,
+        scene_id: SceneInstanceId,
+        source_actor: EntityHandle,
+        target_actor: EntityHandle,
+        socket_id: &str,
+    ) -> Option<CorridorContactTelemetry> {
         self.active
-            .get(&scene_id)
-            .and_then(|s| s.corridor_telemetry.get(socket_id).cloned())
+            .get(&scene_id)?
+            .corridor_pair_telemetry
+            .get(&(source_actor, target_actor, socket_id.to_string()))
+            .cloned()
     }
 
     pub fn all_corridor_telemetry(
@@ -1832,6 +2036,7 @@ impl SceneRunner {
         );
         let pack_id = snapshot.scene_packs.get(&scene.scene_hash).map(String::as_str);
         if let Some(clip_lib) = clips {
+            let has_outgoing_edge = spec.edges.iter().any(|e| e.from == next_node.id);
             Self::emit_node_bclip_overrides(
                 id,
                 next_node,
@@ -1841,6 +2046,7 @@ impl SceneRunner {
                 scene.node_elapsed_sec,
                 0.0,
                 world.delta_sec,
+                has_outgoing_edge,
                 &scene.role_bindings,
                 &actor_profiles,
                 world,
@@ -1852,6 +2058,7 @@ impl SceneRunner {
                 &mut scene.inertializers,
                 &mut scene.prev_bclip_poses,
                 &mut scene.last_emitted_bclips,
+                &mut scene.outgoing_bclip_crossfade,
                 scene.phase_warp_profile,
                 scene.intensity,
                 out_cmds,
@@ -1916,6 +2123,7 @@ impl SceneRunner {
             out_cmds,
         );
         scene.corridor_telemetry.clear();
+        scene.corridor_pair_telemetry.clear();
         scene.corridor_owners.clear();
         scene.corridor_selected_targets.clear();
         scene.active_corridor_layers.clear();
@@ -1944,6 +2152,7 @@ impl SceneRunner {
             &mut scene.active_bclips,
             &mut scene.active_corridor_layers,
             &mut scene.corridor_telemetry,
+            &mut scene.corridor_pair_telemetry,
             &mut scene.corridor_owners,
             &mut scene.corridor_selected_targets,
             &mut scene.prev_corridor_depths,
@@ -2344,6 +2553,7 @@ impl SceneRunner {
                 warp_initial_delta: BTreeMap::new(),
                 pair_align_blend: None,
                 corridor_telemetry: BTreeMap::new(),
+                corridor_pair_telemetry: BTreeMap::new(),
                 corridor_owners: BTreeMap::new(),
                 corridor_selected_targets: BTreeMap::new(),
                 active_corridor_layers: BTreeSet::new(),
@@ -2360,6 +2570,7 @@ impl SceneRunner {
                 active_garment_refit: BTreeMap::new(),
                 last_composite_wearables: BTreeMap::new(),
                 corridor_hysteresis: BTreeMap::new(),
+                staged_surface_height_m: 0.0,
                 soft_tissue_state: AnatomicalSoftTissueState::new(),
                 micro_life_states: BTreeMap::new(),
                 contact_friction_states: BTreeMap::new(),
@@ -2375,6 +2586,7 @@ impl SceneRunner {
                 prev_pair_penetrations: BTreeMap::new(),
                 active_driver_expressions: BTreeMap::new(),
                 last_emitted_bclips: BTreeMap::new(),
+                outgoing_bclip_crossfade: None,
                 last_emitted_foot_pins: BTreeMap::new(),
                 last_emitted_pelvis_offsets: BTreeMap::new(),
                 active_auto_transition: None,
@@ -2383,6 +2595,7 @@ impl SceneRunner {
                 direct_touch: DirectTouchAdmittanceSolver::new(),
                 xpbd_tethers: Vec::new(),
                 last_tether_telemetry: Vec::new(),
+                last_micro_intent_sig: None,
             },
         );
 
@@ -2458,6 +2671,32 @@ impl SceneRunner {
         nudges: Option<&AlignmentNudgeStore>,
         clips: Option<&BclipLibrary>,
         ground_probes: Option<&BTreeMap<EntityHandle, [Option<WorldProbeHit>; 4]>>,
+        out_cmds: &mut Vec<SceneCommand>,
+    ) {
+        self.tick_with_ground_probes_and_micro_hooks(
+            world,
+            manager,
+            ctx,
+            nudges,
+            clips,
+            ground_probes,
+            None,
+            out_cmds,
+        );
+    }
+
+    /// Advance all active scenes synchronously with optional ground probes and zero-allocation
+    /// companion body-framework two-phase micro-solver hooks (C-ABI v0.12).
+    #[allow(clippy::too_many_arguments)]
+    pub fn tick_with_ground_probes_and_micro_hooks(
+        &mut self,
+        world: &WorldSnapshot,
+        manager: &mut ManifestManager,
+        ctx: &dyn ActorContextView,
+        nudges: Option<&AlignmentNudgeStore>,
+        clips: Option<&BclipLibrary>,
+        ground_probes: Option<&BTreeMap<EntityHandle, [Option<WorldProbeHit>; 4]>>,
+        micro_hooks: Option<&dyn MicroSolveHooks>,
         out_cmds: &mut Vec<SceneCommand>,
     ) {
         let effective_delta_sec = if self.paused {
@@ -2919,6 +3158,7 @@ impl SceneRunner {
                 .get(&scene.scene_hash)
                 .map(String::as_str);
             if let Some(clip_lib) = clips {
+                let has_outgoing_edge = spec.edges.iter().any(|e| e.from == node.id);
                 Self::emit_node_bclip_overrides(
                     id,
                     node,
@@ -2928,6 +3168,7 @@ impl SceneRunner {
                     scene.node_elapsed_sec,
                     scene.node_total_elapsed_sec,
                     effective_delta_sec,
+                    has_outgoing_edge,
                     &scene.role_bindings,
                     &actor_profiles,
                     world,
@@ -2939,6 +3180,7 @@ impl SceneRunner {
                     &mut scene.inertializers,
                     &mut scene.prev_bclip_poses,
                     &mut scene.last_emitted_bclips,
+                    &mut scene.outgoing_bclip_crossfade,
                     scene.phase_warp_profile,
                     scene.intensity,
                     out_cmds,
@@ -2962,6 +3204,101 @@ impl SceneRunner {
                     }
                 }
             }
+            // Companion Body Framework v0.12: derive semantic interaction flags, fire
+            // `on_scene_intent` on stage/garment changes, and run clamped `on_pre_ik` negotiation.
+            let mut micro_intent = {
+                let mut flags = 0u32;
+                if node.foreplay_only {
+                    flags |= MICRO_INTERACT_FOREPLAY_ONLY;
+                }
+                if node.override_procedural_micro {
+                    flags |= MICRO_INTERACT_OVERRIDE_MICRO;
+                }
+                for slots in scene.actor_garments.values() {
+                    for (&slot, &(st, _, _, _)) in slots {
+                        if matches!(st, GarmentState::Displaced | GarmentState::Removed) {
+                            match slot {
+                                GarmentSlot::Top | GarmentSlot::UnderTop | GarmentSlot::Outerwear => {
+                                    flags |= MICRO_INTERACT_STRIP_UPPER;
+                                }
+                                GarmentSlot::Bottom | GarmentSlot::UnderBottom => {
+                                    flags |= MICRO_INTERACT_STRIP_LOWER;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                let mut primary_socket_hash = 0u64;
+                for anchor in node.all_contact_anchors() {
+                    if let Some(tb) = anchor.target_bone.as_deref() {
+                        if primary_socket_hash == 0 && anchor.kind == ContactAnchorKind::CorridorAlign {
+                            primary_socket_hash = hash_canonical_str(tb);
+                        }
+                        let lower = tb.to_ascii_lowercase();
+                        if lower.contains("oral") || lower.contains("mouth") {
+                            flags |= MICRO_INTERACT_CONTACT_ORAL;
+                        } else if lower.contains("vaginal") || lower.contains("pelvis") {
+                            flags |= MICRO_INTERACT_CONTACT_VAGINAL;
+                        } else if lower.contains("anal") || lower.contains("glute") {
+                            flags |= MICRO_INTERACT_CONTACT_ANAL;
+                        } else if lower.contains("chest") || lower.contains("breast") {
+                            flags |= MICRO_INTERACT_CONTACT_CHEST;
+                        }
+                    }
+                }
+                let actor_a = spec
+                    .roles
+                    .first()
+                    .and_then(|r| scene.role_bindings.get(&r.slot).copied())
+                    .or_else(|| scene.role_bindings.values().next().copied())
+                    .unwrap_or(EntityHandle::INVALID);
+                let actor_b = spec
+                    .roles
+                    .get(1)
+                    .and_then(|r| scene.role_bindings.get(&r.slot).copied())
+                    .or_else(|| scene.role_bindings.values().nth(1).copied())
+                    .unwrap_or(EntityHandle::INVALID);
+                MicroSolveIntent {
+                    interaction_flags: flags,
+                    scene_id: id,
+                    node_hash: hash_canonical_str(&node.id),
+                    actor_a,
+                    actor_b,
+                    socket_hash: primary_socket_hash,
+                    dt_sec: effective_delta_sec,
+                    intensity: scene.intensity,
+                    lod_tier: 0,
+                    posture_in: posture_state_to_u8(node.posture_in.unwrap_or(PostureState::Standing)),
+                    posture_out: posture_state_to_u8(
+                        node.posture_out
+                            .or(node.posture_in)
+                            .unwrap_or(PostureState::Standing),
+                    ),
+                    phase_event: MICRO_PHASE_TICK,
+                }
+            };
+            let mut pre_ik_hint = MicroSolvePreIkHint::default();
+            if let Some(hooks) = micro_hooks {
+                let sig = (node.id.clone(), micro_intent.interaction_flags);
+                let phase_opt = match &scene.last_micro_intent_sig {
+                    None => Some(MICRO_PHASE_STAGE_ENTER),
+                    Some((prev_node, _)) if prev_node != &node.id => Some(MICRO_PHASE_STAGE_CHANGE),
+                    Some((_, prev_flags)) if *prev_flags != micro_intent.interaction_flags => {
+                        Some(MICRO_PHASE_GARMENT_CHANGE)
+                    }
+                    _ => None,
+                };
+                if let Some(phase_ev) = phase_opt {
+                    let mut ev_intent = micro_intent;
+                    ev_intent.phase_event = phase_ev;
+                    hooks.on_scene_intent(&ev_intent);
+                    scene.last_micro_intent_sig = Some(sig);
+                }
+                micro_intent.phase_event = MICRO_PHASE_TICK;
+                pre_ik_hint = hooks.on_pre_ik(&micro_intent);
+            }
+
             Self::emit_node_pelvis_offsets(
                 spec,
                 node,
@@ -2978,6 +3315,86 @@ impl SceneRunner {
                 &mut scene.active_pelvis_offsets,
                 out_cmds,
             );
+            // Apply clamped companion `on_pre_ik` pelvis delta (`±40.0 mm` per axis) onto actor_a.
+            if pre_ik_hint.has_pelvis_delta && micro_intent.actor_a.is_valid() {
+                let dx_m = if pre_ik_hint.pelvis_delta_mm[0].is_finite() {
+                    (pre_ik_hint.pelvis_delta_mm[0] / 1000.0)
+                        .clamp(-PRE_IK_MAX_PELVIS_DELTA_M, PRE_IK_MAX_PELVIS_DELTA_M)
+                } else {
+                    0.0
+                };
+                let dy_m = if pre_ik_hint.pelvis_delta_mm[1].is_finite() {
+                    (pre_ik_hint.pelvis_delta_mm[1] / 1000.0)
+                        .clamp(-PRE_IK_MAX_PELVIS_DELTA_M, PRE_IK_MAX_PELVIS_DELTA_M)
+                } else {
+                    0.0
+                };
+                let dz_m = if pre_ik_hint.pelvis_delta_mm[2].is_finite() {
+                    (pre_ik_hint.pelvis_delta_mm[2] / 1000.0)
+                        .clamp(-PRE_IK_MAX_PELVIS_DELTA_M, PRE_IK_MAX_PELVIS_DELTA_M)
+                } else {
+                    0.0
+                };
+                if dx_m.abs() > 1e-5 || dy_m.abs() > 1e-5 || dz_m.abs() > 1e-5 {
+                    let target_a = micro_intent.actor_a;
+                    let mut merged_existing = false;
+                    for cmd in out_cmds.iter_mut().rev() {
+                        if let SceneCommand::SetPelvisOffset {
+                            actor,
+                            delta_world,
+                            weight,
+                        } = cmd
+                        {
+                            if *actor == target_a {
+                                delta_world[0] = (delta_world[0] + dx_m).clamp(-0.85, 0.85);
+                                delta_world[1] = (delta_world[1] + dy_m).clamp(-0.85, 0.85);
+                                delta_world[2] = (delta_world[2] + dz_m).clamp(-0.85, 0.85);
+                                *weight = (*weight).max(1.0);
+                                merged_existing = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !merged_existing {
+                        out_cmds.push(SceneCommand::SetPelvisOffset {
+                            actor: target_a,
+                            delta_world: [dx_m, dy_m, dz_m],
+                            weight: 1.0,
+                        });
+                    }
+                    scene.active_pelvis_offsets.insert(target_a);
+                }
+                let pitch_rad = if pre_ik_hint.pelvis_pitch_delta_rad.is_finite() {
+                    pre_ik_hint
+                        .pelvis_pitch_delta_rad
+                        .clamp(-PRE_IK_MAX_PELVIS_PITCH_RAD, PRE_IK_MAX_PELVIS_PITCH_RAD)
+                } else {
+                    0.0
+                };
+                if pitch_rad.abs() > 1e-4 {
+                    let clip_h = hash_canonical_str("__backlot_pre_ik_pelvis_pitch:clip");
+                    let mask_h = hash_canonical_str("__backlot_pre_ik_pelvis_pitch");
+                    let q_pitch = Quat::from_rotation_x(pitch_rad).normalize();
+                    let layer_key = (micro_intent.actor_a, clip_h, mask_h);
+                    if !scene.active_bclips.contains(&layer_key) {
+                        scene.active_bclips.push(layer_key);
+                    }
+                    out_cmds.push(SceneCommand::ApplyBonePoseOverrides {
+                        actor: micro_intent.actor_a,
+                        clip_hash: clip_h,
+                        bone_mask: mask_h,
+                        additive: true,
+                        weight: 1.0,
+                        overrides: vec![BonePoseOverride {
+                            bone_id: SKEL_PELVIS,
+                            local_translation: None,
+                            local_rotation: Some(q_pitch.to_array()),
+                            local_scale: None,
+                            weight: 1.0,
+                        }],
+                    });
+                }
+            }
             if warp_active {
                 for (&actor, &(delta, weight)) in &scene.warp_initial_delta {
                     let eff_w = weight * warp_decay;
@@ -3070,6 +3487,7 @@ impl SceneRunner {
                 &mut scene.active_bclips,
                 &mut scene.active_corridor_layers,
                 &mut scene.corridor_telemetry,
+                &mut scene.corridor_pair_telemetry,
                 &mut scene.corridor_owners,
                 &mut scene.corridor_selected_targets,
                 &mut scene.prev_corridor_depths,
@@ -3238,6 +3656,7 @@ impl SceneRunner {
                 scene.node_elapsed_sec,
                 effective_delta_sec,
                 scene.pair_align_blend.is_some(),
+                scene.staged_surface_height_m,
                 &scene.role_bindings,
                 world,
                 clips,
@@ -3253,7 +3672,16 @@ impl SceneRunner {
                 out_cmds,
             );
 
+            // Companion Body Framework v0.12: run script-fiber `on_post_ik` micro-solvers
+            // after Backlot's macro IK, corridor, tether, and grounding pass.
+            if let Some(hooks) = micro_hooks {
+                hooks.on_post_ik(&micro_intent);
+            }
+
             Self::emit_reactive_and_spring_overrides(
+                spec,
+                node,
+                &contact_rules,
                 &scene.snapshot,
                 pack_id,
                 &scene.role_bindings,
@@ -3278,12 +3706,15 @@ impl SceneRunner {
                 &mut scene.material_feedback_states,
                 &mut scene.last_material_feedback,
                 &mut scene.active_bclips,
+                &mut scene.active_pelvis_offsets,
+                &mut scene.last_emitted_pelvis_offsets,
                 &mut scene.prev_pair_penetrations,
                 &mut scene.active_driver_expressions,
                 out_cmds,
             );
             if scene.role_bindings.len() >= 2 {
                 Self::emit_cloth_colliders(
+                    node.posture_in.unwrap_or(PostureState::Standing),
                     &scene.role_bindings,
                     &actor_profiles,
                     &scene.actor_garments,
@@ -3393,6 +3824,29 @@ impl SceneRunner {
 
         self.pending_approach_failures.extend(approach_failures);
         for (id, aborted) in finished {
+            if let Some(hooks) = micro_hooks {
+                if let Some(scene) = self.active.get(&id) {
+                    let mut roles_iter = scene.role_bindings.values().copied();
+                    let exit_intent = MicroSolveIntent {
+                        interaction_flags: scene
+                            .last_micro_intent_sig
+                            .as_ref()
+                            .map_or(0, |(_, f)| *f),
+                        scene_id: id,
+                        node_hash: hash_canonical_str(&scene.current_node_id),
+                        actor_a: roles_iter.next().unwrap_or(EntityHandle::INVALID),
+                        actor_b: roles_iter.next().unwrap_or(EntityHandle::INVALID),
+                        socket_hash: 0,
+                        dt_sec: effective_delta_sec,
+                        intensity: scene.intensity,
+                        lod_tier: 0,
+                        posture_in: 0,
+                        posture_out: 0,
+                        phase_event: MICRO_PHASE_SCENE_EXIT,
+                    };
+                    hooks.on_scene_intent(&exit_intent);
+                }
+            }
             self.end_scene_internal(manager, id, aborted, !aborted, Some(world), out_cmds);
         }
 
@@ -4324,6 +4778,7 @@ impl SceneRunner {
     }
 
     fn emit_cloth_colliders(
+        posture: PostureState,
         roles: &BTreeMap<String, EntityHandle>,
         actor_profiles: &BTreeMap<EntityHandle, Arc<ResolvedBodyProfile>>,
         actor_garments: &ActorGarmentMap,
@@ -4340,7 +4795,7 @@ impl SceneRunner {
                 role: role.clone(),
                 actor,
                 root: actor_snap.root,
-                posture: PostureState::Standing,
+                posture,
                 bones: world.bones_for(actor_snap).to_vec(),
                 ik_pins_applied: Vec::new(),
                 pelvis_offset_m: [0.0; 3],
@@ -4389,6 +4844,7 @@ impl SceneRunner {
         elapsed_sec: f32,
         total_elapsed_sec: f32,
         delta_sec: f32,
+        has_outgoing_edge: bool,
         roles: &BTreeMap<String, EntityHandle>,
         actor_profiles: &BTreeMap<EntityHandle, Arc<ResolvedBodyProfile>>,
         world: &WorldSnapshot,
@@ -4400,10 +4856,21 @@ impl SceneRunner {
         inertializers: &mut BTreeMap<(EntityHandle, InternedId), ActorInertializer>,
         prev_bclip_poses: &mut BTreeMap<(EntityHandle, InternedId), Vec<BonePoseOverride>>,
         last_emitted_bclips: &mut BTreeMap<(EntityHandle, InternedId), EmittedBclipLayer>,
+        outgoing_bclip_crossfade: &mut Option<OutgoingBclipCrossfade>,
         phase_warp_profile: PhaseWarpProfile,
         intensity: f32,
         out_cmds: &mut Vec<SceneCommand>,
     ) {
+        if let Some(cf) = outgoing_bclip_crossfade.as_mut() {
+            if delta_sec.is_finite() && delta_sec > 0.0 {
+                cf.elapsed_sec += delta_sec;
+            }
+        }
+        let mut claimed_crossfade_keys: BTreeSet<(EntityHandle, InternedId)> = BTreeSet::new();
+        let mut max_crossfade_dur = outgoing_bclip_crossfade
+            .as_ref()
+            .map_or(0.0f32, |cf| cf.duration_sec);
+
         let mut emit_clip = |clip: &ClipSpec| {
             let Some(bclip_path) = &clip.bclip_path else {
                 return;
@@ -4479,8 +4946,11 @@ impl SceneRunner {
             );
             prev_bclip_times.insert((actor, clip_hash), sampled.time_sec);
 
-            // Wire `Bclip::root_motion_delta` when non-zero.
-            if let Some(rm) = sampled.root_motion_delta {
+            // Integrate root motion over clip time `[prev_t, sampled.time_sec]` so root speed
+            // follows clip time & playback rate rather than tick FPS.
+            if let Some(rm) =
+                bclip.integrate_root_motion_interval(prev_t, sampled.time_sec, clip_looping)
+            {
                 if let Some(next_root) = integrate_root_motion_delta(actor_root, rm) {
                     out_cmds.push(SceneCommand::SetActorRootTransform {
                         actor,
@@ -4498,16 +4968,74 @@ impl SceneRunner {
                 || mask_spec.is_some_and(|m| m.mode == BoneMaskMode::Additive);
             let layer_key = bclip_layer_key(bone_mask, additive);
             let inertializer = inertializers.entry((actor, layer_key)).or_default();
-            let blended_overrides = inertializer.apply_and_advance(&filtered_overrides, delta_sec);
+            let inertialized_overrides =
+                inertializer.apply_and_advance(&filtered_overrides, delta_sec);
+
+            // Hold full weight at the end of a non-looping node that transitions into a successor
+            // stage so the pose never dips toward the game's base pose before the edge fires.
+            let effective_blend_out_sec = if !node.looping && has_outgoing_edge {
+                0.0
+            } else {
+                clip.blend_out_sec
+            };
+
+            let (blended_overrides, weight) = if let Some(cf) = outgoing_bclip_crossfade.as_ref() {
+                if let Some(out_layer) = cf
+                    .layers
+                    .get(&(actor, bone_mask))
+                    .filter(|l| l.additive == additive)
+                {
+                    claimed_crossfade_keys.insert((actor, bone_mask));
+                    let cf_dur = cf.duration_sec.max(clip.blend_in_sec);
+                    max_crossfade_dur = max_crossfade_dur.max(cf_dur);
+                    let alpha = if cf_dur > 1e-4 {
+                        smootherstep01(cf.elapsed_sec / cf_dur)
+                    } else {
+                        1.0
+                    };
+                    let pose = if alpha < 1.0 - 1e-5 {
+                        blend_bone_pose_overrides(
+                            &out_layer.overrides,
+                            &inertialized_overrides,
+                            alpha,
+                        )
+                    } else {
+                        inertialized_overrides
+                    };
+                    let w_in_node = compute_clip_blend_weight(
+                        total_elapsed_sec,
+                        elapsed_sec,
+                        Some(node.duration_sec),
+                        0.0,
+                        effective_blend_out_sec,
+                        node.looping,
+                    );
+                    let w = (out_layer.weight * (1.0 - alpha) + w_in_node * alpha).clamp(0.0, 1.0);
+                    (pose, w)
+                } else {
+                    let w = compute_clip_blend_weight(
+                        total_elapsed_sec,
+                        elapsed_sec,
+                        Some(node.duration_sec),
+                        clip.blend_in_sec,
+                        effective_blend_out_sec,
+                        node.looping,
+                    );
+                    (inertialized_overrides, w)
+                }
+            } else {
+                let w = compute_clip_blend_weight(
+                    total_elapsed_sec,
+                    elapsed_sec,
+                    Some(node.duration_sec),
+                    clip.blend_in_sec,
+                    effective_blend_out_sec,
+                    node.looping,
+                );
+                (inertialized_overrides, w)
+            };
+
             prev_bclip_poses.insert((actor, layer_key), blended_overrides.clone());
-            let weight = compute_clip_blend_weight(
-                total_elapsed_sec,
-                elapsed_sec,
-                Some(node.duration_sec),
-                clip.blend_in_sec,
-                clip.blend_out_sec,
-                node.looping,
-            );
             if !active_bclips.contains(&(actor, clip_hash, bone_mask)) {
                 active_bclips.push((actor, clip_hash, bone_mask));
             }
@@ -4536,6 +5064,49 @@ impl SceneRunner {
         for clip in Self::resolve_effective_clips(node, ov) {
             emit_clip(clip);
         }
+
+        // Fade out any outgoing layers from the previous stage not replaced by an incoming clip.
+        let mut clear_crossfade = false;
+        if let Some(cf) = outgoing_bclip_crossfade.as_ref() {
+            for (&(actor, bone_mask), out_layer) in &cf.layers {
+                if claimed_crossfade_keys.contains(&(actor, bone_mask)) {
+                    continue;
+                }
+                let cf_dur = cf.duration_sec.max(out_layer.blend_out_sec);
+                max_crossfade_dur = max_crossfade_dur.max(cf_dur);
+                let alpha = if cf_dur > 1e-4 {
+                    smootherstep01(cf.elapsed_sec / cf_dur)
+                } else {
+                    1.0
+                };
+                let rem_w = (out_layer.weight * (1.0 - alpha)).clamp(0.0, 1.0);
+                if rem_w > 1e-4 {
+                    out_cmds.push(SceneCommand::ApplyBonePoseOverrides {
+                        actor,
+                        clip_hash: out_layer.clip_hash,
+                        bone_mask,
+                        additive: out_layer.additive,
+                        weight: rem_w,
+                        overrides: out_layer.overrides.clone(),
+                    });
+                } else {
+                    out_cmds.push(SceneCommand::ApplyBonePoseOverrides {
+                        actor,
+                        clip_hash: out_layer.clip_hash,
+                        bone_mask,
+                        additive: out_layer.additive,
+                        weight: 0.0,
+                        overrides: Vec::new(),
+                    });
+                }
+            }
+            if cf.elapsed_sec >= max_crossfade_dur {
+                clear_crossfade = true;
+            }
+        }
+        if clear_crossfade {
+            *outgoing_bclip_crossfade = None;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4547,6 +5118,7 @@ impl SceneRunner {
         elapsed_sec: f32,
         delta_sec: f32,
         pair_align_active: bool,
+        staged_surface_height_m: f32,
         roles: &BTreeMap<String, EntityHandle>,
         world: &WorldSnapshot,
         clips: Option<&BclipLibrary>,
@@ -4850,6 +5422,36 @@ impl SceneRunner {
                             weight: 1.0,
                         });
                     }
+                } else if staged_surface_height_m > 0.01
+                    && matches!(
+                        posture,
+                        PostureState::Seated
+                            | PostureState::Prone
+                            | PostureState::Supine
+                            | PostureState::AllFours
+                            | PostureState::SideLying
+                            | PostureState::Elevated
+                    )
+                {
+                    let support = compute_posture_surface_support(
+                        posture,
+                        actor_snap.skeleton,
+                        staged_surface_height_m,
+                    );
+                    if support.surface_pelvis_delta_z_m.abs() > 1e-4 {
+                        let surf_delta = [
+                            0.0,
+                            0.0,
+                            support.surface_pelvis_delta_z_m.clamp(-0.35, 0.80),
+                        ];
+                        active_pelvis_offsets.insert(actor_h);
+                        last_emitted_pelvis_offsets.insert(actor_h, (surf_delta, 1.0));
+                        out_cmds.push(SceneCommand::SetPelvisOffset {
+                            actor: actor_h,
+                            delta_world: surf_delta,
+                            weight: 1.0,
+                        });
+                    }
                 }
             }
 
@@ -4891,6 +5493,9 @@ impl SceneRunner {
 
     #[allow(clippy::too_many_arguments)]
     fn emit_reactive_and_spring_overrides(
+        spec: &SceneSpec,
+        node: &NodeSpec,
+        contact_rules: &[ContactRuleSpec],
         snapshot: &ManifestSnapshot,
         pack_id: Option<&str>,
         roles: &BTreeMap<String, EntityHandle>,
@@ -4915,6 +5520,8 @@ impl SceneRunner {
         material_feedback_states: &mut BTreeMap<EntityHandle, ActorMaterialFeedbackState>,
         last_material_feedback: &mut BTreeMap<EntityHandle, ActorMaterialFeedbackSample>,
         active_bclips: &mut Vec<(EntityHandle, InternedId, InternedId)>,
+        active_pelvis_offsets: &mut BTreeSet<EntityHandle>,
+        last_emitted_pelvis_offsets: &mut BTreeMap<EntityHandle, ([f32; 3], f32)>,
         prev_pair_penetrations: &mut BTreeMap<
             (EntityHandle, EntityHandle, &'static str, &'static str),
             f32,
@@ -4922,15 +5529,21 @@ impl SceneRunner {
         active_driver_expressions: &mut BTreeMap<EntityHandle, BTreeSet<InternedId>>,
         out_cmds: &mut Vec<SceneCommand>,
     ) {
+        let node_posture = node.posture_in.unwrap_or(PostureState::Standing);
         let any_actor_springs = !snapshot.spring_bones.is_empty()
             || actor_profiles.values().any(|p| !p.spring_bones.is_empty());
-        let need_pairwise =
-            roles.len() >= 2 && (!snapshot.contact_drivers.is_empty() || any_actor_springs);
+        let has_forbid_pushout = roles.len() >= 2
+            && contact_rules
+                .iter()
+                .any(|r| r.mode == ContactRuleMode::Forbid);
+        let need_pairwise = roles.len() >= 2
+            && (!snapshot.contact_drivers.is_empty() || any_actor_springs || has_forbid_pushout);
 
         let mut per_actor_part_contacts: BTreeMap<EntityHandle, BTreeMap<String, (f32, f32)>> =
             BTreeMap::new();
         let mut global_part_contacts: BTreeMap<String, (f32, f32)> = BTreeMap::new();
         let mut collision_impulses: BTreeMap<EntityHandle, Vec<(u16, Vec3)>> = BTreeMap::new();
+        let mut overlap_pushout_deltas: BTreeMap<EntityHandle, Vec3> = BTreeMap::new();
         let mut next_pair_penetrations: BTreeMap<
             (EntityHandle, EntityHandle, &'static str, &'static str),
             f32,
@@ -4955,7 +5568,7 @@ impl SceneRunner {
                     role: role.clone(),
                     actor: actor_h,
                     root: actor_snap.root,
-                    posture: PostureState::Standing,
+                    posture: node_posture,
                     bones: bone_vec,
                     ik_pins_applied: Vec::new(),
                     pelvis_offset_m: [0.0; 3],
@@ -5002,7 +5615,11 @@ impl SceneRunner {
                 if let Some(profile) = actor_profiles.get(&actor_h) {
                     let aux_roles: &[&str] = match part {
                         "chest" => &[AUX_ROLE_CHEST_L, AUX_ROLE_CHEST_R],
+                        "l_breast" => &[AUX_ROLE_CHEST_L],
+                        "r_breast" => &[AUX_ROLE_CHEST_R],
                         "pelvis" => &[AUX_ROLE_GLUTE_L, AUX_ROLE_GLUTE_R],
+                        "l_glute" => &[AUX_ROLE_GLUTE_L],
+                        "r_glute" => &[AUX_ROLE_GLUTE_R],
                         "belly" => &[AUX_ROLE_BELLY],
                         _ => &[],
                     };
@@ -5014,11 +5631,25 @@ impl SceneRunner {
                 }
             };
 
+            let mut expected_contacts = Vec::new();
+            if !contact_rules.is_empty() {
+                for i in 0..volumes.len() {
+                    for j in (i + 1)..volumes.len() {
+                        apply_contact_rules_to_expected(
+                            contact_rules,
+                            &volumes[i].2.role,
+                            &volumes[j].2.role,
+                            &mut expected_contacts,
+                        );
+                    }
+                }
+            }
+
             for i in 0..volumes.len() {
                 for j in (i + 1)..volumes.len() {
                     let (actor_a, snap_a, ref vol_a) = volumes[i];
                     let (actor_b, snap_b, ref vol_b) = volumes[j];
-                    let samples = check_actor_pair_penetrations(vol_a, vol_b, &[]);
+                    let samples = check_actor_pair_penetrations(vol_a, vol_b, &expected_contacts);
                     for sample in samples {
                         let mut depth_mm = sample.depth_mm;
                         let mut normal = Vec3::from_array(sample.normal);
@@ -5031,6 +5662,24 @@ impl SceneRunner {
                             witness_b: sample.witness_b,
                             normal: sample.normal,
                         };
+                        if has_forbid_pushout
+                            && !sample.expected
+                            && depth_mm > 8.0
+                            && matches!(
+                                sample.part_a.as_str(),
+                                "pelvis" | "belly" | "chest" | "l_breast" | "r_breast" | "l_glute" | "r_glute"
+                            )
+                            && matches!(
+                                sample.part_b.as_str(),
+                                "pelvis" | "belly" | "chest" | "l_breast" | "r_breast" | "l_glute" | "r_glute"
+                            )
+                        {
+                            let (pa, pb) = compute_bidirectional_yield_pushout(&broad, 0.5, 0.5, 5.0);
+                            *overlap_pushout_deltas.entry(actor_a).or_insert(Vec3::ZERO) +=
+                                Vec3::new(pa.x, pa.y, 0.0);
+                            *overlap_pushout_deltas.entry(actor_b).or_insert(Vec3::ZERO) +=
+                                Vec3::new(pb.x, pb.y, 0.0);
+                        }
                         if let Some(sdf) = find_sdf_for(actor_b, &sample.part_b) {
                             let bid = if sdf.header.parent_bone_id != 0 {
                                 sdf.header.parent_bone_id
@@ -5132,6 +5781,57 @@ impl SceneRunner {
             }
         }
         *prev_pair_penetrations = next_pair_penetrations;
+        for (actor_h, raw_push) in overlap_pushout_deltas {
+            if !raw_push.is_finite() || raw_push.length_squared() <= 1e-8 {
+                continue;
+            }
+            let capped = raw_push.clamp_length_max(0.08);
+            let existing_this_tick = out_cmds.iter().rev().find_map(|c| match c {
+                SceneCommand::SetPelvisOffset {
+                    actor,
+                    delta_world,
+                    weight,
+                } if *actor == actor_h => Some((*delta_world, *weight)),
+                _ => None,
+            });
+            let prev = existing_this_tick.unwrap_or_else(|| {
+                last_emitted_pelvis_offsets
+                    .get(&actor_h)
+                    .copied()
+                    .unwrap_or(([0.0; 3], 1.0))
+            });
+            let merged = [
+                (prev.0[0] + capped.x).clamp(-0.35, 0.35),
+                (prev.0[1] + capped.y).clamp(-0.35, 0.35),
+                prev.0[2],
+            ];
+            let merged_w = prev.1.max(1.0);
+            active_pelvis_offsets.insert(actor_h);
+            last_emitted_pelvis_offsets.insert(actor_h, (merged, merged_w));
+            let mut updated = false;
+            for cmd in out_cmds.iter_mut().rev() {
+                if let SceneCommand::SetPelvisOffset {
+                    actor,
+                    delta_world,
+                    weight,
+                } = cmd
+                {
+                    if *actor == actor_h {
+                        *delta_world = merged;
+                        *weight = merged_w;
+                        updated = true;
+                        break;
+                    }
+                }
+            }
+            if !updated {
+                out_cmds.push(SceneCommand::SetPelvisOffset {
+                    actor: actor_h,
+                    delta_world: merged,
+                    weight: merged_w,
+                });
+            }
+        }
 
         // Corridor axial-velocity recoil & peak-depth staggered impact waves scoped strictly to
         // the corridor owner (`dst_h`) AND the corridor's anatomical body region (`HeadFace`,
@@ -5615,7 +6315,7 @@ impl SceneRunner {
             let actor_in_corridor = corridor_owners
                 .values()
                 .any(|&(a, b, _, _)| a == actor || b == actor)
-                || !corridor_telemetry.is_empty();
+                || (corridor_owners.is_empty() && !corridor_telemetry.is_empty());
             let pelvis_locked =
                 roles.len() >= 2 || actor_in_corridor || actor_owns_head_corridor;
             let contact_lock_factor =
@@ -5644,10 +6344,47 @@ impl SceneRunner {
                         })
                 });
             if let Some(actor_snap) = own_snap {
-                let partner_actor = roles
+                let explicit_gaze_handle = spec
+                    .roles
+                    .iter()
+                    .find(|r| r.slot == *role_name)
+                    .and_then(|r| r.gaze_target.as_deref())
+                    .and_then(|target_slot| roles.get(target_slot).copied())
+                    .filter(|&h| h != actor);
+                let corridor_partner_handle = corridor_owners.values().find_map(|&(a, b, _, _)| {
+                    if a == actor && b != actor {
+                        Some(b)
+                    } else if b == actor && a != actor {
+                        Some(a)
+                    } else {
+                        None
+                    }
+                });
+                let nearest_partner_handle = roles
                     .values()
-                    .find(|&&other_h| other_h != actor)
-                    .and_then(|&other_h| world.actors.iter().find(|a| a.handle == other_h));
+                    .copied()
+                    .filter(|&other_h| other_h != actor)
+                    .min_by(|&a, &b| {
+                        let da = world
+                            .actors
+                            .iter()
+                            .find(|x| x.handle == a)
+                            .map_or(f32::INFINITY, |x| {
+                                actor_snap.root.position_vec3().distance_squared(x.root.position_vec3())
+                            });
+                        let db = world
+                            .actors
+                            .iter()
+                            .find(|x| x.handle == b)
+                            .map_or(f32::INFINITY, |x| {
+                                actor_snap.root.position_vec3().distance_squared(x.root.position_vec3())
+                            });
+                        da.total_cmp(&db)
+                    });
+                let partner_actor = explicit_gaze_handle
+                    .or(corridor_partner_handle)
+                    .or(nearest_partner_handle)
+                    .and_then(|other_h| world.actors.iter().find(|a| a.handle == other_h));
                 if let Some(partner_snap) = partner_actor {
                     let head_id = resolve_bone_id("SKEL_Head");
                     let head_world = world
@@ -6343,6 +7080,7 @@ impl SceneRunner {
                     let dst_vol = build_actor_body_volume(
                         dst_role_name,
                         dst,
+                        node.posture_in.unwrap_or(PostureState::Standing),
                         dst_profile,
                         actor_garments,
                         active_garment_refit,
@@ -6846,13 +7584,20 @@ impl SceneRunner {
         active_bclips: &mut Vec<(EntityHandle, InternedId, InternedId)>,
         active_corridor_layers: &mut BTreeSet<(EntityHandle, InternedId, InternedId)>,
         corridor_telemetry: &mut BTreeMap<String, CorridorContactTelemetry>,
+        corridor_pair_telemetry: &mut BTreeMap<
+            (EntityHandle, EntityHandle, String),
+            CorridorContactTelemetry,
+        >,
         corridor_owners: &mut BTreeMap<
             String,
             (EntityHandle, EntityHandle, CorridorBodyRegion, u16),
         >,
         corridor_selected_targets: &mut BTreeMap<usize, String>,
-        prev_corridor_depths: &mut BTreeMap<String, f32>,
-        corridor_hysteresis: &mut BTreeMap<String, CorridorHysteresisState>,
+        prev_corridor_depths: &mut BTreeMap<(EntityHandle, EntityHandle, String), f32>,
+        corridor_hysteresis: &mut BTreeMap<
+            (EntityHandle, EntityHandle, String),
+            CorridorHysteresisState,
+        >,
         soft_tissue_state: &mut AnatomicalSoftTissueState,
         contact_friction_states: &mut BTreeMap<(EntityHandle, String), LuGreFrictionState>,
         com_pelvis_bias_xy: &mut BTreeMap<EntityHandle, [f32; 2]>,
@@ -6867,6 +7612,10 @@ impl SceneRunner {
             .collect();
 
         let mut next_telemetry: BTreeMap<String, CorridorContactTelemetry> = BTreeMap::new();
+        let mut next_pair_telemetry: BTreeMap<
+            (EntityHandle, EntityHandle, String),
+            CorridorContactTelemetry,
+        > = BTreeMap::new();
         let mut next_owners: BTreeMap<
             String,
             (EntityHandle, EntityHandle, CorridorBodyRegion, u16),
@@ -7371,7 +8120,10 @@ impl SceneRunner {
                 None
             };
 
-            let hyst_state = corridor_hysteresis.entry(dst_name.to_string()).or_default();
+            let pair_corridor_key = (src_h, dst_h, dst_name.to_string());
+            let hyst_state = corridor_hysteresis
+                .entry(pair_corridor_key.clone())
+                .or_default();
             let (assisted_probe_tip_pos, axial_reach_assist_m) = if (source_bone_id == SKEL_L_HAND
                 || source_bone_id == SKEL_R_HAND)
                 && corridor.min_depth_m >= 0.0
@@ -7463,17 +8215,56 @@ impl SceneRunner {
                 probe_tip_world: assisted_probe_tip_pos,
                 probe_radius_m,
                 chain,
-                prev_depth_m: prev_corridor_depths.get(dst_name).copied(),
+                prev_depth_m: prev_corridor_depths.get(&pair_corridor_key).copied(),
                 dt: world.delta_sec,
                 probe_yield: solve_probe_yield,
                 corridor_yield: solve_corridor_yield,
             };
+            let dst_bone_name = resolved_dst_bone.as_deref().unwrap_or(dst_name);
+            let region = classify_corridor_body_region(
+                corridor_socket.and_then(|s| s.proxy_part.as_deref()),
+                dst_bone_name,
+            );
+            let dst_bone_id = resolve_bone_id(dst_bone_name);
+            let corridor_garment_blocked = node.foreplay_only
+                || actor_garments.get(&dst_h).is_some_and(|slots| {
+                let is_worn = |slot: GarmentSlot| {
+                    slots
+                        .get(&slot)
+                        .is_some_and(|&(st, _, _, _)| st == GarmentState::Worn)
+                };
+                match region {
+                    CorridorBodyRegion::PelvisLower => {
+                        is_worn(GarmentSlot::Bottom) || is_worn(GarmentSlot::UnderBottom)
+                    }
+                    CorridorBodyRegion::HeadFace => is_worn(GarmentSlot::Mask),
+                    CorridorBodyRegion::TorsoChest => {
+                        is_worn(GarmentSlot::Top)
+                            || is_worn(GarmentSlot::UnderTop)
+                            || is_worn(GarmentSlot::Outerwear)
+                    }
+                    CorridorBodyRegion::Limb | CorridorBodyRegion::Generic => false,
+                }
+            });
+
+            let avg_pelvis_mm = SkeletonMetrics::preset_average().pelvis_height_mm.max(1) as f32;
+            let corridor_parent_scale = if dst_actor.skeleton.pelvis_height_mm > 0 {
+                (dst_actor.skeleton.pelvis_height_mm as f32 / avg_pelvis_mm).clamp(0.75, 1.35)
+            } else {
+                1.0
+            };
+            let stretch_ratio = corridor_socket
+                .and_then(|s| s.max_stretch_ratio)
+                .filter(|v| v.is_finite() && *v >= 1.0)
+                .map(|v| v.clamp(1.0, 4.0))
+                .unwrap_or(1.45);
+
             let ext_opts = CorridorExtendedOptions {
                 waypoints: &resolved_waypoints,
                 cone_hysteresis: hysteresis_cfg,
                 hand_grip,
                 biomechanics,
-                parent_scale: 1.0,
+                parent_scale: corridor_parent_scale,
                 probe_axis_world,
                 probe_segment_radii_m: &probe_segment_radii_m,
             };
@@ -7511,18 +8302,37 @@ impl SceneRunner {
                     })
                 })
                 .unwrap_or(0.218);
+            let max_safe_dilation_override = corridor_socket
+                .and_then(|s| s.max_stretch_ratio)
+                .filter(|v| v.is_finite() && *v >= 1.0)
+                .map(|r| {
+                    (solve_input.corridor.entry_radius_m * corridor_parent_scale).max(1e-4)
+                        * r.clamp(1.0, 4.0)
+                });
             let taper_spec = (!tip_to_base_radii.is_empty()).then_some(TaperedProbeSpec {
                 segment_radii_tip_to_base_m: &tip_to_base_radii,
                 probe_length_m,
-                max_safe_dilation_m: None,
+                max_safe_dilation_m: max_safe_dilation_override,
             });
-            let taper_out = solve_corridor_contact_tapered(
+            let mut taper_out = solve_corridor_contact_tapered(
                 &solve_input,
                 &ext_opts,
                 taper_spec.as_ref(),
                 funnel_cfg.as_ref(),
                 Some(hyst_state),
             );
+            if corridor_garment_blocked {
+                taper_out.base.approach_weight = 0.0;
+                taper_out.base.cone_locked = false;
+                taper_out.base.base.probe_position_correction_world = Vec3::ZERO;
+                taper_out.base.base.corridor_position_correction_world = Vec3::ZERO;
+                taper_out.base.base.telemetry.entry_contact = false;
+                taper_out.base.base.telemetry.radial_strain = 0.0;
+                taper_out.base.base.telemetry.anticipated_radial_strain = 0.0;
+                taper_out.base.base.telemetry.capture_state =
+                    crate::corridor::CorridorCaptureState::Missed;
+                hyst_state.capture_state = crate::corridor::CorridorCaptureState::Missed;
+            }
             let ext_out = taper_out.base;
             let eff_rim_radius_m = if taper_out.rim_radius_at_entry_m.is_finite()
                 && taper_out.rim_radius_at_entry_m > 1e-5
@@ -7531,13 +8341,6 @@ impl SceneRunner {
             } else {
                 probe_radius_m
             };
-
-            let dst_bone_name = resolved_dst_bone.as_deref().unwrap_or(dst_name);
-            let region = classify_corridor_body_region(
-                corridor_socket.and_then(|s| s.proxy_part.as_deref()),
-                dst_bone_name,
-            );
-            let dst_bone_id = resolve_bone_id(dst_bone_name);
 
             let region_mask = deform_region_mask_for_corridor_region(region);
             let tier1_mask = Self::tier1_deform_region_mask_for_actor(
@@ -7610,28 +8413,30 @@ impl SceneRunner {
                     _ => None,
                 };
                 if let Some(m_region) = morph_region {
-                    let rest_r = corridor_socket
-                        .and_then(|s| s.entry_radius_m)
-                        .unwrap_or(0.014)
-                        .clamp(0.004, 0.060);
-                    let max_safe_r = (rest_r * 1.45).max(rest_r + 0.008);
-                    let w = solve_body_morph_weights(
-                        m_region,
-                        eff_rim_radius_m,
-                        rest_r,
-                        max_safe_r,
-                        ext_out.base.telemetry.depth_m,
-                        taper_out
-                            .effective_max_depth_m
-                            .max(solve_input.corridor.max_depth_m),
-                        ext_out.base.telemetry.smoothed_axial_vel_mps,
-                        ext_out.base.telemetry.normalized_depth,
-                        ext_out.base.telemetry.radial_offset_m[0],
-                    );
-                    active_morph_weights
-                        .entry(dst_h)
-                        .and_modify(|existing| *existing = existing.merged_max(w))
-                        .or_insert(w);
+                    if !corridor_garment_blocked {
+                        let rest_r = corridor_socket
+                            .and_then(|s| s.entry_radius_m)
+                            .unwrap_or(0.014)
+                            .clamp(0.004, 0.060);
+                        let max_safe_r = (rest_r * stretch_ratio).max(rest_r + 0.008);
+                        let w = solve_body_morph_weights(
+                            m_region,
+                            eff_rim_radius_m,
+                            rest_r,
+                            max_safe_r,
+                            ext_out.base.telemetry.depth_m,
+                            taper_out
+                                .effective_max_depth_m
+                                .max(solve_input.corridor.max_depth_m),
+                            ext_out.base.telemetry.smoothed_axial_vel_mps,
+                            ext_out.base.telemetry.normalized_depth,
+                            ext_out.base.telemetry.radial_offset_m[0],
+                        );
+                        active_morph_weights
+                            .entry(dst_h)
+                            .and_modify(|existing| *existing = existing.merged_max(w))
+                            .or_insert(w);
+                    }
                 }
             }
 
@@ -7704,6 +8509,7 @@ impl SceneRunner {
                 let dst_vol = build_actor_body_volume(
                     &anchor.target_role,
                     dst_actor,
+                    node.posture_in.unwrap_or(PostureState::Standing),
                     dst_profile,
                     actor_garments,
                     active_garment_refit,
@@ -7793,9 +8599,20 @@ impl SceneRunner {
                 }
             }
 
-            next_telemetry.insert(dst_name.to_string(), out.telemetry.clone());
-            next_owners.insert(dst_name.to_string(), (src_h, dst_h, region, dst_bone_id));
-            prev_corridor_depths.insert(dst_name.to_string(), out.telemetry.depth_m);
+            next_pair_telemetry.insert(pair_corridor_key.clone(), out.telemetry.clone());
+            let telemetry_key = if !next_telemetry.contains_key(dst_name) {
+                dst_name.to_string()
+            } else {
+                let role_key = format!("{}:{dst_name}", anchor.target_role);
+                if !next_telemetry.contains_key(&role_key) {
+                    role_key
+                } else {
+                    format!("{}->{}:{dst_name}", anchor.source_role, anchor.target_role)
+                }
+            };
+            next_telemetry.insert(telemetry_key.clone(), out.telemetry.clone());
+            next_owners.insert(telemetry_key, (src_h, dst_h, region, dst_bone_id));
+            prev_corridor_depths.insert(pair_corridor_key, out.telemetry.depth_m);
 
             if allow_pelvis_split
                 && raw_probe_yield > 1e-4
@@ -8076,6 +8893,7 @@ impl SceneRunner {
                                     partner_vols.push(build_actor_body_volume(
                                         other_role,
                                         other_actor,
+                                        node.posture_in.unwrap_or(PostureState::Standing),
                                         actor_profiles.get(&other_h).map(Arc::as_ref),
                                         actor_garments,
                                         active_garment_refit,
@@ -8501,6 +9319,7 @@ impl SceneRunner {
 
         *active_corridor_layers = next_corridor_layers;
         *corridor_telemetry = next_telemetry;
+        *corridor_pair_telemetry = next_pair_telemetry;
         *corridor_owners = next_owners;
     }
 
@@ -8888,6 +9707,7 @@ impl SceneRunner {
                         cur_yaw,
                         &world.world_perception,
                     ) {
+                        scene.staged_surface_height_m = aff_snap.surface_height_m;
                         let delta = [
                             aff_snap.snapped_origin[0] - cur_pos[0],
                             aff_snap.snapped_origin[1] - cur_pos[1],
@@ -9008,6 +9828,7 @@ impl SceneRunner {
                 init_yaw,
                 &world.world_perception,
             ) {
+                scene.staged_surface_height_m = aff_snap.surface_height_m;
                 stage_origin_init = Vec3::from_array(aff_snap.snapped_origin);
                 init_yaw = aff_snap.snapped_yaw_rad;
                 targ_yaw = init_yaw + std::f32::consts::PI;
@@ -9120,10 +9941,43 @@ impl SceneRunner {
             || targ_start_rot.angle_between(targ_rot).to_degrees() > 1.5
             || targ_snap.velocity[0].hypot(targ_snap.velocity[1]) > 0.02;
 
-        let mut entries = Vec::with_capacity(2);
+        let mut entries = Vec::with_capacity(scene.role_bindings.len().max(2));
         if init_needs || targ_needs {
             entries.push((init_h, init_start_pos, init_start_rot, init_dest, init_rot));
             entries.push((targ_h, targ_start_pos, targ_start_rot, targ_dest, targ_rot));
+        }
+        // Stage additional roles (`roles[2..]`) in N-actor scenes radially around the shared
+        // midpoint facing inward so 3rd/4th+ actors never stay stranded outside the scene.
+        let midpoint = 0.5 * (init_dest + targ_dest);
+        let right_axis = Vec3::new(-eff_uy, eff_ux, 0.0).normalize_or(Vec3::X);
+        let extra_radius = desired_sep.max(0.75);
+        for (extra_idx, role_spec) in spec.roles.iter().skip(2).enumerate() {
+            let Some(&extra_h) = scene.role_bindings.get(&role_spec.slot) else {
+                continue;
+            };
+            if extra_h == init_h || extra_h == targ_h {
+                continue;
+            }
+            let Some(extra_snap) = world.actors.iter().find(|a| a.handle == extra_h) else {
+                continue;
+            };
+            let side_sign = if extra_idx % 2 == 0 { 1.0_f32 } else { -1.0_f32 };
+            let ring_scale = 1.0 + ((extra_idx / 2) as f32) * 0.45;
+            let dest_pos = Vec3::new(
+                midpoint.x + right_axis.x * side_sign * extra_radius * ring_scale,
+                midpoint.y + right_axis.y * side_sign * extra_radius * ring_scale,
+                midpoint.z,
+            );
+            let to_mid = midpoint - dest_pos;
+            let dest_yaw = to_mid.x.atan2(-to_mid.y);
+            let dest_rot = Quat::from_rotation_z(dest_yaw).normalize();
+            let start_pos = extra_snap.root.position_vec3();
+            let start_rot = extra_snap.root.rotation_quat();
+            if start_pos.distance(dest_pos) > 0.015
+                || start_rot.angle_between(dest_rot).to_degrees() > 1.5
+            {
+                entries.push((extra_h, start_pos, start_rot, dest_pos, dest_rot));
+            }
         }
 
         if !entries.is_empty() {
@@ -9407,21 +10261,51 @@ impl SceneRunner {
         scene.grounding_foot_pins.clear();
         Self::zero_pelvis_offsets(&mut scene.active_pelvis_offsets, out_cmds);
         Self::zero_effectors(&mut scene.active_effectors, out_cmds);
+        let outgoing_layers = std::mem::take(&mut scene.last_emitted_bclips);
+        let next_bclip_keys: BTreeSet<(EntityHandle, InternedId)> =
+            Self::resolve_effective_clips(next_node, next_ov)
+                .into_iter()
+                .filter(|c| c.bclip_path.is_some())
+                .filter_map(|c| {
+                    scene
+                        .role_bindings
+                        .get(&c.role)
+                        .map(|&actor| (actor, hash_canonical_str(&c.bone_mask)))
+                })
+                .collect();
+        let edge_crossfade_sec = if edge.crossfade_sec.is_finite() {
+            edge.crossfade_sec.max(0.0)
+        } else {
+            0.0
+        };
         for (actor, clip_hash, bone_mask) in scene.active_bclips.drain(..) {
-            out_cmds.push(SceneCommand::ApplyBonePoseOverrides {
-                actor,
-                clip_hash,
-                bone_mask,
-                additive: false,
-                weight: 0.0,
-                overrides: Vec::new(),
-            });
+            let handed_off = outgoing_layers.contains_key(&(actor, bone_mask))
+                && (next_bclip_keys.contains(&(actor, bone_mask)) || edge_crossfade_sec > 1e-4);
+            if !handed_off {
+                out_cmds.push(SceneCommand::ApplyBonePoseOverrides {
+                    actor,
+                    clip_hash,
+                    bone_mask,
+                    additive: false,
+                    weight: 0.0,
+                    overrides: Vec::new(),
+                });
+            }
         }
+        scene.outgoing_bclip_crossfade = if outgoing_layers.is_empty() {
+            None
+        } else {
+            Some(OutgoingBclipCrossfade {
+                duration_sec: edge_crossfade_sec,
+                elapsed_sec: 0.0,
+                layers: outgoing_layers,
+            })
+        };
         scene.prev_bclip_times.clear();
-        scene.last_emitted_bclips.clear();
         scene.last_emitted_foot_pins.clear();
         scene.last_emitted_pelvis_offsets.clear();
         scene.corridor_telemetry.clear();
+        scene.corridor_pair_telemetry.clear();
         scene.corridor_owners.clear();
         scene.corridor_selected_targets.clear();
         scene.active_corridor_layers.clear();
@@ -9643,6 +10527,7 @@ posture_out = "standing"
                 elapsed,
                 dt,
                 false,
+                0.0,
                 &roles,
                 &narrow_world,
                 Some(&lib),
@@ -9688,6 +10573,7 @@ posture_out = "standing"
                 elapsed,
                 dt,
                 false,
+                0.0,
                 &roles,
                 &wide_world,
                 Some(&lib),
@@ -9743,6 +10629,7 @@ posture_out = "standing"
             0.016,
             dt,
             false,
+            0.0,
             &roles,
             &wide_world,
             Some(&lib),
@@ -9787,6 +10674,7 @@ posture_out = "standing"
             0.016,
             dt,
             false,
+            0.0,
             &roles,
             &narrow_world,
             Some(&lib),
@@ -9835,6 +10723,7 @@ posture_out = "standing"
             0.016,
             1.0 / 60.0,
             false,
+            0.0,
             &roles,
             &world,
             Some(&lib),
@@ -13419,6 +14308,442 @@ looping = true
         assert!(
             euphoria_b,
             "High impulse on Actor B must emit SetEuphoriaStiffness on Actor B"
+        );
+    }
+
+    #[test]
+    fn non_looping_two_node_transition_never_dips_combined_clip_weight() {
+        use backlot_bridge::GameBridge;
+        let toml = r#"
+schema_version = 1
+[pack]
+id = "acme.d3_crossfade"
+name = "D3 Crossfade"
+version = "1.0.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+
+[[scenes]]
+id = "two_stage"
+display_name = "Two Stage"
+entry_node = "stage_a"
+allowed_anchors = ["open_ground"]
+[[scenes.roles]]
+slot = "initiator"
+
+[[scenes.nodes]]
+id = "stage_a"
+duration_sec = 0.6
+looping = false
+posture_in = "standing"
+posture_out = "standing"
+[[scenes.nodes.clips]]
+role = "initiator"
+bclip_path = "clips/a.bclip"
+bone_mask = "full"
+blend_in_sec = 0.1
+blend_out_sec = 0.2
+
+[[scenes.nodes]]
+id = "stage_b"
+duration_sec = 0.6
+looping = false
+posture_in = "standing"
+posture_out = "standing"
+[[scenes.nodes.clips]]
+role = "initiator"
+bclip_path = "clips/b.bclip"
+bone_mask = "full"
+blend_in_sec = 0.2
+blend_out_sec = 0.15
+
+[[scenes.edges]]
+from = "stage_a"
+to = "stage_b"
+trigger = "on_complete"
+crossfade_sec = 0.2
+"#;
+        let pack = crate::manifest::parse_manifest_toml(toml).expect("valid pack");
+        let mut init_cmds = Vec::new();
+        let mut manager = crate::snapshot::ManifestManager::new(&[pack], &mut init_cmds);
+        let mut clip_lib = BclipLibrary::new();
+        let make_clip = |name: &str, yaw_rad: f32| {
+            let rot = Quat::from_rotation_z(yaw_rad).to_array();
+            Bclip {
+                header: crate::bclip::BclipHeader {
+                    version: crate::bclip::BCLIP_VERSION,
+                    flags: BclipFlags::empty(),
+                    fps: 30,
+                    bone_count: 1,
+                    frame_count: 19,
+                    marker_count: 0,
+                    reserved: 0,
+                    duration_ms: 600,
+                    clip_id_hash: hash_canonical_str(name),
+                },
+                tracks: vec![crate::bclip::BclipTrack {
+                    bone_id: SKEL_SPINE2,
+                    translations: None,
+                    rotations: Some(vec![rot; 19]),
+                }],
+                root_motion: None,
+                markers: Vec::new(),
+            }
+        };
+        clip_lib.insert("clips/a.bclip", Arc::new(make_clip("clips/a.bclip", 0.0)));
+        clip_lib.insert("clips/b.bclip", Arc::new(make_clip("clips/b.bclip", 0.6)));
+
+        let mut bridge = backlot_bridge::MockBridge::new(1.0 / 30.0);
+        let actor = bridge.spawn_actor(
+            1,
+            TransformPod::IDENTITY,
+            SkeletonMetrics::preset_average(),
+            true,
+        );
+        let mut world = WorldSnapshot::with_capacity(1, 32, 0, 0);
+        bridge.capture_snapshot(0, &mut world);
+
+        let mut runner = SceneRunner::default();
+        let mut cmds = Vec::new();
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".to_string(), actor);
+        let scene_id = runner
+            .start_scene(
+                &mut manager,
+                hash_canonical_str("acme.d3_crossfade:two_stage"),
+                roles,
+                None,
+                &mut cmds,
+            )
+            .expect("scene should start");
+
+        // Tick at 30 Hz across the entire 1.2s two-stage sequence (36 ticks).
+        // After stage_a's initial 0.1s fade-in (tick >= 4) and before stage_b's final 0.15s
+        // scene fade-out (tick <= 30), combined clip weight must never dip below 1.0.
+        let mut saw_stage_b = false;
+        let mut transition_tick = None;
+        for tick in 1..=32u64 {
+            bridge.capture_snapshot(tick, &mut world);
+            world.delta_sec = 1.0 / 30.0;
+            cmds.clear();
+            runner.tick_with_clips(
+                &world,
+                &mut manager,
+                &Stage2DummyCtx,
+                None,
+                Some(&clip_lib),
+                &mut cmds,
+            );
+            let cur_node = runner
+                .active
+                .get(&scene_id)
+                .map(|s| s.current_node_id.clone());
+            if cur_node.as_deref() == Some("stage_b") {
+                saw_stage_b = true;
+                transition_tick.get_or_insert(tick);
+            }
+            if (5..=29).contains(&tick) {
+                let mut clip_weight_sum = 0.0f32;
+                let mut saw_clip_cmd = false;
+                for cmd in &cmds {
+                    if let SceneCommand::ApplyBonePoseOverrides {
+                        actor: a,
+                        additive: false,
+                        weight,
+                        ..
+                    } = cmd
+                    {
+                        if *a == actor {
+                            saw_clip_cmd = true;
+                            clip_weight_sum += *weight;
+                        }
+                    }
+                }
+                assert!(saw_clip_cmd, "expected non-additive ApplyBonePoseOverrides at tick {tick}");
+                assert!(
+                    clip_weight_sum >= 0.999,
+                    "combined clip weight dipped to {clip_weight_sum} at tick {tick} (node={cur_node:?}, transition_tick={transition_tick:?}, cmds={cmds:?})"
+                );
+            }
+        }
+        assert!(saw_stage_b, "scene must transition from stage_a into stage_b");
+    }
+
+    #[test]
+    fn wave2_three_actor_dual_receiver_corridors_and_postures_stay_isolated() {
+        use backlot_bridge::GameBridge;
+        use crate::grounding::compute_posture_surface_support;
+
+        // F3: Verify Supine, AllFours, and SideLying produce upright-entity root-tilt plans
+        // with positive clearance above a raised 0.55 m bed surface.
+        let skel = SkeletonMetrics::preset_average();
+        for posture in [
+            PostureState::Supine,
+            PostureState::AllFours,
+            PostureState::SideLying,
+        ] {
+            let plan = compute_posture_surface_support(posture, skel, 0.55);
+            assert!(plan.pelvis_target_z_rel_root_m > 0.65, "{posture:?}: {plan:?}");
+            assert!(!plan.support_bones.is_empty());
+            let base = crate::pose_eval::posture_base_pose_overrides(skel, posture);
+            assert!(!base.is_empty());
+        }
+
+        // F2: 3-actor scene where initiator drives two separate receivers that BOTH use
+        // `mouth_entry` — composite corridor keying must keep both receivers independent.
+        let toml = r#"
+schema_version = 1
+[pack]
+id = "acme.wave2-trio"
+name = "Wave 2 Trio"
+version = "1.0.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+
+[sockets.mouth_entry]
+parent_bone = "SKEL_Head"
+kind = "corridor"
+offset_local = [0.0, -0.09, -0.02]
+rotation_deg = [0.0, 0.0, 0.0]
+entry_radius_m = 0.03
+max_depth_m = 0.14
+
+[[scenes]]
+id = "trio_scene"
+display_name = "Trio"
+entry_node = "hold"
+allowed_anchors = ["open_ground"]
+[scenes.approach]
+capture_radius_m = 2.0
+[[scenes.roles]]
+slot = "initiator"
+gaze_target = "receiver_b"
+[[scenes.roles]]
+slot = "receiver_a"
+[[scenes.roles]]
+slot = "receiver_b"
+
+[[scenes.nodes]]
+id = "hold"
+duration_sec = 2.0
+looping = true
+posture_in = "supine"
+posture_out = "supine"
+clips = []
+[[scenes.nodes.contact_anchors]]
+kind = "corridor_align"
+source_role = "initiator"
+source_bone = "SKEL_L_Hand"
+target_role = "receiver_a"
+target_bone = "mouth_entry"
+[[scenes.nodes.contact_anchors]]
+kind = "corridor_align"
+source_role = "initiator"
+source_bone = "SKEL_R_Hand"
+target_role = "receiver_b"
+target_bone = "mouth_entry"
+"#;
+        let pack = crate::manifest::parse_manifest_toml(toml).expect("valid trio pack");
+        let mut init_cmds = Vec::new();
+        let mut manager = crate::snapshot::ManifestManager::new(&[pack], &mut init_cmds);
+        let mut bridge = backlot_bridge::MockBridge::new(1.0 / 30.0);
+        let init_h = bridge.spawn_actor(1, TransformPod::IDENTITY, skel, true);
+        let recv_a = bridge.spawn_actor(
+            2,
+            TransformPod::from_glam(Vec3::new(0.45, -0.55, 0.0), Quat::from_rotation_z(std::f32::consts::PI)),
+            skel,
+            false,
+        );
+        let recv_b = bridge.spawn_actor(
+            3,
+            TransformPod::from_glam(Vec3::new(-0.45, -0.55, 0.0), Quat::from_rotation_z(std::f32::consts::PI)),
+            skel,
+            false,
+        );
+        let mut world = WorldSnapshot::with_capacity(3, 96, 0, 0);
+        bridge.capture_snapshot(0, &mut world);
+
+        let mut runner = SceneRunner::default();
+        let mut cmds = Vec::new();
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".to_string(), init_h);
+        roles.insert("receiver_a".to_string(), recv_a);
+        roles.insert("receiver_b".to_string(), recv_b);
+        let sid = runner
+            .start_scene(
+                &mut manager,
+                hash_canonical_str("acme.wave2-trio:trio_scene"),
+                roles,
+                None,
+                &mut cmds,
+            )
+            .expect("trio scene starts");
+        for tick in 1..=5u64 {
+            bridge.capture_snapshot(tick, &mut world);
+            world.delta_sec = 1.0 / 30.0;
+            cmds.clear();
+            runner.tick(&mut manager, &world, &Stage2DummyCtx, &mut cmds);
+        }
+        let tel_a = runner.corridor_telemetry_for_pair(sid, init_h, recv_a, "mouth_entry");
+        let tel_b = runner.corridor_telemetry_for_pair(sid, init_h, recv_b, "mouth_entry");
+        assert!(tel_a.is_some(), "receiver_a corridor telemetry must be tracked");
+        assert!(tel_b.is_some(), "receiver_b corridor telemetry must be tracked");
+        assert_eq!(
+            runner.all_corridor_telemetry(sid).len(),
+            2,
+            "both receivers sharing `mouth_entry` must remain distinct in telemetry"
+        );
+        // F6: Verify neck, breast, and glute proxy parts exist on ActorBodyVolume.
+        let rig = ActorRigPose {
+            role: "initiator".to_string(),
+            actor: init_h,
+            root: TransformPod::IDENTITY,
+            posture: PostureState::Standing,
+            bones: default_biped_bones(TransformPod::IDENTITY, skel),
+            ik_pins_applied: Vec::new(),
+            pelvis_offset_m: [0.0; 3],
+        };
+        let vol = resolve_body_volume_for_actor(&rig, skel, None, GarmentRefitMode::Natural, None);
+        assert!(vol.ellipsoid_by_name("l_breast").is_some());
+        assert!(vol.ellipsoid_by_name("r_glute").is_some());
+        assert!(vol.capsule_by_name("neck").is_some());
+        let _self_hits = crate::body_proxy::check_actor_self_collisions(&vol);
+    }
+
+    #[test]
+    fn wave3_f13_worn_garment_gates_pelvic_corridor_until_removed() {
+        use backlot_bridge::GameBridge;
+        let skel = SkeletonMetrics::preset_average();
+        let toml = r#"
+schema_version = 1
+[pack]
+id = "acme.wave3-garment-gate"
+name = "Wave 3 Garment Gate"
+version = "1.0.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+
+[sockets.pelvis_corridor]
+parent_bone = "SKEL_Pelvis"
+proxy_part = "pelvis"
+kind = "corridor"
+offset_local = [0.0, -0.05, 0.0]
+rotation_deg = [0.0, 0.0, 0.0]
+entry_radius_m = 0.03
+max_depth_m = 0.14
+max_stretch_ratio = 1.65
+
+[[scenes]]
+id = "garment_gate_scene"
+display_name = "Garment Gate"
+entry_node = "hold"
+allowed_anchors = ["open_ground"]
+[scenes.approach]
+capture_radius_m = 2.0
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.roles]]
+slot = "receiver"
+
+[[scenes.nodes]]
+id = "hold"
+duration_sec = 2.0
+looping = true
+clips = []
+[[scenes.nodes.contact_anchors]]
+kind = "corridor_align"
+source_role = "initiator"
+source_bone = "SKEL_Pelvis"
+target_role = "receiver"
+target_bone = "pelvis_corridor"
+"#;
+        let pack = crate::manifest::parse_manifest_toml(toml).expect("valid pack");
+        let mut init_cmds = Vec::new();
+        let mut manager = crate::snapshot::ManifestManager::new(&[pack], &mut init_cmds);
+        let mut bridge = backlot_bridge::MockBridge::new(1.0 / 30.0);
+        let init_h = bridge.spawn_actor(1, TransformPod::IDENTITY, skel, true);
+        let recv_h = bridge.spawn_actor(
+            2,
+            TransformPod::from_glam(Vec3::new(0.0, -0.02, 0.0), Quat::from_rotation_z(std::f32::consts::PI)),
+            skel,
+            false,
+        );
+        let mut world = WorldSnapshot::with_capacity(2, 64, 0, 0);
+        bridge.capture_snapshot(0, &mut world);
+
+        let mut runner = SceneRunner::default();
+        let mut cmds = Vec::new();
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".to_string(), init_h);
+        roles.insert("receiver".to_string(), recv_h);
+        let sid = runner
+            .start_scene(
+                &mut manager,
+                hash_canonical_str("acme.wave3-garment-gate:garment_gate_scene"),
+                roles,
+                None,
+                &mut cmds,
+            )
+            .expect("scene starts");
+
+        // Mark receiver's Bottom garment as Worn -> blocks PelvisLower corridor engagement.
+        runner
+            .active
+            .get_mut(&sid)
+            .expect("active scene")
+            .actor_garments
+            .entry(recv_h)
+            .or_default()
+            .insert(GarmentSlot::Bottom, (GarmentState::Worn, 0, 0, 4.0));
+        for tick in 1..=3u64 {
+            bridge.capture_snapshot(tick, &mut world);
+            world.delta_sec = 1.0 / 30.0;
+            cmds.clear();
+            runner.tick(&mut manager, &world, &Stage2DummyCtx, &mut cmds);
+        }
+        let blocked_tel = runner
+            .corridor_telemetry_for_pair(sid, init_h, recv_h, "pelvis_corridor")
+            .expect("telemetry emitted while blocked");
+        assert!(
+            !blocked_tel.entry_contact
+                && blocked_tel.radial_strain == 0.0
+                && blocked_tel.capture_state == crate::corridor::CorridorCaptureState::Missed,
+            "Worn Bottom garment must gate PelvisLower corridor engagement, got {:?}",
+            blocked_tel
+        );
+
+        // Removing Bottom garment opens the corridor cleanly.
+        runner
+            .active
+            .get_mut(&sid)
+            .expect("active scene")
+            .actor_garments
+            .entry(recv_h)
+            .or_default()
+            .insert(GarmentSlot::Bottom, (GarmentState::Removed, 0, 0, 0.0));
+        for tick in 4..=6u64 {
+            bridge.capture_snapshot(tick, &mut world);
+            world.delta_sec = 1.0 / 30.0;
+            cmds.clear();
+            runner.tick(&mut manager, &world, &Stage2DummyCtx, &mut cmds);
+        }
+        let open_tel = runner
+            .corridor_telemetry_for_pair(sid, init_h, recv_h, "pelvis_corridor")
+            .expect("telemetry emitted after removal");
+        assert_ne!(
+            open_tel.capture_state,
+            crate::corridor::CorridorCaptureState::Missed,
+            "Removing Bottom garment must unlock PelvisLower corridor capture, got {:?}",
+            open_tel
         );
     }
 }

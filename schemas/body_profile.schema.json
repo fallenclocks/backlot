@@ -276,7 +276,9 @@
         "proxy_part": {
           "type": "string",
           "enum": [
-            "pelvis", "belly", "chest", "head",
+            "pelvis", "belly", "chest",
+            "l_breast", "r_breast", "l_glute", "r_glute",
+            "head", "neck",
             "l_upper_arm", "l_forearm", "l_hand",
             "r_upper_arm", "r_forearm", "r_hand",
             "l_thigh", "l_calf", "l_foot",
@@ -344,7 +346,9 @@
             "orifice_seal"
           ]
         },
-        "soft_tissue_profile": { "type": "string", "minLength": 1 }
+        "soft_tissue_profile": { "type": "string", "minLength": 1 },
+        "max_stretch_ratio": { "type": "number", "minimum": 1.0, "maximum": 4.0 },
+        "radial_capture_radius_m": { "type": "number", "exclusiveMinimum": 0.0 }
       }
     },
     "CustomLandmarkSpec": {

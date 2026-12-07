@@ -329,6 +329,9 @@ pub enum PostureState {
     Kneeling,
     Seated,
     Prone,
+    Supine,
+    AllFours,
+    SideLying,
     Wall,
     Elevated,
 }
@@ -430,6 +433,10 @@ pub struct RoleSpec {
     pub max_knee_flex_deg: f32,
     #[serde(default = "default_role_yield")]
     pub yield_weight: f32,
+    /// Optional role slot name this actor should look toward in N-actor scenes (defaults to
+    /// nearest or corridor-linked partner when unset).
+    #[serde(default)]
+    pub gaze_target: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -560,6 +567,13 @@ pub struct SocketSpec {
     pub contact_archetype: Option<ContactArchetype>,
     #[serde(default)]
     pub soft_tissue_profile: Option<String>,
+    /// Optional per-socket safe radial dilation ratio (`max_safe_dilation = entry_radius_m * ratio`,
+    /// defaults to `1.45` when omitted).
+    #[serde(default)]
+    pub max_stretch_ratio: Option<f32>,
+    /// Optional explicit radial capture radius (meters) gating corridor capture vs. miss hysteresis.
+    #[serde(default)]
+    pub radial_capture_radius_m: Option<f32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -653,6 +667,14 @@ pub struct NodeSpec {
     pub inertialize_half_life_sec: Option<f32>,
     #[serde(default)]
     pub intensity_rate_range: Option<[f32; 2]>,
+    /// When `true`, blocks deep corridor penetration while allowing surface/foreplay contact
+    /// and sets `INTERACT_FLAG_FOREPLAY_ONLY` for companion micro-solvers (C-ABI v0.12).
+    #[serde(default)]
+    pub foreplay_only: bool,
+    /// When `true`, signals companion micro-solvers (`INTERACT_FLAG_OVERRIDE_MICRO`) that this
+    /// node authors explicit keyframed micro-motion and procedural micro-solvers should yield.
+    #[serde(default)]
+    pub override_procedural_micro: bool,
 }
 
 impl NodeSpec {

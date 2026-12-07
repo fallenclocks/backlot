@@ -334,6 +334,10 @@
           "minimum": 0.0,
           "maximum": 1.0,
           "default": 0.5
+        },
+        "gaze_target": {
+          "type": "string",
+          "pattern": "^[a-z0-9_]+$"
         }
       }
     },
@@ -464,7 +468,17 @@
     },
     "PostureState": {
       "type": "string",
-      "enum": ["standing", "kneeling", "seated", "prone", "wall", "elevated"]
+      "enum": [
+        "standing",
+        "kneeling",
+        "seated",
+        "prone",
+        "supine",
+        "all_fours",
+        "side_lying",
+        "wall",
+        "elevated"
+      ]
     },
     "EntryMatchMode": {
       "type": "string",
@@ -477,7 +491,12 @@
         "pelvis",
         "belly",
         "chest",
+        "l_breast",
+        "r_breast",
+        "l_glute",
+        "r_glute",
         "head",
+        "neck",
         "l_upper_arm",
         "l_forearm",
         "l_hand",
@@ -579,7 +598,9 @@
             "orifice_seal"
           ]
         },
-        "soft_tissue_profile": { "type": "string", "minLength": 1 }
+        "soft_tissue_profile": { "type": "string", "minLength": 1 },
+        "max_stretch_ratio": { "type": "number", "minimum": 1.0, "maximum": 4.0 },
+        "radial_capture_radius_m": { "type": "number", "exclusiveMinimum": 0 }
       }
     },
     "DepthWaypoint": {
@@ -636,7 +657,12 @@
         "pelvis",
         "belly",
         "chest",
+        "l_breast",
+        "r_breast",
+        "l_glute",
+        "r_glute",
         "head",
+        "neck",
         "l_upper_arm",
         "l_forearm",
         "l_hand",
@@ -741,7 +767,9 @@
           "type": "number",
           "minimum": 0.0
         },
-        "intensity_rate_range": { "$ref": "#/$defs/IntensityRateRange" }
+        "intensity_rate_range": { "$ref": "#/$defs/IntensityRateRange" },
+        "foreplay_only": { "type": "boolean", "default": false },
+        "override_procedural_micro": { "type": "boolean", "default": false }
       }
     },
     "ConditionSpec": {

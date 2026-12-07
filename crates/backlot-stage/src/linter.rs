@@ -194,6 +194,79 @@ pub fn lint_manifest(manifest: &PackManifest) -> Vec<LintIssue> {
     )
 }
 
+/// Lint `manifest` and additionally verify that every referenced `bclip_path` resolves to an
+/// existing `.bclip` file inside `pack_dir` (honoring `assets.clips_dir`, defaulting to `"clips"`).
+pub fn lint_manifest_in_dir(manifest: &PackManifest, pack_dir: &std::path::Path) -> Vec<LintIssue> {
+    let mut issues = lint_manifest(manifest);
+    let clips_dir = manifest
+        .assets
+        .clips_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("clips");
+
+    let mut check_exists = |bclip_path: &str, field: String| {
+        let trimmed = bclip_path.trim();
+        let has_drive = trimmed.as_bytes().get(1) == Some(&b':');
+        if trimmed.is_empty()
+            || trimmed.contains("..")
+            || trimmed.starts_with('/')
+            || trimmed.starts_with('\\')
+            || has_drive
+            || !trimmed.ends_with(".bclip")
+        {
+            return;
+        }
+        let direct = pack_dir.join(trimmed);
+        let under_clips = pack_dir.join(clips_dir).join(trimmed);
+        if !direct.is_file() && !under_clips.is_file() {
+            issues.push(LintIssue {
+                code: "E0219",
+                severity: LintSeverity::Error,
+                field,
+                message: format!(
+                    "bclip_path `{trimmed}` does not resolve to an existing file under `{}`",
+                    pack_dir.display()
+                ),
+                hint: Some(format!(
+                    "Ensure `{trimmed}` exists in the pack directory (or under `{clips_dir}/`)."
+                )),
+            });
+        }
+    };
+
+    for (s_idx, scene) in manifest.scenes.iter().enumerate() {
+        for (n_idx, node) in scene.nodes.iter().enumerate() {
+            for (c_idx, clip) in node.clips.iter().enumerate() {
+                if let Some(path) = clip.bclip_path.as_deref() {
+                    check_exists(
+                        path,
+                        format!("scenes[{s_idx}].nodes[{n_idx}].clips[{c_idx}].bclip_path"),
+                    );
+                }
+            }
+        }
+    }
+    for (o_idx, ov) in manifest.overrides.iter().enumerate() {
+        for (c_idx, clip) in ov.clip_replacements.iter().enumerate() {
+            if let Some(path) = clip.bclip_path.as_deref() {
+                check_exists(
+                    path,
+                    format!("overrides[{o_idx}].clip_replacements[{c_idx}].bclip_path"),
+                );
+            }
+        }
+    }
+    for (l_idx, layer) in manifest.anim_layers.iter().enumerate() {
+        if let Some(path) = layer.bclip_path.as_deref() {
+            check_exists(path, format!("anim_layers[{l_idx}].bclip_path"));
+        }
+    }
+
+    issues
+}
+
 /// Lint a pack manifest while also permitting `bone_masks` declared by already-loaded dependency packs.
 pub fn lint_manifest_with_bone_masks(
     manifest: &PackManifest,
@@ -3755,5 +3828,63 @@ inputs = ["radial_strain"]
         ] {
             assert!(!is_valid_anchor_landmark(bad), "expected invalid landmark `{bad}`");
         }
+    }
+
+    #[test]
+    fn lint_manifest_in_dir_flags_missing_bclip_file_and_passes_when_present() {
+        let manifest = crate::manifest::parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "acme.d4-lint"
+name = "D4 Lint"
+version = "1.0.0"
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+[[scenes]]
+id = "s1"
+display_name = "S1"
+entry_node = "n1"
+allowed_anchors = ["open_ground"]
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.nodes]]
+id = "n1"
+duration_sec = 1.0
+looping = false
+posture_in = "standing"
+posture_out = "standing"
+[[scenes.nodes.clips]]
+role = "initiator"
+bclip_path = "clips/missing.bclip"
+bone_mask = "full"
+"#,
+        )
+        .expect("valid manifest");
+
+        let dir = std::env::temp_dir().join(format!(
+            "backlot_d4_lint_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("clips")).unwrap();
+
+        let missing_issues = lint_manifest_in_dir(&manifest, &dir);
+        assert!(
+            missing_issues
+                .iter()
+                .any(|i| i.code == "E0219" && i.severity == LintSeverity::Error),
+            "expected E0219 for missing bclip file, got: {missing_issues:?}"
+        );
+
+        std::fs::write(dir.join("clips/missing.bclip"), b"stub").unwrap();
+        let ok_issues = lint_manifest_in_dir(&manifest, &dir);
+        assert!(
+            ok_issues.iter().all(|i| i.severity != LintSeverity::Error),
+            "expected clean lint once bclip exists, got: {ok_issues:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

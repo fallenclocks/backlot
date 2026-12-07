@@ -96,6 +96,8 @@ anchor_landmark = "pelvis.corridor_entry"
 grasp_archetype = "palm_cup"
 contact_archetype = "orifice_seal"
 soft_tissue_profile = "fixture_profile"
+max_stretch_ratio = 1.6
+radial_capture_radius_m = 0.08
 
 [sockets.fixture_corridor.biomechanics]
 firmness = 0.48

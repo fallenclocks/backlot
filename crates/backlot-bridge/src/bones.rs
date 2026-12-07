@@ -388,6 +388,131 @@ pub const fn is_canonical_biped_bone(bone_id: u16) -> bool {
     )
 }
 
+/// Canonical RAGE 7/8/9 and Backlot facial bone names (`FACIAL_*`, `FB_*`, `FACE_*`, `@role:face.*`)
+/// recognized as animation bones (descendants of `SKEL_Head`, not cloth/hair helpers).
+pub const KNOWN_FACIAL_BONE_NAMES: &[&str] = &[
+    "FACIAL_jaw",
+    "FACIAL_lipUpper",
+    "FACIAL_lipLower",
+    "FACIAL_lipCornerL",
+    "FACIAL_lipCornerR",
+    "FACIAL_cheekL",
+    "FACIAL_cheekR",
+    "FACIAL_throatBulge",
+    "FACIAL_noseTip",
+    "FACIAL_tongue",
+    "FACIAL_tongueA",
+    "FACIAL_tongueB",
+    "FACIAL_tongueC",
+    "FACIAL_tongueD",
+    "FACIAL_C_Jaw",
+    "FACIAL_C_LipUpper",
+    "FACIAL_C_LipLower",
+    "FACIAL_C_UpperLip",
+    "FACIAL_C_LowerLip",
+    "FACIAL_L_LipCorner",
+    "FACIAL_R_LipCorner",
+    "FACIAL_L_LipUpper",
+    "FACIAL_R_LipUpper",
+    "FACIAL_L_LipLower",
+    "FACIAL_R_LipLower",
+    "FACIAL_L_CheekLower",
+    "FACIAL_R_CheekLower",
+    "FACIAL_L_CheekInner",
+    "FACIAL_R_CheekInner",
+    "FACIAL_L_CheekOuter",
+    "FACIAL_R_CheekOuter",
+    "FACIAL_L_Masseter",
+    "FACIAL_R_Masseter",
+    "FACIAL_C_Tongue",
+    "FACIAL_C_Tongue1",
+    "FACIAL_C_Tongue2",
+    "FACIAL_C_Tongue3",
+    "FACIAL_C_Tongue4",
+    "FACIAL_C_NoseTip",
+    "FB_Jaw_000",
+    "FB_Jaw",
+    "FB_UpperLip_000",
+    "FB_LowerLip_000",
+    "FB_L_Lip_Corner_000",
+    "FB_R_Lip_Corner_000",
+    "FB_Tongue_000",
+    "FB_Tongue_001",
+    "FB_Tongue_002",
+    "FB_Tongue_003",
+    "FB_Tongue",
+    "FB_NoseTip_000",
+    "FB_L_Cheek_000",
+    "FB_R_Cheek_000",
+    "FB_L_Masseter_000",
+    "FB_R_Masseter_000",
+    "FACE_Jaw",
+    "FACE_Tongue",
+    "@role:face.jaw",
+    "@role:face.lip_upper",
+    "@role:face.lip_upper_l",
+    "@role:face.lip_upper_r",
+    "@role:face.lip_lower",
+    "@role:face.lip_lower_l",
+    "@role:face.lip_lower_r",
+    "@role:face.lip_corner_l",
+    "@role:face.lip_corner_r",
+    "@role:face.cheek_l",
+    "@role:face.cheek_r",
+    "@role:face.cheek_lower_l",
+    "@role:face.cheek_lower_r",
+    "@role:face.cheek_inner_l",
+    "@role:face.cheek_inner_r",
+    "@role:face.cheek_outer_l",
+    "@role:face.cheek_outer_r",
+    "@role:face.masseter_l",
+    "@role:face.masseter_r",
+    "@role:face.tongue",
+    "@role:face.tongue_2",
+    "@role:face.tongue_3",
+    "@role:face.tongue_4",
+    "@role:face.nose_tip",
+];
+
+/// Returns `true` if `bone_name` targets a facial animation bone (`@role:face.*`, `FB_*`,
+/// `FACIAL_*`, `FACE_*`).
+#[inline]
+pub fn is_facial_bone_name(bone_name: &str) -> bool {
+    let trimmed = bone_name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.len() >= 11 && trimmed[..11].eq_ignore_ascii_case("@role:face.") {
+        return true;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    upper.starts_with("FB_") || upper.starts_with("FACIAL_") || upper.starts_with("FACE_")
+}
+
+/// Returns `true` if `bone_id` matches the deterministic folded FNV-1a ID of any known facial
+/// animation bone in [`KNOWN_FACIAL_BONE_NAMES`].
+pub fn is_known_facial_bone_id(bone_id: u16) -> bool {
+    static IDS: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
+    let table = IDS.get_or_init(|| {
+        let mut ids: Vec<u16> = KNOWN_FACIAL_BONE_NAMES
+            .iter()
+            .map(|name| resolve_bone_id(name))
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    });
+    table.binary_search(&bone_id).is_ok()
+}
+
+/// Returns `true` if `bone_id` is an animation bone (one of the 22 canonical biped bones,
+/// 38 canonical finger phalanges, or known facial animation bones) rather than a cloth/hair/physics helper.
+pub fn is_animation_bone(bone_id: u16) -> bool {
+    is_canonical_biped_bone(bone_id)
+        || is_canonical_finger_bone(bone_id)
+        || is_known_facial_bone_id(bone_id)
+}
+
 /// Return the direct canonical child bone IDs in the `rage9_biped_v1` hierarchy.
 pub const fn canonical_bone_children(bone_id: u16) -> &'static [u16] {
     match bone_id {
@@ -409,6 +534,55 @@ pub const fn canonical_bone_children(bone_id: u16) -> &'static [u16] {
         SKEL_R_THIGH => &[SKEL_R_CALF],
         SKEL_R_CALF => &[SKEL_R_FOOT],
         _ => &[],
+    }
+}
+
+/// Return direct child bone IDs across the 22 canonical biped bones and 38 canonical finger phalanges.
+pub const fn extended_bone_children(bone_id: u16) -> &'static [u16] {
+    match bone_id {
+        SKEL_L_HAND => &[
+            SKEL_L_FINGER00,
+            SKEL_L_FINGER10,
+            SKEL_L_FINGER20,
+            SKEL_L_FINGER30,
+            SKEL_L_FINGER40,
+        ],
+        SKEL_L_FINGER00 => &[SKEL_L_FINGER01],
+        SKEL_L_FINGER01 => &[SKEL_L_FINGER02],
+        SKEL_L_FINGER10 => &[SKEL_L_FINGER11],
+        SKEL_L_FINGER11 => &[SKEL_L_FINGER12],
+        SKEL_L_FINGER12 => &[SKEL_L_FINGER13],
+        SKEL_L_FINGER20 => &[SKEL_L_FINGER21],
+        SKEL_L_FINGER21 => &[SKEL_L_FINGER22],
+        SKEL_L_FINGER22 => &[SKEL_L_FINGER23],
+        SKEL_L_FINGER30 => &[SKEL_L_FINGER31],
+        SKEL_L_FINGER31 => &[SKEL_L_FINGER32],
+        SKEL_L_FINGER32 => &[SKEL_L_FINGER33],
+        SKEL_L_FINGER40 => &[SKEL_L_FINGER41],
+        SKEL_L_FINGER41 => &[SKEL_L_FINGER42],
+        SKEL_L_FINGER42 => &[SKEL_L_FINGER43],
+        SKEL_R_HAND => &[
+            SKEL_R_FINGER00,
+            SKEL_R_FINGER10,
+            SKEL_R_FINGER20,
+            SKEL_R_FINGER30,
+            SKEL_R_FINGER40,
+        ],
+        SKEL_R_FINGER00 => &[SKEL_R_FINGER01],
+        SKEL_R_FINGER01 => &[SKEL_R_FINGER02],
+        SKEL_R_FINGER10 => &[SKEL_R_FINGER11],
+        SKEL_R_FINGER11 => &[SKEL_R_FINGER12],
+        SKEL_R_FINGER12 => &[SKEL_R_FINGER13],
+        SKEL_R_FINGER20 => &[SKEL_R_FINGER21],
+        SKEL_R_FINGER21 => &[SKEL_R_FINGER22],
+        SKEL_R_FINGER22 => &[SKEL_R_FINGER23],
+        SKEL_R_FINGER30 => &[SKEL_R_FINGER31],
+        SKEL_R_FINGER31 => &[SKEL_R_FINGER32],
+        SKEL_R_FINGER32 => &[SKEL_R_FINGER33],
+        SKEL_R_FINGER40 => &[SKEL_R_FINGER41],
+        SKEL_R_FINGER41 => &[SKEL_R_FINGER42],
+        SKEL_R_FINGER42 => &[SKEL_R_FINGER43],
+        _ => canonical_bone_children(bone_id),
     }
 }
 

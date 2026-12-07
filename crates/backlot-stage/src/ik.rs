@@ -2054,9 +2054,13 @@ pub enum PostureKind {
 impl From<crate::manifest::PostureState> for PostureKind {
     fn from(value: crate::manifest::PostureState) -> Self {
         match value {
-            crate::manifest::PostureState::Kneeling => Self::Kneeling,
+            crate::manifest::PostureState::Kneeling | crate::manifest::PostureState::AllFours => {
+                Self::Kneeling
+            }
             crate::manifest::PostureState::Seated => Self::Seated,
-            crate::manifest::PostureState::Prone => Self::Prone,
+            crate::manifest::PostureState::Prone
+            | crate::manifest::PostureState::Supine
+            | crate::manifest::PostureState::SideLying => Self::Prone,
             crate::manifest::PostureState::Standing
             | crate::manifest::PostureState::Wall
             | crate::manifest::PostureState::Elevated => Self::Standing,

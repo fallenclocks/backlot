@@ -275,6 +275,98 @@ pub fn posture_base_pose_overrides(
                 rot_override(SKEL_R_FOREARM, -0.25),
             ]
         }
+        PostureState::Supine => {
+            // Horizontal face-up along +Y/-Y: upright game entity with root/pelvis tilt so
+            // back/glutes/head clear the supporting surface cleanly across body builds.
+            let half_pi = std::f32::consts::FRAC_PI_2;
+            let post_pelvis = skel.region_posterior_mm(Some("SKEL_Pelvis")) as f32 / 1000.0;
+            let post_belly = skel.region_posterior_mm(Some("SKEL_Spine1")) as f32 / 1000.0;
+            let post_chest = skel.region_posterior_mm(Some("SKEL_Spine3")) as f32 / 1000.0;
+            let adj_pelvis_z = post_pelvis.max(post_belly).max(post_chest).max(0.14) + 0.02;
+            vec![
+                BonePoseOverride {
+                    bone_id: SKEL_PELVIS,
+                    local_translation: Some([0.0, 0.0, adj_pelvis_z]),
+                    local_rotation: Some(rot_x(-half_pi + 0.03)),
+                    local_scale: None,
+                    weight: 1.0,
+                },
+                rot_override(SKEL_SPINE2, 0.04),
+                rot_override(SKEL_SPINE3, 0.04),
+                rot_override(SKEL_NECK_1, 0.12),
+                rot_override(SKEL_HEAD, 0.15),
+                rot_override(SKEL_L_THIGH, 0.05),
+                rot_override(SKEL_L_CALF, 0.05),
+                rot_override(SKEL_L_FOOT, -0.10),
+                rot_override(SKEL_R_THIGH, 0.05),
+                rot_override(SKEL_R_CALF, 0.05),
+                rot_override(SKEL_R_FOOT, -0.10),
+                rot_override(SKEL_L_UPPER_ARM, 0.12),
+                rot_override(SKEL_L_FOREARM, -0.15),
+                rot_override(SKEL_R_UPPER_ARM, 0.12),
+                rot_override(SKEL_R_FOREARM, -0.15),
+            ]
+        }
+        PostureState::AllFours => {
+            // Hands and knees planted on supporting surface with near-horizontal torso carried
+            // through pelvis pitch (keeping the RAGE entity capsule upright).
+            let half_pi = std::f32::consts::FRAC_PI_2;
+            let upper_leg_m = (skel.upper_leg_mm as f32 / 1000.0).max(0.32);
+            let thigh_r = (skel.thigh_radius_mm.max(60) as f32 / 1000.0).clamp(0.06, 0.16);
+            let adj_pelvis_z = (upper_leg_m + thigh_r).clamp(0.38, 0.62);
+            vec![
+                BonePoseOverride {
+                    bone_id: SKEL_PELVIS,
+                    local_translation: Some([0.0, 0.0, adj_pelvis_z]),
+                    local_rotation: Some(rot_x(half_pi - 0.12)),
+                    local_scale: None,
+                    weight: 1.0,
+                },
+                rot_override(SKEL_SPINE1, -0.06),
+                rot_override(SKEL_SPINE2, -0.06),
+                rot_override(SKEL_NECK_1, -0.35),
+                rot_override(SKEL_HEAD, -0.35),
+                rot_override(SKEL_L_THIGH, -half_pi + 0.12),
+                rot_override(SKEL_L_CALF, half_pi - 0.05),
+                rot_override(SKEL_L_FOOT, 0.25),
+                rot_override(SKEL_R_THIGH, -half_pi + 0.12),
+                rot_override(SKEL_R_CALF, half_pi - 0.05),
+                rot_override(SKEL_R_FOOT, 0.25),
+                rot_override(SKEL_L_UPPER_ARM, -half_pi + 0.10),
+                rot_override(SKEL_L_FOREARM, -0.08),
+                rot_override(SKEL_R_UPPER_ARM, -half_pi + 0.10),
+                rot_override(SKEL_R_FOREARM, -0.08),
+            ]
+        }
+        PostureState::SideLying => {
+            // Horizontal lateral rest (left side down) via pelvis roll + pitch while keeping
+            // the game entity upright.
+            let half_pi = std::f32::consts::FRAC_PI_2;
+            let hip_half_m = (skel.hip_width_mm.max(260) as f32 / 2000.0).clamp(0.13, 0.28);
+            let adj_pelvis_z = hip_half_m + 0.02;
+            let side_q = (Quat::from_rotation_y(half_pi - 0.04) * Quat::from_rotation_x(0.08))
+                .normalize()
+                .to_array();
+            vec![
+                BonePoseOverride {
+                    bone_id: SKEL_PELVIS,
+                    local_translation: Some([0.0, 0.0, adj_pelvis_z]),
+                    local_rotation: Some(side_q),
+                    local_scale: None,
+                    weight: 1.0,
+                },
+                rot_override(SKEL_SPINE2, 0.05),
+                rot_override(SKEL_NECK_1, 0.08),
+                rot_override(SKEL_L_THIGH, -0.25),
+                rot_override(SKEL_L_CALF, 0.35),
+                rot_override(SKEL_R_THIGH, -0.35),
+                rot_override(SKEL_R_CALF, 0.45),
+                rot_override(SKEL_L_UPPER_ARM, -0.35),
+                rot_override(SKEL_L_FOREARM, -0.45),
+                rot_override(SKEL_R_UPPER_ARM, -0.20),
+                rot_override(SKEL_R_FOREARM, -0.35),
+            ]
+        }
         PostureState::Elevated => {
             // Raised onto an elevated prop/surface (+0.45 m) with natural athletic stance.
             vec![

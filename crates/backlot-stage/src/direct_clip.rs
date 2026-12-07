@@ -512,6 +512,35 @@ impl DirectClipPlayer {
                     let clip_dur = entry.options.duration_sec.unwrap_or_else(|| bclip.duration_sec());
 
                     if !looping && !entry.stopping && clip_dur > 0.0 && entry.elapsed_sec >= clip_dur {
+                        let actor_snap = world.actors.iter().find(|a| a.handle == actor);
+                        let actor_root = actor_snap.map_or(TransformPod::IDENTITY, |a| a.root);
+                        let prev_t = entry.prev_sample_time_sec;
+                        fire_crossed_bclip_markers(
+                            actor,
+                            0,
+                            actor_root.position,
+                            &bclip.markers,
+                            prev_t,
+                            clip_dur,
+                            false,
+                            Some(&mut self.attached_props),
+                            &mut self.fired_markers,
+                            out_cmds,
+                        );
+                        entry.prev_sample_time_sec = Some(clip_dur);
+                        if let Some(rm) =
+                            bclip.integrate_root_motion_interval(prev_t, clip_dur, false)
+                        {
+                            if let Some(next_root) = integrate_root_motion_delta(actor_root, rm) {
+                                self.last_root_motion.insert(actor, rm);
+                                out_cmds.push(SceneCommand::SetActorRootTransform {
+                                    actor,
+                                    position: next_root.position,
+                                    rotation: next_root.rotation,
+                                    no_offset: true,
+                                });
+                            }
+                        }
                         remove_list.push(actor);
                         continue;
                     }
@@ -539,12 +568,13 @@ impl DirectClipPlayer {
                     let actor_snap = world.actors.iter().find(|a| a.handle == actor);
                     let actor_root = actor_snap.map_or(TransformPod::IDENTITY, |a| a.root);
                     if !entry.stopping {
+                        let prev_t = entry.prev_sample_time_sec;
                         fire_crossed_bclip_markers(
                             actor,
                             0,
                             actor_root.position,
                             &bclip.markers,
-                            entry.prev_sample_time_sec,
+                            prev_t,
                             sampled.time_sec,
                             looping,
                             Some(&mut self.attached_props),
@@ -552,7 +582,9 @@ impl DirectClipPlayer {
                             out_cmds,
                         );
                         entry.prev_sample_time_sec = Some(sampled.time_sec);
-                        if let Some(rm) = sampled.root_motion_delta {
+                        if let Some(rm) =
+                            bclip.integrate_root_motion_interval(prev_t, sampled.time_sec, looping)
+                        {
                             if let Some(next_root) = integrate_root_motion_delta(actor_root, rm) {
                                 self.last_root_motion.insert(actor, rm);
                                 out_cmds.push(SceneCommand::SetActorRootTransform {
@@ -999,5 +1031,116 @@ mod tests {
             c,
             SceneCommand::DetachProp { prop_model_hash, .. } if *prop_model_hash == hash_canonical_str("prop_baton")
         )));
+    }
+
+    #[test]
+    fn direct_clip_root_motion_covers_same_distance_at_30hz_and_60hz() {
+        let mut lib = BclipLibrary::new();
+        let clip = Bclip {
+            header: BclipHeader {
+                version: BCLIP_VERSION,
+                flags: BclipFlags::HAS_ROOT_MOTION,
+                fps: 30,
+                bone_count: 1,
+                frame_count: 16,
+                marker_count: 0,
+                reserved: 0,
+                duration_ms: 500,
+                clip_id_hash: hash_canonical_str("clips/step_forward.bclip"),
+            },
+            tracks: vec![BclipTrack {
+                bone_id: 0,
+                translations: Some(vec![[0.0, 0.0, 0.0]; 16]),
+                rotations: None,
+            }],
+            root_motion: Some(vec![
+                RootMotionSample {
+                    delta_m: [0.0, -0.10, 0.0],
+                    delta_yaw_deg: 0.0,
+                };
+                16
+            ]),
+            markers: Vec::new(),
+        };
+        lib.insert("clips/step_forward.bclip", std::sync::Arc::new(clip));
+
+        let run_at = |ticks: usize| -> f32 {
+            let dt = 0.5 / (ticks as f32);
+            let actor = EntityHandle::new(42, 1);
+            let runner = SceneRunner::default();
+            let mut player = DirectClipPlayer::new();
+            let mut cmds = Vec::new();
+            player
+                .play_clip(
+                    actor,
+                    1,
+                    "clips/step_forward.bclip",
+                    DirectClipOptions {
+                        blend_in_sec: 0.0,
+                        blend_out_sec: 0.0,
+                        ..DirectClipOptions::default()
+                    },
+                    Some(&lib),
+                    None,
+                    &mut cmds,
+                )
+                .unwrap();
+            let mut root = TransformPod::IDENTITY;
+            for tick in 1..=ticks {
+                cmds.clear();
+                let world = WorldSnapshot {
+                    tick: tick as u64,
+                    delta_sec: dt,
+                    actors: vec![backlot_bridge::ActorSnapshot {
+                        handle: actor,
+                        actor_seed: 1,
+                        archetype_hash: 1,
+                        root,
+                        velocity: [0.0; 3],
+                        ground_normal: [0.0, 0.0, 1.0],
+                        skeleton: SkeletonMetrics::preset_average(),
+                        bone_slice: (0, 0),
+                        flags: ActorStateFlags::empty(),
+                        wearables: Default::default(),
+                        outfit_hash: 0,
+                        health_norm: 1.0,
+                        stamina_norm: 1.0,
+                        active_anchor_id: None,
+                        vehicle_handle: None,
+                        vehicle_seat: None,
+                        interior_id: 0,
+                        active_weapon_hash: 0,
+                        anatomy_key: Default::default(),
+                    }],
+                    ..WorldSnapshot::default()
+                };
+                player.tick(&world, &runner, Some(&lib), None, &mut cmds);
+                for c in &cmds {
+                    if let SceneCommand::SetActorRootTransform {
+                        actor: a,
+                        position,
+                        rotation,
+                        ..
+                    } = c
+                    {
+                        if *a == actor {
+                            root = TransformPod {
+                                position: *position,
+                                rotation: *rotation,
+                            };
+                        }
+                    }
+                }
+            }
+            root.position[1]
+        };
+
+        let y30 = run_at(15);
+        let y60 = run_at(30);
+        assert!(y30 < -1.0, "expected meaningful forward motion, got {y30}");
+        assert!(
+            (y30 - y60).abs() < 0.01,
+            "root motion must not depend on tick rate: 30Hz={y30} vs 60Hz={y60}"
+        );
     }
 }

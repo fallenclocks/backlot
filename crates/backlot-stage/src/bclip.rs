@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use backlot_bridge::{
     bone_name_to_id,
-    bones::{SKEL_PELVIS, SKEL_ROOT},
-    canonical_bone_children, is_canonical_biped_bone, resolve_bone_id, BonePoseOverride,
+    bones::{SKEL_HEAD, SKEL_PELVIS, SKEL_ROOT},
+    extended_bone_children, is_canonical_biped_bone, is_canonical_finger_bone,
+    is_known_facial_bone_id, resolve_bone_id, BonePoseOverride,
 };
 use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
@@ -800,6 +801,91 @@ impl Bclip {
             root_motion_delta,
         }
     }
+
+    /// Integrate per-frame root motion continuously over `[prev_time_sec, curr_time_sec]` so
+    /// total root displacement depends only on clip time and playback rate, never on tick FPS.
+    pub fn integrate_root_motion_interval(
+        &self,
+        prev_time_sec: Option<f32>,
+        curr_time_sec: f32,
+        looping: bool,
+    ) -> Option<RootMotionSample> {
+        let rm = self.root_motion.as_ref().filter(|rm| !rm.is_empty())?;
+        let frames = self.header.frame_count.max(1) as usize;
+        let dur_sec = self.duration_sec();
+        if frames <= 1 || dur_sec <= 0.0 || !curr_time_sec.is_finite() {
+            return None;
+        }
+        let fps = self.header.fps.max(1) as f32;
+        let wrap_last_to_first = looping && dur_sec * fps > (frames - 1) as f32 + 0.5;
+        let span = if wrap_last_to_first {
+            frames as f32
+        } else {
+            (frames - 1) as f32
+        };
+        let time_to_frame_pos = |t: f32| -> f32 {
+            let clamped = if looping {
+                t.rem_euclid(dur_sec)
+            } else {
+                t.clamp(0.0, dur_sec)
+            };
+            ((clamped / dur_sec).clamp(0.0, 1.0) * span).clamp(0.0, span)
+        };
+        let cumulative = |u: f32| -> (Vec3, f32) {
+            let u = u.clamp(0.0, span);
+            let whole = (u.floor() as usize).min(span as usize);
+            let mut sum_d = Vec3::ZERO;
+            let mut sum_yaw = 0.0f32;
+            let seg_next = |idx: usize| -> usize {
+                if wrap_last_to_first && idx + 1 >= frames {
+                    0
+                } else {
+                    (idx + 1).min(rm.len() - 1)
+                }
+            };
+            for i in 0..whole {
+                let s0 = rm[i.min(rm.len() - 1)];
+                let s1 = rm[seg_next(i)];
+                sum_d += 0.5 * (Vec3::from_array(s0.delta_m) + Vec3::from_array(s1.delta_m));
+                sum_yaw += 0.5 * (s0.delta_yaw_deg + s1.delta_yaw_deg);
+            }
+            let frac = (u - whole as f32).clamp(0.0, 1.0);
+            if frac > 0.0 && (whole as f32) < span {
+                let s0 = rm[whole.min(rm.len() - 1)];
+                let s1 = rm[seg_next(whole)];
+                let d0 = Vec3::from_array(s0.delta_m);
+                let d1 = Vec3::from_array(s1.delta_m);
+                let d_end = d0.lerp(d1, frac);
+                let y_end = s0.delta_yaw_deg + (s1.delta_yaw_deg - s0.delta_yaw_deg) * frac;
+                sum_d += 0.5 * frac * (d0 + d_end);
+                sum_yaw += 0.5 * frac * (s0.delta_yaw_deg + y_end);
+            }
+            (sum_d, sum_yaw)
+        };
+
+        let t0 = prev_time_sec.filter(|t| t.is_finite()).unwrap_or(0.0);
+        let u0 = time_to_frame_pos(t0);
+        let u1 = time_to_frame_pos(curr_time_sec);
+        let (d_out, yaw_out) = if looping && curr_time_sec < t0 {
+            let (d_span, y_span) = cumulative(span);
+            let (d0, y0) = cumulative(u0);
+            let (d1, y1) = cumulative(u1);
+            ((d_span - d0) + d1, (y_span - y0) + y1)
+        } else if u1 >= u0 {
+            let (d0, y0) = cumulative(u0);
+            let (d1, y1) = cumulative(u1);
+            (d1 - d0, y1 - y0)
+        } else {
+            return None;
+        };
+        if !d_out.is_finite() || !yaw_out.is_finite() {
+            return None;
+        }
+        Some(RootMotionSample {
+            delta_m: d_out.to_array(),
+            delta_yaw_deg: yaw_out,
+        })
+    }
 }
 
 /// Rotation error (degrees) under which an in-between frame counts as a straight blend of its keys.
@@ -1197,8 +1283,9 @@ pub fn resolve_bone_mask<'a>(
     snapshot.bone_masks.get(mask_name)
 }
 
-/// Filter `poses` according to `BoneMaskSpec` (`bones`, `include_children` via canonical biped
-/// hierarchy, and stripping secondary/non-canonical physics bones when `preserve_cloth_hair = true`).
+/// Filter `poses` according to `BoneMaskSpec` (`bones`, `include_children` across the canonical
+/// 22-bone biped + 38 finger phalanges + head-attached facial bones, while stripping secondary
+/// cloth/hair/physics helper bones when `preserve_cloth_hair = true`).
 pub fn filter_pose_overrides_by_mask(
     poses: Vec<BonePoseOverride>,
     mask: Option<&BoneMaskSpec>,
@@ -1207,20 +1294,26 @@ pub fn filter_pose_overrides_by_mask(
         return poses;
     };
 
-    let mut allowed_canonical = BTreeSet::new();
+    let mut allowed_extended = BTreeSet::new();
     let mut explicit_non_canonical = BTreeSet::new();
     let mut queue = VecDeque::new();
 
     for name in &spec.bones {
         if let Some(id) = bone_name_to_id(name) {
-            if allowed_canonical.insert(id) {
-                queue.push_back(id);
+            if is_canonical_biped_bone(id) || is_canonical_finger_bone(id) {
+                if allowed_extended.insert(id) {
+                    queue.push_back(id);
+                }
+            } else {
+                explicit_non_canonical.insert(id);
             }
         } else if let Ok(raw_id) = name.trim().parse::<u16>() {
-            if !is_canonical_biped_bone(raw_id) {
+            if is_canonical_biped_bone(raw_id) || is_canonical_finger_bone(raw_id) {
+                if allowed_extended.insert(raw_id) {
+                    queue.push_back(raw_id);
+                }
+            } else {
                 explicit_non_canonical.insert(raw_id);
-            } else if allowed_canonical.insert(raw_id) {
-                queue.push_back(raw_id);
             }
         } else if !name.trim().is_empty() {
             explicit_non_canonical.insert(resolve_bone_id(name.trim()));
@@ -1229,20 +1322,23 @@ pub fn filter_pose_overrides_by_mask(
 
     if spec.include_children {
         while let Some(id) = queue.pop_front() {
-            for &child in canonical_bone_children(id) {
-                if allowed_canonical.insert(child) {
+            for &child in extended_bone_children(id) {
+                if allowed_extended.insert(child) {
                     queue.push_back(child);
                 }
             }
         }
     }
 
-    // Only allow implicit non-canonical secondary/physics bones when the mask spans the full
-    // body (`SKEL_ROOT` or `SKEL_Pelvis`) with `include_children = true` and
+    // Facial animation bones descend from `SKEL_Head` and are animation tracks (not cloth/hair).
+    let allow_facial_children = spec.include_children && allowed_extended.contains(&SKEL_HEAD);
+
+    // Only allow implicit non-animation cloth/hair/physics helper bones when the mask spans the
+    // full body (`SKEL_ROOT` or `SKEL_Pelvis`) with `include_children = true` and
     // `preserve_cloth_hair = false`. Specific limb masks (e.g. `SKEL_R_UpperArm`) must NOT
-    // leak unrelated non-canonical facial/cloth/hair bones unless explicitly listed.
+    // leak unrelated facial/cloth/hair bones unless explicitly listed.
     let is_full_body_mask =
-        allowed_canonical.contains(&SKEL_ROOT) || allowed_canonical.contains(&SKEL_PELVIS);
+        allowed_extended.contains(&SKEL_ROOT) || allowed_extended.contains(&SKEL_PELVIS);
     let allow_secondary_children = !spec.preserve_cloth_hair
         && spec.include_children
         && is_full_body_mask;
@@ -1250,16 +1346,19 @@ pub fn filter_pose_overrides_by_mask(
     poses
         .into_iter()
         .filter(|pose| {
-            if !is_canonical_biped_bone(pose.bone_id) {
-                if explicit_non_canonical.contains(&pose.bone_id) {
-                    return true;
-                }
-                if spec.preserve_cloth_hair {
-                    return false;
-                }
-                return allow_secondary_children;
+            if explicit_non_canonical.contains(&pose.bone_id) {
+                return true;
             }
-            allowed_canonical.contains(&pose.bone_id)
+            if is_canonical_biped_bone(pose.bone_id) || is_canonical_finger_bone(pose.bone_id) {
+                return allowed_extended.contains(&pose.bone_id);
+            }
+            if is_known_facial_bone_id(pose.bone_id) {
+                return allow_facial_children;
+            }
+            if spec.preserve_cloth_hair {
+                return false;
+            }
+            allow_secondary_children
         })
         .collect()
 }
@@ -1938,5 +2037,125 @@ mod tests {
         let one_shot = linearly_upsampled_swing(9, 2, false);
         assert!(one_shot.smoothed_through_keys(4).is_ok());
         assert!(one_shot.smoothed_through_keys(3).is_err());
+    }
+
+    #[test]
+    fn default_full_body_and_hand_masks_preserve_finger_and_facial_tracks() {
+        use crate::manifest::BoneMaskMode;
+        use backlot_bridge::bones::{
+            SKEL_HEAD, SKEL_L_FINGER10, SKEL_R_FINGER10, SKEL_R_FINGER11, SKEL_R_HAND, SKEL_ROOT,
+        };
+
+        let jaw_a = resolve_bone_id("FACIAL_jaw");
+        let jaw_b = resolve_bone_id("FACIAL_C_Jaw");
+        let jaw_c = resolve_bone_id("FB_Jaw_000");
+        let cloth_id = 9999u16;
+        let pose = |bone_id| BonePoseOverride {
+            bone_id,
+            local_translation: None,
+            local_rotation: Some([0.0, 0.0, 0.0, 1.0]),
+            local_scale: None,
+            weight: 1.0,
+        };
+        let poses = vec![
+            pose(SKEL_ROOT),
+            pose(SKEL_HEAD),
+            pose(SKEL_R_HAND),
+            pose(SKEL_R_FINGER10),
+            pose(SKEL_R_FINGER11),
+            pose(SKEL_L_FINGER10),
+            pose(jaw_a),
+            pose(jaw_b),
+            pose(jaw_c),
+            pose(cloth_id),
+        ];
+
+        // Default full-body mask (`preserve_cloth_hair = true`) must keep fingers & face, strip cloth.
+        let full_body = BoneMaskSpec {
+            mode: BoneMaskMode::Override,
+            bones: vec!["SKEL_ROOT".into()],
+            include_children: true,
+            preserve_cloth_hair: true,
+        };
+        let filtered_full: Vec<u16> = filter_pose_overrides_by_mask(poses.clone(), Some(&full_body))
+            .into_iter()
+            .map(|p| p.bone_id)
+            .collect();
+        assert!(filtered_full.contains(&SKEL_R_FINGER10));
+        assert!(filtered_full.contains(&SKEL_R_FINGER11));
+        assert!(filtered_full.contains(&SKEL_L_FINGER10));
+        assert!(filtered_full.contains(&jaw_a));
+        assert!(filtered_full.contains(&jaw_b));
+        assert!(filtered_full.contains(&jaw_c));
+        assert!(!filtered_full.contains(&cloth_id));
+
+        // Naming a finger directly in a hand mask must keep it (and its distal children), without leaking face or cloth.
+        let finger_mask = BoneMaskSpec {
+            mode: BoneMaskMode::Override,
+            bones: vec!["SKEL_R_Finger10".into()],
+            include_children: true,
+            preserve_cloth_hair: true,
+        };
+        let filtered_finger: Vec<u16> =
+            filter_pose_overrides_by_mask(poses, Some(&finger_mask))
+                .into_iter()
+                .map(|p| p.bone_id)
+                .collect();
+        assert_eq!(filtered_finger, vec![SKEL_R_FINGER10, SKEL_R_FINGER11]);
+    }
+
+    #[test]
+    fn integrate_root_motion_interval_is_invariant_across_30hz_and_60hz() {
+        let clip = Bclip {
+            header: BclipHeader {
+                version: BCLIP_VERSION,
+                flags: BclipFlags::HAS_ROOT_MOTION,
+                fps: 30,
+                bone_count: 1,
+                frame_count: 16,
+                marker_count: 0,
+                reserved: 0,
+                duration_ms: 500,
+                clip_id_hash: fnv1a_64(b"rm_fps_inv"),
+            },
+            tracks: vec![BclipTrack {
+                bone_id: SKEL_ROOT,
+                translations: Some(vec![[0.0, 0.0, 0.0]; 16]),
+                rotations: None,
+            }],
+            root_motion: Some(
+                (0..16)
+                    .map(|i| RootMotionSample {
+                        delta_m: [0.0, -0.05 - 0.005 * (i as f32), 0.0],
+                        delta_yaw_deg: 1.5,
+                    })
+                    .collect(),
+            ),
+            markers: Vec::new(),
+        };
+
+        let integrate_at_hz = |ticks: usize| -> (Vec3, f32) {
+            let dt = 0.5 / (ticks as f32);
+            let mut prev_t = None;
+            let mut total_d = Vec3::ZERO;
+            let mut total_yaw = 0.0f32;
+            for step in 1..=ticks {
+                let curr_t = (step as f32) * dt;
+                if let Some(rm) = clip.integrate_root_motion_interval(prev_t, curr_t, false) {
+                    total_d += Vec3::from_array(rm.delta_m);
+                    total_yaw += rm.delta_yaw_deg;
+                }
+                prev_t = Some(curr_t);
+            }
+            (total_d, total_yaw)
+        };
+
+        let (d30, y30) = integrate_at_hz(15);
+        let (d60, y60) = integrate_at_hz(30);
+        let (d120, y120) = integrate_at_hz(60);
+        assert!((d30 - d60).length() < 1e-4, "30Hz={d30:?} vs 60Hz={d60:?}");
+        assert!((d60 - d120).length() < 1e-4, "60Hz={d60:?} vs 120Hz={d120:?}");
+        assert!((y30 - y60).abs() < 1e-3, "yaw 30Hz={y30} vs 60Hz={y60}");
+        assert!((y60 - y120).abs() < 1e-3, "yaw 60Hz={y60} vs 120Hz={y120}");
     }
 }

@@ -218,7 +218,14 @@ pub fn is_posture_foot_lock_eligible(
 ) -> bool {
     if matches!(
         posture_hint,
-        Some(PostureState::Seated | PostureState::Prone | PostureState::Elevated)
+        Some(
+            PostureState::Seated
+                | PostureState::Prone
+                | PostureState::Supine
+                | PostureState::AllFours
+                | PostureState::SideLying
+                | PostureState::Elevated
+        )
     ) {
         return false;
     }
@@ -233,6 +240,141 @@ pub fn is_posture_foot_lock_eligible(
         }
     }
     true
+}
+
+/// Multi-point surface support plan for non-standing postures keeping the RAGE entity upright
+/// while carrying posture elevation and tilt through the pelvis/root bone (`F3` Decision 2).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PostureSupportPlan {
+    pub posture: PostureState,
+    /// Target pelvis world Z offset relative to the actor's root Z (`surface_height_m + clearance`).
+    pub pelvis_target_z_rel_root_m: f32,
+    /// Delta Z to shift the actor's pelvis onto the supporting surface (`>= 0.0` for raised furniture).
+    pub surface_pelvis_delta_z_m: f32,
+    /// Upright-entity root/pelvis tilt orientation (`[x, y, z, w]` in `z_up_rh`).
+    pub root_tilt_quat: [f32; 4],
+    /// Canonical bones acting as contact supports against the surface.
+    pub support_bones: &'static [u16],
+}
+
+/// Compute posture-aware multi-point surface support and upright-entity root-bone tilt for `posture`
+/// resting on a surface at `surface_height_m` above ground (`0.0` = floor, `0.45` = bench, `0.55` = bed).
+pub fn compute_posture_surface_support(
+    posture: PostureState,
+    skel: SkeletonMetrics,
+    surface_height_m: f32,
+) -> PostureSupportPlan {
+    use backlot_bridge::bones::{
+        SKEL_L_CALF, SKEL_L_FOOT, SKEL_L_HAND, SKEL_PELVIS, SKEL_R_CALF, SKEL_R_FOOT, SKEL_R_HAND,
+        SKEL_SPINE2, SKEL_SPINE3,
+    };
+
+    let surf_z = if surface_height_m.is_finite() {
+        surface_height_m.clamp(0.0, 1.5)
+    } else {
+        0.0
+    };
+    let rest_pelvis_z = (skel.pelvis_height_mm as f32 / 1000.0).clamp(0.50, 1.30);
+    let half_pi = std::f32::consts::FRAC_PI_2;
+
+    match posture {
+        PostureState::Standing | PostureState::Wall => PostureSupportPlan {
+            posture,
+            pelvis_target_z_rel_root_m: rest_pelvis_z + surf_z,
+            surface_pelvis_delta_z_m: surf_z,
+            root_tilt_quat: Quat::IDENTITY.to_array(),
+            support_bones: &[SKEL_L_FOOT, SKEL_R_FOOT],
+        },
+        PostureState::Elevated => {
+            let elev_z = if surf_z > 0.02 { surf_z } else { 0.45 };
+            PostureSupportPlan {
+                posture,
+                pelvis_target_z_rel_root_m: rest_pelvis_z + elev_z,
+                surface_pelvis_delta_z_m: elev_z,
+                root_tilt_quat: Quat::IDENTITY.to_array(),
+                support_bones: &[SKEL_L_FOOT, SKEL_R_FOOT],
+            }
+        }
+        PostureState::Kneeling => {
+            let upper_leg = (skel.upper_leg_mm as f32 / 1000.0).clamp(0.28, 0.62);
+            let thigh_r = (skel.thigh_radius_mm.max(60) as f32 / 1000.0).clamp(0.06, 0.16);
+            let clearance = upper_leg + thigh_r;
+            let target_z = surf_z + clearance;
+            PostureSupportPlan {
+                posture,
+                pelvis_target_z_rel_root_m: target_z,
+                surface_pelvis_delta_z_m: surf_z,
+                root_tilt_quat: Quat::IDENTITY.to_array(),
+                support_bones: &[SKEL_L_CALF, SKEL_R_CALF],
+            }
+        }
+        PostureState::Seated => {
+            let lower_leg = (skel.lower_leg_mm as f32 / 1000.0).clamp(0.28, 0.60);
+            let seat_z = if surf_z > 0.05 { surf_z } else { lower_leg };
+            let glute_r = (skel.region_posterior_mm(Some("SKEL_Pelvis")) as f32 / 1000.0)
+                .clamp(0.08, 0.22);
+            let target_z = seat_z + glute_r * 0.5;
+            PostureSupportPlan {
+                posture,
+                pelvis_target_z_rel_root_m: target_z,
+                surface_pelvis_delta_z_m: (target_z - (lower_leg + glute_r * 0.5)).clamp(-0.35, 0.60),
+                root_tilt_quat: Quat::IDENTITY.to_array(),
+                support_bones: &[SKEL_PELVIS, SKEL_L_FOOT, SKEL_R_FOOT],
+            }
+        }
+        PostureState::Prone => {
+            let ant = (skel.region_anterior_mm(Some("SKEL_Pelvis")) as f32 / 1000.0)
+                .max(skel.region_anterior_mm(Some("SKEL_Spine1")) as f32 / 1000.0)
+                .max(skel.region_anterior_mm(Some("SKEL_Spine3")) as f32 / 1000.0)
+                .max(0.14)
+                + 0.02;
+            PostureSupportPlan {
+                posture,
+                pelvis_target_z_rel_root_m: surf_z + ant,
+                surface_pelvis_delta_z_m: surf_z,
+                root_tilt_quat: Quat::from_rotation_x(half_pi - 0.03).to_array(),
+                support_bones: &[SKEL_SPINE3, SKEL_PELVIS, SKEL_L_CALF, SKEL_R_CALF],
+            }
+        }
+        PostureState::Supine => {
+            let post = (skel.region_posterior_mm(Some("SKEL_Pelvis")) as f32 / 1000.0)
+                .max(skel.region_posterior_mm(Some("SKEL_Spine1")) as f32 / 1000.0)
+                .max(skel.region_posterior_mm(Some("SKEL_Spine3")) as f32 / 1000.0)
+                .max(0.14)
+                + 0.02;
+            PostureSupportPlan {
+                posture,
+                pelvis_target_z_rel_root_m: surf_z + post,
+                surface_pelvis_delta_z_m: surf_z,
+                root_tilt_quat: Quat::from_rotation_x(-half_pi + 0.03).to_array(),
+                support_bones: &[SKEL_SPINE2, SKEL_PELVIS, SKEL_L_FOOT, SKEL_R_FOOT],
+            }
+        }
+        PostureState::AllFours => {
+            let upper_leg = (skel.upper_leg_mm as f32 / 1000.0).clamp(0.32, 0.62);
+            let thigh_r = (skel.thigh_radius_mm.max(60) as f32 / 1000.0).clamp(0.06, 0.16);
+            let clearance = (upper_leg + thigh_r).clamp(0.38, 0.62);
+            PostureSupportPlan {
+                posture,
+                pelvis_target_z_rel_root_m: surf_z + clearance,
+                surface_pelvis_delta_z_m: surf_z,
+                root_tilt_quat: Quat::from_rotation_x(half_pi - 0.12).to_array(),
+                support_bones: &[SKEL_L_HAND, SKEL_R_HAND, SKEL_L_CALF, SKEL_R_CALF],
+            }
+        }
+        PostureState::SideLying => {
+            let hip_half = (skel.hip_width_mm.max(260) as f32 / 2000.0).clamp(0.13, 0.28) + 0.02;
+            let q = (Quat::from_rotation_y(half_pi - 0.04) * Quat::from_rotation_x(0.08))
+                .normalize();
+            PostureSupportPlan {
+                posture,
+                pelvis_target_z_rel_root_m: surf_z + hip_half,
+                surface_pelvis_delta_z_m: surf_z,
+                root_tilt_quat: q.to_array(),
+                support_bones: &[SKEL_PELVIS, SKEL_SPINE3],
+            }
+        }
+    }
 }
 
 /// Apply Schmitt hysteresis + persistent ground-plane (zero-lift) window locking +
@@ -369,7 +511,14 @@ pub fn extract_foot_lock_curve(
 
     if matches!(
         posture_hint,
-        Some(PostureState::Seated | PostureState::Prone | PostureState::Elevated)
+        Some(
+            PostureState::Seated
+                | PostureState::Prone
+                | PostureState::Supine
+                | PostureState::AllFours
+                | PostureState::SideLying
+                | PostureState::Elevated
+        )
     ) {
         return FootLockCurve {
             clip_id_hash: bclip.header.clip_id_hash,

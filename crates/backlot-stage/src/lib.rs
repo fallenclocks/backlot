@@ -90,7 +90,8 @@ pub use body_profile::{
     BodyMetricsDeltaMm, BodyMetricsMmSpec, BodyProfileError, BodyProfileMatch, BodyProfileMeta,
     BodyProfileRegistry, BodyProfileSpec, BodyProfileTier, BoneNameOrList, CustomLandmarkSpec,
     DirectionalBodyMetricsMm, GarmentRefitConfig, GarmentRefitMode, GarmentRefitParams,
-    ResolvedBodyProfile, SoftTissueClusterBinding, SoftTissueProfileSpec,
+    ResolvedBodyProfile, RuntimeAppearanceSurface, RuntimeSocketOverride,
+    SoftTissueClusterBinding, SoftTissueProfileSpec,
     SoftTissueRegionPreset, WeightMorphSpec, AUX_ROLE_BELLY, AUX_ROLE_CHEST_L, AUX_ROLE_CHEST_R,
     AUX_ROLE_CLOTH_HAIR, AUX_ROLE_GENITAL_CHAIN, AUX_ROLE_GLUTE_L, AUX_ROLE_GLUTE_R,
     AUX_ROLE_LABIA_L, AUX_ROLE_LABIA_R, AUX_ROLE_PELVIS_RING_BOT, AUX_ROLE_PELVIS_RING_L,
@@ -101,12 +102,12 @@ pub use body_profile::{
 pub use body_proxy::{
     apply_contact_rules_to_expected, build_actor_torso_ellipsoids,
     build_actor_torso_ellipsoids_with_directional, capsule_vs_capsule, capsule_vs_ellipsoid,
-    check_actor_pair_penetrations, compute_bidirectional_yield_pushout, ellipsoid_vs_ellipsoid,
-    ground_penetration_mm, push_limb_pole_out_of_torso, refine_contact_with_local_sdf,
-    resolve_body_volume_for_actor, resolve_node_contact_rules,
-    target_bone_or_socket_to_proxy_parts, target_bone_or_socket_to_proxy_parts_for_actor,
-    ActorBodyVolume, ExpectedContact, OrientedCapsule, OrientedEllipsoid, PenetrationSample,
-    VolumePairContact,
+    check_actor_pair_penetrations, check_actor_self_collisions,
+    compute_bidirectional_yield_pushout, ellipsoid_vs_ellipsoid, ground_penetration_mm,
+    push_limb_pole_out_of_torso, refine_contact_with_local_sdf, resolve_body_volume_for_actor,
+    resolve_node_contact_rules, target_bone_or_socket_to_proxy_parts,
+    target_bone_or_socket_to_proxy_parts_for_actor, ActorBodyVolume, ExpectedContact,
+    OrientedCapsule, OrientedEllipsoid, PenetrationSample, VolumePairContact,
 };
 pub use body_swap::{
     exposed_body_slots_from_garments, ActorBodySwapRecord, BodySwapDecision,
@@ -129,7 +130,7 @@ pub use corridor::{
     sample_tapered_probe_radius_at_station, select_best_corridor, solve_corridor_contact,
     solve_corridor_contact_extended, solve_corridor_contact_scaled,
     solve_corridor_contact_tapered, solve_corridor_contact_with_funnel, ChainProbeGeometry,
-    CorridorBiomechanics, CorridorCandidate, CorridorConeHysteresisConfig,
+    CorridorBiomechanics, CorridorCandidate, CorridorCaptureState, CorridorConeHysteresisConfig,
     CorridorContactTelemetry, CorridorExtendedOptions, CorridorExtendedOutput,
     CorridorFunnelConfig, CorridorGeometry, CorridorHysteresisState, CorridorSelectionConfig,
     CorridorSelectionResult, CorridorSolveInput, CorridorSolveOutput, DepthWaypoint,
@@ -173,10 +174,11 @@ pub use garment::{
 pub use grasp::*;
 pub use grounding::{
     build_foot_ground_probes, clamp_ankle_tilt_quat, compute_anti_clip_pushback_m,
-    extract_foot_lock_curve, is_posture_foot_lock_eligible, resolve_dual_foot_probe,
-    root_snap_needs_cloth_reset, should_disable_native_leg_ik, solve_paired_slope_placement,
-    ActorGroundingState, FootLockCache, FootLockCurve, FootPlantLatch, GroundingSolution,
-    LiveFootChannel, PairedSlopePlacement, PelvisDropSpring, ResolvedFootGround,
+    compute_posture_surface_support, extract_foot_lock_curve, is_posture_foot_lock_eligible,
+    resolve_dual_foot_probe, root_snap_needs_cloth_reset, should_disable_native_leg_ik,
+    solve_paired_slope_placement, ActorGroundingState, FootLockCache, FootLockCurve,
+    FootPlantLatch, GroundingSolution, LiveFootChannel, PairedSlopePlacement, PelvisDropSpring,
+    PostureSupportPlan, ResolvedFootGround,
     CLOTH_RESET_ROOT_SNAP_M, DEFAULT_FOOT_LOCK_CACHE_CAP, FOOT_LATCH_MAX_HORIZONTAL_DRIFT_M,
     FOOT_LOCK_ENTER_HEIGHT_M, FOOT_LOCK_ENTER_VXY_MPS, FOOT_LOCK_ENTER_VZ_MPS,
     FOOT_LOCK_EXIT_HEIGHT_M, FOOT_LOCK_EXIT_VXY_MPS, FOOT_LOCK_EXIT_VZ_MPS,
@@ -212,7 +214,8 @@ pub use interaction_mesh::{
     InteractionNode, SurfaceObstacleBarrier, SurfaceProbeSample, TetVolumeCell,
 };
 pub use linter::{
-    lint_manifest, lint_manifest_with_bone_masks, lint_pack_set, LintIssue, LintSeverity,
+    lint_manifest, lint_manifest_in_dir, lint_manifest_with_bone_masks, lint_pack_set, LintIssue,
+    LintSeverity,
 };
 pub use local_sdf::{
     LocalSdfError, LocalSdfGrid, LocalSdfHeader, LocalSdfLibrary, LocalSdfSample,
@@ -283,7 +286,13 @@ pub use runner::{
     eval_conditions, find_posture_transition_path, resolve_active_override,
     resolve_actor_bone_or_socket, resolve_actor_bone_or_socket_for_actor, resolve_camera_preset,
     sample_weight_curve, ActiveScene, ActiveSceneInfo, ActiveWindow, CorridorBodyRegion,
-    ScenePhase, SceneRunner,
+    MicroSolveHooks, MicroSolveIntent, MicroSolvePreIkHint, MicroSolveSocketPose, ScenePhase,
+    SceneRunner, MICRO_INTERACT_CONTACT_ANAL, MICRO_INTERACT_CONTACT_CHEST,
+    MICRO_INTERACT_CONTACT_ORAL, MICRO_INTERACT_CONTACT_VAGINAL, MICRO_INTERACT_FOREPLAY_ONLY,
+    MICRO_INTERACT_OVERRIDE_MICRO, MICRO_INTERACT_STRIP_LOWER, MICRO_INTERACT_STRIP_UPPER,
+    MICRO_PHASE_GARMENT_CHANGE, MICRO_PHASE_SCENE_EXIT, MICRO_PHASE_STAGE_CHANGE,
+    MICRO_PHASE_STAGE_ENTER, MICRO_PHASE_TICK, PRE_IK_MAX_PELVIS_DELTA_M,
+    PRE_IK_MAX_PELVIS_PITCH_RAD,
 };
 pub use snapshot::{
     AnimStreamLedger, DictRefCount, ManifestManager, ManifestSnapshot, SceneCatalogEntry,

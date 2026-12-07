@@ -495,15 +495,16 @@ impl GarmentRegistry {
         body_part: &str,
     ) -> f32 {
         let slots: &[GarmentSlot] = match body_part {
-            "chest" | "belly" | "l_upper_arm" | "r_upper_arm" | "l_forearm" | "r_forearm" => {
+            "chest" | "l_breast" | "r_breast" | "belly" | "l_upper_arm" | "r_upper_arm"
+            | "l_forearm" | "r_forearm" => {
                 &[GarmentSlot::Outerwear, GarmentSlot::Top, GarmentSlot::UnderTop]
             }
-            "pelvis" | "l_thigh" | "r_thigh" | "l_calf" | "r_calf" => {
+            "pelvis" | "l_glute" | "r_glute" | "l_thigh" | "r_thigh" | "l_calf" | "r_calf" => {
                 &[GarmentSlot::Bottom, GarmentSlot::UnderBottom]
             }
             "l_foot" | "r_foot" => &[GarmentSlot::Footwear],
             "l_hand" | "r_hand" => &[GarmentSlot::Gloves],
-            "head" => &[GarmentSlot::Hat, GarmentSlot::Eyewear, GarmentSlot::Mask],
+            "head" | "neck" => &[GarmentSlot::Hat, GarmentSlot::Eyewear, GarmentSlot::Mask],
             _ => &[],
         };
 

@@ -4234,6 +4234,7 @@ fn check_epic18_elliptical_pre_entry_funnel() -> Result<String, String> {
         keep_out_normal_local: Some([0.0, 0.0, -1.0]),
         keep_out_clearance_m: 0.02,
         entry_yield_threshold: 0.20,
+        radial_capture_radius_m: 0.0,
     };
     let mut state = CorridorHysteresisState::default();
     let out = solve_corridor_contact_with_funnel(&input, &opts, Some(&funnel), Some(&mut state));

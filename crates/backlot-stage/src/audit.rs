@@ -360,7 +360,11 @@ pub fn resolve_scene_profile(
             .iter()
             .any(|n| n.posture_in == Some(p) || n.posture_out == Some(p))
     };
-    if has_posture(PostureState::Prone) {
+    if has_posture(PostureState::Prone)
+        || has_posture(PostureState::Supine)
+        || has_posture(PostureState::SideLying)
+        || has_posture(PostureState::AllFours)
+    {
         return AuditSceneProfile::Prone;
     }
     if has_posture(PostureState::Seated) {
@@ -702,10 +706,15 @@ fn evaluate_pose_rom(
         record("right_elbow", deg, budgets.min_elbow_flex_deg, budgets.max_elbow_flex_deg);
     }
 
-    // Knees [0, min(145, max_knee_flex + 1)] for standing/wall/elevated; full cap for kneeling/seated/prone.
+    // Knees [0, min(145, max_knee_flex + 1)] for standing/wall/elevated; full cap for kneeling/seated/lying/all-fours.
     let knee_max = if matches!(
         pose.posture,
-        PostureState::Seated | PostureState::Kneeling | PostureState::Prone
+        PostureState::Seated
+            | PostureState::Kneeling
+            | PostureState::Prone
+            | PostureState::Supine
+            | PostureState::AllFours
+            | PostureState::SideLying
     ) {
         budgets.max_knee_flex_cap_deg
     } else {

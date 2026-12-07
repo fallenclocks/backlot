@@ -421,9 +421,11 @@ pub const fn deform_region_mask_for_corridor_region(region: CorridorBodyRegion) 
 pub fn deform_region_mask_for_part(part: &str) -> u32 {
     match part.trim().to_ascii_lowercase().as_str() {
         "head" | "neck" | "face" | "mouth" => DEFORM_REGION_HEAD_FACE,
-        "chest" | "torso" => DEFORM_REGION_TORSO_CHEST,
+        "chest" | "torso" | "l_breast" | "r_breast" => DEFORM_REGION_TORSO_CHEST,
         "belly" | "abdomen" | "waist" => DEFORM_REGION_BELLY,
-        "pelvis" | "groin" | "hip" | "glute" | "l_thigh" | "r_thigh" => DEFORM_REGION_PELVIS_LOWER,
+        "pelvis" | "groin" | "hip" | "glute" | "l_glute" | "r_glute" | "l_thigh" | "r_thigh" => {
+            DEFORM_REGION_PELVIS_LOWER
+        }
         "l_upper_arm" | "l_forearm" | "l_hand" | "r_upper_arm" | "r_forearm" | "r_hand"
         | "l_calf" | "l_foot" | "r_calf" | "r_foot" => DEFORM_REGION_LIMB,
         _ => DEFORM_REGION_ALL,

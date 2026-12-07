@@ -31,7 +31,7 @@ use backlot_cast::{
     load_sidecar, save_sidecar_atomic, ActorSim, CustomMeterState, SimProposal,
 };
 use backlot_stage::{
-    lint_manifest, load_packs_from_dir, parse_manifest_toml, solve_pair_alignment_probe,
+    lint_manifest_in_dir, load_packs_from_dir, parse_manifest_toml, solve_pair_alignment_probe,
     AlignmentProbeReport, Bclip, LintSeverity, ManifestManager, SceneRunner,
 };
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
@@ -310,7 +310,8 @@ fn cmd_lint(args: &[String], format: OutputFormat) -> ExitCode {
         }
     };
 
-    let issues = lint_manifest(&manifest);
+    let pack_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let issues = lint_manifest_in_dir(&manifest, pack_dir);
     if issues.is_empty() {
         report.push(Diagnostic {
             code: "I0200".into(),

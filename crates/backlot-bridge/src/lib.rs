@@ -23,12 +23,14 @@ pub mod veh_context;
 
 pub use bones::{
     bone_id_to_name, bone_name_to_id, bone_parent_id, canonical_bone_children,
-    default_biped_bones, default_biped_local_bones, extended_bone_parent_id,
-    is_canonical_biped_bone, is_canonical_extended_bone, is_canonical_finger_bone,
-    is_canonical_prop_socket, limb_chain_bone_ids, resolve_bone_id,
+    default_biped_bones, default_biped_local_bones, extended_bone_children,
+    extended_bone_parent_id, is_animation_bone, is_canonical_biped_bone,
+    is_canonical_extended_bone, is_canonical_finger_bone, is_canonical_prop_socket,
+    is_facial_bone_name, is_known_facial_bone_id, limb_chain_bone_ids, resolve_bone_id,
     retarget_tpose_overrides_to_default_biped, solve_fk_world_bones,
     solve_fk_world_bones_layered, solve_fk_world_bones_with_mode, RetargetLimbSpec,
-    RetargetRigProfile, BIPED_V1_PARENTS, PH_L_HAND, PH_R_HAND, RAGE9_BIPED_V1_BONES,
+    RetargetRigProfile, BIPED_V1_PARENTS, KNOWN_FACIAL_BONE_NAMES, PH_L_HAND, PH_R_HAND,
+    RAGE9_BIPED_V1_BONES,
     RAGE9_BIPED_V1_EXTENDED_BONES, RAGE9_BIPED_V1_FINGER_BONES, RAGE9_BIPED_V1_PROP_SOCKETS,
     SKEL_L_FINGER00, SKEL_L_FINGER01, SKEL_L_FINGER02, SKEL_L_FINGER10, SKEL_L_FINGER11,
     SKEL_L_FINGER12, SKEL_L_FINGER13, SKEL_L_FINGER20, SKEL_L_FINGER21, SKEL_L_FINGER22,

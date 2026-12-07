@@ -24,12 +24,18 @@ use crate::{
     snapshot::ManifestSnapshot,
 };
 
-/// Canonical body-proxy part names exposed by [`ActorBodyVolume`] (3 torso ellipsoids + 13 capsules).
-pub const CANONICAL_BODY_PROXY_PARTS: [&str; 16] = [
+/// Canonical body-proxy part names exposed by [`ActorBodyVolume`] (3 torso + 4 breast/glute
+/// ellipsoids + 14 head/neck/limb/hand/foot capsules).
+pub const CANONICAL_BODY_PROXY_PARTS: [&str; 21] = [
     "pelvis",
     "belly",
     "chest",
+    "l_breast",
+    "r_breast",
+    "l_glute",
+    "r_glute",
     "head",
+    "neck",
     "l_upper_arm",
     "l_forearm",
     "l_hand",
@@ -62,13 +68,18 @@ pub const fn limb_part_names(limb: LimbSlot) -> (&'static str, &'static str) {
 /// Map a canonical (or recognized extra) skeleton bone name to matching body-proxy part names (primary region first).
 pub fn target_bone_to_proxy_parts(bone_name: Option<&str>) -> &'static [&'static str] {
     match bone_name {
-        Some("SKEL_Head" | "SKEL_Neck_1") => &["head"],
+        Some("SKEL_Head") => &["head"],
+        Some("SKEL_Neck_1") => &["neck", "head"],
         Some(b) if b.starts_with("FACIAL_") => &["head"],
         Some("SKEL_Spine3" | "SKEL_Spine2" | "SKEL_L_Clavicle" | "SKEL_R_Clavicle") => {
             &["chest", "belly"]
         }
         Some("SKEL_Spine0" | "SKEL_Spine1") => &["belly", "chest"],
         Some("SKEL_Pelvis") => &["pelvis"],
+        Some("AUX_chest_L" | "@role:aux.chest_l") => &["l_breast", "chest"],
+        Some("AUX_chest_R" | "@role:aux.chest_r") => &["r_breast", "chest"],
+        Some("AUX_glute_L" | "@role:aux.glute_l") => &["l_glute", "pelvis"],
+        Some("AUX_glute_R" | "@role:aux.glute_r") => &["r_glute", "pelvis"],
         Some("SKEL_L_UpperArm") => &["l_upper_arm", "chest"],
         Some("SKEL_L_Forearm") => &["l_forearm"],
         Some("SKEL_L_Hand") => &["l_hand"],
@@ -92,7 +103,12 @@ fn canonical_proxy_part_slice(part: &str) -> Option<&'static [&'static str]> {
         "pelvis" => Some(&["pelvis"]),
         "belly" => Some(&["belly"]),
         "chest" => Some(&["chest"]),
+        "l_breast" => Some(&["l_breast"]),
+        "r_breast" => Some(&["r_breast"]),
+        "l_glute" => Some(&["l_glute"]),
+        "r_glute" => Some(&["r_glute"]),
         "head" => Some(&["head"]),
+        "neck" => Some(&["neck"]),
         "l_upper_arm" => Some(&["l_upper_arm"]),
         "l_forearm" => Some(&["l_forearm"]),
         "l_hand" => Some(&["l_hand"]),
@@ -147,6 +163,16 @@ pub struct OrientedCapsule {
     pub radius: f32,
 }
 
+impl Default for OrientedCapsule {
+    fn default() -> Self {
+        Self {
+            start: [0.0; 3],
+            end: [0.0; 3],
+            radius: 0.01,
+        }
+    }
+}
+
 /// World-space oriented anisotropic ellipsoid volume (`center`, `[x, y, z, w]` `rotation`, and
 /// semi-axes `radii = [rx, ry, rz]` in meters).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -154,6 +180,16 @@ pub struct OrientedEllipsoid {
     pub center: [f32; 3],
     pub rotation: [f32; 4],
     pub radii: [f32; 3],
+}
+
+impl Default for OrientedEllipsoid {
+    fn default() -> Self {
+        Self {
+            center: [0.0; 3],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            radii: [0.01; 3],
+        }
+    }
 }
 
 /// Exact proximity/penetration contact result between two 3D body proxy volumes.
@@ -180,7 +216,17 @@ pub struct ActorBodyVolume {
     pub pelvis: OrientedEllipsoid,
     pub belly: OrientedEllipsoid,
     pub chest: OrientedEllipsoid,
+    #[serde(default)]
+    pub l_breast: OrientedEllipsoid,
+    #[serde(default)]
+    pub r_breast: OrientedEllipsoid,
+    #[serde(default)]
+    pub l_glute: OrientedEllipsoid,
+    #[serde(default)]
+    pub r_glute: OrientedEllipsoid,
     pub head: OrientedCapsule,
+    #[serde(default)]
+    pub neck: OrientedCapsule,
     pub l_upper_arm: OrientedCapsule,
     pub l_forearm: OrientedCapsule,
     pub l_hand: OrientedCapsule,
@@ -602,6 +648,7 @@ impl ActorBodyVolume {
         };
 
         let fb = rig.root;
+        let (p_spine3, _) = bone_pos_rot(&rig.bones, SKEL_SPINE3, fb);
         let (p_neck, _) = bone_pos_rot(&rig.bones, SKEL_NECK_1, fb);
         let (p_head, r_head) = bone_pos_rot(&rig.bones, SKEL_HEAD, fb);
 
@@ -652,6 +699,67 @@ impl ActorBodyVolume {
             end: (p_head + r_head * Vec3::new(0.0, 0.0, 0.08)).to_array(),
             radius: 0.095,
         };
+        let neck_r = (arm_r * 1.15).clamp(0.045, 0.075);
+        let neck = OrientedCapsule {
+            start: p_spine3.to_array(),
+            end: p_neck.to_array(),
+            radius: neck_r,
+        };
+
+        // Dedicated anatomical breast & glute soft-tissue ellipsoids derived from directional
+        // chest/pelvis metrics and nested cleanly along the anterior chest (-Y) and posterior
+        // pelvis (+Y) envelopes so hand/torso contacts can target them individually.
+        let chest_q = Quat::from_xyzw(
+            chest.rotation[0],
+            chest.rotation[1],
+            chest.rotation[2],
+            chest.rotation[3],
+        )
+        .normalize();
+        let chest_center = Vec3::from_array(chest.center);
+        let breast_rx = (chest.radii[0] * 0.44).clamp(0.045, 0.11);
+        let breast_ry = (chest.radii[1] * 0.42).clamp(0.035, 0.10);
+        let breast_rz = (chest.radii[2] * 0.48).clamp(0.045, 0.10);
+        let breast_x_off = (chest.radii[0] * 0.46).clamp(0.06, 0.12);
+        let breast_y_off = -(chest.radii[1] - breast_ry).max(0.02);
+        let l_breast = OrientedEllipsoid {
+            center: (chest_center + chest_q * Vec3::new(breast_x_off, breast_y_off, -0.015))
+                .to_array(),
+            rotation: chest.rotation,
+            radii: [breast_rx, breast_ry, breast_rz],
+        };
+        let r_breast = OrientedEllipsoid {
+            center: (chest_center + chest_q * Vec3::new(-breast_x_off, breast_y_off, -0.015))
+                .to_array(),
+            rotation: chest.rotation,
+            radii: [breast_rx, breast_ry, breast_rz],
+        };
+
+        let pelvis_q = Quat::from_xyzw(
+            pelvis.rotation[0],
+            pelvis.rotation[1],
+            pelvis.rotation[2],
+            pelvis.rotation[3],
+        )
+        .normalize();
+        let pelvis_center = Vec3::from_array(pelvis.center);
+        let glute_rx = (pelvis.radii[0] * 0.48).clamp(0.06, 0.13);
+        let glute_ry = (pelvis.radii[1] * 0.48).clamp(0.045, 0.12);
+        let glute_rz = (pelvis.radii[2] * 0.65).clamp(0.06, 0.13);
+        let glute_x_off = (pelvis.radii[0] * 0.46).clamp(0.065, 0.13);
+        let glute_y_off = (pelvis.radii[1] - glute_ry).max(0.02);
+        let l_glute = OrientedEllipsoid {
+            center: (pelvis_center + pelvis_q * Vec3::new(glute_x_off, glute_y_off, -0.02))
+                .to_array(),
+            rotation: pelvis.rotation,
+            radii: [glute_rx, glute_ry, glute_rz],
+        };
+        let r_glute = OrientedEllipsoid {
+            center: (pelvis_center + pelvis_q * Vec3::new(-glute_x_off, glute_y_off, -0.02))
+                .to_array(),
+            rotation: pelvis.rotation,
+            radii: [glute_rx, glute_ry, glute_rz],
+        };
 
         let make_hand = |p_farm: Vec3, p_hand: Vec3, r_hand: Quat| -> OrientedCapsule {
             let dir = (p_hand - p_farm).normalize_or(r_hand * Vec3::NEG_Z);
@@ -696,7 +804,12 @@ impl ActorBodyVolume {
             pelvis,
             belly,
             chest,
+            l_breast,
+            r_breast,
+            l_glute,
+            r_glute,
             head,
+            neck,
             l_upper_arm: OrientedCapsule {
                 start: p_l_uarm.to_array(),
                 end: p_l_farm.to_array(),
@@ -736,7 +849,7 @@ impl ActorBodyVolume {
         }
     }
 
-    /// Borrow all 3 named torso ellipsoids in canonical order.
+    /// Borrow all 3 core torso ellipsoids in canonical order.
     pub fn ellipsoids(&self) -> [(&'static str, &OrientedEllipsoid); 3] {
         [
             ("pelvis", &self.pelvis),
@@ -745,7 +858,20 @@ impl ActorBodyVolume {
         ]
     }
 
-    /// Borrow all 13 named head/limb/foot capsules in canonical order.
+    /// Borrow all 7 anatomical ellipsoids (3 torso + bilateral breasts & glutes).
+    pub fn all_ellipsoids(&self) -> [(&'static str, &OrientedEllipsoid); 7] {
+        [
+            ("pelvis", &self.pelvis),
+            ("belly", &self.belly),
+            ("chest", &self.chest),
+            ("l_breast", &self.l_breast),
+            ("r_breast", &self.r_breast),
+            ("l_glute", &self.l_glute),
+            ("r_glute", &self.r_glute),
+        ]
+    }
+
+    /// Borrow all 13 core head/limb/foot capsules in canonical order.
     pub fn capsules(&self) -> [(&'static str, &OrientedCapsule); 13] {
         [
             ("head", &self.head),
@@ -764,16 +890,36 @@ impl ActorBodyVolume {
         ]
     }
 
-    /// Look up a capsule volume by canonical part name.
+    /// Borrow all 14 capsules (including the dedicated `neck` capsule).
+    pub fn all_capsules(&self) -> [(&'static str, &OrientedCapsule); 14] {
+        [
+            ("head", &self.head),
+            ("neck", &self.neck),
+            ("l_upper_arm", &self.l_upper_arm),
+            ("l_forearm", &self.l_forearm),
+            ("l_hand", &self.l_hand),
+            ("r_upper_arm", &self.r_upper_arm),
+            ("r_forearm", &self.r_forearm),
+            ("r_hand", &self.r_hand),
+            ("l_thigh", &self.l_thigh),
+            ("l_calf", &self.l_calf),
+            ("l_foot", &self.l_foot),
+            ("r_thigh", &self.r_thigh),
+            ("r_calf", &self.r_calf),
+            ("r_foot", &self.r_foot),
+        ]
+    }
+
+    /// Look up a capsule volume by canonical part name (including `neck`).
     pub fn capsule_by_name(&self, name: &str) -> Option<&OrientedCapsule> {
-        self.capsules()
+        self.all_capsules()
             .into_iter()
             .find_map(|(n, c)| (n == name).then_some(c))
     }
 
-    /// Look up an ellipsoid volume by canonical part name.
+    /// Look up an ellipsoid volume by canonical part name (including breasts & glutes).
     pub fn ellipsoid_by_name(&self, name: &str) -> Option<&OrientedEllipsoid> {
-        self.ellipsoids()
+        self.all_ellipsoids()
             .into_iter()
             .find_map(|(n, e)| (n == name).then_some(e))
     }
@@ -1813,6 +1959,59 @@ pub fn check_actor_pair_penetrations(
     out
 }
 
+/// Evaluate non-adjacent anatomical self-collisions on a single [`ActorBodyVolume`]
+/// (forearms/hands against torso/head/pelvis/thighs/breasts/glutes, and cross-limb overlaps).
+pub fn check_actor_self_collisions(vol: &ActorBodyVolume) -> Vec<PenetrationSample> {
+    let mut out = Vec::new();
+    let check_cap_vs_ell = |out: &mut Vec<PenetrationSample>,
+                            cap_name: &'static str,
+                            cap: &OrientedCapsule,
+                            ell_name: &'static str,
+                            ell: &OrientedEllipsoid| {
+        let contact = capsule_vs_ellipsoid(cap, ell);
+        if contact.penetration_mm > 1.0 {
+            record_sample(out, &[], &vol.role, cap_name, &vol.role, ell_name, contact);
+        }
+    };
+    let check_cap_vs_cap = |out: &mut Vec<PenetrationSample>,
+                            a_name: &'static str,
+                            a: &OrientedCapsule,
+                            b_name: &'static str,
+                            b: &OrientedCapsule| {
+        let contact = capsule_vs_capsule(a, b);
+        if contact.penetration_mm > 1.0 {
+            record_sample(out, &[], &vol.role, a_name, &vol.role, b_name, contact);
+        }
+    };
+
+    // Forearms & hands against non-adjacent torso/breast/glute/pelvis ellipsoids and head/thighs.
+    for (name, cap) in [
+        ("l_forearm", &vol.l_forearm),
+        ("l_hand", &vol.l_hand),
+        ("r_forearm", &vol.r_forearm),
+        ("r_hand", &vol.r_hand),
+    ] {
+        for (e_name, ell) in vol.all_ellipsoids() {
+            check_cap_vs_ell(&mut out, name, cap, e_name, ell);
+        }
+        check_cap_vs_cap(&mut out, name, cap, "head", &vol.head);
+        check_cap_vs_cap(&mut out, name, cap, "l_thigh", &vol.l_thigh);
+        check_cap_vs_cap(&mut out, name, cap, "r_thigh", &vol.r_thigh);
+    }
+    // Cross-arm forearm overlap and thigh-vs-opposite-calf overlap.
+    check_cap_vs_cap(&mut out, "l_forearm", &vol.l_forearm, "r_forearm", &vol.r_forearm);
+    check_cap_vs_cap(&mut out, "l_thigh", &vol.l_thigh, "r_calf", &vol.r_calf);
+    check_cap_vs_cap(&mut out, "r_thigh", &vol.r_thigh, "l_calf", &vol.l_calf);
+
+    out.sort_by(|x, y| {
+        y.depth_mm
+            .total_cmp(&x.depth_mm)
+            .then_with(|| x.part_a.cmp(&y.part_a))
+            .then_with(|| x.part_b.cmp(&y.part_b))
+    });
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2121,6 +2320,8 @@ mod tests {
             entry_match: crate::pose_match::EntryMatchMode::None,
             inertialize_half_life_sec: None,
             intensity_rate_range: None,
+            foreplay_only: false,
+            override_procedural_micro: false,
         };
 
         let rules = resolve_node_contact_rules(&node, &profiles, Some("test"));

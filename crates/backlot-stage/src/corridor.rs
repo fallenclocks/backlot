@@ -421,6 +421,10 @@ pub struct CorridorFunnelConfig {
     /// Normalized contact/push threshold (`0.0..=1.0`) smoothly gating light surface brush
     /// deflection vs. smooth cavity opening (`0.0` = immediate legacy entry).
     pub entry_yield_threshold: f32,
+    /// Optional explicit radial capture radius in meters (`<= 0.0` = unconstrained legacy capture).
+    /// Probes outside this radius while not yet engaged transition to [`CorridorCaptureState::Missed`]
+    /// and never snap across gaps; once engaged, disengage hysteresis opens at `1.35 * radius`.
+    pub radial_capture_radius_m: f32,
 }
 
 impl CorridorFunnelConfig {
@@ -433,7 +437,8 @@ impl CorridorFunnelConfig {
             || spec.funnel_flare_ratio.is_some()
             || spec.keep_out_normal_local.is_some()
             || spec.keep_out_clearance_m.is_some()
-            || spec.entry_yield_threshold.is_some();
+            || spec.entry_yield_threshold.is_some()
+            || spec.radial_capture_radius_m.is_some();
         has_any.then(|| Self::from_socket_spec_or_default(spec))
     }
 
@@ -447,6 +452,7 @@ impl CorridorFunnelConfig {
             keep_out_normal_local: spec.keep_out_normal_local,
             keep_out_clearance_m: spec.keep_out_clearance_m.unwrap_or(0.0),
             entry_yield_threshold: spec.entry_yield_threshold.unwrap_or(0.0),
+            radial_capture_radius_m: spec.radial_capture_radius_m.unwrap_or(0.0),
         }
     }
 
@@ -459,6 +465,7 @@ impl CorridorFunnelConfig {
             && (!self.funnel_flare_ratio.is_finite() || self.funnel_flare_ratio < 1.0)
             && self.keep_out_normal_local.is_none()
             && (!self.entry_yield_threshold.is_finite() || self.entry_yield_threshold <= 1e-6)
+            && (!self.radial_capture_radius_m.is_finite() || self.radial_capture_radius_m <= 1e-6)
     }
 
     /// Resolve scaled anisotropic elliptical half-axes `(rx_m, rz_m)`, falling back to `fallback_entry_r_m`.
@@ -835,6 +842,8 @@ pub struct CorridorHysteresisState {
     pub smoothed_coop_pri_rot: Option<[f32; 4]>,
     /// Previous smoothed additive local rotation applied to whole-body spine lean (`SKEL_Spine2`).
     pub smoothed_wb_spine2_rot: Option<[f32; 4]>,
+    /// Explicit capture/engagement hysteresis state (`Missed` -> `Approaching` -> `Engaged` -> `Disengaged`).
+    pub capture_state: CorridorCaptureState,
 }
 
 impl CorridorHysteresisState {
@@ -1026,6 +1035,17 @@ pub struct ChainProbeGeometry {
     pub bend_cone_range_deg: f32,
 }
 
+/// Explicit capture hysteresis state for a contact corridor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CorridorCaptureState {
+    #[default]
+    Missed,
+    Approaching,
+    Engaged,
+    Disengaged,
+}
+
 /// Frame-level contact diagnostics emitted by [`solve_corridor_contact`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CorridorContactTelemetry {
@@ -1069,6 +1089,9 @@ pub struct CorridorContactTelemetry {
     /// scaled by `radial_strain` while in `entry_contact`.
     #[serde(default)]
     pub deep_bulge_factor: f32,
+    /// Explicit capture/engagement hysteresis state (`missed`, `approaching`, `engaged`, `disengaged`).
+    #[serde(default)]
+    pub capture_state: CorridorCaptureState,
 }
 
 /// Candidate corridor evaluated during multi-corridor aim-weighted arbitration
@@ -2013,9 +2036,45 @@ fn solve_corridor_contact_inner(
     let inv_corridor_rot = corridor_rot.inverse();
     let tip_local = inv_corridor_rot * (probe_tip_pos - corridor_pos);
 
-    let dx = if tip_local.x.is_finite() { tip_local.x } else { 0.0 };
-    let dz = if tip_local.z.is_finite() { tip_local.z } else { 0.0 };
+    let raw_dx = if tip_local.x.is_finite() { tip_local.x } else { 0.0 };
+    let raw_dz = if tip_local.z.is_finite() { tip_local.z } else { 0.0 };
     let depth_m = if tip_local.y.is_finite() { tip_local.y } else { 0.0 };
+
+    let min_depth = if input.corridor.min_depth_m.is_finite() {
+        input.corridor.min_depth_m * scale
+    } else {
+        0.0
+    };
+    let max_depth = if input.corridor.max_depth_m.is_finite() {
+        (input.corridor.max_depth_m * scale).max(min_depth)
+    } else {
+        min_depth
+    };
+    let clamped_depth_m = depth_m.clamp(min_depth, max_depth);
+
+    // 1b. Spline-following centerline & local tangent when explicit `depth_waypoints` are authored.
+    //     At `depth_m <= 0.0` (pre-entry) or without waypoints, centerline is `(0, 0)` and tangent is `+Y`.
+    let (spline_center_xz, spline_tangent_local) = if !opts.waypoints.is_empty() && depth_m > 0.0 {
+        let (sp, st) = sample_corridor_hermite_spline_at_depth(
+            opts.waypoints,
+            input.corridor.curve_bend_deg,
+            (max_depth / scale).max(0.05),
+            (clamped_depth_m / scale).max(0.0),
+        );
+        let sp_scaled = sp * scale;
+        let cx = if sp_scaled.x.is_finite() { sp_scaled.x } else { 0.0 };
+        let cz = if sp_scaled.z.is_finite() { sp_scaled.z } else { 0.0 };
+        let tan = if st.is_finite() && st.length_squared() > 1e-6 {
+            st.normalize()
+        } else {
+            Vec3::Y
+        };
+        ([cx, cz], tan)
+    } else {
+        ([0.0, 0.0], Vec3::Y)
+    };
+    let dx = raw_dx - spline_center_xz[0];
+    let dz = raw_dz - spline_center_xz[1];
 
     // 2. Lateral Centering (2 DoF) & 4. Bounded Axial Slide (1 DoF) with smooth approach attenuation.
     let radial_corr_local = -Vec3::new(dx, 0.0, dz);
@@ -2029,18 +2088,6 @@ fn solve_corridor_contact_inner(
     });
     let entry_r_mean = (entry_rx * entry_rz).sqrt().max(1e-4);
     let probe_radius = sanitize_non_neg(input.probe_radius_m, 0.0);
-
-    let min_depth = if input.corridor.min_depth_m.is_finite() {
-        input.corridor.min_depth_m * scale
-    } else {
-        0.0
-    };
-    let max_depth = if input.corridor.max_depth_m.is_finite() {
-        (input.corridor.max_depth_m * scale).max(min_depth)
-    } else {
-        min_depth
-    };
-    let clamped_depth_m = depth_m.clamp(min_depth, max_depth);
     // Approach-funnel clearance: when approaching in front of a non-negative entry plane
     // (`depth_m < 0.0 && min_depth >= 0.0`), center radially and align cone without sucking the
     // probe axially forward into the face/lips before the animation advances into the entry plane.
@@ -2059,6 +2106,7 @@ fn solve_corridor_contact_inner(
     });
 
     let corridor_inward_world = corridor_rot * Vec3::Y;
+    let _ = spline_tangent_local;
     let explicit_probe_axis = opts.probe_axis_world.and_then(|v| {
         if v.is_finite() {
             v.try_normalize().filter(|n| n.is_finite())
@@ -2117,7 +2165,28 @@ fn solve_corridor_contact_inner(
         let t = (1.0 + depth_m / entry_capture_m).clamp(0.0, 1.0);
         t * t * (3.0 - 2.0 * t)
     };
-    let approach_weight = (base_approach_weight * hemi_weight).clamp(0.0, 1.0);
+    // Optional explicit radial capture radius hysteresis (`radial_capture_radius_m > 0`).
+    // Unset (`<= 0`) preserves unconstrained legacy radial centering.
+    let radial_dist_pre = dx.hypot(dz);
+    let prev_capture_state = state
+        .as_deref()
+        .map_or(CorridorCaptureState::Missed, |s| s.capture_state);
+    let radial_capture_rejected = active_funnel
+        .filter(|f| f.radial_capture_radius_m.is_finite() && f.radial_capture_radius_m > 1e-4)
+        .is_some_and(|f| {
+            let r_cap = f.radial_capture_radius_m * scale;
+            let limit = if prev_capture_state == CorridorCaptureState::Engaged {
+                r_cap * 1.35
+            } else {
+                r_cap
+            };
+            radial_dist_pre > limit
+        });
+    let approach_weight = if radial_capture_rejected {
+        0.0
+    } else {
+        (base_approach_weight * hemi_weight).clamp(0.0, 1.0)
+    };
 
     // 3. Angular Cone Alignment (2 DoF) with optional angular hysteresis (`aim_angle_deg < hold_aim_angle_deg`).
     let current_angle_deg = probe_axis_world
@@ -2259,10 +2328,24 @@ fn solve_corridor_contact_inner(
     let yield_gate = eval_entry_yield_gate(entry_push_norm, entry_yield_threshold);
 
     let entry_contact = !approach_hemi_rejected
+        && !radial_capture_rejected
         && depth_m >= 0.0
         && depth_m <= max_depth + 0.02
         && within_entry_cross_section
         && (entry_yield_threshold <= 1e-5 || yield_gate >= 0.5);
+
+    let capture_state = if entry_contact {
+        CorridorCaptureState::Engaged
+    } else if approach_weight > 1e-4 && !radial_capture_rejected && !approach_hemi_rejected {
+        CorridorCaptureState::Approaching
+    } else if prev_capture_state == CorridorCaptureState::Engaged {
+        CorridorCaptureState::Disengaged
+    } else {
+        CorridorCaptureState::Missed
+    };
+    if let Some(st) = state.as_deref_mut() {
+        st.capture_state = capture_state;
+    }
 
     // Continuous piecewise-linear waypoint corridor radius interpolation for accurate radial_strain.
     let effective_corridor_radius =
@@ -2421,7 +2504,11 @@ fn solve_corridor_contact_inner(
                 ((xpbd_k * ax_gain_x).clamp(0.05, 1.0) + (1.0 - xpbd_k) * blend_edge).clamp(0.05, 1.0);
             let eff_kz =
                 ((xpbd_k * ax_gain_z).clamp(0.05, 1.0) + (1.0 - xpbd_k) * blend_edge).clamp(0.05, 1.0);
-            let w_common = funnel_w * hemi_weight;
+            let w_common = if radial_capture_rejected {
+                0.0
+            } else {
+                funnel_w * hemi_weight
+            };
             Vec3::new(
                 radial_corr_local.x * w_common * eff_kx,
                 0.0,
@@ -2478,7 +2565,11 @@ fn solve_corridor_contact_inner(
             .clamp(0.05, 1.0);
         let kz = ((0.65 * base_kz + 0.35 * wall_smooth) * (1.0 - entry_blend) + entry_blend)
             .clamp(0.05, 1.0);
-        let w_rad = funnel_w * hemi_weight;
+        let w_rad = if radial_capture_rejected {
+            0.0
+        } else {
+            funnel_w * hemi_weight
+        };
         Vec3::new(
             radial_corr_local.x * w_rad * kx,
             axial_corr_local.y * approach_weight,
@@ -2611,6 +2702,7 @@ fn solve_corridor_contact_inner(
             rub_intensity,
             impact_impulse,
             deep_bulge_factor,
+            capture_state,
         },
     };
 
@@ -3945,6 +4037,7 @@ mod tests {
             keep_out_normal_local: None,
             keep_out_clearance_m: 0.0,
             entry_yield_threshold: 0.0,
+            radial_capture_radius_m: 0.0,
         };
         let (rx_outer, rz_outer) = eval_elliptical_funnel_radii(0.014, 0.036, -0.12, 0.12, 3.0);
         assert!((rx_outer - 0.042).abs() < 1e-6);
@@ -4348,5 +4441,113 @@ default_opening_radii_m = [0.012, 0.026]
         let total_s = knots.last().unwrap().0;
         let (p_mid, t_mid) = eval_corridor_knots_at_depth(&knots, total_s * 0.55);
         assert!(p_mid.x > 0.01 && t_mid.is_finite() && t_mid.length() > 0.99);
+    }
+
+    #[test]
+    fn wave3_spline_following_and_radial_capture_hysteresis_states() {
+        let curved_wps = vec![
+            DepthWaypoint {
+                bone: None,
+                depth_m: 0.06,
+                offset_local: [0.0, 0.0, 0.025],
+                radius_m: None,
+                tangent_local: Some([0.0, 0.92, 0.39]),
+                corner_smoothing: Some(1.0),
+                pre_resolved_corridor_local: false,
+            },
+            DepthWaypoint {
+                bone: None,
+                depth_m: 0.12,
+                offset_local: [0.0, 0.0, 0.055],
+                radius_m: None,
+                tangent_local: Some([0.0, 0.85, 0.52]),
+                corner_smoothing: Some(1.0),
+                pre_resolved_corridor_local: false,
+            },
+        ];
+        let corridor = CorridorGeometry {
+            entry_radius_m: 0.025,
+            min_depth_m: 0.0,
+            max_depth_m: 0.14,
+            curve_bend_deg: [0.0, 0.0],
+            max_cone_deg: 25.0,
+        };
+        let opts = CorridorExtendedOptions {
+            waypoints: &curved_wps,
+            cone_hysteresis: None,
+            hand_grip: None,
+            biomechanics: None,
+            parent_scale: 1.0,
+            probe_axis_world: None,
+            probe_segment_radii_m: &[],
+        };
+        // Straight-line probe at y=0.10, z=0.0 must be pulled UP (+Z) toward the curved spline centerline!
+        let input = CorridorSolveInput {
+            corridor_world: TransformPod::IDENTITY,
+            corridor: corridor.clone(),
+            probe_base_world: TransformPod::from_glam(Vec3::new(0.0, -0.05, 0.0), Quat::IDENTITY),
+            probe_tip_world: Vec3::new(0.0, 0.10, 0.0),
+            probe_radius_m: 0.02,
+            chain: None,
+            prev_depth_m: Some(0.08),
+            dt: 1.0 / 60.0,
+            probe_yield: 1.0,
+            corridor_yield: 0.0,
+        };
+        let curved_out = solve_corridor_contact_extended(&input, &opts, None);
+        assert!(
+            curved_out.base.probe_position_correction_world.z > 0.02,
+            "curved waypoint corridor must pull probe onto elevated +Z spline centerline, got {:?}",
+            curved_out.base.probe_position_correction_world
+        );
+
+        // Explicit radial_capture_radius_m gates Missed -> Engaged -> Disengaged hysteresis.
+        let funnel = CorridorFunnelConfig {
+            radial_capture_radius_m: 0.06,
+            ..CorridorFunnelConfig::default()
+        };
+        let mut hyst = CorridorHysteresisState::default();
+        let straight_opts = CorridorExtendedOptions {
+            parent_scale: 1.0,
+            ..CorridorExtendedOptions::default()
+        };
+        // 1) Outside radial capture radius (0.12 m > 0.06 m) -> Missed, zero pull!
+        let mut cap_in = input.clone();
+        cap_in.probe_tip_world = Vec3::new(0.12, 0.03, 0.0);
+        let out_miss = solve_corridor_contact_with_funnel(
+            &cap_in,
+            &straight_opts,
+            Some(&funnel),
+            Some(&mut hyst),
+        );
+        assert_eq!(out_miss.base.telemetry.capture_state, CorridorCaptureState::Missed);
+        assert!(!out_miss.base.telemetry.entry_contact);
+        assert_eq!(out_miss.approach_weight, 0.0);
+        assert!(out_miss.base.probe_position_correction_world.length() < 1e-6);
+
+        // 2) Inside capture radius & entry cross-section -> Engaged!
+        cap_in.probe_tip_world = Vec3::new(0.01, 0.03, 0.0);
+        let out_eng = solve_corridor_contact_with_funnel(
+            &cap_in,
+            &straight_opts,
+            Some(&funnel),
+            Some(&mut hyst),
+        );
+        assert_eq!(out_eng.base.telemetry.capture_state, CorridorCaptureState::Engaged);
+        assert!(out_eng.base.telemetry.entry_contact);
+
+        // 3) Pull radially outside disengage threshold (0.06 * 1.35 = 0.081 m) -> Disengaged!
+        cap_in.probe_tip_world = Vec3::new(0.10, 0.03, 0.0);
+        let out_dis = solve_corridor_contact_with_funnel(
+            &cap_in,
+            &straight_opts,
+            Some(&funnel),
+            Some(&mut hyst),
+        );
+        assert_eq!(
+            out_dis.base.telemetry.capture_state,
+            CorridorCaptureState::Disengaged
+        );
+        assert!(!out_dis.base.telemetry.entry_contact);
     }
 }

@@ -1003,6 +1003,7 @@ mod tests {
             rub_intensity: 0.5,
             impact_impulse: 0.0,
             deep_bulge_factor: 0.80,
+            capture_state: crate::corridor::CorridorCaptureState::Engaged,
         }
     }
 
@@ -1336,6 +1337,7 @@ clusters = [
             rub_intensity: f32::NAN,
             impact_impulse: f32::NAN,
             deep_bulge_factor: f32::NAN,
+            capture_state: crate::corridor::CorridorCaptureState::Engaged,
         };
         let inp = AnatomicalSoftTissueInput {
             actor: EntityHandle::new(3, 1),
