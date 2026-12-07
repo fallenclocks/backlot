@@ -81,7 +81,7 @@ This file stops at C-ABI `v0.8`. Two later versions landed before this range wit
   - Generic `RigProfile` non-biped FK/inertialization/pose matching, `SkeletonMetrics::from_live_world_bones`, scale-proportional pelvis motion, `FirstPersonStabilizer` (`±15° @ 4 Hz` attenuation + clamped free-look), deterministic 5-stage `evaluate_pose_layer_stack_into`, and `ContentRating` (`sfw` / `mature`) + `categories`.
   - **C-ABI v0.8 & Lua 5.4 (`51` `host.*` APIs, `19` hooks):** Added `OnGarmentStateChanged` (17), `OnApproachFailed` (18), `set_scene_phase_warp`, `get_contact_telemetry`, `set_spring_bone_scale`, `set_garment_state`, `get_garment_state`, `jump_to_node` match options, `I0616` conformance check, `< 5 ms` `logs/boot_selftest.json`, Remote DevTools IPC + `/api/live-*` Studio proxy routes, `CreatorOverlayState` (`backlot-menu`), `create_starter_rig.py`, Mixamo/BVH-to-`.bclip` converter, `docs/body-wardrobe-override-guide.md`, and 4 new executable Lua cookbook recipes (Recipes 7–10).
 
-## [Unreleased] / `0.1.0-preview`
+## [0.1.0-preview]
 
 ### Added
 - **Stages 1–3 (Core Foundation):** Acyclic 12-crate Rust workspace (`backlot-scan`, `backlot-bridge`, `backlot-stage`, `backlot-cast`, `backlot-sdk`, `backlot-asi`, `backlot-cli`), `manifest.toml` parser/linter, N-actor `SceneRunner`, Two-Bone IK, posture BFS, `AlignmentNudgeStore`, 1Hz `ActorSim`, `GTASIM1` sidecars, Blender exporter (`tools/blender/backlot_export.py`), Live Studio (`127.0.0.1:7878`), and dual-OS CI.

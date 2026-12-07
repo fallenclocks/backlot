@@ -69,7 +69,7 @@ Order and exact UTF-8 names expected by both `body_mesh.rs` and Blender Shape Ke
 | `8` | `vaginal_labia_spread` | Vaginal | Bilateral outward labial rim separation on engagement |
 | `9` | `vaginal_drag_in` | Vaginal | Viscoelastic inward introitus drag on inward stroke |
 | `10` | `vaginal_evert_out` | Vaginal | Gentle introitus eversion on outward extraction |
-| `11` | `belly_bulge` | Vaginal | Smooth anterior (`-Y`) lower-abdomen contour swell at deep insertion (`normalized_depth > 0.45`) |
+| `11` | `belly_bulge` | Vaginal | Smooth anterior (`-Y`) lower-abdomen contour swell at deep insertion (`normalized_depth > 0.55`) |
 | `12` | `anal_dilate` | Anal | Radial sphincter ring & internal canal dilation |
 | `13` | `anal_drag_in` | Anal | Inward perianal puckering & rim traction on inward stroke |
 | `14` | `anal_evert_out` | Anal | Outward rolled sphincter eversion on withdrawal |
@@ -136,7 +136,7 @@ Inside **Blender 4.x / 5.3**:
    - Run `python tools/blender/test_backlot_body_kit.py` (verifies all 15 morphs, 8 materials, septum clearance, `.bmesh` v1 binary roundtrip, tamper guards, and `.bsdf` corridors) and `python tools/blender/test_backlot_export.py -k body_kit`.
    - Once wired into `crates/backlot-stage/src/lib.rs`, run `cargo test -p backlot-stage body_mesh` (verifies Rust binary decode, `solve_body_morph_weights`, `skin_and_morph_bmesh`, and 32-byte `SkinnedMeshVertex` layout) and `backlot-cli lint` / `backlot-cli audit` against `showcase/phase1-pocs/custom-body-qa/packs/backlot.poc.custom-body-qa`.
 2. **A/B Comparison in Live Scene Sessions:**
-   - **Baseline A (Vanilla NPC — Tier 2 Fallback):** Set `tier2_fallback_on_unmatched = true` with an unswapped story/vanilla ped (`[body_swap]` bypassed). Corridor engagement drives `AnatomicalFacialSolver`, `AnatomicalSoftTissueSolver`, and GPU `DeformFieldPod` stretch/pushout (`Tier 2`), showing mesh displacement without baked anatomical lumen geometry.
+   - **Baseline A (Vanilla NPC — Tier 2 Fallback, currently offline-only for GPU mesh deform):** Set `tier2_fallback_on_unmatched = true` with an unswapped story/vanilla ped (`[body_swap]` bypassed). Corridor engagement computes `AnatomicalFacialSolver`, `AnatomicalSoftTissueSolver`, and GPU `DeformFieldPod` stretch/pushout (`Tier 2`); on live RDR2 today, bone overrides (jaw, lips, cheeks) reach the game while `global_deform_queue()` has no live G-buffer reader yet (`VS2`, `#20`).
    - **Variant B (Custom Swapped `.bmesh` Body — Tier 1):** Enable `[body_swap]` for the same actor ID / `base_body_*_hashes`, loading `body.bmesh`, `body_profile.toml`, and `sdfs/{head_oral,vaginal_corridor,anal_corridor}.bsdf`. Play all three showcase scenes in order:
      1. `oral_insertion_qa` (`tonic_vial_tip` -> `mouth_entry`): verify jaw drop (`oral_open_jaw`), lip O-seal (`oral_lip_seal_o`), radial match (`oral_dilate`), axial drag/eversion (`oral_drag_in`/`oral_evert_out`), and asymmetric `cheek_bulge_l`/`r`.
      2. `vaginal_insertion_qa` (`pelvis_probe` -> `vaginal_entry`): verify labial separation (`vaginal_labia_spread`), canal dilation (`vaginal_dilate`), viscoelastic stroke traction, and deep `belly_bulge`.
