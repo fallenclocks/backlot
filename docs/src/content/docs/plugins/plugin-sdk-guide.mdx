@@ -3,6 +3,8 @@ title: "Backlot Plugin SDK Guide"
 description: "Versioned C-ABI v0.12 (39 vtable functions, 27 hooks), Lua 5.4 sandbox, menu.toml, RPC, and conformance guide."
 ---
 
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
 Backlot (`backlot-sdk`) provides a versioned C-ABI (`include/plugin_sdk.h`) for native plugins (**C++17** and **Rust `cdylib`**) alongside a hardened **Lua 5.4** (`mlua`) sandbox for event-driven gameplay scripting, declarative UI/HUD registration, and automatic `/plugins` directory loading.
 
 ---
@@ -11,7 +13,7 @@ Backlot (`backlot-sdk`) provides a versioned C-ABI (`include/plugin_sdk.h`) for 
 
 The C-ABI contract in `include/plugin_sdk.h` and `crates/backlot-plugin-abi/src/lib.rs` (re-exported by `crates/backlot-sdk/src/abi.rs`) is **v0.12** (`GTA_SCENE_ABI_MAJOR = 0`, `GTA_SCENE_ABI_MINOR = 12`; `ABI_MAJOR = 0`, `ABI_MINOR = 12`), maintaining full backward compatibility with compiled `v0.1`–`v0.11` native plugins.
 
-Ergonomic language wrappers are provided out of the box (C# / .NET bindings are deferred until post-Phase 2; see [`docs/ARCHITECTURE.md`](/contributing/architecture/)):
+Ergonomic language wrappers are provided out of the box (C# / .NET bindings are deferred until post-Phase 2; see [Universal Architecture](/contributing/architecture/)):
 - **C++17:** `include/backlot_sdk.hpp` (`backlot::HostApi`)
 - **Rust (`cdylib`):** `templates/sample-plugin-rust/src/backlot_wrapper.rs` (depends only on zero-dep `backlot-plugin-abi`)
 - **Standalone Menu C-ABI (`BacklotMenu.asi`):** `include/backlot_menu.h` (`v0.2`)
@@ -225,10 +227,10 @@ Plugins can place an optional `menu.toml` alongside `plugin.toml` to declare a P
 
 ### Lua 5.4 Host API Reference (93 `host.*` Functions)
 
-> **Full Per-Function Reference, Cookbook & IDE Autocomplete:** See [`docs/lua-api-reference.md`](/plugins/lua-api-reference/) for exact parameter types, return table schemas, and 11 genre recipes, and drop [`types/backlot.lua`](https://github.com/fallenclocks/backlot/blob/main/types/backlot.lua) into VS Code / Cursor / Neovim (LuaLS) for inline docs and autocomplete.
+> **Full Per-Function Reference, Cookbook & IDE Autocomplete:** See the [Lua 5.4 API Reference](/plugins/lua-api-reference/) for exact parameter types and return table schemas, the [Lua 5.4 Modder Cookbook](/plugins/lua-cookbook/) for `11` CI-tested genre recipes, and drop [`types/backlot.lua`](https://github.com/fallenclocks/backlot/blob/main/types/backlot.lua) into VS Code / Cursor / Neovim (LuaLS) for inline docs and autocomplete.
 
 - **Core / Config / Events / RPC / Cosave:**
-  - `host.intern(s)`, `host.get_config(key)`, `host.log(level, msg)`, `host.verify_view_epoch(view_tick)`, `host.import(rel_path)` *(sandboxed to plugin dir, <= 2 MiB; `log` persists even on error rollback)*
+  - `host.intern(s)`, `host.get_config(key)`, `host.log(level, msg)`, `host.verify_view_epoch(view_tick)`, `host.import(rel_path)` *(sandboxed to plugin dir, `<= 2 MiB`; `log` persists even on error rollback)*
   - `host.get_save_data(key)`, `host.set_save_data(key, value)` *(namespaced `GTASIM1` cosave)*
   - `host.emit_event(topic_str, actor_opt?, payload_opt?)` *(inter-plugin `OnCustomEvent` bus forwarding `payload_hash`)*
   - `host.export(fn_name, callback)`, `host.call_export(plugin_id, fn_name, payload?)`, `host.has_export(plugin_id, fn_name)` *(synchronous host-mediated RPC with `Busy` cycle protection)*
@@ -312,9 +314,34 @@ end
 
 Plugins and external tools can manipulate active scene bones mid-scene while conserving linear momentum across colliding actors and settling cleanly when released:
 
-- **C++17 (`include/backlot_sdk.hpp`) / Rust (`HostApi`):** `direct_touch_grab(scene, actor, "SKEL_R_Hand", {x, y, z}, 1.2f)`, `direct_touch_impulse(scene, actor, "SKEL_Spine3", {ix, iy, iz})`, `direct_touch_release(scene, actor, "SKEL_R_Hand")`, `upsert_xpbd_tether(...)`, and `remove_xpbd_tether(scene, tether_id)`.
-- **Lua 5.4 (`host.*`):** `host.direct_touch_grab(scene, actor, bone, x, y, z, stiffness?)`, `host.direct_touch_release(scene, actor, bone)`, `host.direct_touch_impulse(scene, actor, bone, ix, iy, iz)`, `host.upsert_tether({...})`, and `host.remove_tether(scene, tether_id)`.
-- **Live Studio CLI (`backlot-cli`):** `backlot-cli live direct-touch <grab|release|impulse>` and `backlot-cli live tether <set|remove>`.
+<Tabs syncKey="lang">
+  <TabItem label="Lua 5.4">
+```lua
+host.direct_touch_grab(scene, actor, "SKEL_R_Hand", x, y, z, 1.2)
+host.direct_touch_impulse(scene, actor, "SKEL_Spine3", ix, iy, iz)
+host.direct_touch_release(scene, actor, "SKEL_R_Hand")
+host.upsert_tether({ scene = scene, actor = actor, bone = "SKEL_R_Hand", anchor = { x, y, z } })
+host.remove_tether(scene, tether_id)
+```
+  </TabItem>
+  <TabItem label="C++17 / Rust">
+```cpp
+// C++17 (include/backlot_sdk.hpp) / Rust (HostApi)
+api.direct_touch_grab(scene, actor, "SKEL_R_Hand", {x, y, z}, 1.2f);
+api.direct_touch_impulse(scene, actor, "SKEL_Spine3", {ix, iy, iz});
+api.direct_touch_release(scene, actor, "SKEL_R_Hand");
+api.upsert_xpbd_tether(&tether_desc);
+api.remove_xpbd_tether(scene, tether_id);
+```
+  </TabItem>
+  <TabItem label="Live Studio CLI">
+```bash
+backlot-cli live direct-touch grab --scene 1 --actor 2 --bone SKEL_R_Hand --pos 0,0,1.2
+backlot-cli live direct-touch release --scene 1 --actor 2 --bone SKEL_R_Hand
+backlot-cli live tether set --scene 1 --actor 2 --bone SKEL_R_Hand
+```
+  </TabItem>
+</Tabs>
 
 ---
 
@@ -330,23 +357,65 @@ Plugins and external tools can manipulate active scene bones mid-scene while con
 
 ---
 
-## 6. Starter Templates & Building Native Plugins
+## 6. Starter Templates & Building Plugins
 
-All three starter templates live under `templates/` (C++17, Rust `cdylib`, and Lua 5.4):
+All three starter templates live under `templates/` (Lua 5.4, C++17, and Rust `cdylib`):
 
-- **C++17 (`templates/sample-plugin-cpp/plugin.cpp`):**
-  ```bash
-  # macOS
-  clang++ -std=c++17 -shared -fPIC -I include templates/sample-plugin-cpp/plugin.cpp -o /tmp/sample_cpp_plugin.dylib
-  # Windows (MSVC Developer Command Prompt)
-  cl /nologo /LD /std:c++17 /Iinclude templates\sample-plugin-cpp\plugin.cpp /Fe:sample_cpp_plugin.dll
-  ```
-- **Rust (`templates/sample-plugin-rust/src/lib.rs`):**
-  ```bash
-  cargo build --manifest-path templates/sample-plugin-rust/Cargo.toml --offline
-  ```
-- **Lua 5.4 (`templates/sample-plugin-lua/plugin.lua` & `plugin.toml`):**
-  Loaded directly as UTF-8 text by `LuaPluginSandbox`.
+<Tabs syncKey="lang">
+  <TabItem label="Lua 5.4">
+Loaded directly as UTF-8 text from `templates/sample-plugin-lua/plugin.lua` + `plugin.toml` (no compiler required):
+
+```lua
+local METER_KEY = host.intern("needs:composure")
+
+function on_tick_1hz(ev)
+    host.verify_view_epoch(ev.tick)
+    return "pass_through"
+end
+```
+
+```bash
+cargo run --offline -p backlot-cli -- conformance templates/sample-plugin-lua/plugin.lua --format json
+```
+  </TabItem>
+  <TabItem label="C++17">
+Uses `include/backlot_sdk.hpp` + `include/plugin_sdk.h` (`templates/sample-plugin-cpp/plugin.cpp`):
+
+```cpp
+#include "backlot_sdk.hpp"
+
+extern "C" GTA_PLUGIN_EXPORT uint32_t plugin_init(const GtaHostApiVTable* host) {
+    // Wrap exports in try/catch — never unwind across extern "C"
+    return GTA_SDK_OK;
+}
+```
+
+```bash
+# Windows (MSVC Developer Command Prompt)
+cl /nologo /LD /std:c++17 /Iinclude templates\sample-plugin-cpp\plugin.cpp /Fe:sample_cpp_plugin.dll
+cargo run --offline -p backlot-cli -- conformance sample_cpp_plugin.dll --format json
+
+# macOS / Linux
+clang++ -std=c++17 -shared -fPIC -I include templates/sample-plugin-cpp/plugin.cpp -o /tmp/sample_cpp_plugin.dylib
+```
+  </TabItem>
+  <TabItem label="Rust (cdylib)">
+Depends only on zero-dependency `backlot-plugin-abi` (`templates/sample-plugin-rust/src/lib.rs`):
+
+```rust
+#[no_mangle]
+pub unsafe extern "C" fn plugin_init(host: *const HostApiVTable) -> u32 {
+    std::panic::catch_unwind(|| SdkStatus::Ok as u32)
+        .unwrap_or(SdkStatus::InternalError as u32)
+}
+```
+
+```bash
+cargo build --manifest-path templates/sample-plugin-rust/Cargo.toml --offline
+cargo run --offline -p backlot-cli -- conformance templates/sample-plugin-rust/target/debug/sample_plugin_rust.dll --format json
+```
+  </TabItem>
+</Tabs>
 
 ---
 

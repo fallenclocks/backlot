@@ -10,13 +10,16 @@
 - **Guides (Humans & Agents — published from `docs/src/content/docs/`):**
   - `docs/src/content/docs/contributing/architecture.md` — Master 4-layer platform architecture, red-team guardrails, 18-archetype mod coverage, NSFW/anatomy extensibility primitives, and phased execution tracker.
   - `docs/src/content/docs/start/player-guide.md` — Installation (`Backlot.asi`, `BacklotMenu.asi`, `backlot-loader`), split paths, `overrides.toml`, `menu_settings.json`, logs/crash reports, `backlot-cli package`.
-  - `docs/src/content/docs/animators/animator-guide.md` — `manifest.toml` v1, regional body-volume retargeting, `[sockets.<name>]`, `[contact_profiles]`, `[scenes.nodes.contact_anchor]` (`bone_to_bone`), `[[scenes.nodes.contact_rules]]`, arbitrary bone lookup, 256-track `.bclip`, `[[overrides]]`, `[[distributions]]`, `[[anim_layers]]`, 1-click Blender N-Panel, `backlot-cli audit`, 3D Live Studio, lint/audit codes `E0200`–`E0229` & `E1001`–`E1007`.
+  - `docs/src/content/docs/animators/animator-guide.md` — `manifest.toml` v1, regional body-volume retargeting, `[sockets.<name>]`, `[contact_profiles]`, `[scenes.nodes.contact_anchor]` (`bone_to_bone`), `[[scenes.nodes.contact_rules]]`, arbitrary bone lookup, and 256-track `.bclip`.
+  - `docs/src/content/docs/animators/blender-and-overrides.md` — 1-click Blender N-Panel, `[[overrides]]`, `[[distributions]]`, `[[anim_layers]]`, `import-motion`, and Live Pose Composer.
+  - `docs/src/content/docs/animators/lint-and-audit-reference.md` — `backlot-cli audit`, `smooth-clip`, 3D Live Studio, quarantine, and lint/audit codes `E0200`–`E0229` & `E1001`–`E1007`.
   - `docs/src/content/docs/animators/blender-rig-spec.md` — `rage9_biped_v1` 22 canonical bone IDs, `z_up_rh` / `-Y` / `1.0m`, `tools/blender/backlot_export.py`.
   - `docs/src/content/docs/start/quickstart-first-mod.md` — 5-minute quickstart: VS Code presets (`.luarc.json`/`.vscode`), `new`, `sim-plugin`, `watch`, `studio`, `[F4]`/`[F9]`/`[F10]`, `doctor --bundle`, `safe-mode`.
-  - `docs/src/content/docs/plugins/plugin-sdk-guide.md` — C-ABI `v0.12` (`39` vtable functions, `27` `HookKind`s: tiered ticks, mutable combat/event verdicts, lifecycle/garment/approach hooks, sync RPC), `93` Lua `host.*` APIs, `plugin.toml` (`capabilities`), `menu.toml`, `HotkeyRegistry`, C++17 / Rust wrappers.
-  - `docs/src/content/docs/plugins/lua-api-reference.md` — Per-function Lua 5.4 reference (exact parameter types, return table schemas) and `11` copy-pasteable genre recipes.
+  - `docs/src/content/docs/plugins/plugin-sdk-guide.mdx` — C-ABI `v0.12` (`39` vtable functions, `27` `HookKind`s: tiered ticks, mutable combat/event verdicts, lifecycle/garment/approach hooks, sync RPC), `93` Lua `host.*` APIs, `plugin.toml` (`capabilities`), `menu.toml`, `HotkeyRegistry`, C++17 / Rust wrappers.
+  - `docs/src/content/docs/plugins/lua-api-reference.md` — Per-function Lua 5.4 reference (exact parameter types, return table schemas).
+  - `docs/src/content/docs/plugins/lua-cookbook.md` — `11` CI-tested, copy-pasteable Lua 5.4 genre recipes.
   - `docs/src/content/docs/animators/body-wardrobe-override-guide.md` — Zero-code body & wardrobe override packs and `.bsdf` local SDF bake workflow.
-  - `docs/src/content/docs/contributing/sdk-primitives-roadmap.md` — Stage 10C SDK primitives, RAGE 9 Native Partner architecture, auto-boot self-test, and dual Human/AI docs strategy.
+  - `docs-internal/future/sdk-primitives-roadmap.md` — Historical Stage 10C SDK primitives blueprint and dual Human/AI docs strategy.
   - `docs/src/content/docs/contributing/discovery-playbook.md` — Anchor-first RAGE 8 (`rdr2_testbed`) -> RAGE 9 (`gta6`) discovery, 10-domain hook map, `auto-sig`, `dump-anchors`, live Studio IPC struct-diff probe, and x64/skeleton invariants.
   - `docs/llms-full.txt` — Self-contained single-file AI context bundle covering manifests, contact profiles, Blender markers, `audit`, all `93` Lua APIs, `27` hooks, and C-ABI `v0.12` (`39` vtable functions).
   - `types/backlot.lua` — LuaLS `---@meta` type definitions for IDE autocomplete & AI type accuracy.

@@ -135,7 +135,7 @@ jobs:
           hdr = open("include/plugin_sdk.h", encoding="utf-8").read()
           minor = re.search(r"#define GTA_SCENE_ABI_MINOR (\d+)", hdr).group(1)
           expected = f"v0.{minor}"
-          for doc in ["README.md", "docs/src/content/docs/plugins/plugin-sdk-guide.md", "docs/llms.txt"]:
+          for doc in ["README.md", "docs/src/content/docs/plugins/plugin-sdk-guide.mdx", "docs/llms.txt"]:
               txt = open(doc, encoding="utf-8").read()
               assert expected in txt, f"{doc} missing {expected}"
           print(f"Docs & schemas verified at ABI {expected}")

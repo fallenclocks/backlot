@@ -45,7 +45,9 @@ export default defineConfig({
         {
           label: 'Animators & Custom Bodies',
           items: [
-            { label: 'Animator & Pack Creator Guide', slug: 'animators/animator-guide' },
+            { label: 'Animator & Pack Guide', slug: 'animators/animator-guide' },
+            { label: 'Blender, Overrides & Layers', slug: 'animators/blender-and-overrides' },
+            { label: 'Lint & Audit Reference', slug: 'animators/lint-and-audit-reference' },
             { label: 'Body & Wardrobe Overrides', slug: 'animators/body-wardrobe-override-guide' },
             { label: 'Custom Body Framework (V2.1)', slug: 'animators/custom-body-framework-guide' },
             { label: 'Blender Rig & Export Spec', slug: 'animators/blender-rig-spec' },
@@ -65,6 +67,11 @@ export default defineConfig({
               slug: 'plugins/lua-api-reference',
               badge: { text: '93 APIs', variant: 'note' },
             },
+            {
+              label: 'Lua 5.4 Modder Cookbook',
+              slug: 'plugins/lua-cookbook',
+              badge: { text: '11 Recipes', variant: 'success' },
+            },
             { label: 'RAGE World Primitives SDK', slug: 'plugins/rage-world-primitives-sdk' },
           ],
         },
@@ -83,7 +90,6 @@ export default defineConfig({
             { label: 'Discovery Playbook (RAGE 8/9)', slug: 'contributing/discovery-playbook' },
             { label: 'Native Deformation (VS2)', slug: 'contributing/native-deformation-and-rendering' },
             { label: 'Roadmap & Stage Tracker', slug: 'contributing/roadmap' },
-            { label: 'SDK Primitives Roadmap', slug: 'contributing/sdk-primitives-roadmap' },
             { label: 'Publishing & Release Plan', slug: 'contributing/publishing' },
           ],
         },

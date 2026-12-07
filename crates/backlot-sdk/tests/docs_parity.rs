@@ -210,12 +210,12 @@ fn live_lua_host_matches_types_and_docs() {
 #[test]
 fn lua_cookbook_recipes_load_and_execute_cleanly() {
     let root = workspace_root();
-    let ref_src = fs::read_to_string(root.join("docs/src/content/docs/plugins/lua-api-reference.md"))
-        .expect("read docs/src/content/docs/plugins/lua-api-reference.md");
+    let ref_src = fs::read_to_string(root.join("docs/src/content/docs/plugins/lua-cookbook.md"))
+        .expect("read docs/src/content/docs/plugins/lua-cookbook.md");
     let recipes = extract_lua_code_blocks(&ref_src);
     assert!(
         recipes.len() >= 6,
-        "expected at least 6 Lua cookbook recipes in docs/src/content/docs/plugins/lua-api-reference.md, found {}",
+        "expected at least 6 Lua cookbook recipes in docs/src/content/docs/plugins/lua-cookbook.md, found {}",
         recipes.len()
     );
 

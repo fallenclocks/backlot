@@ -146,18 +146,18 @@ fn docs_state_the_current_abi_version_and_every_capability_name() {
     let version = format!("v{ABI_MAJOR}.{ABI_MINOR}");
     for rel in [
         "README.md",
-        "docs/src/content/docs/plugins/plugin-sdk-guide.md",
+        "docs/src/content/docs/plugins/plugin-sdk-guide.mdx",
         "docs/llms.txt",
         "docs/llms-full.txt",
         "include/README.md",
     ] {
         assert!(read(rel).contains(&version), "{rel} does not state {version}");
     }
-    let guide = read("docs/src/content/docs/plugins/plugin-sdk-guide.md");
+    let guide = read("docs/src/content/docs/plugins/plugin-sdk-guide.mdx");
     assert!(guide.contains("39 Functions"));
     for cap in Capability::ALL {
         for rel in [
-            "docs/src/content/docs/plugins/plugin-sdk-guide.md",
+            "docs/src/content/docs/plugins/plugin-sdk-guide.mdx",
             "docs/llms-full.txt",
         ] {
             assert!(

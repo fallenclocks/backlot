@@ -1,11 +1,10 @@
----
-title: "Backlot SDK Primitives, Mod Archetype Coverage & Docs Strategy"
-description: "Stage 10C SDK primitives, mod archetype matrix, auto-boot self-test, and dual Human/AI docs pipeline."
----
+# Backlot SDK Primitives, Mod Archetype Coverage & Docs Strategy
+
+> **Historical Design Blueprint (Stage 10C):** Archived under `docs-internal/future/`. For live SDK surface and current status, see `docs/src/content/docs/plugins/plugin-sdk-guide.mdx` and `docs/src/content/docs/contributing/roadmap.md`.
 
 This document is the comprehensive blueprint for **every engine primitive, hook, authoring tool, and documentation surface** Backlot Core should expose so modders (and AI coding agents) can build virtually any single-player gameplay or animation mod cleanly—without touching raw RAGE memory or conflicting with other mods.
 
-It accompanies Stage 10C in [`ROADMAP.md`](/contributing/roadmap/).
+It accompanies Stage 10C in [`docs/src/content/docs/contributing/roadmap.md`](../../docs/src/content/docs/contributing/roadmap.md).
 
 ---
 
