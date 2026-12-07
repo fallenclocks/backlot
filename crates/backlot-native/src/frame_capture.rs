@@ -14,6 +14,7 @@
 //! - Zero Rust `Drop` locals inside `seh::try_seh` blocks.
 //! - Zero static linkage to `d3d12.lib`, `dxgi.lib`, `vulkan-1.lib`, or `gdi32.lib`.
 
+#[cfg(target_os = "windows")]
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::path::{Path, PathBuf};
@@ -30,6 +31,7 @@ const DEFAULT_CAPTURE_FPS: u32 = 15;
 const DEFAULT_MAX_WIDTH: u32 = 960;
 const MIN_MAX_WIDTH: u32 = 160;
 const MAX_MAX_WIDTH: u32 = 1920;
+#[cfg(target_os = "windows")]
 const MAX_RGB_BUFFER_BYTES: usize = (MAX_MAX_WIDTH as usize) * 1200 * 3;
 const WRITER_CHANNEL_CAP: usize = 8;
 
@@ -140,12 +142,14 @@ impl CaptureSession {
 }
 
 static SESSION_STATE: OnceLock<Mutex<CaptureSession>> = OnceLock::new();
+#[cfg(target_os = "windows")]
 static RENDER_SCRATCH_RGB: OnceLock<Mutex<Vec<u8>>> = OnceLock::new();
 
 fn session_lock() -> &'static Mutex<CaptureSession> {
     SESSION_STATE.get_or_init(|| Mutex::new(CaptureSession::default()))
 }
 
+#[cfg(target_os = "windows")]
 fn scratch_lock() -> &'static Mutex<Vec<u8>> {
     RENDER_SCRATCH_RGB.get_or_init(|| Mutex::new(Vec::new()))
 }
@@ -367,6 +371,7 @@ pub fn submit_captured_rgb_frame(width: u32, height: u32, rgb: Vec<u8>, backend:
     sent
 }
 
+#[cfg(target_os = "windows")]
 #[inline]
 fn capture_is_due_now() -> Option<u32> {
     if !CAPTURE_ACTIVE.load(Ordering::Relaxed) {
@@ -447,16 +452,6 @@ pub(crate) fn on_dx12_present(
     if let Some((w, h, rgb)) = win32_capture::try_capture_hwnd_rgb24(hwnd, max_width) {
         let _ = submit_captured_rgb_frame(w, h, rgb, "win32_hwnd");
     }
-}
-
-/// Non-Windows stub for `on_dx12_present`.
-#[cfg(not(target_os = "windows"))]
-pub(crate) fn on_dx12_present(
-    _swap_chain: *mut c_void,
-    _command_queue: *mut c_void,
-    _orig_exec_fn: *mut c_void,
-    _hwnd: usize,
-) {
 }
 
 /// Hook entry called inside `vulkan_overlay::hooked_vk_queue_present` for Vulkan sessions.

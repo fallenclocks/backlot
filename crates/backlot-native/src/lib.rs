@@ -40,14 +40,14 @@ pub use bone_map::{
     RDR2_RAGE8_EXTENDED_PAIR_COUNT,
 };
 pub use cr_skeleton::{
-    apply_live_pelvis_offset, apply_live_pelvis_offset_and_ik, apply_live_six_dof_effectors,
-    apply_live_two_bone_ik_pins, apply_resolved_pose_layers_to_cr_frame_buffer,
-    apply_resolved_pose_layers_to_transform_v,
+    apply_live_axial_effectors, apply_live_pelvis_offset, apply_live_pelvis_offset_and_ik,
+    apply_live_six_dof_effectors, apply_live_two_bone_ik_pins,
+    apply_resolved_pose_layers_to_cr_frame_buffer, apply_resolved_pose_layers_to_transform_v,
     apply_resolved_pose_layers_to_transform_v_with_skip_mask, canonical_quat_to_rage_obj_delta,
     canonical_quat_to_rest_obj_delta, canonical_vec_to_rage_obj_delta,
     canonical_vec_to_rest_obj_delta, compute_live_rest_object_positions,
     compute_live_rest_object_rotations, compute_live_tpose_retarget_frames,
-    derive_skeleton_metrics_from_cr_skeleton,
+    default_soft_tissue_helper_bone_ids, derive_skeleton_metrics_from_cr_skeleton,
     detect_canon_to_rest_obj_rot, is_post_facial_or_helper_bone, rebuild_object_matrices,
     reconcile_root_motion_with_entity_matrix, resolve_arm_torso_self_collision,
     retarget_local_rotation, retarget_local_rotation_with_align, retarget_local_translation,
@@ -56,8 +56,8 @@ pub use cr_skeleton::{
     CrActorSkeletonOverride, CrBoneMatrix3x4, CrFrameInjectionResult, CrFrameLayoutSpec,
     CrSkeletonFrame, CrSkeletonHookContract, CrSkeletonPassOrder, CrSkeletonPoseView,
     CrSkeletonSnapshotGuard, CrSkeletonWriteBatch, CrSkeletonWriteQueue, EuphoriaHandoffPayload,
-    LiveIkPelvisSnapshot, LiveRestBone, LiveSixDofEffector, LiveTwoBoneIkPin, PoseLayerMode,
-    PoseRetargetMode,
+    LiveAxialEffector, LiveIkPelvisSnapshot, LiveRestBone, LiveSixDofEffector, LiveTwoBoneIkPin,
+    PoseLayerMode, PoseRetargetMode,
     RageMat34V, RageTransformV, ResolvedBoneWrite, ResolvedPoseLayer, ResolvedRetargetLimbTarget,
     SelfCollisionArmIndices, SkeletonLayoutSpec, SkeletonTransformFormat,
     Stage2SkeletonApplyResult,
@@ -200,6 +200,13 @@ pub struct GameTargetProfile {
     pub cr_frame_layout: CrFrameLayoutSpec,
     pub ragdoll_bounds_layout: RagdollBoundsLayoutSpec,
     pub physics_bone_prefixes: Vec<String>,
+    /// Canonical anatomical soft-tissue helper-bone IDs admitted through `physics_bone_prefixes`
+    /// (`@role:aux.*` and safe vanilla `MH_*` breast/glute/belly helpers) while continuing to
+    /// protect native cloth/hair/coat/weapon-prop bones (`PH_*`, `CLOTH_*`, `HAIR_*`).
+    pub explicitly_driven_physics_bones: Vec<u16>,
+    /// Optional verified `SET_PED_RESET_FLAG` IDs for `set_ped_ik_control` (fail-closed `None`
+    /// until verified on the target binary).
+    pub ped_ik_reset_flags: PedIkResetFlagConfig,
 }
 
 impl GameTargetProfile {
@@ -219,6 +226,8 @@ impl GameTargetProfile {
                 .iter()
                 .map(|s| (*s).to_string())
                 .collect(),
+            explicitly_driven_physics_bones: default_soft_tissue_helper_bone_ids(),
+            ped_ik_reset_flags: PedIkResetFlagConfig::default(),
         }
     }
 
@@ -240,6 +249,8 @@ impl GameTargetProfile {
                 .iter()
                 .map(|s| (*s).to_string())
                 .collect(),
+            explicitly_driven_physics_bones: default_soft_tissue_helper_bone_ids(),
+            ped_ik_reset_flags: PedIkResetFlagConfig::default(),
         }
     }
 }
@@ -3341,6 +3352,7 @@ struct ActiveActorSkeletonState {
     layers: BTreeMap<(AnimClipHash, InternedId), ActiveSkeletonLayerEntry>,
     live_ik_pins: [Option<LiveTwoBoneIkPin>; 4],
     live_six_dof_effectors: [Option<LiveSixDofEffector>; 4],
+    live_axial_effectors: [Option<LiveAxialEffector>; 3],
     live_pelvis_offset_world: Option<([f32; 3], f32)>,
     pelvis_bone_idx: u16,
     pelvis_parent_idx: i16,
@@ -3355,6 +3367,12 @@ impl ActiveActorSkeletonState {
                 .iter()
                 .any(|p| p.is_some_and(|pin| pin.weight.is_finite() && pin.weight > 1e-4))
             || self.live_six_dof_effectors.iter().any(|e| {
+                e.is_some_and(|eff| {
+                    (eff.position_weight.is_finite() && eff.position_weight > 1e-4)
+                        || (eff.orientation_weight.is_finite() && eff.orientation_weight > 1e-4)
+                })
+            })
+            || self.live_axial_effectors.iter().any(|e| {
                 e.is_some_and(|eff| {
                     (eff.position_weight.is_finite() && eff.position_weight > 1e-4)
                         || (eff.orientation_weight.is_finite() && eff.orientation_weight > 1e-4)
@@ -5465,6 +5483,7 @@ impl Win32Rage9Ops {
                     self_collision: sc,
                     live_ik_pins: state.live_ik_pins,
                     live_six_dof_effectors: state.live_six_dof_effectors,
+                    live_axial_effectors: state.live_axial_effectors,
                     live_pelvis_offset_world: state.live_pelvis_offset_world,
                     pelvis_bone_idx: state.pelvis_bone_idx,
                     pelvis_parent_idx: state.pelvis_parent_idx,
@@ -7972,6 +7991,7 @@ impl Rage9NativeOps for Win32Rage9Ops {
                 layers: BTreeMap::new(),
                 live_ik_pins: [None; 4],
                 live_six_dof_effectors: [None; 4],
+                live_axial_effectors: [None; 3],
                 live_pelvis_offset_world: None,
                 pelvis_bone_idx,
                 pelvis_parent_idx,
@@ -7995,16 +8015,6 @@ impl Rage9NativeOps for Win32Rage9Ops {
         if self.mode == LiveBackendMode::StubFallback {
             self.inner.set_six_dof_effector(params);
         }
-        let Some(limb) = (match params.source_bone_id {
-            backlot_bridge::bones::SKEL_L_HAND => Some(LimbSlot::LeftHand),
-            backlot_bridge::bones::SKEL_R_HAND => Some(LimbSlot::RightHand),
-            backlot_bridge::bones::SKEL_L_FOOT => Some(LimbSlot::LeftFoot),
-            backlot_bridge::bones::SKEL_R_FOOT => Some(LimbSlot::RightFoot),
-            _ => None,
-        }) else {
-            return self.pose_outcome(false);
-        };
-        let slot_idx = limb as usize;
         let pos_w = if params.position_weight.is_finite() {
             params.position_weight.clamp(0.0, 1.0)
         } else {
@@ -8018,6 +8028,117 @@ impl Rage9NativeOps for Win32Rage9Ops {
         let active_eff = (pos_w > 1e-4 || ori_w > 1e-4)
             && params.target_world.iter().all(|v| v.is_finite())
             && params.source_offset_local.iter().all(|v| v.is_finite());
+
+        // Handle non-limb axial effectors (`SKEL_Head`, `SKEL_Pelvis`, `SKEL_Spine0..3`) alongside
+        // the 4 limb chains so head/pelvis/spine contact anchors reach the live skeleton.
+        let axial_slot = match params.source_bone_id {
+            backlot_bridge::bones::SKEL_HEAD => Some((0usize, false)),
+            backlot_bridge::bones::SKEL_PELVIS => Some((1usize, true)),
+            backlot_bridge::bones::SKEL_SPINE0
+            | backlot_bridge::bones::SKEL_SPINE1
+            | backlot_bridge::bones::SKEL_SPINE2
+            | backlot_bridge::bones::SKEL_SPINE3 => Some((2usize, false)),
+            _ => None,
+        };
+        if let Some((slot_idx, is_pelvis)) = axial_slot {
+            if !active_eff {
+                let mut changed = false;
+                if let Some(state) = self.active_skeleton_actors.get_mut(&params.actor) {
+                    if state.live_axial_effectors[slot_idx].take().is_some() {
+                        changed = true;
+                        if !state.has_any_active_work() {
+                            self.active_skeleton_actors.remove(&params.actor);
+                        }
+                    }
+                }
+                if changed {
+                    self.skeleton_state_dirty = true;
+                    if !self.in_command_batch {
+                        let tick = self.skeleton_tick.saturating_add(1);
+                        self.publish_active_skeleton_actors(tick);
+                    }
+                }
+                return OpOutcome::Applied;
+            }
+            let ped = Self::resolve_entity_id(params.actor);
+            let cached_skel = if ped != 0 {
+                if self.mode != LiveBackendMode::StubFallback && self.handle_to_entity_va != 0 {
+                    self.resolve_or_refresh_cached_skeleton(ped)
+                } else {
+                    self.live_skeleton_cache.get(&ped).cloned()
+                }
+            } else {
+                None
+            };
+            let Some(skel) = cached_skel else {
+                return self.pose_outcome(false);
+            };
+            let Some(live_bone) = skel.resolve_bone(params.source_bone_id, &self.bone_map) else {
+                return self.pose_outcome(false);
+            };
+            let parent_idx = skel.composite_parent_index(live_bone);
+            let live_rest_obj_rot = skel
+                .canonical_bone_indices
+                .iter()
+                .find_map(|&(cid, _, rest)| (cid == params.source_bone_id).then_some(rest))
+                .unwrap_or_else(|| skel.live_retarget_obj_rot_for(live_bone));
+            let (pelvis_bone_idx, pelvis_parent_idx) = skel
+                .resolve_pelvis_offset_target(&self.bone_map)
+                .unwrap_or((0, -1));
+            let eff = LiveAxialEffector {
+                parent_idx,
+                bone_idx: live_bone.bone_index,
+                is_pelvis,
+                align_mode: params.align_mode,
+                source_offset_local: params.source_offset_local,
+                source_rot_local: params.source_rot_local,
+                target_world: params.target_world,
+                target_rot_canon_world: params.target_rot,
+                live_rest_obj_rot,
+                position_weight: pos_w,
+                orientation_weight: ori_w,
+            };
+            let state = self
+                .active_skeleton_actors
+                .entry(params.actor)
+                .or_insert_with(|| ActiveActorSkeletonState {
+                    actor: params.actor,
+                    cr_skeleton_ptr: skel.cr_skeleton_ptr,
+                    expected_bone_count: skel.total_bones as u16,
+                    skel_scale: skel.skel_scale,
+                    self_collision: skel.self_collision,
+                    layers: BTreeMap::new(),
+                    live_ik_pins: [None; 4],
+                    live_six_dof_effectors: [None; 4],
+                    live_axial_effectors: [None; 3],
+                    live_pelvis_offset_world: None,
+                    pelvis_bone_idx,
+                    pelvis_parent_idx,
+                });
+            state.cr_skeleton_ptr = skel.cr_skeleton_ptr;
+            state.expected_bone_count = skel.total_bones as u16;
+            state.skel_scale = skel.skel_scale;
+            state.pelvis_bone_idx = pelvis_bone_idx;
+            state.pelvis_parent_idx = pelvis_parent_idx;
+            state.live_axial_effectors[slot_idx] = Some(eff);
+            self.skeleton_state_dirty = true;
+            if !self.in_command_batch {
+                let tick = self.skeleton_tick.saturating_add(1);
+                self.publish_active_skeleton_actors(tick);
+            }
+            return self.pose_outcome(true);
+        }
+
+        let Some(limb) = (match params.source_bone_id {
+            backlot_bridge::bones::SKEL_L_HAND => Some(LimbSlot::LeftHand),
+            backlot_bridge::bones::SKEL_R_HAND => Some(LimbSlot::RightHand),
+            backlot_bridge::bones::SKEL_L_FOOT => Some(LimbSlot::LeftFoot),
+            backlot_bridge::bones::SKEL_R_FOOT => Some(LimbSlot::RightFoot),
+            _ => None,
+        }) else {
+            return self.pose_outcome(false);
+        };
+        let slot_idx = limb as usize;
 
         if !active_eff {
             let mut changed = false;
@@ -8118,6 +8239,7 @@ impl Rage9NativeOps for Win32Rage9Ops {
                 LimbSlot::RightHand => [-1.0, 0.0, 0.0],
                 LimbSlot::LeftFoot | LimbSlot::RightFoot => [0.0; 3],
             },
+            align_mode: params.align_mode,
         };
 
         let state = self
@@ -8132,6 +8254,7 @@ impl Rage9NativeOps for Win32Rage9Ops {
                 layers: BTreeMap::new(),
                 live_ik_pins: [None; 4],
                 live_six_dof_effectors: [None; 4],
+                live_axial_effectors: [None; 3],
                 live_pelvis_offset_world: None,
                 pelvis_bone_idx,
                 pelvis_parent_idx,
@@ -8214,6 +8337,7 @@ impl Rage9NativeOps for Win32Rage9Ops {
                 layers: BTreeMap::new(),
                 live_ik_pins: [None; 4],
                 live_six_dof_effectors: [None; 4],
+                live_axial_effectors: [None; 3],
                 live_pelvis_offset_world: None,
                 pelvis_bone_idx,
                 pelvis_parent_idx,
@@ -8694,6 +8818,7 @@ impl Rage9NativeOps for Win32Rage9Ops {
                 layers: BTreeMap::new(),
                 live_ik_pins: [None; 4],
                 live_six_dof_effectors: [None; 4],
+                live_axial_effectors: [None; 3],
                 live_pelvis_offset_world: None,
                 pelvis_bone_idx,
                 pelvis_parent_idx,
@@ -17474,7 +17599,7 @@ mod tests {
             target_rot: Some(hand_canon_world.to_array()),
             position_weight: 1.0,
             orientation_weight: 1.0,
-            align_mode: 0,
+            align_mode: 2,
         });
         let ik_snap = ops
             .skeleton_queue()
@@ -17506,6 +17631,138 @@ mod tests {
         let tip_after = pos_after + rot_after.mul_vec3(glam::Vec3::from_array(tip_off));
         assert!((tip_after - target_tip_world).length() * 1000.0 < 1.0);
         assert!(rot_after.angle_between(hand_canon_world).to_degrees() < 0.5);
+
+        // Wave 3 F5: Verify `align_mode = 0` (PositionOnly) leaves wrist rotation untouched,
+        // `align_mode = 1` (AlignNormal) aligns `+Y` normal without forcing twist, and
+        // non-limb axial effectors (`SKEL_HEAD`, `SKEL_PELVIS`) publish & solve cleanly.
+        let twisted_target =
+            (hand_canon_world * glam::Quat::from_rotation_y(0.75)).normalize();
+        ops.set_six_dof_effector(SixDofEffectorParams {
+            actor,
+            source_bone_id: backlot_bridge::bones::SKEL_R_HAND,
+            source_offset_local: [0.0, 0.0, 0.0],
+            source_rot_local: [0.0, 0.0, 0.0, 1.0],
+            target_world: hand_world_pos.to_array(),
+            target_rot: Some(twisted_target.to_array()),
+            position_weight: 1.0,
+            orientation_weight: 1.0,
+            align_mode: 0,
+        });
+        let pos_only_snap = ops
+            .skeleton_queue()
+            .acquire_live_ik_snapshot(cached.cr_skeleton_ptr, snap.total_bones, true)
+            .expect("PositionOnly snapshot");
+        let mut locals_pos_only = locals.clone();
+        let hand_local_before = locals_pos_only[h_idx].rotation_quat();
+        let objs_po_in = rebuild(&locals_pos_only);
+        assert_eq!(
+            apply_live_six_dof_effectors(&mut locals_pos_only, &objs_po_in, &pm, &pos_only_snap.1),
+            1
+        );
+        assert!(
+            locals_pos_only[h_idx]
+                .rotation_quat()
+                .angle_between(hand_local_before)
+                .to_degrees()
+                < 1e-3,
+            "align_mode=0 (PositionOnly) must NOT rotate the wrist"
+        );
+
+        // AlignNormal (align_mode = 1): pure twist about +Y should produce ~0 rotation change.
+        ops.set_six_dof_effector(SixDofEffectorParams {
+            actor,
+            source_bone_id: backlot_bridge::bones::SKEL_R_HAND,
+            source_offset_local: [0.0, 0.0, 0.0],
+            source_rot_local: [0.0, 0.0, 0.0, 1.0],
+            target_world: hand_world_pos.to_array(),
+            target_rot: Some(twisted_target.to_array()),
+            position_weight: 0.0,
+            orientation_weight: 1.0,
+            align_mode: 1,
+        });
+        let norm_snap = ops
+            .skeleton_queue()
+            .acquire_live_ik_snapshot(cached.cr_skeleton_ptr, snap.total_bones, true)
+            .expect("AlignNormal snapshot");
+        let mut locals_norm = locals.clone();
+        let objs_n_in = rebuild(&locals_norm);
+        apply_live_six_dof_effectors(&mut locals_norm, &objs_n_in, &pm, &norm_snap.1);
+        let objs_n_out = rebuild(&locals_norm);
+        let rot_n_out = crate::cr_skeleton_hook::live_object_rot_to_canonical_world_rot(
+            objs_n_out[h_idx].rotation_quat(),
+            hand_live_retarget,
+            canon_root_q,
+        );
+        assert!(
+            rot_n_out.angle_between(hand_canon_world).to_degrees() < 1.0,
+            "align_mode=1 (AlignNormal) must ignore pure twist around +Y, got {:.2} deg",
+            rot_n_out.angle_between(hand_canon_world).to_degrees()
+        );
+
+        // Non-limb axial effector on SKEL_PELVIS publishes and shifts pelvis cleanly.
+        let pel_idx = cached
+            .resolve_bone(backlot_bridge::bones::SKEL_PELVIS, &BoneIdMap::rdr2_rage8())
+            .expect("pelvis")
+            .bone_index as usize;
+        let pel_world_now = ent_pos + ent_q.mul_vec3(objs_after[pel_idx].translation_vec3());
+        let pel_target = pel_world_now + glam::Vec3::new(0.0, 0.0, 0.05);
+        ops.set_six_dof_effector(SixDofEffectorParams {
+            actor,
+            source_bone_id: backlot_bridge::bones::SKEL_PELVIS,
+            source_offset_local: [0.0, 0.0, 0.0],
+            source_rot_local: [0.0, 0.0, 0.0, 1.0],
+            target_world: pel_target.to_array(),
+            target_rot: None,
+            position_weight: 1.0,
+            orientation_weight: 0.0,
+            align_mode: 0,
+        });
+        let axial_snap = ops
+            .skeleton_queue()
+            .acquire_live_axial_effectors(cached.cr_skeleton_ptr, snap.total_bones)
+            .expect("axial pelvis effector published");
+        let mut locals_ax = locals.clone();
+        let objs_ax_in = rebuild(&locals_ax);
+        assert_eq!(
+            apply_live_axial_effectors(&mut locals_ax, &objs_ax_in, &pm, &axial_snap),
+            1
+        );
+        let objs_ax_out = rebuild(&locals_ax);
+        let pel_after = ent_pos + ent_q.mul_vec3(objs_ax_out[pel_idx].translation_vec3());
+        assert!(
+            (pel_after - pel_target).length() * 1000.0 < 1.5,
+            "axial pelvis effector must move pelvis to target within 1.5 mm"
+        );
+
+        // Wave 5A W5.1: Verify GameTargetProfile soft-tissue helper-bone allow-list admits
+        // `@role:aux.chest_l` and `MH_L_Breast` while keeping `PH_CoatTail_L` preserved.
+        let rdr2_prof = GameTargetProfile::rdr2_testbed();
+        let chest_l_id = backlot_bridge::resolve_bone_id("@role:aux.chest_l");
+        let mh_breast_id = backlot_bridge::resolve_bone_id("MH_L_Breast");
+        let coat_id = backlot_bridge::resolve_bone_id("PH_CoatTail_L");
+        assert!(
+            !should_preserve_physics_bone_with_prefixes(
+                "MH_L_Breast",
+                &rdr2_prof.physics_bone_prefixes,
+                &rdr2_prof.explicitly_driven_physics_bones,
+                chest_l_id,
+            ) && !should_preserve_physics_bone_with_prefixes(
+                "MH_L_Breast",
+                &rdr2_prof.physics_bone_prefixes,
+                &rdr2_prof.explicitly_driven_physics_bones,
+                mh_breast_id,
+            ),
+            "RDR2 profile must admit @role:aux.chest_l and MH_L_Breast soft-tissue helpers"
+        );
+        assert!(
+            should_preserve_physics_bone_with_prefixes(
+                "PH_CoatTail_L",
+                &rdr2_prof.physics_bone_prefixes,
+                &rdr2_prof.explicitly_driven_physics_bones,
+                coat_id,
+            ),
+            "RDR2 profile must continue preserving PH_CoatTail_L native cloth/coat physics"
+        );
     }
 
     #[test]

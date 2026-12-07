@@ -421,6 +421,10 @@ fn discover_and_configure_skeleton(
                     profile.bone_map.clone(),
                 );
                 ops.configure_physics_bone_prefixes(profile.physics_bone_prefixes.clone());
+                ops.configure_explicitly_driven_physics_bones(
+                    profile.explicitly_driven_physics_bones.clone(),
+                );
+                ops.configure_ped_ik_reset_flags(profile.ped_ik_reset_flags);
                 ops.configure_retarget_profile(profile.retarget_profile.clone());
                 if profile.ragdoll_bounds_layout.is_verified() {
                     ops.configure_ragdoll_bounds_layout(profile.ragdoll_bounds_layout);

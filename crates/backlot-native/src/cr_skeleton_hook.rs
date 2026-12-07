@@ -12,21 +12,27 @@
 //! - Every live memory dereference is wrapped in MSVC SEH (`crate::seh::try_seh`) and
 //!   `std::panic::catch_unwind`.
 
+#[cfg(target_os = "windows")]
+use std::sync::atomic::AtomicU64;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, Ordering},
     Arc,
 };
 
 use backlot_scan::{scan_unique_fast, AobPattern, PeImageView, SignatureChain};
 use serde::{Deserialize, Serialize};
 
+#[cfg(target_os = "windows")]
+use crate::cr_skeleton::{
+    apply_live_axial_effectors, apply_live_pelvis_offset, apply_live_six_dof_effectors,
+    apply_live_two_bone_ik_pins, compute_live_rest_object_rotations,
+    resolve_arm_torso_self_collision, RageTransformV, SelfCollisionArmIndices,
+    Stage2SkeletonApplyResult, CR_FRAME_SENTINEL_RESERVE_BYTES,
+};
 use crate::{
     cr_skeleton::{
-        apply_live_pelvis_offset, apply_live_six_dof_effectors, apply_live_two_bone_ik_pins,
-        compute_live_rest_object_rotations,
-        resolve_arm_torso_self_collision, CrFrameLayoutSpec, CrSkeletonWriteQueue, LiveRestBone,
-        RageMat34V, RageTransformV, SelfCollisionArmIndices, SkeletonLayoutSpec,
-        SkeletonTransformFormat, Stage2SkeletonApplyResult, CR_FRAME_SENTINEL_RESERVE_BYTES,
+        CrFrameLayoutSpec, CrSkeletonWriteQueue, LiveRestBone, RageMat34V, SkeletonLayoutSpec,
+        SkeletonTransformFormat,
     },
     detour::disassemble_x64_slice,
     native_invoker::extract_canonical_native_handlers_from_pe,
@@ -380,6 +386,7 @@ pub fn read_live_entity_skeleton(
 /// Strips the pre-aligned `live_rest_obj_rot` (`rest_root_to_live_root * rest_obj_rot`) and
 /// conjugates by `R_z(pi)` uniformly for every bone (`SKEL_ROOT`, `Pelvis`, `Head`, limbs, etc.)
 /// so stage IK and inertializers see exact upright canonical world orientations.
+#[cfg(any(target_os = "windows", test))]
 #[inline]
 pub(crate) fn live_object_rot_to_canonical_world_rot(
     live_obj_rot: glam::Quat,
@@ -633,16 +640,27 @@ impl Drop for CrSkeletonUpdateDetour {
     }
 }
 
+#[cfg(target_os = "windows")]
 static TOTAL_UPDATE_CALLS: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "windows")]
 static MATCHED_UPDATE_CALLS: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "windows")]
 static BONES_WRITTEN_TOTAL: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "windows")]
 static POST_FACIAL_BONES_WRITTEN: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "windows")]
 static PRE_EXPR_CALLS: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "windows")]
 static PRE_EXPR_DOFS_WRITTEN: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "windows")]
 static SELF_COLLISION_PUSHOUTS: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "windows")]
 static IK_PINS_SOLVED_TOTAL: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "windows")]
 static SIX_DOF_EFFECTORS_SOLVED: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "windows")]
 static SEH_FAULTS: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "windows")]
 static WRITE_ENABLED: AtomicBool = AtomicBool::new(false);
 static HAS_ACTIVE_OVERRIDES: AtomicBool = AtomicBool::new(false);
 
@@ -657,8 +675,8 @@ mod win32 {
     };
 
     use super::{
-        apply_live_pelvis_offset, apply_live_six_dof_effectors, apply_live_two_bone_ik_pins,
-        compute_live_rest_object_rotations, resolve_arm_torso_self_collision, CrFrameLayoutSpec,
+        apply_live_axial_effectors, apply_live_pelvis_offset, apply_live_six_dof_effectors,
+        apply_live_two_bone_ik_pins, compute_live_rest_object_rotations, resolve_arm_torso_self_collision, CrFrameLayoutSpec,
         CrSkeletonHookStats, CrSkeletonWriteQueue, LiveEntitySkeletonSnapshot, LiveRestBone,
         RageMat34V, RageTransformV, SelfCollisionArmIndices, SkeletonLayoutSpec,
         Stage2SkeletonApplyResult, TransformPod, BONES_WRITTEN_TOTAL,
@@ -1492,14 +1510,18 @@ mod win32 {
             let snapshot = queue.acquire_snapshot();
             let extracted =
                 snapshot.live_ik_and_pelvis_for_skeleton(skel_addr, total_bones, is_fresh_pose);
+            let axial = snapshot.live_axial_effectors_for_skeleton(skel_addr, total_bones);
             drop(snapshot);
-            extracted
+            (extracted, axial)
         };
 
-        let Some((pins, effectors, pelvis_offset_world, pelvis_idx, pelvis_parent_idx)) = payload
-        else {
+        let (payload, axial_opt) = payload;
+        if payload.is_none() && axial_opt.is_none() {
             return;
-        };
+        }
+        let (pins, effectors, pelvis_offset_world, pelvis_idx, pelvis_parent_idx) =
+            payload.unwrap_or(([None; 4], [None; 4], None, 0, -1));
+        let axial_effectors = axial_opt.unwrap_or([None; 3]);
 
         // Pass 1: Live pelvis offset (followed by `orig_upd(skel)` so hip origins in
         // `m_ObjectTransforms` reflect the shifted pelvis before solving 2-bone leg IK).
@@ -1552,9 +1574,12 @@ mod win32 {
             }
         }
 
-        // Pass 2: Live analytic 2-bone IK pins + 6-DoF limb effectors (followed by a single
-        // `orig_upd(skel)` when any limb solved to propagate hands/feet/props).
-        if pins.iter().any(|p| p.is_some()) || effectors.iter().any(|e| e.is_some()) {
+        // Pass 2: Live analytic 2-bone IK pins + 6-DoF limb & axial effectors (followed by a single
+        // `orig_upd(skel)` when any limb or axial effector solved to propagate hands/feet/head/props).
+        if pins.iter().any(|p| p.is_some())
+            || effectors.iter().any(|e| e.is_some())
+            || axial_effectors.iter().any(|e| e.is_some())
+        {
             let ik_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 seh::try_seh(|| {
                     let total_bones = *((skel_addr
@@ -1582,7 +1607,8 @@ mod win32 {
                     );
                     let (locals, objects) = all.split_at_mut(n);
                     let s_pins = apply_live_two_bone_ik_pins(locals, objects, &pm, &pins);
-                    let s_effs = apply_live_six_dof_effectors(locals, objects, &pm, &effectors);
+                    let s_effs = apply_live_six_dof_effectors(locals, objects, &pm, &effectors)
+                        + apply_live_axial_effectors(locals, objects, &pm, &axial_effectors);
                     (s_pins, s_effs)
                 })
             }));

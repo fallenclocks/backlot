@@ -2284,6 +2284,9 @@ pub struct LiveSixDofEffector {
     /// the elbow swivels about the shoulder-to-wrist line to keep the forearm within
     /// [`SIX_DOF_WRIST_RELIEF_COMFORT_SWING_DEG`] of this axis. Zero disables wrist relief.
     pub end_distal_axis_local: [f32; 3],
+    /// Orientation alignment mode matching `EffectorAlignMode::as_u8()`:
+    /// `0 = PositionOnly`, `1 = AlignNormal` (swing-only matching canonical `+Y`), `2 = Full6DoF`.
+    pub align_mode: u8,
 }
 
 impl Default for LiveSixDofEffector {
@@ -2308,6 +2311,44 @@ impl Default for LiveSixDofEffector {
             max_wrist_deviation_deg: 0.0,
             min_elbow_interior_deg: 0.0,
             end_distal_axis_local: [0.0; 3],
+            align_mode: 2,
+        }
+    }
+}
+
+/// Pre-resolved live Stage-2 6-DoF axial effector (`SKEL_Head`, `SKEL_Pelvis`, `SKEL_Spine0..3`)
+/// queued into the lock-free SPMC snapshot ring so non-limb contact effectors reach the live rig
+/// with zero allocations and zero locks.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LiveAxialEffector {
+    pub parent_idx: i16,
+    pub bone_idx: u16,
+    pub is_pelvis: bool,
+    /// `0 = PositionOnly`, `1 = AlignNormal`, `2 = Full6DoF`.
+    pub align_mode: u8,
+    pub source_offset_local: [f32; 3],
+    pub source_rot_local: [f32; 4],
+    pub target_world: [f32; 3],
+    pub target_rot_canon_world: Option<[f32; 4]>,
+    pub live_rest_obj_rot: [f32; 4],
+    pub position_weight: f32,
+    pub orientation_weight: f32,
+}
+
+impl Default for LiveAxialEffector {
+    fn default() -> Self {
+        Self {
+            parent_idx: -1,
+            bone_idx: 0,
+            is_pelvis: false,
+            align_mode: 2,
+            source_offset_local: [0.0; 3],
+            source_rot_local: [0.0, 0.0, 0.0, 1.0],
+            target_world: [0.0; 3],
+            target_rot_canon_world: None,
+            live_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+            position_weight: 0.0,
+            orientation_weight: 0.0,
         }
     }
 }
@@ -3042,7 +3083,9 @@ pub fn apply_live_six_dof_effectors(
         } else {
             0.0
         };
-        let ori_w = if eff.orientation_weight.is_finite() {
+        let ori_w = if eff.align_mode == 0 {
+            0.0
+        } else if eff.orientation_weight.is_finite() {
             eff.orientation_weight.clamp(0.0, 1.0)
         } else {
             0.0
@@ -3119,8 +3162,19 @@ pub fn apply_live_six_dof_effectors(
         let src_rot_loc = quat_from_arr_or_identity(eff.source_rot_local);
         let desired_end_canon_world = eff.target_rot_canon_world.and_then(|arr| {
             let q = Quat::from_xyzw(arr[0], arr[1], arr[2], arr[3]);
-            (q.is_finite() && q.length_squared() > 1e-8)
-                .then(|| (q.normalize() * src_rot_loc.conjugate()).normalize())
+            (q.is_finite() && q.length_squared() > 1e-8).then(|| {
+                let full_q = (q.normalize() * src_rot_loc.conjugate()).normalize();
+                if eff.align_mode == 1 {
+                    // AlignNormal: swing-only alignment matching canonical `+Y` axis, preserving twist.
+                    let cur_axis = cur_end_canon_world.mul_vec3(Vec3::Y);
+                    let tgt_axis = full_q.mul_vec3(Vec3::Y);
+                    safe_from_rotation_arc(cur_axis, tgt_axis)
+                        .map(|swing| (swing * cur_end_canon_world).normalize())
+                        .unwrap_or(full_q)
+                } else {
+                    full_q
+                }
+            })
         });
         let eff_end_orient_canon = match desired_end_canon_world {
             Some(mut target_q) if ori_w > 1e-4 => {
@@ -3485,6 +3539,192 @@ pub fn apply_live_six_dof_effectors(
     solved
 }
 
+/// Zero-allocation Stage-2 solver for non-limb axial 6-DoF effectors (`SKEL_Head`, `SKEL_Pelvis`,
+/// `SKEL_Spine0..3`) honoring `align_mode` (`0 = PositionOnly`, `1 = AlignNormal`, `2 = Full6DoF`).
+pub fn apply_live_axial_effectors(
+    local_transforms: &mut [RageTransformV],
+    object_transforms: &[RageTransformV],
+    parent_matrix: &RageMat34V,
+    effectors: &[Option<LiveAxialEffector>; 3],
+) -> usize {
+    if !rage_mat34v_is_valid(parent_matrix) {
+        return 0;
+    }
+    let pm_q = parent_matrix
+        .to_bone_matrix_3x4()
+        .to_transform_pod()
+        .rotation_quat();
+    let canon_root_q = (pm_q * Quat::from_rotation_z(core::f32::consts::PI)).normalize();
+    let n_local = local_transforms.len();
+    let n_obj = object_transforms.len();
+    let mut solved = 0usize;
+
+    for eff_opt in effectors {
+        let Some(eff) = eff_opt else {
+            continue;
+        };
+        let bone_idx = eff.bone_idx as usize;
+        if bone_idx >= n_local || bone_idx >= n_obj {
+            continue;
+        }
+        let pos_w = if eff.position_weight.is_finite() {
+            eff.position_weight.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let ori_w = if eff.align_mode == 0 {
+            0.0
+        } else if eff.orientation_weight.is_finite() {
+            eff.orientation_weight.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if pos_w <= 1e-4 && ori_w <= 1e-4 {
+            continue;
+        }
+        let target_world = Vec3::from_array(eff.target_world);
+        if !target_world.is_finite() {
+            continue;
+        }
+
+        let parent_obj_rot = if eff.parent_idx >= 0 && (eff.parent_idx as usize) < n_obj {
+            object_transforms[eff.parent_idx as usize].rotation_quat()
+        } else {
+            Quat::IDENTITY
+        };
+        let cur_obj_rot = object_transforms[bone_idx].rotation_quat();
+        let cur_obj_pos = object_transforms[bone_idx].translation_vec3();
+        let live_rest_q = quat_from_arr_or_identity(eff.live_rest_obj_rot);
+        let cur_delta_rage = (cur_obj_rot * live_rest_q.conjugate()).normalize();
+        let cur_delta_canon = Quat::from_xyzw(
+            -cur_delta_rage.x,
+            -cur_delta_rage.y,
+            cur_delta_rage.z,
+            cur_delta_rage.w,
+        );
+        let cur_canon_world = (canon_root_q * cur_delta_canon).normalize();
+        let src_rot_loc = quat_from_arr_or_identity(eff.source_rot_local);
+        let src_off = Vec3::from_array(eff.source_offset_local);
+
+        let mut touched = false;
+
+        // 1. Orientation alignment (Full6DoF or swing-only AlignNormal) when requested.
+        let desired_canon = eff.target_rot_canon_world.and_then(|arr| {
+            let q = Quat::from_xyzw(arr[0], arr[1], arr[2], arr[3]);
+            (q.is_finite() && q.length_squared() > 1e-8).then(|| {
+                let full_q = (q.normalize() * src_rot_loc.conjugate()).normalize();
+                if eff.align_mode == 1 {
+                    let cur_axis = cur_canon_world.mul_vec3(Vec3::Y);
+                    let tgt_axis = full_q.mul_vec3(Vec3::Y);
+                    safe_from_rotation_arc(cur_axis, tgt_axis)
+                        .map(|swing| (swing * cur_canon_world).normalize())
+                        .unwrap_or(full_q)
+                } else {
+                    full_q
+                }
+            })
+        });
+        let eff_orient_canon = match desired_canon {
+            Some(mut target_q) if ori_w > 1e-4 => {
+                if cur_canon_world.dot(target_q) < 0.0 {
+                    target_q = -target_q;
+                }
+                cur_canon_world.slerp(target_q, ori_w).normalize()
+            }
+            _ => cur_canon_world,
+        };
+
+        if ori_w > 1e-4 {
+            if let Some(target_canon) = desired_canon {
+                let delta_canon = (canon_root_q.conjugate() * target_canon).normalize();
+                let delta_rage = Quat::from_xyzw(
+                    -delta_canon.x,
+                    -delta_canon.y,
+                    delta_canon.z,
+                    delta_canon.w,
+                );
+                let target_live_obj = (delta_rage * live_rest_q).normalize();
+                let mut target_local = (parent_obj_rot.conjugate() * target_live_obj).normalize();
+                let cur_local = local_transforms[bone_idx].rotation_quat();
+                if cur_local.dot(target_local) < 0.0 {
+                    target_local = -target_local;
+                }
+                let next_local = cur_local.slerp(target_local, ori_w).normalize();
+                if write_local_rot(&mut local_transforms[bone_idx], next_local) {
+                    touched = true;
+                }
+            }
+        }
+
+        // 2. Position tracking: pelvis translates smoothly in parent space; head/spine aim their
+        //    canonical forward axis (`-Y`) toward `target_world` when position weight is active.
+        if pos_w > 1e-4 && cur_obj_pos.is_finite() {
+            if eff.is_pelvis {
+                let bone_target_world = if src_off.is_finite() && src_off.length_squared() > 1e-10 {
+                    target_world - eff_orient_canon.mul_vec3(src_off)
+                } else {
+                    target_world
+                };
+                let target_obj = world_to_entity_object(parent_matrix, bone_target_world);
+                let delta_obj = (target_obj - cur_obj_pos) * pos_w;
+                if delta_obj.is_finite() && delta_obj.length_squared() > 1e-10 {
+                    let clamped_obj = Vec3::new(
+                        delta_obj.x.clamp(-0.60, 0.60),
+                        delta_obj.y.clamp(-0.60, 0.60),
+                        delta_obj.z.clamp(-0.60, 0.60),
+                    );
+                    let delta_local = parent_obj_rot.conjugate().mul_vec3(clamped_obj);
+                    if delta_local.is_finite() {
+                        local_transforms[bone_idx].translation[0] += delta_local.x;
+                        local_transforms[bone_idx].translation[1] += delta_local.y;
+                        local_transforms[bone_idx].translation[2] += delta_local.z;
+                        touched = true;
+                    }
+                }
+            } else if ori_w <= 1e-4 {
+                let target_obj = world_to_entity_object(parent_matrix, target_world);
+                let to_target_obj = target_obj - cur_obj_pos;
+                if to_target_obj.is_finite() && to_target_obj.length_squared() > 1e-6 {
+                    let to_target_world = pm_q.mul_vec3(to_target_obj).normalize_or(Vec3::NEG_Y);
+                    let cur_fwd_world = cur_canon_world.mul_vec3(Vec3::NEG_Y);
+                    if let Some(swing_world) = safe_from_rotation_arc(cur_fwd_world, to_target_world)
+                    {
+                        let ang = Quat::IDENTITY.angle_between(swing_world);
+                        let max_rad = 45.0_f32.to_radians();
+                        let scale = if ang > max_rad && ang > 1e-5 {
+                            max_rad / ang
+                        } else {
+                            1.0
+                        };
+                        let clamped_swing =
+                            Quat::IDENTITY.slerp(swing_world, (pos_w * scale).clamp(0.0, 1.0));
+                        let target_canon = (clamped_swing * cur_canon_world).normalize();
+                        let delta_canon = (canon_root_q.conjugate() * target_canon).normalize();
+                        let delta_rage = Quat::from_xyzw(
+                            -delta_canon.x,
+                            -delta_canon.y,
+                            delta_canon.z,
+                            delta_canon.w,
+                        );
+                        let target_live_obj = (delta_rage * live_rest_q).normalize();
+                        let target_local =
+                            (parent_obj_rot.conjugate() * target_live_obj).normalize();
+                        if write_local_rot(&mut local_transforms[bone_idx], target_local) {
+                            touched = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if touched {
+            solved += 1;
+        }
+    }
+
+    solved
+}
+
 /// Zero-allocation combined Stage-2 pelvis offset + analytic 2-bone IK pass on a live
 /// `RageTransformV` skeleton.
 ///
@@ -3744,6 +3984,52 @@ pub const DEFAULT_PHYSICS_BONE_PREFIXES: &[&str] = &[
     "PH_", "MH_", "CLOTH_", "HAIR_", "RB_", "SH_", "OH_", "GC_", "CP_",
 ];
 
+/// Canonical anatomical soft-tissue helper-bone IDs allowed through the `MH_*` / physics-bone
+/// preservation filter on live RAGE 8/9 profiles (`GameTargetProfile::rdr2_testbed` and
+/// `gta6_default`), while continuing to protect native cloth, hair, coat-tail, and weapon-prop
+/// physics bones (`PH_*`, `CLOTH_*`, `HAIR_*`, `RB_*`, `SH_*`, `OH_*`, `GC_*`, `CP_*`).
+pub fn default_soft_tissue_helper_bone_ids() -> Vec<u16> {
+    const NAMES: &[&str] = &[
+        "@role:aux.chest_l",
+        "@role:aux.chest_r",
+        "@role:aux.glute_l",
+        "@role:aux.glute_r",
+        "@role:aux.belly",
+        "@role:aux.pelvis_ring_top",
+        "@role:aux.pelvis_ring_bot",
+        "@role:aux.pelvis_ring_l",
+        "@role:aux.pelvis_ring_r",
+        "@role:aux.labia_l",
+        "@role:aux.labia_r",
+        "@role:aux.perineum",
+        "@role:aux.sphincter_ring",
+        "@role:aux.genital_chain",
+        "MH_L_Breast",
+        "MH_R_Breast",
+        "MH_L_Pec",
+        "MH_R_Pec",
+        "MH_L_Glute",
+        "MH_R_Glute",
+        "MH_L_Buttock",
+        "MH_R_Buttock",
+        "MH_L_Butt",
+        "MH_R_Butt",
+        "MH_Belly",
+        "MH_Stomach",
+        "MH_Abdomen",
+        "MH_Pelvis",
+        "MH_L_Hip",
+        "MH_R_Hip",
+    ];
+    let mut ids: Vec<u16> = NAMES
+        .iter()
+        .map(|n| backlot_bridge::resolve_bone_id(n))
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
 /// Returns `true` when a secondary/physics/helper bone matching any prefix in `prefixes` should
 /// be preserved by the native solver rather than overwritten by procedural animation, unless its
 /// `bone_id` is present in `explicitly_driven_bones`.
@@ -3940,6 +4226,8 @@ pub struct CrActorSkeletonOverride {
     pub live_ik_pins: [Option<LiveTwoBoneIkPin>; 4],
     /// Live Stage-2 6-DoF limb effectors indexed by `LimbSlot as usize`.
     pub live_six_dof_effectors: [Option<LiveSixDofEffector>; 4],
+    /// Live Stage-2 6-DoF axial effectors (`0 = Head`, `1 = Pelvis`, `2 = Spine`).
+    pub live_axial_effectors: [Option<LiveAxialEffector>; 3],
     /// Live Stage-2 world-space pelvis offset `(delta_world, weight)`.
     pub live_pelvis_offset_world: Option<([f32; 3], f32)>,
     /// Composite bone index receiving `live_pelvis_offset_world`.
@@ -4388,6 +4676,35 @@ impl CrSkeletonSnapshotGuard<'_> {
         }
         None
     }
+
+    /// Extract active non-limb Stage-2 axial 6-DoF effectors (`Head`/`Pelvis`/`Spine`) for
+    /// `cr_skeleton_ptr`.
+    pub fn live_axial_effectors_for_skeleton(
+        &self,
+        cr_skeleton_ptr: usize,
+        total_bones: u32,
+    ) -> Option<[Option<LiveAxialEffector>; 3]> {
+        let slot = &*self.guard;
+        for entry in &slot.frame.actors {
+            if entry.cr_skeleton_ptr != cr_skeleton_ptr {
+                continue;
+            }
+            if entry.expected_bone_count != 0 && u32::from(entry.expected_bone_count) != total_bones
+            {
+                continue;
+            }
+            let has_axial = entry.live_axial_effectors.iter().any(|e| {
+                e.is_some_and(|eff| {
+                    (eff.position_weight.is_finite() && eff.position_weight > 1e-4)
+                        || (eff.orientation_weight.is_finite() && eff.orientation_weight > 1e-4)
+                })
+            });
+            if has_axial {
+                return Some(entry.live_axial_effectors);
+            }
+        }
+        None
+    }
 }
 
 /// Wait-free SPMC 4-slot snapshot queue delivering [`CrSkeletonFrame`] batches from the RAGE
@@ -4470,6 +4787,21 @@ impl CrSkeletonWriteQueue {
         }
         let snapshot = self.acquire_snapshot();
         snapshot.live_ik_and_pelvis_for_skeleton(cr_skeleton_ptr, total_bones, is_fresh_pose)
+    }
+
+    /// Zero-allocation helper acquiring a wait-free SPMC snapshot and copying out any active
+    /// Stage-2 non-limb axial 6-DoF effectors (`Head`/`Pelvis`/`Spine`) for `cr_skeleton_ptr`.
+    #[inline]
+    pub fn acquire_live_axial_effectors(
+        &self,
+        cr_skeleton_ptr: usize,
+        total_bones: u32,
+    ) -> Option<[Option<LiveAxialEffector>; 3]> {
+        if !self.might_match_skeleton_ptr(cr_skeleton_ptr) {
+            return None;
+        }
+        let snapshot = self.acquire_snapshot();
+        snapshot.live_axial_effectors_for_skeleton(cr_skeleton_ptr, total_bones)
     }
 
     /// Clear all active overrides (e.g., when no animation or pose layer is active).
