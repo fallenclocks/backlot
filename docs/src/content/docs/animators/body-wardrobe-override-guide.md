@@ -216,7 +216,13 @@ default_mode = "natural"
    cargo run -p backlot-cli -- lint packs\acme.athletic\body_profile.toml --format json
    ```
 2. **Blender 1-Click Export (`N-Panel -> Backlot -> Export body_profile.toml`):** Measures the selected character mesh along canonical `SKEL_*` bones (95th-percentile anterior/posterior/lateral/limb slices), auto-classifies `@role:aux.*` bones, and writes a lint-clean `body_profile.toml`.
-3. **Blender Tier 1 Body Kit (`tools/blender/backlot_body_kit.py`):** Install as a Blender add-on (**View3D -> Sidebar (`N`) -> Backlot Body Kit**) or run headlessly from Python to generate a 46-bone Tier 1 rig (`backlot.build_tier1_rig`), recessed-corridor test mannequin (`backlot.build_tier1_mannequin`), smooth 4-bone/vertex skinning weights (`backlot.bind_tier1_weights`), and a complete lint-clean pack with baked `.bsdf` grids and `body_profile.toml`:
+3. **Blender Tier 1 Body Kit (`tools/blender/backlot_body_kit.py`):**
+   - **If you're new to Blender (4.2+ / 5.x):** Open **Edit -> Preferences -> Add-ons**, click the **`▾`** dropdown arrow (top-right) -> **Install from Disk...**, and select `tools\blender\backlot_body_kit.py`. Then hover the 3D Viewport, press **`N`** to open the Sidebar, and click the **`Backlot Body Kit`** vertical tab.
+   - From that panel you can click in order: **Build Tier 1 Rig (46 Bones)** -> optionally **Add Orifice/Spreader Ring Bones** -> **Build Tier 1 Test Mannequin** (or use your own mesh) -> **1-Click Bind Tier 1 Weights (Max 4)** -> **Add Custom Landmark Empty** / **Add Soft-Tissue Profile** -> **1-Click Export Tier 1 Body Pack**.
+
+![Backlot Tier 1 Body Kit N-Panel alongside the 46-bone Tier 1 rig](../../../assets/blender/blender-body-kit-panel.png)
+
+   - Or generate a complete lint-clean pack headlessly from PowerShell (with baked `.bsdf` grids and `body_profile.toml`, no Blender GUI needed):
    ```powershell
    python tools\blender\backlot_body_kit.py --build-test-pack .\out\tier1_body_pack --variant dual
    ```

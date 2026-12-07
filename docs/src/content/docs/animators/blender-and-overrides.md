@@ -13,26 +13,60 @@ See the [Animator & Pack Creator Guide](/animators/animator-guide/) for `manifes
 
 Author scenes visually in **Blender 4.2+ / 5.x** (tested on **Blender 5.3.0**) using `tools/blender/backlot_export.py` and the canonical `rage9_biped_v1` rig documented in [Blender Rig & Export Spec](/animators/blender-rig-spec/).
 
+> **New to Blender? Quick UI Primer**
+> - **Installing a `.py` add-on (Blender 4.2+ / 5.x):** Open **Edit -> Preferences -> Add-ons**, click the **`▾`** dropdown arrow in the top-right corner of the window, choose **Install from Disk...**, pick `tools\blender\backlot_export.py`, and ensure **Backlot Scene Pack Exporter** is checked.
+> - **Opening the `N`-Panel (Sidebar):** Hover your mouse over the 3D Viewport and press **`N`** (or click the small **`<`** arrow near the top-right corner of the 3D Viewport). Click the **`Backlot`** vertical tab on the side of that panel to open **Backlot Scene Pack**.
+> - **Three Blender concepts Backlot uses:**
+>   1. **Armature (`rage9_biped_v1`)**: the skeleton you pose and animate. Select it and switch the top-left mode menu from **Object Mode** to **Pose Mode** (`Ctrl+Tab`) to move bones and insert keyframes (`I`).
+>   2. **Empties (`SOCKET_*`, `IKPIN_*`)**: non-rendering 3D helper markers used for sockets, corridor openings, and IK contact pins.
+>   3. **Timeline Markers**: small named flags on the bottom Timeline bar marking scene **Nodes**, **Action Windows**, and **Event Keyframes**.
+
 ### Step-by-Step Offline Workflow (`N-Panel -> Backlot`)
 
 1. **Install the Add-on & Spawn an Offline Starter Rig:**
-   - Install `tools\blender\backlot_export.py` via **Edit -> Preferences -> Add-ons -> Install from Disk...** (**Backlot Scene Pack Exporter**), then open **3D Viewport -> Sidebar (`N`) -> Backlot**.
-   - To start completely offline with no running game, generate the starter rig `.blend` first:
+   - Install `tools\blender\backlot_export.py` using the steps above, then open **3D Viewport -> Sidebar (`N`) -> Backlot**.
+   - To start completely offline with no running game, generate the starter rig `.blend` first, then open it in Blender (**File -> Open**):
      ```powershell
      blender --background --python tools\blender\create_starter_rig.py -- --out .\starter_rig.blend
      ```
-     This builds a ready-to-animate `rage9_biped_v1` armature (`-Y` forward, `+Z` up, `1.0` m scale, `30` fps) with pre-wired `SOCKET_chest_center`, `SOCKET_oral_cavity`, and `SOCKET_pelvic_probe` empties.
-   - *(Optional, when iterating against a live game session: click **Pull Live Rig Calibration** to connect over `127.0.0.1:7879` or load an exported `rig_calibration.json` to sync exact live bone rest frames.)*
+     This builds a ready-to-animate `rage9_biped_v1` armature (`-Y` forward, `+Z` up, `1.0` m scale, `30` fps) with pre-wired `SOCKET_chest_center`, `SOCKET_oral_cavity`, and `SOCKET_pelvic_probe` empties and a sample `<node:wave_hello:standing->standing:loop>` timeline marker.
+   - *(Optional, when iterating against a live game session: click **Pull Live Calibration (IPC)** to connect over `127.0.0.1:7879` or load an exported `rig_calibration.json` to sync exact live bone rest frames.)*
+
+![Backlot Scene Pack N-Panel alongside the starter rage9_biped_v1 rig](../../../assets/blender/blender-addon-panel.png)
+
+   The **Backlot Scene Pack** sidebar is organized top-to-bottom into three boxes:
+   - **`1. Authoring Tools (1-Click)`**: rig setup, IK/FK control generation, corridor gizmos, external retargeting, pins/sockets/SDFs, and timeline node/event markers.
+   - **`2. Export & Live Studio`**: sets your output folder (`Dir`), runs **Preflight Check (1-Click)**, exports `.bclip` + `manifest.toml`, pushes hot-reloads to a live session (`127.0.0.1:7879`), or opens **Preview in Backlot Studio**.
+   - **`3. Scene Summary`**: live counter showing detected actor roles, node count, IK pins / sockets / windows / keyframes, FPS (`30`), and unit scale (`1.00m`).
+
 2. **Animate with Layered IK/FK Controls (`CTRL_*`) or Retarget External Clips:**
-   - **Layered IK/FK Control Rig (`CTRL_*`):** Generate a non-destructive animator control layer over the 62-bone deform rig so you pose with IK hands/feet, pole targets, and spine/head FK while exports sample the deform bones.
-   - **1-Click External Rig Retarget & Bake (`backlot.import_animation` / `backlot.quick_pack_from_fbx`):** Import **Rigify, Mixamo, DAZ, Cascadeur, Rokoko, or generic `.fbx`/`.bvh`** clips straight onto `rage9_biped_v1` with automatic Y-up/cm normalization, loop detection, and foot-lock markers.
+   - **Layered IK/FK Control Rig (`CTRL_*`):** Click **Build IK/FK Control Rig** to generate a non-destructive animator control layer over the 62-bone deform rig so you pose with IK hands/feet, elbow/knee pole targets, and spine/head FK while exports sample the deform bones.
+   - **1-Click External Rig Retarget & Bake (`Retarget & Bake (FBX/BVH/Rigify/DAZ)` / `Quick-Pack FBX/BVH (1-Click)`):** Import **Rigify, Mixamo, DAZ, Cascadeur, Rokoko, or generic `.fbx`/`.bvh`** clips straight onto `rage9_biped_v1` with automatic Y-up/cm normalization, loop detection, and foot-lock markers.
 3. **Author Scene Markers, Pins & Sockets:**
-   - Preview corridor curves, elliptical openings, keep-out planes, and landmarks directly in the 3D Viewport.
-   - Use 1-click N-panel tools for **Setup Actor Role**, **Add Contact Pin**, **Add Mesh Socket**, **Bake Local SDF** (`.bsdf`), **Set Contact Anchor**, **Mark Node**, **Add Action Window**, and **Add Event Keyframe**.
+   - Click **Show Corridor Gizmos** to preview corridor curves, elliptical openings, keep-out planes, and landmarks directly in the 3D Viewport.
+   - Use **Add Contact Pin** to lock a limb (such as `right_hand`) onto a bone or socket with keyed ramp weights (`IKPIN_*`), and **Setup Actor Role**, **Add Mesh Socket**, **Bake Local SDF**, **Set Contact Anchor**, **Mark Node**, **Add Action Window**, and **Add Event Keyframe** as needed.
+
+![Layered CTRL_* IK/FK control rig and IKPIN_* contact pin in Blender](../../../assets/blender/blender-control-rig-and-pins.png)
+
+   After clicking **Build IK/FK Control Rig** and **Add Contact Pin**, Blender adds `CTRL_*` bone handles around the limbs/torso and places an `IKPIN_*` gizmo sphere at the pinned contact target while updating **`IK Pins: 1`** in **`3. Scene Summary`**.
+
 4. **Preflight Check, Export & Preview in Live Studio:**
-   - Run **Preflight Check (`backlot.preflight_check`)** to verify scale, FPS, rig completeness, `.bsdf` checksums, loop seams, and `< 1 mm` / `< 0.5 deg` parity.
-   - Export `.bclip` tracks (rotation-only core spine/limbs/fingers with preserved local translations on `SKEL_Pelvis` + facial/aux bones), `manifest.toml`, and `rig_export_report.json`.
-   - Preview offline in **Backlot Live Studio** (`http://127.0.0.1:7878`), or push hot-reloads to a running RDR2 QA session (`127.0.0.1:7879`) and pull `.backlot_studio_nudges.json` tweaks back via **Import Studio Nudges**.
+   - Run **Preflight Check (1-Click)** (`backlot.preflight_check`) to verify scale, FPS, rig completeness, `.bsdf` checksums, loop seams, and `< 1 mm` / `< 0.5 deg` parity.
+   - Click **Export & Lint Pack** to write `.bclip` tracks (rotation-only core spine/limbs/fingers with preserved local translations on `SKEL_Pelvis` + facial/aux bones), `manifest.toml`, and `rig_export_report.json` to your chosen **`Dir`**.
+   - Click **Preview in Backlot Studio** (`http://127.0.0.1:7878`) to inspect the exported pack offline, or **Push & Live Hot-Reload (IPC)** to push to a running RDR2 QA session (`127.0.0.1:7879`) and pull `.backlot_studio_nudges.json` tweaks back via **Import Studio Nudges**.
+
+#### Which Button Do I Click?
+
+| Goal | Sidebar (`N`) -> Backlot Button | What It Creates / Does |
+| :--- | :--- | :--- |
+| Tag an armature as `initiator` or `target` | **Setup Actor Role** | Sets `backlot_role` custom property so the exporter knows which actor plays which role |
+| Pose limbs without fighting deform bones | **Build IK/FK Control Rig** | Adds `CTRL_*` IK hand/foot, pole, and spine/head controls over `rage9_biped_v1` |
+| Convert a Mixamo / Rigify / DAZ `.fbx` or `.bvh` | **Retarget & Bake (FBX/BVH/Rigify/DAZ)** | Retargets external clips to `rage9_biped_v1` with unit/axis normalization |
+| Lock a hand or foot to another actor's surface | **Add Contact Pin** | Spawns a keyed `IKPIN_*` Empty linking a limb to a bone/socket |
+| Add a contact or anatomical anchor | **Add Mesh Socket** | Spawns a `SOCKET_*` Empty exported into `manifest.toml` |
+| Mark start/end of a looping or transition node | **Mark Node** / **Add Action Window** | Inserts Timeline markers exported as `[[nodes]]` and action windows |
+| Validate before leaving Blender | **Preflight Check (1-Click)** | Checks `30` fps, `1.00m` scale, required bones, seams, and parity |
+| Build `.bclip` + `manifest.toml` on disk | **Export & Lint Pack** | Writes the pack to **`Dir`** and runs `backlot-cli lint` if available |
 
 ### Headless CLI Export & BVH Conversion (No Blender Window Required)
 
