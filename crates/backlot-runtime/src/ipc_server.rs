@@ -158,8 +158,20 @@ pub struct StudioIpcServer {
     thread: Option<JoinHandle<()>>,
 }
 
+fn is_transient_client_accept_err(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe
+    )
+}
+
 impl StudioIpcServer {
     pub fn bind(port: u16) -> std::io::Result<Self> {
+        backlot_native::ensure_winsock_initialized();
         let listener = TcpListener::bind(("127.0.0.1", port))?;
         let actual_port = listener.local_addr()?.port();
         listener.set_nonblocking(true)?;
@@ -170,15 +182,35 @@ impl StudioIpcServer {
         let st = Arc::clone(&state);
 
         let handle = thread::spawn(move || {
+            let mut active_listener = Some(listener);
             while !sh.load(Ordering::Acquire) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        let _ = handle_client(stream, &st);
+                if let Some(ref l) = active_listener {
+                    match l.accept() {
+                        Ok((stream, _)) => {
+                            let _ = handle_client(stream, &st);
+                        }
+                        Err(ref e) if is_transient_client_accept_err(e) => {
+                            thread::sleep(Duration::from_millis(15));
+                        }
+                        Err(_) => {
+                            // Never exit the IPC thread silently (e.g. if the host game cycles
+                            // Winsock / WSACleanup during startup): drop and rebind below.
+                            active_listener = None;
+                            thread::sleep(Duration::from_millis(250));
+                        }
                     }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(15));
+                } else {
+                    backlot_native::ensure_winsock_initialized();
+                    match TcpListener::bind(("127.0.0.1", actual_port))
+                        .and_then(|l| l.set_nonblocking(true).map(|()| l))
+                    {
+                        Ok(l) => {
+                            active_listener = Some(l);
+                        }
+                        Err(_) => {
+                            thread::sleep(Duration::from_millis(250));
+                        }
                     }
-                    Err(_) => break,
                 }
             }
         });

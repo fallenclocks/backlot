@@ -90,9 +90,9 @@ impl Default for AnatomicalFacialConfig {
         Self {
             max_jaw_rot_x_deg: 20.0,
             jaw_rest_clearance_m: 0.002,
-            jaw_full_open_radius_m: 0.045,
-            max_lip_parting_mm: 9.0,
-            max_lip_corner_widen_mm: 7.5,
+            jaw_full_open_radius_m: 0.032,
+            max_lip_parting_mm: 11.0,
+            max_lip_corner_widen_mm: 8.5,
             max_lip_drag_mm: MAX_LIP_AXIAL_DRAG_MM,
             max_cheek_pushout_mm: MAX_CHEEK_PUSHOUT_MM,
             max_tongue_retract_mm: 11.0,
@@ -418,20 +418,30 @@ impl AnatomicalFacialSolver {
             None,
         ));
 
-        // Lower lip shares vertical opening with rigid jaw hinge (35% residual soft-tissue parting
-        // so lower lip never stacks with jaw rotation to over-stretch the chin).
-        let lower_part_m = part_m * 0.35;
+        // Lower lip opening: on RAGE `sub1` facial rigs (`FACIAL_C_Mouth`), the lower lip bones
+        // are siblings of `FACIAL_C_Jaw` rather than children, so rotating `FACIAL_C_Jaw` alone
+        // drops the chin while leaving `FACIAL_C_LipLower` sealed shut. Couple the lower lip
+        // directly to the TMJ jaw arc (~68 mm lever arm, capped at 22 mm) plus soft-tissue
+        // lip parting so the oral aperture opens cleanly around the probe diameter.
+        let jaw_rad = self.jaw_deg.to_radians();
+        let jaw_arc_drop_m = (jaw_rad.sin() * 0.068).clamp(0.0, 0.022);
+        let jaw_arc_retract_m = (1.0 - jaw_rad.cos()).max(0.0) * 0.035;
+        let lower_part_m = (part_m * 0.45 + jaw_arc_drop_m).clamp(0.0, 0.026);
         overrides.push(facial_override(
             ROLE_FACE_LIP_LOWER,
-            Some(Vec3::new(0.0, drag_m + eversion_m, -lower_part_m)),
+            Some(Vec3::new(
+                0.0,
+                drag_m + eversion_m + jaw_arc_retract_m,
+                -lower_part_m,
+            )),
             None,
         ));
         overrides.push(facial_override(
             ROLE_FACE_LIP_LOWER_L,
             Some(Vec3::new(
                 widen_m * 0.45 * SIN_LATERAL,
-                0.85 * drag_m + 0.70 * eversion_m,
-                -lower_part_m * COS_LATERAL,
+                0.85 * drag_m + 0.70 * eversion_m + 0.70 * jaw_arc_retract_m,
+                -lower_part_m * 0.65,
             )),
             None,
         ));
@@ -439,20 +449,22 @@ impl AnatomicalFacialSolver {
             ROLE_FACE_LIP_LOWER_R,
             Some(Vec3::new(
                 -widen_m * 0.45 * SIN_LATERAL,
-                0.85 * drag_m + 0.70 * eversion_m,
-                -lower_part_m * COS_LATERAL,
+                0.85 * drag_m + 0.70 * eversion_m + 0.70 * jaw_arc_retract_m,
+                -lower_part_m * 0.65,
             )),
             None,
         ));
 
+        // Corners drop slightly (~28% of jaw drop) so the mouth opens smoothly rather than pinching.
+        let corner_drop_m = -0.28 * jaw_arc_drop_m;
         overrides.push(facial_override(
             ROLE_FACE_LIP_CORNER_L,
-            Some(Vec3::new(widen_m, 0.70 * drag_m, 0.0)),
+            Some(Vec3::new(widen_m, 0.70 * drag_m, corner_drop_m)),
             None,
         ));
         overrides.push(facial_override(
             ROLE_FACE_LIP_CORNER_R,
-            Some(Vec3::new(-widen_m, 0.70 * drag_m, 0.0)),
+            Some(Vec3::new(-widen_m, 0.70 * drag_m, corner_drop_m)),
             None,
         ));
 
@@ -776,6 +788,49 @@ mod tests {
             .local_translation
             .unwrap()[1];
         assert!(t1 > 0.0 && t4 > t1);
+    }
+
+    #[test]
+    fn lower_lip_follows_jaw_arc_on_sibling_parented_facial_rigs() {
+        let mut solver = AnatomicalFacialSolver::new(AnatomicalFacialConfig {
+            smoothing_tau_sec: 0.0,
+            ..AnatomicalFacialConfig::default()
+        });
+        let bottle_in = AnatomicalFacialInput {
+            effective_probe_radius_m: 0.012,
+            anticipated_radial_strain: 0.5,
+            radial_strain: 0.55,
+            normalized_depth: 0.5,
+            entry_contact: true,
+            approach_weight: 1.0,
+            ..AnatomicalFacialInput::default()
+        };
+        let out = solver.solve(&bottle_in, 1.0 / 60.0);
+        let upper_z = out
+            .overrides
+            .iter()
+            .find(|o| o.bone_id == resolve_bone_id(ROLE_FACE_LIP_UPPER))
+            .unwrap()
+            .local_translation
+            .unwrap()[2];
+        let lower_z = out
+            .overrides
+            .iter()
+            .find(|o| o.bone_id == resolve_bone_id(ROLE_FACE_LIP_LOWER))
+            .unwrap()
+            .local_translation
+            .unwrap()[2];
+        let total_aperture_mm = (upper_z - lower_z) * 1000.0;
+        assert!(
+            lower_z < -0.010,
+            "lower lip must drop >= 10 mm with the jaw arc for a 24 mm bottle neck, got {:.2} mm",
+            lower_z * 1000.0
+        );
+        assert!(
+            (15.0..=32.0).contains(&total_aperture_mm),
+            "total oral lip aperture must fit 24 mm bottle neck cleanly, got {:.2} mm",
+            total_aperture_mm
+        );
     }
 
     #[test]

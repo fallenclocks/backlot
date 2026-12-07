@@ -111,6 +111,29 @@ pub use dx12_overlay::{
     VK_GAMEPAD_DPAD_DOWN, VK_GAMEPAD_DPAD_LEFT, VK_GAMEPAD_DPAD_RIGHT, VK_GAMEPAD_DPAD_UP,
     VK_GAMEPAD_LEFT_SHOULDER, VK_GAMEPAD_RIGHT_SHOULDER, VK_GAMEPAD_X, VK_GAMEPAD_Y,
 };
+
+/// Ensure Windows Winsock (`ws2_32`) is initialized (`WSAStartup(2.2)`).
+///
+/// Host games (e.g. RDR2 / Social Club) can cycle `WSACleanup` during early startup; calling this
+/// bumps the process-wide Winsock refcount so Studio IPC stays alive across startup.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub fn ensure_winsock_initialized() {
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn WSAStartup(w_version_requested: u16, lp_wsa_data: *mut [u8; 512]) -> i32;
+    }
+    let mut wsa_buf = [0u8; 512];
+    // SAFETY: `wsa_buf` is 512 bytes (>= sizeof(WSADATA) = 408 on x86_64 Windows) and properly
+    // aligned for byte writes; `WSAStartup(0x0202, ...)` increments Winsock's process refcount.
+    unsafe {
+        let _ = WSAStartup(0x0202, &mut wsa_buf);
+    }
+}
+
+/// No-op on non-Windows targets.
+#[cfg(not(windows))]
+pub fn ensure_winsock_initialized() {}
 pub use graphics_hook::{
     active_render_backend, active_render_backend_name, probe_loaded_graphics_apis,
     resolve_hook_plan, set_active_render_backend, try_install_graphics_hooks,
@@ -8749,7 +8772,15 @@ impl Rage9NativeOps for Win32Rage9Ops {
             PoseLayerMode::Override
         };
         let layer_id = Self::compute_pose_layer_id(clip_hash, bone_mask);
-        let priority = if additive { 20 } else { 10 };
+        let priority = if additive {
+            20
+        } else if owns_full_body_root {
+            10
+        } else {
+            // Partial/procedural Override layers (e.g. synthesized finger grasp, hand/upper-body
+            // masks) must always sort after full-body base clips rather than relying on hash order.
+            15
+        };
         let clamped_w = weight.clamp(0.0, 1.0);
 
         let canon_to_rest_obj_rot = cached_skel

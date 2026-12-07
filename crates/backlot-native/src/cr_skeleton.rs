@@ -2845,13 +2845,19 @@ fn smoothstep01(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Ergonomic elbow-up guard: smoothly biases arm bend axes pointing more than ~37 deg upward
+/// Ergonomic elbow-up guard: smoothly biases arm bend axes pointing more than `max_z` upward
 /// back toward the natural outward/downward `hint_axis`.
-fn guard_arm_bend_axis_elbow_up(bend_axis: Vec3, dir: Vec3, hint_axis: Vec3) -> Vec3 {
-    if bend_axis.z <= 0.6 {
+fn guard_arm_bend_axis_elbow_up_limit(
+    bend_axis: Vec3,
+    dir: Vec3,
+    hint_axis: Vec3,
+    max_z: f32,
+) -> Vec3 {
+    if bend_axis.z <= max_z {
         return bend_axis;
     }
-    let t = ((bend_axis.z - 0.6) / 0.4).clamp(0.0, 1.0);
+    let span = (1.0 - max_z).max(0.05);
+    let t = ((bend_axis.z - max_z) / span).clamp(0.0, 1.0);
     let s = t * t * (3.0 - 2.0 * t);
     let blended = bend_axis.lerp(hint_axis, s);
     let proj = blended - dir * blended.dot(dir);
@@ -2859,6 +2865,28 @@ fn guard_arm_bend_axis_elbow_up(bend_axis: Vec3, dir: Vec3, hint_axis: Vec3) -> 
         proj.normalize()
     } else {
         bend_axis
+    }
+}
+
+fn guard_arm_bend_axis_elbow_up(bend_axis: Vec3, dir: Vec3, hint_axis: Vec3) -> Vec3 {
+    guard_arm_bend_axis_elbow_up_limit(bend_axis, dir, hint_axis, 0.6)
+}
+
+/// Fraction of axial wrist twist redistributed onto the forearm (`mid_idx`) as pronation/supination.
+const SIX_DOF_FOREARM_ROLL_SHARE: f32 = 0.80;
+/// Maximum forearm pronation/supination roll (deg) transferred from the wrist in one solve.
+const SIX_DOF_MAX_FOREARM_ROLL_DEG: f32 = 75.0;
+
+/// Extract the pure twist rotation component of `q` about unit `axis` (`q = twist * swing`).
+fn extract_axial_twist_quat(q: Quat, axis: Vec3) -> Quat {
+    let qn = if q.w < 0.0 { -q } else { q };
+    let v = Vec3::new(qn.x, qn.y, qn.z);
+    let proj = axis * v.dot(axis);
+    let twist = Quat::from_xyzw(proj.x, proj.y, proj.z, qn.w);
+    if twist.is_finite() && twist.length_squared() > 1e-10 {
+        twist.normalize()
+    } else {
+        Quat::IDENTITY
     }
 }
 
@@ -3163,11 +3191,13 @@ pub fn apply_live_six_dof_effectors(
         let desired_end_canon_world = eff.target_rot_canon_world.and_then(|arr| {
             let q = Quat::from_xyzw(arr[0], arr[1], arr[2], arr[3]);
             (q.is_finite() && q.length_squared() > 1e-8).then(|| {
-                let full_q = (q.normalize() * src_rot_loc.conjugate()).normalize();
+                let q_norm = q.normalize();
+                let full_q = (q_norm * src_rot_loc.conjugate()).normalize();
                 if eff.align_mode == 1 {
-                    // AlignNormal: swing-only alignment matching canonical `+Y` axis, preserving twist.
-                    let cur_axis = cur_end_canon_world.mul_vec3(Vec3::Y);
-                    let tgt_axis = full_q.mul_vec3(Vec3::Y);
+                    // AlignNormal: swing-only alignment matching the SOCKET's canonical `+Y` axis
+                    // (`cur_end * src_rot_loc * +Y` -> `target_rot * +Y`), preserving hand roll.
+                    let cur_axis = (cur_end_canon_world * src_rot_loc).mul_vec3(Vec3::Y);
+                    let tgt_axis = q_norm.mul_vec3(Vec3::Y);
                     safe_from_rotation_arc(cur_axis, tgt_axis)
                         .map(|swing| (swing * cur_end_canon_world).normalize())
                         .unwrap_or(full_q)
@@ -3388,10 +3418,14 @@ pub fn apply_live_six_dof_effectors(
                                     sin_alpha,
                                 ) * ori_w;
                                 if swivel.abs() > 1e-5 {
-                                    let relieved = guard_arm_bend_axis_elbow_up(
+                                    // Allow relieved elbows up to ~55 deg above horizontal (z <= 0.82)
+                                    // so lifting the elbow can actually straighten a bent wrist while
+                                    // still preventing inverted straight-up elbows.
+                                    let relieved = guard_arm_bend_axis_elbow_up_limit(
                                         Quat::from_axis_angle(dir, swivel).mul_vec3(bend_axis),
                                         dir,
                                         hint_axis,
+                                        0.82,
                                     );
                                     let applied = signed_angle_about(dir, bend_axis, relieved);
                                     if applied.is_finite() {
@@ -3464,6 +3498,43 @@ pub fn apply_live_six_dof_effectors(
                     let target_live_obj = (delta_rage * live_rest_q).normalize();
                     let mut target_end_local =
                         (mid_obj_updated.conjugate() * target_live_obj).normalize();
+                    // Forearm pronation/supination roll sharing (arms only): anatomically the
+                    // forearm carries axial twist while the wrist only flexes/deviates. Transfer
+                    // 80% of axial twist (clamped <= 75 deg) onto `mid_idx` around the forearm
+                    // bone axis (`mid -> end`), leaving wrist position and world hand orientation
+                    // bit-for-bit exact while preventing candy-wrapper wrist twisting.
+                    if !eff.is_leg {
+                        let forearm_vec = local_transforms[end_idx].translation_vec3();
+                        if forearm_vec.is_finite() && forearm_vec.length_squared() > 1e-6 {
+                            let forearm_axis = forearm_vec.normalize();
+                            let neutral_ref = quat_from_arr_or_identity(eff.end_neutral_local_rot);
+                            let wrist_delta =
+                                (target_end_local * neutral_ref.conjugate()).normalize();
+                            let twist = extract_axial_twist_quat(wrist_delta, forearm_axis);
+                            let twist_ang = Quat::IDENTITY.angle_between(twist);
+                            if twist_ang.is_finite() && twist_ang > 1e-4 {
+                                let max_roll = SIX_DOF_MAX_FOREARM_ROLL_DEG.to_radians();
+                                let desired_share =
+                                    (twist_ang * SIX_DOF_FOREARM_ROLL_SHARE * ori_w).min(max_roll);
+                                let frac = (desired_share / twist_ang).clamp(0.0, 1.0);
+                                let q_roll = Quat::IDENTITY.slerp(twist, frac).normalize();
+                                let next_mid_rolled =
+                                    (local_transforms[mid_idx].rotation_quat() * q_roll)
+                                        .normalize();
+                                if next_mid_rolled.is_finite()
+                                    && write_local_rot(
+                                        &mut local_transforms[mid_idx],
+                                        next_mid_rolled,
+                                    )
+                                {
+                                    mid_obj_updated = (mid_obj_updated * q_roll).normalize();
+                                    target_end_local =
+                                        (q_roll.conjugate() * target_end_local).normalize();
+                                    touched = true;
+                                }
+                            }
+                        }
+                    }
                     // Ergonomic wrist clamp around the virtual T-pose neutral wrist.
                     if eff.max_wrist_deviation_deg.is_finite() && eff.max_wrist_deviation_deg > 0.0 {
                         let mut neutral = quat_from_arr_or_identity(eff.end_neutral_local_rot);
@@ -8361,6 +8432,122 @@ mod tests {
         assert!(
             foot_err_mm < 5.0,
             "pelvis drop + propagated leg IK must plant foot within 5 mm of floor, got {foot_err_mm:.2} mm"
+        );
+    }
+
+    #[test]
+    fn forearm_pronation_roll_and_align_normal_socket_axis() {
+        let parents: [i16; 6] = [-1, 0, 1, 2, 3, 4];
+        let mut locals = [RageTransformV::IDENTITY; 6];
+        locals[1].translation = [0.0, 0.0, 0.92, 0.0];
+        locals[2].translation = [0.0, 0.0, 0.46, 0.0];
+        locals[3].translation = [0.18, 0.0, 0.0, 0.0];
+        // Pre-bend elbow (`upper = +45 deg Z`, `mid = -45 deg Z`) so forearm runs along +X
+        // well inside `0.94 * (L1+L2)` (zero soft-stretch) and `roll_80` is pure axial pronation.
+        locals[3].rotation = Quat::from_rotation_z(45.0_f32.to_radians()).to_array();
+        locals[4].translation = [0.25, 0.0, 0.0, 0.0];
+        locals[4].rotation = Quat::from_rotation_z(-45.0_f32.to_radians()).to_array();
+        locals[5].translation = [0.25, 0.0, 0.0, 0.0]; // hand along +X
+        let objs = rebuild_sqt_objects(&parents, &locals);
+        let pm = RageMat34V::IDENTITY;
+        let rz_pi = Quat::from_rotation_z(core::f32::consts::PI);
+
+        // 1) Pure 80-deg axial pronation on hand: forearm must absorb ~80% (~64 deg) of the roll
+        //    so wrist local deviation stays <= 20 deg while world hand pose remains exact.
+        let comfortable_target = objs[5].translation_vec3();
+        let roll_80 = Quat::from_rotation_x(80.0_f32.to_radians());
+        let target_rot = (rz_pi * roll_80).normalize();
+        let eff_roll = LiveSixDofEffector {
+            upper_parent_idx: 2,
+            upper_idx: 3,
+            mid_idx: 4,
+            end_idx: 5,
+            source_offset_local: [0.0; 3],
+            source_rot_local: [0.0, 0.0, 0.0, 1.0],
+            target_world: comfortable_target.to_array(),
+            target_rot_canon_world: Some(target_rot.to_array()),
+            end_live_rest_obj_rot: Quat::IDENTITY.to_array(),
+            position_weight: 1.0,
+            orientation_weight: 1.0,
+            end_neutral_local_rot: [0.0, 0.0, 0.0, 1.0],
+            max_wrist_deviation_deg: 85.0,
+            align_mode: 2,
+            ..LiveSixDofEffector::default()
+        };
+        let mut roll_locals = locals;
+        assert_eq!(
+            apply_live_six_dof_effectors(&mut roll_locals, &objs, &pm, &[Some(eff_roll), None, None, None]),
+            1
+        );
+        let wrist_local_deg = Quat::IDENTITY
+            .angle_between(roll_locals[5].rotation_quat())
+            .to_degrees();
+        let forearm_delta_deg = locals[4]
+            .rotation_quat()
+            .angle_between(roll_locals[4].rotation_quat())
+            .to_degrees();
+        let solved_roll_objs = rebuild_sqt_objects(&parents, &roll_locals);
+        let hand_canon = crate::cr_skeleton_hook::live_object_rot_to_canonical_world_rot(
+            solved_roll_objs[5].rotation_quat(),
+            Quat::IDENTITY.to_array(),
+            rz_pi,
+        );
+        let ori_err_deg = hand_canon.angle_between(target_rot).to_degrees();
+        let pos_err_mm =
+            (solved_roll_objs[5].translation_vec3() - comfortable_target).length() * 1000.0;
+        assert!(
+            forearm_delta_deg > 50.0 && wrist_local_deg < 25.0,
+            "forearm should absorb ~80% of 80-deg axial roll: forearm_delta={forearm_delta_deg:.1}deg wrist={wrist_local_deg:.1}deg"
+        );
+        assert!(
+            ori_err_deg < 0.2 && pos_err_mm < 0.2,
+            "forearm roll sharing must keep exact hand world pose: ori_err={ori_err_deg:.3}deg pos_err={pos_err_mm:.3}mm"
+        );
+
+        // 2) AlignNormal with rotated prop socket (`R_z(165 deg)` like `tonic_vial_tip`) must
+        //    align the socket's actual `+Y` axis onto target `+Y` without forcing an upside-down roll.
+        let src_rot = Quat::from_rotation_z(165.0_f32.to_radians());
+        let target_socket_rot = (Quat::from_rotation_x(25.0_f32.to_radians())
+            * Quat::from_rotation_y(110.0_f32.to_radians()))
+        .normalize();
+        let eff_align = LiveSixDofEffector {
+            upper_parent_idx: 2,
+            upper_idx: 3,
+            mid_idx: 4,
+            end_idx: 5,
+            source_offset_local: [0.0; 3],
+            source_rot_local: src_rot.to_array(),
+            target_world: objs[5].translation_vec3().to_array(),
+            target_rot_canon_world: Some(target_socket_rot.to_array()),
+            end_live_rest_obj_rot: Quat::IDENTITY.to_array(),
+            position_weight: 1.0,
+            orientation_weight: 1.0,
+            end_neutral_local_rot: [0.0, 0.0, 0.0, 1.0],
+            max_wrist_deviation_deg: 85.0,
+            align_mode: 1,
+            ..LiveSixDofEffector::default()
+        };
+        let mut align_locals = locals;
+        assert_eq!(
+            apply_live_six_dof_effectors(&mut align_locals, &objs, &pm, &[Some(eff_align), None, None, None]),
+            1
+        );
+        let solved_align_objs = rebuild_sqt_objects(&parents, &align_locals);
+        let solved_hand_canon = crate::cr_skeleton_hook::live_object_rot_to_canonical_world_rot(
+            solved_align_objs[5].rotation_quat(),
+            Quat::IDENTITY.to_array(),
+            rz_pi,
+        );
+        let solved_socket_axis = (solved_hand_canon * src_rot).mul_vec3(Vec3::Y).normalize();
+        let expected_socket_axis = target_socket_rot.mul_vec3(Vec3::Y).normalize();
+        let axis_err_deg = solved_socket_axis
+            .dot(expected_socket_axis)
+            .clamp(-1.0, 1.0)
+            .acos()
+            .to_degrees();
+        assert!(
+            axis_err_deg < 1.0,
+            "AlignNormal must align rotated socket +Y coaxially (< 1 deg), got {axis_err_deg:.2} deg"
         );
     }
 }
