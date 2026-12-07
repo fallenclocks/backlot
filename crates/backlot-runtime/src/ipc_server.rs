@@ -427,20 +427,14 @@ fn process_request(req: StudioIpcRequest, state: &Arc<Mutex<LiveIpcState>>) -> S
             // Release mutex BEFORE any 64 KiB process memory read so the 60 Hz script fiber never
             // contends with OS memory probes.
             drop(guard);
-            let captured = if let Some(bytes) = mock_captured {
-                Some(bytes)
-            } else {
-                #[cfg(target_os = "windows")]
-                {
-                    let mut buf = vec![0u8; clamped_len];
-                    crate::diagnostics::win32::try_read_process_bytes(base_addr as usize, &mut buf)
-                        .then_some(buf)
-                }
-                #[cfg(not(target_os = "windows"))]
-                {
-                    None
-                }
-            };
+            #[cfg(target_os = "windows")]
+            let captured = mock_captured.or_else(|| {
+                let mut buf = vec![0u8; clamped_len];
+                crate::diagnostics::win32::try_read_process_bytes(base_addr as usize, &mut buf)
+                    .then_some(buf)
+            });
+            #[cfg(not(target_os = "windows"))]
+            let captured = mock_captured;
             match captured {
                 Some(bytes) => {
                     let byte_len = bytes.len();
