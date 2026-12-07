@@ -3,7 +3,7 @@
 [![CI](https://github.com/fallenclocks/backlot/actions/workflows/ci.yml/badge.svg)](https://github.com/fallenclocks/backlot/actions/workflows/ci.yml)
 ![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)
 ![Target](https://img.shields.io/badge/target-GTA%20VI%20PC%20(RAGE%209)-orange)
-![ABI](https://img.shields.io/badge/C--ABI-v0.11-informational)
+![ABI](https://img.shields.io/badge/C--ABI-v0.12-informational)
 ![Stage](https://img.shields.io/badge/status-0.1.0--preview-yellow)
 ![Mode](https://img.shields.io/badge/mode-single--player%20only-green)
 

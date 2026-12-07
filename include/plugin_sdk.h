@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 #define GTA_SCENE_ABI_MAJOR 0
-#define GTA_SCENE_ABI_MINOR 11
+#define GTA_SCENE_ABI_MINOR 12
 
 #if defined(_WIN32)
 #define GTA_PLUGIN_EXPORT __declspec(dllexport)
@@ -285,6 +285,99 @@ typedef struct GtaHotkeyDesc {
     uint32_t _pad;
 } GtaHotkeyDesc;
 
+/* v0.12: Companion Body Framework surface ingestion & two-phase micro-solve hooks */
+#define GTA_INTERACT_FLAG_STRIP_UPPER (1u << 0)
+#define GTA_INTERACT_FLAG_STRIP_LOWER (1u << 1)
+#define GTA_INTERACT_FLAG_CONTACT_CHEST (1u << 2)
+#define GTA_INTERACT_FLAG_CONTACT_ORAL (1u << 3)
+#define GTA_INTERACT_FLAG_CONTACT_VAGINAL (1u << 4)
+#define GTA_INTERACT_FLAG_CONTACT_ANAL (1u << 5)
+#define GTA_INTERACT_FLAG_OVERRIDE_MICRO (1u << 6)
+#define GTA_INTERACT_FLAG_FOREPLAY_ONLY (1u << 7)
+
+#define GTA_MICRO_PHASE_STAGE_ENTER 0u
+#define GTA_MICRO_PHASE_STAGE_CHANGE 1u
+#define GTA_MICRO_PHASE_GARMENT_CHANGE 2u
+#define GTA_MICRO_PHASE_SCENE_EXIT 3u
+#define GTA_MICRO_PHASE_TICK 4u
+
+typedef struct GtaSocketPoseDesc {
+    uint64_t socket_hash;
+    uint16_t parent_bone_id;
+    uint16_t _pad0;
+    float offset_local_m[3];
+    float normal_local[3];
+    float opening_radius_m;
+} GtaSocketPoseDesc;
+
+typedef struct GtaAppearanceSurfaceDesc {
+    uint32_t struct_size;
+    uint32_t flags;
+    uint64_t actor_handle;
+    float chest_anterior_mm;
+    float chest_posterior_mm;
+    float chest_width_mm;
+    float belly_anterior_mm;
+    float belly_posterior_mm;
+    float waist_width_mm;
+    float pelvis_anterior_mm;
+    float pelvis_posterior_mm;
+    float hip_width_mm;
+    float age_norm;
+    float muscle_mass;
+    float body_fat;
+    float breast_volume;
+    float garment_support;
+    uint32_t socket_count;
+    uint32_t _pad0;
+    GtaSocketPoseDesc sockets[8];
+} GtaAppearanceSurfaceDesc;
+
+typedef struct GtaMicroSolveContext {
+    uint32_t struct_size;
+    uint32_t interaction_flags;
+    uint64_t scene_handle;
+    uint64_t node_hash;
+    uint64_t actor_a_handle;
+    uint64_t actor_b_handle;
+    uint64_t socket_hash;
+    float dt_sec;
+    float intensity;
+    uint8_t lod_tier;
+    uint8_t posture_in;
+    uint8_t posture_out;
+    uint8_t phase_event;
+    uint32_t _pad0;
+} GtaMicroSolveContext;
+
+typedef struct GtaPreIkAlignmentHint {
+    uint32_t struct_size;
+    uint8_t has_pelvis_delta;
+    uint8_t _pad0[3];
+    float pelvis_delta_mm[3];
+    float pelvis_pitch_delta_rad;
+    uint32_t contact_override_count;
+    uint32_t _pad1;
+    GtaSocketPoseDesc contact_overrides[4];
+} GtaPreIkAlignmentHint;
+
+typedef uint32_t (*GtaNativeSceneIntentFn)(void* user_ctx, const GtaMicroSolveContext* ctx);
+typedef uint32_t (*GtaNativePreIkFn)(
+    void* user_ctx,
+    const GtaMicroSolveContext* ctx,
+    GtaPreIkAlignmentHint* out_hint
+);
+typedef uint32_t (*GtaNativePostIkFn)(void* user_ctx, const GtaMicroSolveContext* ctx);
+
+typedef struct GtaMicroSolveHookDesc {
+    uint32_t struct_size;
+    int32_t priority;
+    void* user_ctx;
+    GtaNativeSceneIntentFn on_scene_intent;
+    GtaNativePreIkFn on_pre_ik;
+    GtaNativePostIkFn on_post_ik;
+} GtaMicroSolveHookDesc;
+
 typedef struct GtaHostApiVTable {
     /* v0.1 prefix */
     uint16_t abi_major;
@@ -395,6 +488,10 @@ typedef struct GtaHostApiVTable {
      * now; GTA_SDK_UNSUPPORTED if it does not or the id is unknown. The answer follows the
      * game's state, so ask from a hook: outside a hook (in plugin_init) nothing is supported. */
     uint32_t (*query_capability)(void* ctx, uint32_t capability_id);
+    /* v0.12 additions: Companion Body Framework surface ingestion & two-phase micro-solve hooks */
+    uint32_t (*upsert_appearance_surface)(void* ctx, const GtaAppearanceSurfaceDesc* desc);
+    uint32_t (*clear_appearance_surface)(void* ctx, uint64_t actor_handle);
+    uint32_t (*register_micro_solve_hooks)(void* ctx, const GtaMicroSolveHookDesc* desc);
 } GtaHostApiVTable;
 
 /* Required plugin exports */

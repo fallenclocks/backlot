@@ -100,10 +100,10 @@ Not every hook can fire in the game today: `on_input_override` (`2`) is also nev
 
 ---
 
-## 5. C-ABI `v0.11` VTable (`HostApiVTable` / `GtaHostApiVTable`)
+## 5. C-ABI `v0.12` VTable (`HostApiVTable` / `GtaHostApiVTable`)
 
 - **Required Exports:** `plugin_query_info(GtaPluginInfo*, size_t)` and `plugin_init(const GtaHostApiVTable*)`; optional `plugin_shutdown(void)`. Never panic/unwind across `extern "C"`.
-- **vtable functions (36):** `intern_str`, `get_core_meter`, `queue_abort_scene`, `free_bytes`, `register_prompt`, `register_radial_entry`, `set_hud_meter`, `register_hook`, `queue_trigger_scene`, `query_actor`, `get_custom_meter`, `get_world_tick`, `register_menu_tab`, `register_menu_item`, `get_config_str`, `resolve_address_id`, `resolve_native_hash`, `register_hotkey`, `set_scene_phase_warp`, `set_spring_bone_scale`, `set_garment_state`, `get_contact_telemetry`, `register_mutable_hook`, `export_rpc`, `call_export`, `has_export`, `play_clip`, `stop_clip`, `is_playing_clip`, `get_event_payload_hash`, `direct_touch_grab`, `direct_touch_release`, `direct_touch_impulse`, `upsert_xpbd_tether`, `remove_xpbd_tether`, `query_capability`.
+- **vtable functions (39):** `intern_str`, `get_core_meter`, `queue_abort_scene`, `free_bytes`, `register_prompt`, `register_radial_entry`, `set_hud_meter`, `register_hook`, `queue_trigger_scene`, `query_actor`, `get_custom_meter`, `get_world_tick`, `register_menu_tab`, `register_menu_item`, `get_config_str`, `resolve_address_id`, `resolve_native_hash`, `register_hotkey`, `set_scene_phase_warp`, `set_spring_bone_scale`, `set_garment_state`, `get_contact_telemetry`, `register_mutable_hook`, `export_rpc`, `call_export`, `has_export`, `play_clip`, `stop_clip`, `is_playing_clip`, `get_event_payload_hash`, `direct_touch_grab`, `direct_touch_release`, `direct_touch_impulse`, `upsert_xpbd_tether`, `remove_xpbd_tether`, `query_capability`, `upsert_appearance_surface`, `clear_appearance_surface`, `register_micro_solve_hooks`.
 - **Live capabilities (v0.11):** `query_capability(ctx, id)` returns `GTA_SDK_OK` or `GTA_SDK_UNSUPPORTED` (`9`) for ids `1=game_commands`, `2=skeleton_pose`, `3=garment_category`, `4=garment_state`, `5=custom_body_draw`, `6=world_probe`, `7=native_prompt`. `set_garment_state` and `play_clip` return `GTA_SDK_UNSUPPORTED` and stage nothing when the live backend cannot perform them.
 
 ---

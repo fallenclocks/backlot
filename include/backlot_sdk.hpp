@@ -455,6 +455,22 @@ public:
         return vt_->query_capability(vt_->host_ctx, capability_id) == GTA_SDK_OK;
     }
 
+    // v0.12 additions
+    GtaSdkStatus upsert_appearance_surface(const GtaAppearanceSurfaceDesc& desc) const noexcept {
+        if (!vt_ || vt_->abi_minor < 12 || !vt_->upsert_appearance_surface) return GTA_SDK_ABI_MISMATCH;
+        return vt_->upsert_appearance_surface(vt_->host_ctx, &desc);
+    }
+
+    GtaSdkStatus clear_appearance_surface(uint64_t actor_handle) const noexcept {
+        if (!vt_ || vt_->abi_minor < 12 || !vt_->clear_appearance_surface) return GTA_SDK_ABI_MISMATCH;
+        return vt_->clear_appearance_surface(vt_->host_ctx, actor_handle);
+    }
+
+    GtaSdkStatus register_micro_solve_hooks(const GtaMicroSolveHookDesc& desc) const noexcept {
+        if (!vt_ || vt_->abi_minor < 12 || !vt_->register_micro_solve_hooks) return GTA_SDK_ABI_MISMATCH;
+        return vt_->register_micro_solve_hooks(vt_->host_ctx, &desc);
+    }
+
 private:
     const GtaHostApiVTable* vt_;
 };

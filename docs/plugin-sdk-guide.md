@@ -38,7 +38,7 @@ GTA_PLUGIN_EXPORT void plugin_shutdown(void); /* optional (v0.3+) */
    - Plugins must check `host->abi_major == GTA_SCENE_ABI_MAJOR` and `host->struct_size >= sizeof(GtaHostApiVTable)` (returning `GTA_SDK_ABI_MISMATCH` = `3` on mismatch).
    - Trailing function pointers in `GtaHostApiVTable` (`register_prompt`, `register_radial_entry`, `set_hud_meter`) were appended at the end of the vtable in v0.2 while keeping `abi_major = 0` and checking `abi_minor <= ABI_MINOR`, so existing compiled v0.1 plugins remain binary-compatible.
 
-### Host API Functions (`GtaHostApiVTable` v0.11 — 36 Functions)
+### Host API Functions (`GtaHostApiVTable` v0.12 — 39 Functions)
 
 | Field | Signature (C / Rust `unsafe extern "C" fn`) | Purpose |
 | :--- | :--- | :--- |
@@ -79,6 +79,9 @@ GTA_PLUGIN_EXPORT void plugin_shutdown(void); /* optional (v0.3+) */
 | `upsert_xpbd_tether` | `uint32_t (*)(void* ctx, const GtaXpbdTetherDesc* desc)` | Creates or updates an XPBD distance tether (`GTA_XPBD_TETHER_FLAG_UNILATERAL_SLACK` / optional `visual_rope_slot`) between an actor bone and a world anchor (v0.10+). |
 | `remove_xpbd_tether` | `uint32_t (*)(void* ctx, uint64_t scene_handle, uint64_t tether_id)` | Removes an active XPBD tether constraint by `tether_id` (v0.10+). |
 | `query_capability` | `uint32_t (*)(void* ctx, uint32_t capability_id)` | Returns `GTA_SDK_OK` if the live backend supports `capability_id` (a `GTA_CAPABILITY_*` id) right now, `GTA_SDK_UNSUPPORTED` if it does not or the id is unknown (v0.11+). |
+| `upsert_appearance_surface` | `uint32_t (*)(void* ctx, const GtaAppearanceSurfaceDesc* desc)` | Pushes dynamic directional body surface metrics & up to 8 bone-relative socket overrides for an actor into `BodyProfileRegistry` (v0.12+). |
+| `clear_appearance_surface` | `uint32_t (*)(void* ctx, uint64_t actor_handle)` | Clears any runtime companion body surface override for `actor_handle` and invalidates its `BodyProfileRegistry` cache entry (v0.12+). |
+| `register_micro_solve_hooks` | `uint32_t (*)(void* ctx, const GtaMicroSolveHookDesc* desc)` | Registers priority-ordered zero-allocation two-phase micro-solver callbacks (`on_scene_intent`, `on_pre_ik`, `on_post_ik`) executed directly on the script fiber (v0.12+). |
 
 ### Fixed-Width Status Codes (`GtaSdkStatus` / `SdkStatus`)
 

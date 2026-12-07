@@ -24,14 +24,15 @@ use thiserror::Error;
 
 use crate::{
     abi::{
-        unpack_opaque_handle, validate_plugin_abi, ActorQuerySnapshot, DirectTouchGrabDesc,
-        DirectTouchImpulseDesc, HostApiVTable, HookEvent, HookKind, HookResult, HookVerdict,
-        HotkeyDesc, HudMeterDesc, MenuItemDesc, MenuTabDesc, MutableHookEvent, NativeHookFn,
-        NativeMutableHookFn, NativeRpcFn, PlayClipDesc, PluginInfo, PromptDesc, RadialEntryDesc,
-        SdkStatus, TriggerSceneDesc, XpbdTetherDesc, ABI_MAJOR, ABI_MINOR,
-        PLAY_CLIP_FLAG_ADDITIVE_SET, PLAY_CLIP_FLAG_ADDITIVE_VAL, PLAY_CLIP_FLAG_LOOP_SET,
-        PLAY_CLIP_FLAG_LOOP_VAL, XPBD_TETHER_FLAG_HAS_ROPE_SLOT,
-        XPBD_TETHER_FLAG_UNILATERAL_SLACK,
+        unpack_opaque_handle, validate_plugin_abi, ActorQuerySnapshot, AppearanceSurfaceDesc,
+        DirectTouchGrabDesc, DirectTouchImpulseDesc, HostApiVTable, HookEvent, HookKind,
+        HookResult, HookVerdict, HotkeyDesc, HudMeterDesc, MenuItemDesc, MenuTabDesc,
+        MicroSolveContext, MicroSolveHookDesc, MutableHookEvent, NativeHookFn, NativeMutableHookFn,
+        NativePostIkFn, NativePreIkFn, NativeRpcFn, NativeSceneIntentFn, PlayClipDesc, PluginInfo,
+        PreIkAlignmentHint, PromptDesc, RadialEntryDesc, SdkStatus, TriggerSceneDesc,
+        XpbdTetherDesc, ABI_MAJOR, ABI_MINOR, PLAY_CLIP_FLAG_ADDITIVE_SET,
+        PLAY_CLIP_FLAG_ADDITIVE_VAL, PLAY_CLIP_FLAG_LOOP_SET, PLAY_CLIP_FLAG_LOOP_VAL,
+        XPBD_TETHER_FLAG_HAS_ROPE_SLOT, XPBD_TETHER_FLAG_UNILATERAL_SLACK,
     },
     hooks::{
         clip_ref_capability, AddressLookupTable, DeferredPluginAction, HookDispatchContext,
@@ -74,6 +75,15 @@ struct NativeRegisteredMutableHook {
     user_ctx: usize,
 }
 
+#[derive(Debug, Clone)]
+struct NativeRegisteredMicroSolveHook {
+    priority: i32,
+    user_ctx: usize,
+    on_scene_intent: Option<NativeSceneIntentFn>,
+    on_pre_ik: Option<NativePreIkFn>,
+    on_post_ik: Option<NativePostIkFn>,
+}
+
 #[derive(Debug)]
 struct HostTrampolineState {
     intern_calls: AtomicU64,
@@ -85,6 +95,7 @@ struct HostTrampolineState {
     menu: Mutex<MenuHost>,
     hooks: Mutex<Vec<NativeRegisteredHook>>,
     mutable_hooks: Mutex<Vec<NativeRegisteredMutableHook>>,
+    micro_solve_hooks: Mutex<Vec<NativeRegisteredMicroSolveHook>>,
     empty_query_state: Arc<HookQueryState>,
     query_state: Mutex<Arc<HookQueryState>>,
     deferred_actions: Mutex<Vec<DeferredPluginAction>>,
@@ -1196,6 +1207,83 @@ extern "C" fn host_query_capability(ctx: *mut c_void, capability_id: u32) -> u32
     })
 }
 
+/// v0.12 `upsert_appearance_surface`: stage companion body surface metrics & socket overrides
+/// into `BodyProfileRegistry` on the next tick.
+unsafe extern "C" fn host_upsert_appearance_surface(
+    ctx: *mut c_void,
+    desc: *const AppearanceSurfaceDesc,
+) -> u32 {
+    with_trampoline_state(ctx, SdkStatus::InternalError as u32, |state| {
+        if desc.is_null() {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        let d = unsafe { std::ptr::read_unaligned(desc) };
+        if (d.struct_size as usize) < std::mem::size_of::<AppearanceSurfaceDesc>() {
+            return SdkStatus::AbiMismatch as u32;
+        }
+        if d.actor_handle == 0 {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        let Ok(mut deferred) = state.deferred_actions.lock() else {
+            return SdkStatus::InternalError as u32;
+        };
+        deferred.push(DeferredPluginAction::UpsertAppearanceSurface {
+            actor_handle: d.actor_handle,
+            desc: Box::new(d),
+        });
+        SdkStatus::Ok as u32
+    })
+}
+
+/// v0.12 `clear_appearance_surface`: clear any runtime companion body surface override for
+/// `actor_handle` and invalidate its cached `BodyProfileRegistry` entry.
+unsafe extern "C" fn host_clear_appearance_surface(ctx: *mut c_void, actor_handle: u64) -> u32 {
+    with_trampoline_state(ctx, SdkStatus::InternalError as u32, |state| {
+        if actor_handle == 0 {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        let Ok(mut deferred) = state.deferred_actions.lock() else {
+            return SdkStatus::InternalError as u32;
+        };
+        deferred.push(DeferredPluginAction::ClearAppearanceSurface { actor_handle });
+        SdkStatus::Ok as u32
+    })
+}
+
+/// v0.12 `register_micro_solve_hooks`: register priority-ordered zero-allocation two-phase
+/// micro-solver callbacks (`on_scene_intent`, `on_pre_ik`, `on_post_ik`).
+unsafe extern "C" fn host_register_micro_solve_hooks(
+    ctx: *mut c_void,
+    desc: *const MicroSolveHookDesc,
+) -> u32 {
+    with_trampoline_state(ctx, SdkStatus::InternalError as u32, |state| {
+        if desc.is_null() {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        let d = unsafe { std::ptr::read_unaligned(desc) };
+        if (d.struct_size as usize) < std::mem::size_of::<MicroSolveHookDesc>() {
+            return SdkStatus::AbiMismatch as u32;
+        }
+        if d.on_scene_intent.is_none() && d.on_pre_ik.is_none() && d.on_post_ik.is_none() {
+            return SdkStatus::InvalidHandle as u32;
+        }
+        let Ok(mut hooks) = state.micro_solve_hooks.lock() else {
+            return SdkStatus::InternalError as u32;
+        };
+        if hooks.len() >= MAX_HOOKS_PER_PLUGIN {
+            return SdkStatus::BudgetExceeded as u32;
+        }
+        hooks.push(NativeRegisteredMicroSolveHook {
+            priority: d.priority,
+            user_ctx: d.user_ctx as usize,
+            on_scene_intent: d.on_scene_intent,
+            on_pre_ik: d.on_pre_ik,
+            on_post_ik: d.on_post_ik,
+        });
+        SdkStatus::Ok as u32
+    })
+}
+
 /// Builds the host vtable handed to `plugin_init`. Fields are only ever appended: a plugin
 /// built against an older minor version reads the prefix it knows and never looks further.
 fn build_host_vtable(host_ctx: *mut c_void) -> HostApiVTable {
@@ -1240,6 +1328,9 @@ fn build_host_vtable(host_ctx: *mut c_void) -> HostApiVTable {
         upsert_xpbd_tether: Some(host_upsert_xpbd_tether),
         remove_xpbd_tether: Some(host_remove_xpbd_tether),
         query_capability: Some(host_query_capability),
+        upsert_appearance_surface: Some(host_upsert_appearance_surface),
+        clear_appearance_surface: Some(host_clear_appearance_surface),
+        register_micro_solve_hooks: Some(host_register_micro_solve_hooks),
     }
 }
 
@@ -1496,6 +1587,7 @@ pub fn load_native_plugin_with_env_and_rpc(
         menu: Mutex::new(MenuHost::new()),
         hooks: Mutex::new(Vec::new()),
         mutable_hooks: Mutex::new(Vec::new()),
+        micro_solve_hooks: Mutex::new(Vec::new()),
         query_state: Mutex::new(Arc::clone(&empty_query_state)),
         empty_query_state,
         deferred_actions: Mutex::new(Vec::new()),
@@ -1601,7 +1693,15 @@ pub fn load_native_plugin_with_env_and_rpc(
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             std::mem::take(&mut *staged_hooks)
         };
-        let hooks_registered = registered_hooks.len() + registered_mutable_hooks.len();
+        let registered_micro_hooks: Vec<NativeRegisteredMicroSolveHook> = {
+            let mut staged_hooks = state_ref
+                .micro_solve_hooks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *staged_hooks)
+        };
+        let hooks_registered =
+            registered_hooks.len() + registered_mutable_hooks.len() + registered_micro_hooks.len();
         let state_addr = state_ptr as usize;
 
         for hook in registered_hooks {
@@ -1638,6 +1738,54 @@ pub fn load_native_plugin_with_env_and_rpc(
                         })?;
                     HookVerdict::from_u32(raw_verdict).ok_or(SdkStatus::InvalidHandle)
                 }),
+            );
+        }
+
+        for hook in registered_micro_hooks {
+            let user_ctx = hook.user_ctx;
+            let on_intent = hook.on_scene_intent.map(|cb| {
+                let hook_alive = Arc::clone(&alive);
+                Box::new(move |ctx: &MicroSolveContext| {
+                    if hook_alive.load(Ordering::Acquire) {
+                        unsafe {
+                            let _ = cb(user_ctx as *mut c_void, ctx as *const MicroSolveContext);
+                        }
+                    }
+                }) as crate::hooks::MicroSceneIntentCallback
+            });
+            let on_pre = hook.on_pre_ik.map(|cb| {
+                let hook_alive = Arc::clone(&alive);
+                Box::new(
+                    move |ctx: &MicroSolveContext, out_hint: &mut PreIkAlignmentHint| {
+                        if hook_alive.load(Ordering::Acquire) {
+                            unsafe {
+                                let _ = cb(
+                                    user_ctx as *mut c_void,
+                                    ctx as *const MicroSolveContext,
+                                    out_hint as *mut PreIkAlignmentHint,
+                                );
+                            }
+                        }
+                    },
+                ) as crate::hooks::MicroPreIkCallback
+            });
+            let on_post = hook.on_post_ik.map(|cb| {
+                let hook_alive = Arc::clone(&alive);
+                Box::new(move |ctx: &MicroSolveContext| {
+                    if hook_alive.load(Ordering::Acquire) {
+                        unsafe {
+                            let _ = cb(user_ctx as *mut c_void, ctx as *const MicroSolveContext);
+                        }
+                    }
+                }) as crate::hooks::MicroPostIkCallback
+            });
+            dispatcher.register_micro_solve_hooks(
+                name.clone(),
+                info.plugin_id_hash,
+                hook.priority,
+                on_intent,
+                on_pre,
+                on_post,
             );
         }
 
@@ -1745,6 +1893,7 @@ mod tests {
             menu: Mutex::new(MenuHost::new()),
             hooks: Mutex::new(Vec::new()),
             mutable_hooks: Mutex::new(Vec::new()),
+            micro_solve_hooks: Mutex::new(Vec::new()),
             empty_query_state: Arc::new(HookQueryState::default()),
             query_state: Mutex::new(Arc::new(qs)),
             deferred_actions: Mutex::new(Vec::new()),
@@ -1910,6 +2059,7 @@ mod tests {
             menu: Mutex::new(MenuHost::new()),
             hooks: Mutex::new(Vec::new()),
             mutable_hooks: Mutex::new(Vec::new()),
+            micro_solve_hooks: Mutex::new(Vec::new()),
             empty_query_state: Arc::new(HookQueryState::default()),
             query_state: Mutex::new(Arc::new(qs)),
             deferred_actions: Mutex::new(Vec::new()),
@@ -1999,6 +2149,7 @@ mod tests {
             menu: Mutex::new(MenuHost::new()),
             hooks: Mutex::new(Vec::new()),
             mutable_hooks: Mutex::new(Vec::new()),
+            micro_solve_hooks: Mutex::new(Vec::new()),
             empty_query_state: Arc::new(HookQueryState::default()),
             query_state: Mutex::new(Arc::new(qs)),
             deferred_actions: Mutex::new(Vec::new()),
@@ -2091,6 +2242,7 @@ mod tests {
             menu: Mutex::new(MenuHost::new()),
             hooks: Mutex::new(Vec::new()),
             mutable_hooks: Mutex::new(Vec::new()),
+            micro_solve_hooks: Mutex::new(Vec::new()),
             empty_query_state: Arc::new(HookQueryState::default()),
             query_state: Mutex::new(Arc::new(qs)),
             deferred_actions: Mutex::new(Vec::new()),
@@ -2292,6 +2444,7 @@ mod tests {
             menu: Mutex::new(MenuHost::new()),
             hooks: Mutex::new(Vec::new()),
             mutable_hooks: Mutex::new(Vec::new()),
+            micro_solve_hooks: Mutex::new(Vec::new()),
             empty_query_state: Arc::new(HookQueryState::outside_hooks()),
             query_state: Mutex::new(Arc::new(qs)),
             deferred_actions: Mutex::new(Vec::new()),
@@ -2367,13 +2520,13 @@ mod tests {
         assert_eq!(std::mem::size_of::<HostApiVTableV0_10>(), 16 + 35 * 8);
         assert_eq!(
             std::mem::size_of::<HostApiVTable>(),
-            std::mem::size_of::<HostApiVTableV0_10>() + 8
+            std::mem::size_of::<HostApiVTableV0_10>() + 4 * 8
         );
         // SAFETY: `HostApiVTable` is `repr(C)` and starts with the v0.10 layout (asserted
         // field by field in `backlot-plugin-abi`), so its prefix is a valid v0.10 vtable.
         let seen = unsafe { &*((&vtable as *const HostApiVTable).cast::<HostApiVTableV0_10>()) };
         assert_eq!(seen.abi_major, 0);
-        assert_eq!(seen.abi_minor, 11);
+        assert_eq!(seen.abi_minor, 12);
         assert!(seen.struct_size as usize >= std::mem::size_of::<HostApiVTableV0_10>());
         assert_eq!(seen.host_ctx, ctx);
         assert!(seen.slots.iter().all(|slot| *slot != 0));

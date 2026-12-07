@@ -1,4 +1,4 @@
-//! Stable C-ABI contract for Backlot native plugins (ABI v0.11).
+//! Stable C-ABI contract for Backlot native plugins (ABI v0.12).
 //!
 //! This crate intentionally has zero external dependencies and contains no `unsafe`
 //! implementation blocks—it defines only `#[repr(C)]` descriptors, fixed-width
@@ -7,7 +7,7 @@
 use std::ffi::c_void;
 
 pub const ABI_MAJOR: u16 = 0;
-pub const ABI_MINOR: u16 = 11;
+pub const ABI_MINOR: u16 = 12;
 
 const FNV1A_OFFSET_BASIS_64: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_PRIME_64: u64 = 0x0000_0100_0000_01b3;
@@ -669,6 +669,144 @@ pub struct HostApiVTable {
     /// from a hook. Outside a hook (in `plugin_init`) nothing is supported yet.
     pub query_capability:
         Option<unsafe extern "C" fn(ctx: *mut c_void, capability_id: u32) -> u32>,
+    // v0.12 additions (Companion Body Framework surface ingestion & two-phase micro-solve hooks)
+    pub upsert_appearance_surface:
+        Option<unsafe extern "C" fn(ctx: *mut c_void, desc: *const AppearanceSurfaceDesc) -> u32>,
+    pub clear_appearance_surface:
+        Option<unsafe extern "C" fn(ctx: *mut c_void, actor_handle: u64) -> u32>,
+    pub register_micro_solve_hooks:
+        Option<unsafe extern "C" fn(ctx: *mut c_void, desc: *const MicroSolveHookDesc) -> u32>,
+}
+
+// ============================================================================
+// C-ABI v0.12: Companion Body Framework Surface Ingestion & Micro-Solve Hooks
+// ============================================================================
+
+/// Semantic scene interaction flags broadcast in [`MicroSolveContext::interaction_flags`] (v0.12).
+pub const INTERACT_FLAG_STRIP_UPPER: u32 = 1 << 0;
+pub const INTERACT_FLAG_STRIP_LOWER: u32 = 1 << 1;
+pub const INTERACT_FLAG_CONTACT_CHEST: u32 = 1 << 2;
+pub const INTERACT_FLAG_CONTACT_ORAL: u32 = 1 << 3;
+pub const INTERACT_FLAG_CONTACT_VAGINAL: u32 = 1 << 4;
+pub const INTERACT_FLAG_CONTACT_ANAL: u32 = 1 << 5;
+pub const INTERACT_FLAG_OVERRIDE_MICRO: u32 = 1 << 6;
+pub const INTERACT_FLAG_FOREPLAY_ONLY: u32 = 1 << 7;
+
+/// Phase event discriminants for [`MicroSolveContext::phase_event`] (v0.12).
+pub const MICRO_PHASE_STAGE_ENTER: u8 = 0;
+pub const MICRO_PHASE_STAGE_CHANGE: u8 = 1;
+pub const MICRO_PHASE_GARMENT_CHANGE: u8 = 2;
+pub const MICRO_PHASE_SCENE_EXIT: u8 = 3;
+pub const MICRO_PHASE_TICK: u8 = 4;
+
+/// Bone-relative socket pose override pushed by a companion body framework (`z_up_rh`, meters;
+/// 40 bytes, align 8, zero implicit pad).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[repr(C)]
+pub struct SocketPoseDesc {
+    /// `hash_canonical_str("oral_entry" | "vaginal_entry" | "anal_entry" | "chest_l" | ...)`
+    pub socket_hash: u64,
+    /// Canonical `SKEL_*` bone ID (`SKEL_PELVIS`, `SKEL_SPINE3`, `SKEL_HEAD`, etc.).
+    pub parent_bone_id: u16,
+    pub _pad0: u16,
+    /// Offset in parent bone local space (meters, `z_up_rh`).
+    pub offset_local_m: [f32; 3],
+    /// Outward surface normal in parent bone local space (`-Y` = forward in `z_up_rh`; inward canal = `+Y`).
+    pub normal_local: [f32; 3],
+    /// Rest opening/contact radius in meters (`0.0` for point sockets).
+    pub opening_radius_m: f32,
+}
+
+/// Companion-authored directional surface metrics & dynamic socket overrides ingested into
+/// Backlot's `BodyProfileRegistry` (400 bytes, align 8, zero implicit pad).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[repr(C)]
+pub struct AppearanceSurfaceDesc {
+    pub struct_size: u32,
+    pub flags: u32,
+    pub actor_handle: u64,
+    pub chest_anterior_mm: f32,
+    pub chest_posterior_mm: f32,
+    pub chest_width_mm: f32,
+    pub belly_anterior_mm: f32,
+    pub belly_posterior_mm: f32,
+    pub waist_width_mm: f32,
+    pub pelvis_anterior_mm: f32,
+    pub pelvis_posterior_mm: f32,
+    pub hip_width_mm: f32,
+    pub age_norm: f32,
+    pub muscle_mass: f32,
+    pub body_fat: f32,
+    pub breast_volume: f32,
+    pub garment_support: f32,
+    pub socket_count: u32,
+    pub _pad0: u32,
+    pub sockets: [SocketPoseDesc; 8],
+}
+
+/// Read-only context passed by Backlot into `on_scene_intent`, `on_pre_ik`, and `on_post_ik`
+/// (64 bytes, align 8, zero implicit pad).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[repr(C)]
+pub struct MicroSolveContext {
+    pub struct_size: u32,
+    pub interaction_flags: u32,
+    pub scene_handle: u64,
+    pub node_hash: u64,
+    pub actor_a_handle: u64,
+    pub actor_b_handle: u64,
+    /// Optional target corridor/socket canonical hash for N-actor disambiguation (`0` if global).
+    pub socket_hash: u64,
+    pub dt_sec: f32,
+    pub intensity: f32,
+    pub lod_tier: u8,
+    pub posture_in: u8,
+    pub posture_out: u8,
+    pub phase_event: u8,
+    pub _pad0: u32,
+}
+
+/// Stack-allocated output populated by a companion plugin during `on_pre_ik`
+/// (192 bytes, align 8, zero implicit pad).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[repr(C)]
+pub struct PreIkAlignmentHint {
+    pub struct_size: u32,
+    pub has_pelvis_delta: u8,
+    pub _pad0: [u8; 3],
+    /// `z_up_rh` pelvis delta in millimeters; clamped by Backlot to `±40.0 mm` per axis.
+    pub pelvis_delta_mm: [f32; 3],
+    /// Clamped by Backlot to `±0.21 rad` (~12 deg).
+    pub pelvis_pitch_delta_rad: f32,
+    /// Number of valid entries in `contact_overrides` (clamped to `<= 4`).
+    pub contact_override_count: u32,
+    pub _pad1: u32,
+    pub contact_overrides: [SocketPoseDesc; 4],
+}
+
+pub type NativeSceneIntentFn =
+    unsafe extern "C" fn(user_ctx: *mut c_void, ctx: *const MicroSolveContext) -> u32;
+
+pub type NativePreIkFn = unsafe extern "C" fn(
+    user_ctx: *mut c_void,
+    ctx: *const MicroSolveContext,
+    out_hint: *mut PreIkAlignmentHint,
+) -> u32;
+
+pub type NativePostIkFn =
+    unsafe extern "C" fn(user_ctx: *mut c_void, ctx: *const MicroSolveContext) -> u32;
+
+/// Registration descriptor passed to [`HostApiVTable::register_micro_solve_hooks`]
+/// (40 bytes on x86_64, align 8, zero implicit pad).
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct MicroSolveHookDesc {
+    pub struct_size: u32,
+    pub priority: i32,
+    pub user_ctx: *mut c_void,
+    pub on_scene_intent: Option<NativeSceneIntentFn>,
+    pub on_pre_ik: Option<NativePreIkFn>,
+    pub on_post_ik: Option<NativePostIkFn>,
 }
 
 /// Validate a plugin's reported ABI version and struct size before initializing it.
@@ -902,13 +1040,32 @@ mod tests {
             assert_eq!(*offset, HEADER + index * PTR, "{name} moved");
         }
 
-        // v0.11 appended exactly one function, after everything a v0.10 plugin can see.
+        // v0.11 appended `query_capability`, and v0.12 appended the 3 companion body/micro-solve hooks.
         let v0_10_size = HEADER + 35 * PTR;
         assert_eq!(offset_of!(HostApiVTable, query_capability), v0_10_size);
-        assert_eq!(size_of::<HostApiVTable>(), v0_10_size + PTR);
-        assert_eq!((size_of::<HostApiVTable>() - HEADER) / PTR, 36);
+        assert_eq!(
+            offset_of!(HostApiVTable, upsert_appearance_surface),
+            v0_10_size + PTR
+        );
+        assert_eq!(
+            offset_of!(HostApiVTable, clear_appearance_surface),
+            v0_10_size + 2 * PTR
+        );
+        assert_eq!(
+            offset_of!(HostApiVTable, register_micro_solve_hooks),
+            v0_10_size + 3 * PTR
+        );
+        assert_eq!(size_of::<HostApiVTable>(), v0_10_size + 4 * PTR);
+        assert_eq!((size_of::<HostApiVTable>() - HEADER) / PTR, 39);
 
-        // `PluginInfo` did not change, and a v0.10 plugin's version still validates.
+        // Pin v0.12 POD sizes and alignments (zero implicit padding).
+        assert_eq!(size_of::<SocketPoseDesc>(), 40);
+        assert_eq!(size_of::<AppearanceSurfaceDesc>(), 400);
+        assert_eq!(size_of::<MicroSolveContext>(), 64);
+        assert_eq!(size_of::<PreIkAlignmentHint>(), 192);
+        assert_eq!(size_of::<MicroSolveHookDesc>(), 40);
+
+        // `PluginInfo` did not change, and a v0.10/v0.11 plugin's version still validates.
         assert_eq!(size_of::<PluginInfo>(), 32);
         let v0_10_plugin = PluginInfo {
             abi_major: 0,
@@ -920,7 +1077,7 @@ mod tests {
         };
         assert_eq!(validate_plugin_abi(&v0_10_plugin), Ok(()));
         assert_eq!(ABI_MAJOR, 0);
-        assert_eq!(ABI_MINOR, 11);
+        assert_eq!(ABI_MINOR, 12);
     }
 
     #[test]

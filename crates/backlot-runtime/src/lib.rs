@@ -5842,11 +5842,19 @@ impl<B: GameBridge> RuntimeHost<B> {
                 self.loaded_author_body_profiles.push(bp.clone());
             }
             if let Some(base_dir) = pack_dirs.get(&pack.pack.id).cloned() {
-                if let Some(clips_dir) = &pack.assets.clips_dir {
+                let clips_dir = pack
+                    .assets
+                    .clips_dir
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("clips");
+                if base_dir.join(clips_dir).is_dir() {
                     let _ = self
                         .bclip_library
                         .load_dir_for_pack(&pack.pack.id, &base_dir, clips_dir);
                 }
+                let mut missing_logged: BTreeSet<String> = BTreeSet::new();
                 for scene in &pack.scenes {
                     for node in &scene.nodes {
                         for clip in &node.clips {
@@ -5866,8 +5874,60 @@ impl<B: GameBridge> RuntimeHost<B> {
                                         };
                                         self.bridge.register_tpose_clip(clip_hash);
                                     }
+                                } else if missing_logged.insert(path.to_string()) {
+                                    self.log_msg(
+                                        "WARN",
+                                        "bclip",
+                                        &format!(
+                                            "pack `{}` missing bclip `{path}` (looked in `{}`)",
+                                            pack.pack.id,
+                                            base_dir.join(clips_dir).display()
+                                        ),
+                                    );
                                 }
                             }
+                        }
+                    }
+                }
+                for ov in &pack.overrides {
+                    for clip in &ov.clip_replacements {
+                        if let Some(path) = clip.bclip_path.as_deref() {
+                            if self
+                                .bclip_library
+                                .get_for_pack(Some(&pack.pack.id), path)
+                                .is_none()
+                                && missing_logged.insert(path.to_string())
+                            {
+                                self.log_msg(
+                                    "WARN",
+                                    "bclip",
+                                    &format!(
+                                        "pack `{}` missing override bclip `{path}` (looked in `{}`)",
+                                        pack.pack.id,
+                                        base_dir.join(clips_dir).display()
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+                for layer in &pack.anim_layers {
+                    if let Some(path) = layer.bclip_path.as_deref() {
+                        if self
+                            .bclip_library
+                            .get_for_pack(Some(&pack.pack.id), path)
+                            .is_none()
+                            && missing_logged.insert(path.to_string())
+                        {
+                            self.log_msg(
+                                "WARN",
+                                "bclip",
+                                &format!(
+                                    "pack `{}` missing anim_layer bclip `{path}` (looked in `{}`)",
+                                    pack.pack.id,
+                                    base_dir.join(clips_dir).display()
+                                ),
+                            );
                         }
                     }
                 }
@@ -8719,6 +8779,92 @@ impl<B: GameBridge> RuntimeHost<B> {
                 } => {
                     let _ = self.runner.remove_xpbd_tether(scene_id, tether_id);
                 }
+                DeferredPluginAction::UpsertAppearanceSurface { actor_handle, desc } => {
+                    let (raw, gen) = unpack_opaque_handle(actor_handle);
+                    let actor_h = EntityHandle::new(raw, gen);
+                    if actor_h.is_valid() {
+                        let to_mm_u16 = |v: f32| -> u16 {
+                            if v.is_finite() && v > 0.0 {
+                                v.round().clamp(1.0, 2000.0) as u16
+                            } else {
+                                0
+                            }
+                        };
+                        let sock_n = (desc.socket_count as usize).min(desc.sockets.len());
+                        let mut sockets = Vec::with_capacity(sock_n);
+                        for s in &desc.sockets[..sock_n] {
+                            if s.socket_hash != 0
+                                && s.offset_local_m.iter().all(|v| v.is_finite())
+                                && s.normal_local.iter().all(|v| v.is_finite())
+                            {
+                                sockets.push(backlot_stage::RuntimeSocketOverride {
+                                    socket_hash: s.socket_hash,
+                                    parent_bone_id: s.parent_bone_id,
+                                    offset_local_m: s.offset_local_m,
+                                    normal_local: s.normal_local,
+                                    opening_radius_m: if s.opening_radius_m.is_finite() {
+                                        s.opening_radius_m.max(0.0)
+                                    } else {
+                                        0.0
+                                    },
+                                });
+                            }
+                        }
+                        self.runner.body_profiles_mut().upsert_runtime_surface(
+                            actor_h,
+                            backlot_stage::RuntimeAppearanceSurface {
+                                directional_mm: backlot_stage::DirectionalBodyMetricsMm {
+                                    chest_anterior_mm: to_mm_u16(desc.chest_anterior_mm),
+                                    chest_posterior_mm: to_mm_u16(desc.chest_posterior_mm),
+                                    chest_width_mm: to_mm_u16(desc.chest_width_mm),
+                                    belly_anterior_mm: to_mm_u16(desc.belly_anterior_mm),
+                                    belly_posterior_mm: to_mm_u16(desc.belly_posterior_mm),
+                                    waist_width_mm: to_mm_u16(desc.waist_width_mm),
+                                    pelvis_anterior_mm: to_mm_u16(desc.pelvis_anterior_mm),
+                                    pelvis_posterior_mm: to_mm_u16(desc.pelvis_posterior_mm),
+                                    hip_width_mm: to_mm_u16(desc.hip_width_mm),
+                                    shoulder_width_mm: 0,
+                                    arm_radius_mm: 0,
+                                    thigh_radius_mm: 0,
+                                },
+                                age_norm: if desc.age_norm.is_finite() {
+                                    desc.age_norm.clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                },
+                                muscle_mass: if desc.muscle_mass.is_finite() {
+                                    desc.muscle_mass.clamp(0.0, 1.0)
+                                } else {
+                                    0.5
+                                },
+                                body_fat: if desc.body_fat.is_finite() {
+                                    desc.body_fat.clamp(0.0, 1.0)
+                                } else {
+                                    0.3
+                                },
+                                breast_volume: if desc.breast_volume.is_finite() {
+                                    desc.breast_volume.clamp(0.0, 2.0)
+                                } else {
+                                    0.0
+                                },
+                                garment_support: if desc.garment_support.is_finite() {
+                                    desc.garment_support.clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                },
+                                sockets,
+                                revision: 0,
+                            },
+                        );
+                    }
+                }
+                DeferredPluginAction::ClearAppearanceSurface { actor_handle } => {
+                    let (raw, gen) = unpack_opaque_handle(actor_handle);
+                    let actor_h = EntityHandle::new(raw, gen);
+                    if actor_h.is_valid() {
+                        self.runner.body_profiles_mut().clear_runtime_surface(actor_h);
+                    }
+                }
                 DeferredPluginAction::TriggerEuphoria {
                     actor,
                     stiffness,
@@ -9763,13 +9909,128 @@ impl<B: GameBridge> RuntimeHost<B> {
                     }
                 }
             }
-            self.runner.tick_with_ground_probes(
+            struct RuntimeMicroHooksAdapter<'a>(&'a HookDispatcher);
+            impl backlot_stage::MicroSolveHooks for RuntimeMicroHooksAdapter<'_> {
+                fn on_scene_intent(&self, intent: &backlot_stage::MicroSolveIntent) {
+                    let abi_ctx = backlot_sdk::MicroSolveContext {
+                        struct_size: std::mem::size_of::<backlot_sdk::MicroSolveContext>() as u32,
+                        interaction_flags: intent.interaction_flags,
+                        scene_handle: intent.scene_id,
+                        node_hash: intent.node_hash,
+                        actor_a_handle: if intent.actor_a.is_valid() {
+                            pack_opaque_handle(intent.actor_a.raw, intent.actor_a.gen)
+                        } else {
+                            0
+                        },
+                        actor_b_handle: if intent.actor_b.is_valid() {
+                            pack_opaque_handle(intent.actor_b.raw, intent.actor_b.gen)
+                        } else {
+                            0
+                        },
+                        socket_hash: intent.socket_hash,
+                        dt_sec: intent.dt_sec,
+                        intensity: intent.intensity,
+                        lod_tier: intent.lod_tier,
+                        posture_in: intent.posture_in,
+                        posture_out: intent.posture_out,
+                        phase_event: intent.phase_event,
+                        _pad0: 0,
+                    };
+                    self.0.dispatch_micro_scene_intent(&abi_ctx);
+                }
+
+                fn on_pre_ik(
+                    &self,
+                    intent: &backlot_stage::MicroSolveIntent,
+                ) -> backlot_stage::MicroSolvePreIkHint {
+                    let abi_ctx = backlot_sdk::MicroSolveContext {
+                        struct_size: std::mem::size_of::<backlot_sdk::MicroSolveContext>() as u32,
+                        interaction_flags: intent.interaction_flags,
+                        scene_handle: intent.scene_id,
+                        node_hash: intent.node_hash,
+                        actor_a_handle: if intent.actor_a.is_valid() {
+                            pack_opaque_handle(intent.actor_a.raw, intent.actor_a.gen)
+                        } else {
+                            0
+                        },
+                        actor_b_handle: if intent.actor_b.is_valid() {
+                            pack_opaque_handle(intent.actor_b.raw, intent.actor_b.gen)
+                        } else {
+                            0
+                        },
+                        socket_hash: intent.socket_hash,
+                        dt_sec: intent.dt_sec,
+                        intensity: intent.intensity,
+                        lod_tier: intent.lod_tier,
+                        posture_in: intent.posture_in,
+                        posture_out: intent.posture_out,
+                        phase_event: intent.phase_event,
+                        _pad0: 0,
+                    };
+                    let raw = self.0.dispatch_micro_pre_ik(&abi_ctx);
+                    let mut overrides = [backlot_stage::MicroSolveSocketPose::default(); 4];
+                    let cnt = (raw.contact_override_count as usize).min(4);
+                    for (dst, src) in overrides.iter_mut().zip(raw.contact_overrides.iter()).take(cnt)
+                    {
+                        *dst = backlot_stage::MicroSolveSocketPose {
+                            socket_hash: src.socket_hash,
+                            parent_bone_id: src.parent_bone_id,
+                            offset_local_m: src.offset_local_m,
+                            normal_local: src.normal_local,
+                            opening_radius_m: src.opening_radius_m,
+                        };
+                    }
+                    backlot_stage::MicroSolvePreIkHint {
+                        has_pelvis_delta: raw.has_pelvis_delta != 0,
+                        pelvis_delta_mm: raw.pelvis_delta_mm,
+                        pelvis_pitch_delta_rad: raw.pelvis_pitch_delta_rad,
+                        contact_override_count: cnt as u8,
+                        contact_overrides: overrides,
+                    }
+                }
+
+                fn on_post_ik(&self, intent: &backlot_stage::MicroSolveIntent) {
+                    let abi_ctx = backlot_sdk::MicroSolveContext {
+                        struct_size: std::mem::size_of::<backlot_sdk::MicroSolveContext>() as u32,
+                        interaction_flags: intent.interaction_flags,
+                        scene_handle: intent.scene_id,
+                        node_hash: intent.node_hash,
+                        actor_a_handle: if intent.actor_a.is_valid() {
+                            pack_opaque_handle(intent.actor_a.raw, intent.actor_a.gen)
+                        } else {
+                            0
+                        },
+                        actor_b_handle: if intent.actor_b.is_valid() {
+                            pack_opaque_handle(intent.actor_b.raw, intent.actor_b.gen)
+                        } else {
+                            0
+                        },
+                        socket_hash: intent.socket_hash,
+                        dt_sec: intent.dt_sec,
+                        intensity: intent.intensity,
+                        lod_tier: intent.lod_tier,
+                        posture_in: intent.posture_in,
+                        posture_out: intent.posture_out,
+                        phase_event: intent.phase_event,
+                        _pad0: 0,
+                    };
+                    self.0.dispatch_micro_post_ik(&abi_ctx);
+                }
+            }
+            let micro_adapter = self
+                .hooks
+                .has_micro_solve_hooks()
+                .then_some(RuntimeMicroHooksAdapter(&self.hooks));
+            self.runner.tick_with_ground_probes_and_micro_hooks(
                 &self.main_snapshot,
                 &mut self.manifests,
                 self.cached_cast_view.as_ref(),
                 Some(&self.nudges),
                 Some(&self.bclip_library),
                 (!self.ground_probes_map.is_empty()).then_some(&self.ground_probes_map),
+                micro_adapter
+                    .as_ref()
+                    .map(|a| a as &dyn backlot_stage::MicroSolveHooks),
                 &mut self.cmd_scratch,
             );
             {
@@ -10582,7 +10843,14 @@ impl<B: GameBridge> RuntimeHost<B> {
                             let dst_name = candidates
                                 .iter()
                                 .copied()
-                                .find(|c| telemetry.iter().any(|(tid, _)| tid == c))
+                                .find(|c| {
+                                    telemetry.iter().any(|(tid, _)| {
+                                        tid == c
+                                            || tid
+                                                .rsplit_once(':')
+                                                .is_some_and(|(_, bare)| bare == *c)
+                                    })
+                                })
                                 .or_else(|| candidates.first().copied())
                                 .unwrap_or("SKEL_Pelvis");
                             let dst_prof = self.runner.body_profiles().resolve_readonly(
@@ -20582,5 +20850,242 @@ end
         assert!(host.cached_hook_query_state.supports(Capability::WorldProbe));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn wave4_companion_body_surface_and_two_phase_micro_hooks_end_to_end() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let toml = r#"
+schema_version = 1
+[pack]
+id = "acme.wave4-body-hook"
+name = "Wave 4 Body Hook"
+version = "1.0.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+
+[sockets.pelvis_corridor]
+parent_bone = "SKEL_Pelvis"
+proxy_part = "pelvis"
+kind = "corridor"
+offset_local = [0.0, -0.05, 0.0]
+entry_radius_m = 0.025
+max_depth_m = 0.14
+
+[[scenes]]
+id = "micro_hook_scene"
+display_name = "Micro Hook Scene"
+entry_node = "foreplay"
+allowed_anchors = ["open_ground"]
+[scenes.approach]
+capture_radius_m = 2.0
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.roles]]
+slot = "receiver"
+
+[[scenes.nodes]]
+id = "foreplay"
+duration_sec = 2.0
+looping = true
+posture_in = "supine"
+posture_out = "supine"
+foreplay_only = true
+override_procedural_micro = true
+clips = []
+[[scenes.nodes.contact_anchors]]
+kind = "corridor_align"
+source_role = "initiator"
+source_bone = "SKEL_Pelvis"
+target_role = "receiver"
+target_bone = "pelvis_corridor"
+"#;
+        let pack = backlot_stage::parse_manifest_toml(toml).expect("valid wave4 pack");
+        let mut bridge = MockBridge::new(1.0 / 30.0);
+        bridge.enable_trace_recording();
+        let skel = SkeletonMetrics::preset_average();
+        let actor_a = bridge.spawn_actor(1, TransformPod::IDENTITY, skel, true);
+        let actor_b = bridge.spawn_actor(
+            2,
+            TransformPod {
+                position: [0.0, -0.04, 0.0],
+                rotation: [0.0, 0.0, 1.0, 0.0],
+            },
+            skel,
+            false,
+        );
+        let mut host = RuntimeHost::new(bridge, &[pack]);
+        // Warm safety gate into Confirmed (30 clean probes).
+        for t in 1..=32u64 {
+            assert!(host.guarded_tick(t));
+        }
+
+        // 1. Companion plugin registers C-ABI v0.12 micro-solve hooks.
+        let intent_calls = Arc::new(AtomicU32::new(0));
+        let intent_flags_seen = Arc::new(AtomicU32::new(0));
+        let pre_ik_calls = Arc::new(AtomicU32::new(0));
+        let post_ik_calls = Arc::new(AtomicU32::new(0));
+
+        let ic = Arc::clone(&intent_calls);
+        let ifs = Arc::clone(&intent_flags_seen);
+        let prec = Arc::clone(&pre_ik_calls);
+        let postc = Arc::clone(&post_ik_calls);
+
+        host.hooks.register_micro_solve_hooks(
+            "acme.companion-body",
+            hash_canonical_str("acme.companion-body"),
+            100,
+            Some(Box::new(move |ctx: &backlot_sdk::MicroSolveContext| {
+                ic.fetch_add(1, Ordering::Relaxed);
+                ifs.store(ctx.interaction_flags, Ordering::Relaxed);
+            })),
+            Some(Box::new(
+                move |_ctx: &backlot_sdk::MicroSolveContext,
+                      out: &mut backlot_sdk::PreIkAlignmentHint| {
+                    prec.fetch_add(1, Ordering::Relaxed);
+                    out.has_pelvis_delta = 1;
+                    // Intentionally exceed +/-40mm limit to verify strict Backlot clamping!
+                    out.pelvis_delta_mm = [95.0, -80.0, 60.0];
+                    out.pelvis_pitch_delta_rad = 0.50;
+                },
+            )),
+            Some(Box::new(move |_ctx: &backlot_sdk::MicroSolveContext| {
+                postc.fetch_add(1, Ordering::Relaxed);
+            })),
+        );
+
+        // 2. Push AppearanceSurfaceDesc via deferred action & verify BodyProfileRegistry ingestion.
+        let desc = backlot_sdk::AppearanceSurfaceDesc {
+            struct_size: std::mem::size_of::<backlot_sdk::AppearanceSurfaceDesc>() as u32,
+            flags: 0,
+            actor_handle: pack_opaque_handle(actor_b.raw, actor_b.gen),
+            chest_anterior_mm: 165.0,
+            chest_posterior_mm: 120.0,
+            chest_width_mm: 330.0,
+            belly_anterior_mm: 118.0,
+            belly_posterior_mm: 112.0,
+            waist_width_mm: 280.0,
+            pelvis_anterior_mm: 108.0,
+            pelvis_posterior_mm: 155.0,
+            hip_width_mm: 395.0,
+            age_norm: 0.35,
+            muscle_mass: 0.45,
+            body_fat: 0.40,
+            breast_volume: 0.75,
+            garment_support: 0.0,
+            socket_count: 0,
+            _pad0: 0,
+            sockets: [backlot_sdk::SocketPoseDesc::default(); 8],
+        };
+        host.apply_deferred_actions_into(
+            vec![DeferredPluginAction::UpsertAppearanceSurface {
+                actor_handle: desc.actor_handle,
+                desc: Box::new(desc),
+            }],
+            32,
+            false,
+        );
+        let snap_b = host
+            .main_snapshot
+            .actors
+            .iter()
+            .find(|a| a.handle == actor_b)
+            .expect("actor_b in snapshot");
+        let key_b = snap_b.anatomy_key;
+        let prof_b = host
+            .runner
+            .body_profiles_mut()
+            .resolve_for_actor(actor_b, key_b, skel, &[]);
+        assert_eq!(prof_b.directional_mm.chest_anterior_mm, 165);
+        assert_eq!(prof_b.directional_mm.pelvis_posterior_mm, 155);
+        assert_eq!(prof_b.directional_mm.hip_width_mm, 395);
+
+        // 3. Start scene and tick -> verify on_scene_intent, clamped on_pre_ik, on_post_ik,
+        //    and foreplay_only blocking corridor penetration.
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".to_string(), actor_a);
+        roles.insert("receiver".to_string(), actor_b);
+        let sid = host
+            .start_scene(
+                hash_canonical_str("acme.wave4-body-hook:micro_hook_scene"),
+                roles,
+                None,
+            )
+            .expect("scene starts");
+        for t in 33..=36u64 {
+            assert!(host.guarded_tick(t));
+        }
+
+        assert_eq!(
+            intent_calls.load(Ordering::Relaxed),
+            1,
+            "on_scene_intent must fire once on stage enter"
+        );
+        let flags = intent_flags_seen.load(Ordering::Relaxed);
+        assert_ne!(
+            flags & backlot_sdk::INTERACT_FLAG_FOREPLAY_ONLY,
+            0,
+            "foreplay_only node must broadcast INTERACT_FLAG_FOREPLAY_ONLY"
+        );
+        assert_ne!(
+            flags & backlot_sdk::INTERACT_FLAG_OVERRIDE_MICRO,
+            0,
+            "override_procedural_micro node must broadcast INTERACT_FLAG_OVERRIDE_MICRO"
+        );
+        assert!(
+            pre_ik_calls.load(Ordering::Relaxed) >= 2 && post_ik_calls.load(Ordering::Relaxed) >= 2,
+            "on_pre_ik and on_post_ik must fire every active Playing tick"
+        );
+        // Verify Backlot strictly clamped the companion's +/-95mm pelvis request to <= 40mm!
+        let pel_off = host
+            .bridge
+            .trace_recorder()
+            .expect("trace recorder active")
+            .frames()
+            .iter()
+            .rev()
+            .flat_map(|f| f.commands.iter().rev())
+            .find_map(|stamped| match &stamped.command {
+                SceneCommand::SetPelvisOffset {
+                    actor, delta_world, ..
+                } if *actor == actor_a => Some(*delta_world),
+                _ => None,
+            })
+            .expect("clamped pre-IK pelvis offset emitted");
+        assert!(
+            pel_off[0].abs() <= 0.0401 && pel_off[1].abs() <= 0.0401 && pel_off[2].abs() <= 0.0401,
+            "on_pre_ik pelvis delta must be clamped to +/-40mm per axis, got {:?}",
+            pel_off
+        );
+        assert!(
+            (pel_off[0] - 0.040).abs() < 1e-3 && (pel_off[1] + 0.040).abs() < 1e-3,
+            "on_pre_ik 95mm/-80mm request should saturate cleanly at +40mm/-40mm, got {:?}",
+            pel_off
+        );
+        let cor_tel = host
+            .runner
+            .corridor_telemetry_for_pair(sid, actor_a, actor_b, "pelvis_corridor")
+            .expect("corridor telemetry present");
+        assert!(
+            !cor_tel.entry_contact,
+            "foreplay_only node must block corridor penetration"
+        );
+
+        // 4. Clearing surface override restores baseline directional metrics cleanly.
+        host.apply_deferred_actions_into(
+            vec![DeferredPluginAction::ClearAppearanceSurface {
+                actor_handle: desc.actor_handle,
+            }],
+            37,
+            false,
+        );
+        let prof_cleared = host
+            .runner
+            .body_profiles_mut()
+            .resolve_for_actor(actor_b, key_b, skel, &[]);
+        assert_ne!(prof_cleared.directional_mm.chest_anterior_mm, 165);
     }
 }

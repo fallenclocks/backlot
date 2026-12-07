@@ -1,7 +1,10 @@
 use std::{
     collections::BTreeMap,
     panic::{catch_unwind, AssertUnwindSafe},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 
 use backlot_bridge::{
@@ -9,7 +12,8 @@ use backlot_bridge::{
 };
 
 use crate::abi::{
-    ActorQuerySnapshot, HookEvent, HookKind, HookResult, HookVerdict, MutableHookEvent, SdkStatus,
+    ActorQuerySnapshot, AppearanceSurfaceDesc, HookEvent, HookKind, HookResult, HookVerdict,
+    MicroSolveContext, MutableHookEvent, PreIkAlignmentHint, SdkStatus,
 };
 
 /// Maximum number of actor handles permitted in a single `TriggerSceneMulti` request.
@@ -99,6 +103,15 @@ pub enum DeferredPluginAction {
     RemoveXpbdTether {
         scene_id: SceneInstanceId,
         tether_id: u64,
+    },
+    /// v0.12: companion body-framework directional surface metrics & dynamic socket overrides.
+    UpsertAppearanceSurface {
+        actor_handle: u64,
+        desc: Box<AppearanceSurfaceDesc>,
+    },
+    /// v0.12: clear runtime companion body-framework surface override for `actor_handle`.
+    ClearAppearanceSurface {
+        actor_handle: u64,
     },
     SetGarmentState {
         actor: EntityHandle,
@@ -746,6 +759,12 @@ impl HookDispatchContext {
                     return SdkStatus::InvalidHandle;
                 }
             }
+            DeferredPluginAction::UpsertAppearanceSurface { actor_handle, .. }
+            | DeferredPluginAction::ClearAppearanceSurface { actor_handle } => {
+                if *actor_handle == 0 {
+                    return SdkStatus::InvalidHandle;
+                }
+            }
             DeferredPluginAction::SetGarmentState { actor, slot, state } => {
                 if !actor.is_valid() || *slot > 10 || *state > 3 {
                     return SdkStatus::InvalidHandle;
@@ -1100,12 +1119,39 @@ impl std::fmt::Debug for RegisteredMutableHook {
     }
 }
 
+/// Dedicated zero-allocation, lock-free hot-path entry for C-ABI v0.12 companion micro-solve
+/// hooks (`on_scene_intent`, `on_pre_ik`, `on_post_ik`), pre-sorted by priority descending.
+pub type MicroSceneIntentCallback = Box<dyn Fn(&MicroSolveContext) + Send + Sync>;
+pub type MicroPreIkCallback = Box<dyn Fn(&MicroSolveContext, &mut PreIkAlignmentHint) + Send + Sync>;
+pub type MicroPostIkCallback = Box<dyn Fn(&MicroSolveContext) + Send + Sync>;
+
+struct RegisteredMicroSolveHook {
+    plugin_id: String,
+    plugin_id_hash: u64,
+    priority: i32,
+    tripped: AtomicBool,
+    on_scene_intent: Option<MicroSceneIntentCallback>,
+    on_pre_ik: Option<MicroPreIkCallback>,
+    on_post_ik: Option<MicroPostIkCallback>,
+}
+
+impl std::fmt::Debug for RegisteredMicroSolveHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RegisteredMicroSolveHook")
+            .field("plugin_id", &self.plugin_id)
+            .field("priority", &self.priority)
+            .field("tripped", &self.tripped.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
 /// Priority-ordered hook dispatcher with deterministic tie-breaking, panic isolation,
 /// re-entrancy protection, and automatic per-plugin circuit breaking.
 #[derive(Debug)]
 pub struct HookDispatcher {
     chains: BTreeMap<HookKind, Vec<RegisteredHook>>,
     mutable_chains: BTreeMap<HookKind, Vec<RegisteredMutableHook>>,
+    micro_solve_hooks: Vec<RegisteredMicroSolveHook>,
     profiler: BTreeMap<u64, PluginProfileStats>,
     hook_profiler: BTreeMap<(u64, HookKind), HookProfileStats>,
     pending_diagnostics: Vec<HookDiagnosticEvent>,
@@ -1124,11 +1170,99 @@ impl HookDispatcher {
         Self {
             chains: BTreeMap::new(),
             mutable_chains: BTreeMap::new(),
+            micro_solve_hooks: Vec::new(),
             profiler: BTreeMap::new(),
             hook_profiler: BTreeMap::new(),
             pending_diagnostics: Vec::new(),
             max_consecutive_errors: max_consecutive_errors.max(1),
             in_dispatch: false,
+        }
+    }
+
+    /// Returns `true` when at least one non-tripped C-ABI v0.12 micro-solve hook is registered.
+    #[inline]
+    pub fn has_micro_solve_hooks(&self) -> bool {
+        self.micro_solve_hooks
+            .iter()
+            .any(|h| !h.tripped.load(Ordering::Relaxed))
+    }
+
+    /// Register a priority-ordered zero-allocation C-ABI v0.12 micro-solve hook bundle.
+    pub fn register_micro_solve_hooks(
+        &mut self,
+        plugin_id: impl Into<String>,
+        plugin_id_hash: u64,
+        priority: i32,
+        on_scene_intent: Option<MicroSceneIntentCallback>,
+        on_pre_ik: Option<MicroPreIkCallback>,
+        on_post_ik: Option<MicroPostIkCallback>,
+    ) {
+        let plugin_id = plugin_id.into();
+        backlot_bridge::register_veh_plugin_name(plugin_id_hash, &plugin_id);
+        self.micro_solve_hooks.push(RegisteredMicroSolveHook {
+            plugin_id,
+            plugin_id_hash,
+            priority,
+            tripped: AtomicBool::new(false),
+            on_scene_intent,
+            on_pre_ik,
+            on_post_ik,
+        });
+        self.micro_solve_hooks.sort_by(|a, b| {
+            b.priority
+                .cmp(&a.priority)
+                .then_with(|| a.plugin_id_hash.cmp(&b.plugin_id_hash))
+        });
+    }
+
+    /// Hot-path zero-allocation dispatch for `on_scene_intent` across pre-sorted plugins.
+    pub fn dispatch_micro_scene_intent(&self, ctx: &MicroSolveContext) {
+        for hook in &self.micro_solve_hooks {
+            if hook.tripped.load(Ordering::Relaxed) {
+                continue;
+            }
+            if let Some(cb) = &hook.on_scene_intent {
+                let _veh = backlot_bridge::enter_plugin_veh_scope(hook.plugin_id_hash);
+                if catch_unwind(AssertUnwindSafe(|| cb(ctx))).is_err() {
+                    hook.tripped.store(true, Ordering::Release);
+                }
+            }
+        }
+    }
+
+    /// Hot-path zero-allocation dispatch for `on_pre_ik`, returning the highest-priority
+    /// plugin's populated [`PreIkAlignmentHint`].
+    pub fn dispatch_micro_pre_ik(&self, ctx: &MicroSolveContext) -> PreIkAlignmentHint {
+        let mut out = PreIkAlignmentHint {
+            struct_size: std::mem::size_of::<PreIkAlignmentHint>() as u32,
+            ..PreIkAlignmentHint::default()
+        };
+        for hook in &self.micro_solve_hooks {
+            if hook.tripped.load(Ordering::Relaxed) {
+                continue;
+            }
+            if let Some(cb) = &hook.on_pre_ik {
+                let _veh = backlot_bridge::enter_plugin_veh_scope(hook.plugin_id_hash);
+                if catch_unwind(AssertUnwindSafe(|| cb(ctx, &mut out))).is_err() {
+                    hook.tripped.store(true, Ordering::Release);
+                }
+            }
+        }
+        out
+    }
+
+    /// Hot-path zero-allocation dispatch for `on_post_ik` on the script fiber after Step D.
+    pub fn dispatch_micro_post_ik(&self, ctx: &MicroSolveContext) {
+        for hook in &self.micro_solve_hooks {
+            if hook.tripped.load(Ordering::Relaxed) {
+                continue;
+            }
+            if let Some(cb) = &hook.on_post_ik {
+                let _veh = backlot_bridge::enter_plugin_veh_scope(hook.plugin_id_hash);
+                if catch_unwind(AssertUnwindSafe(|| cb(ctx))).is_err() {
+                    hook.tripped.store(true, Ordering::Release);
+                }
+            }
         }
     }
 

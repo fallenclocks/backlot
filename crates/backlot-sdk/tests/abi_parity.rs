@@ -127,11 +127,17 @@ fn header_matches_the_rust_contract() {
         rust_fn_count,
         "GtaHostApiVTable and HostApiVTable declare a different number of functions"
     );
-    assert_eq!(rust_fn_count, 36, "the documented vtable function count");
-    // v0.11 appended exactly one function, after the last v0.10 one.
+    assert_eq!(rust_fn_count, 39, "the documented vtable function count");
+    // v0.11 appended query_capability; v0.12 appended the 3 companion body/micro-solve hooks.
     assert_eq!(
-        &functions[functions.len() - 2..],
-        ["remove_xpbd_tether", "query_capability"]
+        &functions[functions.len() - 5..],
+        [
+            "remove_xpbd_tether",
+            "query_capability",
+            "upsert_appearance_surface",
+            "clear_appearance_surface",
+            "register_micro_solve_hooks",
+        ]
     );
 }
 
@@ -148,7 +154,7 @@ fn docs_state_the_current_abi_version_and_every_capability_name() {
         assert!(read(rel).contains(&version), "{rel} does not state {version}");
     }
     let guide = read("docs/plugin-sdk-guide.md");
-    assert!(guide.contains("36 Functions"));
+    assert!(guide.contains("39 Functions"));
     for cap in Capability::ALL {
         for rel in ["docs/plugin-sdk-guide.md", "docs/llms-full.txt"] {
             assert!(

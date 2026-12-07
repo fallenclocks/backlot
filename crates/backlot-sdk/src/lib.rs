@@ -15,11 +15,17 @@ pub mod ui;
 
 pub use abi::{
     pack_delta_us, pack_opaque_handle, unpack_delta_sec, unpack_opaque_handle, validate_plugin_abi,
-    ActorQuerySnapshot, DirectTouchGrabDesc, DirectTouchImpulseDesc, HookEvent, HookKind,
-    HookResult, HookVerdict, HostApiVTable, HotkeyDesc, HudMeterDesc, MenuItemDesc, MenuTabDesc,
-    MutableHookEvent, NativeHookFn, NativeMutableHookFn, NativeRpcFn, PlayClipDesc, PluginInfo,
-    PromptDesc, RadialEntryDesc, SdkStatus, TriggerSceneDesc, XpbdTetherDesc, ABI_MAJOR,
-    ABI_MINOR, MIN_PLUGIN_INFO_SIZE_V0_1, PLAY_CLIP_FLAG_ADDITIVE_SET, PLAY_CLIP_FLAG_ADDITIVE_VAL,
+    ActorQuerySnapshot, AppearanceSurfaceDesc, DirectTouchGrabDesc, DirectTouchImpulseDesc,
+    HookEvent, HookKind, HookResult, HookVerdict, HostApiVTable, HotkeyDesc, HudMeterDesc,
+    MenuItemDesc, MenuTabDesc, MicroSolveContext, MicroSolveHookDesc, MutableHookEvent,
+    NativeHookFn, NativeMutableHookFn, NativePostIkFn, NativePreIkFn, NativeRpcFn,
+    NativeSceneIntentFn, PlayClipDesc, PluginInfo, PreIkAlignmentHint, PromptDesc, RadialEntryDesc,
+    SdkStatus, SocketPoseDesc, TriggerSceneDesc, XpbdTetherDesc, ABI_MAJOR, ABI_MINOR,
+    INTERACT_FLAG_CONTACT_ANAL, INTERACT_FLAG_CONTACT_CHEST, INTERACT_FLAG_CONTACT_ORAL,
+    INTERACT_FLAG_CONTACT_VAGINAL, INTERACT_FLAG_FOREPLAY_ONLY, INTERACT_FLAG_OVERRIDE_MICRO,
+    INTERACT_FLAG_STRIP_LOWER, INTERACT_FLAG_STRIP_UPPER, MICRO_PHASE_GARMENT_CHANGE,
+    MICRO_PHASE_SCENE_EXIT, MICRO_PHASE_STAGE_CHANGE, MICRO_PHASE_STAGE_ENTER, MICRO_PHASE_TICK,
+    MIN_PLUGIN_INFO_SIZE_V0_1, PLAY_CLIP_FLAG_ADDITIVE_SET, PLAY_CLIP_FLAG_ADDITIVE_VAL,
     PLAY_CLIP_FLAG_LOOP_SET, PLAY_CLIP_FLAG_LOOP_VAL, XPBD_TETHER_FLAG_HAS_ROPE_SLOT,
     XPBD_TETHER_FLAG_UNILATERAL_SLACK,
 };
