@@ -6,7 +6,7 @@
 | `backlot_sdk.hpp` | C++17 | Header-only ergonomic wrapper (`backlot::HostApi` incl. `supports(capability_id)`, `backlot::fnv1a_64`, `backlot::event_delta_sec`) over `plugin_sdk.h`. |
 | `backlot_menu.h` | C / C++ | Standalone `BacklotMenu.asi` C-ABI `v0.2` (`backlot_menu_register_*`, `backlot_menu_{get,set}_{toggle,slider,choice}`, `backlot_menu_drain_action`). |
 
-*(Note: C# / .NET bindings are deferred until the live Windows runtime is verified in Phase 1; see `docs/src/content/docs/contributing/architecture.md`.)*
+*(Note: C# / .NET bindings are deferred until the live Windows runtime is verified in Phase 1; see [Universal Architecture](https://backlot-docs.clocks.workers.dev/contributing/architecture/).)*
 
 ## ABI & Safety Rules
 

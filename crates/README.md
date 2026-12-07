@@ -17,7 +17,7 @@ The dependency order is pinned by `TIERS` in [`backlot-cli/tests/workspace_layer
 
 - `backlot-native` and `backlot-stage` are siblings in T2 and must never depend on each other, in either direction. `backlot-runtime` is the lowest crate that uses both.
 - The same test pins two external-dependency allowlists: `backlot-plugin-abi` may have no external dependency, and `backlot-menu` may have only `serde`.
-- The "4-layer architecture" in [`AGENTS.md`](../AGENTS.md) and [`docs/src/content/docs/contributing/architecture.md`](../docs/src/content/docs/contributing/architecture.md) groups the same crates by responsibility. It is not the dependency order; the "Layer" column below gives that grouping.
+- The "4-layer architecture" in [`AGENTS.md`](../AGENTS.md) and [Universal Architecture](https://backlot-docs.clocks.workers.dev/contributing/architecture/) groups the same crates by responsibility. It is not the dependency order; the "Layer" column below gives that grouping.
 
 Direct workspace dependencies (from each crate's `Cargo.toml`):
 
@@ -63,7 +63,7 @@ flowchart TD
 
 ## Crates
 
-Statuses for what each crate does in the running game are in [`docs/src/content/docs/contributing/roadmap.md`](../docs/src/content/docs/contributing/roadmap.md#status-labels). No feature is labelled live-verified yet; an unattended `live cycle` pass on `RDR2.exe` is archived in [`docs-internal/evidence/2026-12-06-rdr2-live-cycle/`](../docs-internal/evidence/2026-12-06-rdr2-live-cycle/README.md).
+Statuses for what each crate does in the running game are in [Roadmap — Status Labels](https://backlot-docs.clocks.workers.dev/contributing/roadmap/#status-labels). No feature is labelled live-verified yet; an unattended `live cycle` pass on `RDR2.exe` is archived in [`docs-internal/evidence/2026-12-06-rdr2-live-cycle/`](../docs-internal/evidence/2026-12-06-rdr2-live-cycle/README.md).
 
 | Crate | Tier | Layer | Role | Notes |
 | :--- | :---: | :---: | :--- | :--- |

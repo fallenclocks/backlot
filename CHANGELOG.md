@@ -5,7 +5,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-Covers `a7e2447..ad9c3a1` plus the documentation status pass. **Nothing in this section has been verified in the running game** unless an entry says otherwise; "offline" means unit and integration tests against mocks or the test process. Status labels are defined in [`docs/ROADMAP.md`](docs/ROADMAP.md#status-labels).
+Covers `a7e2447..ad9c3a1` plus the documentation status pass. **Nothing in this section has been verified in the running game** unless an entry says otherwise; "offline" means unit and integration tests against mocks or the test process. Status labels are defined in [Roadmap — Status Labels](https://backlot-docs.clocks.workers.dev/contributing/roadmap/#status-labels).
 
 ### Added
 - **Three-State Fail-Closed Safety Gate & Staged Arming (`backlot-bridge`, `backlot-native`, `backlot-runtime`, `backlot-asi`):**
@@ -51,7 +51,7 @@ Covers `a7e2447..ad9c3a1` plus the documentation status pass. **Nothing in this 
 - **CI:** Repaired four broken rustdoc links and the stale ABI text guard.
 
 ### Previously Unrecorded C-ABI Versions
-This file stops at C-ABI `v0.8`. Two later versions landed before this range without an entry; they are recorded here from the headers and [`docs/plugin-sdk-guide.md`](docs/plugin-sdk-guide.md). Neither is verified in game.
+This file stops at C-ABI `v0.8`. Two later versions landed before this range without an entry; they are recorded here from the headers and [Plugin SDK Guide](https://backlot-docs.clocks.workers.dev/plugins/plugin-sdk-guide/). Neither is verified in game.
 - **C-ABI `v0.9`:** Host-mediated sync RPC (`export_rpc`, `call_export`, `has_export`), direct clips (`play_clip`, `stop_clip`, `is_playing_clip`), `get_event_payload_hash`, mutable hook verdicts, and hooks `19`–`24` (`OnActorDamaged`, `OnMeleeImpact`, `OnWeaponFired`, `OnEntityCreated`, `OnEntityRemoved`, `OnShockingEvent`).
 - **C-ABI `v0.10`:** Direct Touch and XPBD tethers (`direct_touch_grab`, `direct_touch_release`, `direct_touch_impulse`, `upsert_xpbd_tether`, `remove_xpbd_tether`; `35` vtable functions) and hooks `25` `OnPhysicalImpact` and `26` `OnWorldEvent`. The two hooks are registrable but the runtime never dispatches them, and the five calls return `Ok` without a capability check.
 

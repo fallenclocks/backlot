@@ -29,11 +29,11 @@
 
 | I am a... | Start here | You get |
 | :--- | :--- | :--- |
-| **Animator / pack maker** | [Animator & Pack Creator Guide](docs/src/content/docs/animators/animator-guide.md) | 1-click Blender exporter (`create_starter_rig.py`, BVH/Mixamo import), `manifest.toml` scenes, typed `[sockets]`, `[contact_profiles]`, `[[contact_drivers]]`, `[[spring_bones]]`, `[garment_states]`, `.bsdf` SDFs, `backlot-cli audit`, **Backlot Live Studio** |
-| **Lua / framework modder** | [Plugin SDK Guide](docs/src/content/docs/plugins/plugin-sdk-guide.mdx) · [Lua Reference](docs/src/content/docs/plugins/lua-api-reference.md) · [Cookbook](docs/src/content/docs/plugins/lua-cookbook.md) | Sandboxed Lua 5.4 (`93` `host.*` APIs incl. `host.log`, `27` tiered/mutable hooks, `types/backlot.lua`), sync RPC (`export`/`call_export`), 1-line `play_clip`, native prompts (`register_native_prompt`), live MCM menu getters (`get_menu_*`), `plugin.toml`, declarative `menu.toml`, scoped leases (`appearance`) & consequences, `conformance` |
-| **Native C++ / Rust dev** | [Plugin SDK Guide](docs/src/content/docs/plugins/plugin-sdk-guide.mdx) · [Headers](include/README.md) | C-ABI `v0.12` (`plugin_sdk.h`, `backlot_sdk.hpp`, `backlot-plugin-abi`), `AddressLib`, `NativeCrossmap` |
-| **Player / modpack curator** | [Player & Modpack Guide](docs/src/content/docs/start/player-guide.md) | Drop-in `Backlot/packs` & `Backlot/plugins`, `backlot-loader`, persistent `%LOCALAPPDATA%\Backlot`, `overrides.toml`, `menu_settings.json` |
-| **Core contributor / AI agent** | [Universal Architecture](docs/src/content/docs/contributing/architecture.md) · [Crate Map](crates/README.md) · [Discovery Playbook](docs/src/content/docs/contributing/discovery-playbook.md) · [AI Index (`llms.txt`)](docs/llms.txt) | 4-layer platform roadmap, 15-crate acyclic DAG (dependency tiers T0–T5), RAGE 8/9 discovery & interception playbook, `schemas/*.schema.json`, `roadmap.md`, `publishing.md`, CI |
+| **Animator / pack maker** | [Animator & Pack Creator Guide](https://backlot-docs.clocks.workers.dev/animators/animator-guide/) | 1-click Blender exporter (`create_starter_rig.py`, BVH/Mixamo import), `manifest.toml` scenes, typed `[sockets]`, `[contact_profiles]`, `[[contact_drivers]]`, `[[spring_bones]]`, `[garment_states]`, `.bsdf` SDFs, `backlot-cli audit`, **Backlot Live Studio** |
+| **Lua / framework modder** | [Plugin SDK Guide](https://backlot-docs.clocks.workers.dev/plugins/plugin-sdk-guide/) · [Lua Reference](https://backlot-docs.clocks.workers.dev/plugins/lua-api-reference/) · [Cookbook](https://backlot-docs.clocks.workers.dev/plugins/lua-cookbook/) | Sandboxed Lua 5.4 (`93` `host.*` APIs incl. `host.log`, `27` tiered/mutable hooks, `types/backlot.lua`), sync RPC (`export`/`call_export`), 1-line `play_clip`, native prompts (`register_native_prompt`), live MCM menu getters (`get_menu_*`), `plugin.toml`, declarative `menu.toml`, scoped leases (`appearance`) & consequences, `conformance` |
+| **Native C++ / Rust dev** | [Plugin SDK Guide](https://backlot-docs.clocks.workers.dev/plugins/plugin-sdk-guide/) · [Headers](include/README.md) | C-ABI `v0.12` (`plugin_sdk.h`, `backlot_sdk.hpp`, `backlot-plugin-abi`), `AddressLib`, `NativeCrossmap` |
+| **Player / modpack curator** | [Player & Modpack Guide](https://backlot-docs.clocks.workers.dev/start/player-guide/) | Drop-in `Backlot/packs` & `Backlot/plugins`, `backlot-loader`, persistent `%LOCALAPPDATA%\Backlot`, `overrides.toml`, `menu_settings.json` |
+| **Core contributor / AI agent** | [Universal Architecture](https://backlot-docs.clocks.workers.dev/contributing/architecture/) · [Crate Map](crates/README.md) · [Discovery Playbook](https://backlot-docs.clocks.workers.dev/contributing/discovery-playbook/) · [AI Index (`llms.txt`)](https://backlot-docs.clocks.workers.dev/llms.txt) | 4-layer platform roadmap, 15-crate acyclic DAG (dependency tiers T0–T5), RAGE 8/9 discovery & interception playbook, `schemas/*.schema.json`, `roadmap.md`, `publishing.md`, CI |
 
 ---
 
@@ -54,7 +54,7 @@ flowchart LR
 
 These are the design guarantees. They are enforced by offline tests; none has been verified in a running game yet, and the exceptions that exist today are stated with each one.
 
-- **Single-player only.** A fail-closed, three-state gate: Backlot only probes the session until single-player has been proved for `30` consecutive ticks, and it stops for the rest of the game session the moment an Online session or anti-cheat module is seen. "Cannot tell" counts as unsafe. See the [Player Guide](docs/src/content/docs/start/player-guide.md#5-single-player-safety-gate--clean-teardown).
+- **Single-player only.** A fail-closed, three-state gate: Backlot only probes the session until single-player has been proved for `30` consecutive ticks, and it stops for the rest of the game session the moment an Online session or anti-cheat module is seen. "Cannot tell" counts as unsafe. See the [Player Guide](https://backlot-docs.clocks.workers.dev/start/player-guide/#5-single-player-safety-gate--clean-teardown).
 - **Your saves are untouched.** Backlot never writes GTA's native save format. NPC memory is designed to live in separate, checksummed sidecar files. *Today the in-game session does not write or read those files yet, so NPC memory lasts only until the game exits.*
 - **Crashes stay contained.** Failing Lua callbacks and panicking host-dispatched hook closures are caught and auto-disabled by a circuit breaker instead of taking down the game, while native C-ABI plugin templates wrap their exports (`catch_unwind` / `try-catch`) to prevent unwinding across `extern "C"`.
 - **Clean teardown.** Scenes are built to restore outfits, collisions, AI locks, cameras, and streamed animations when they end, abort, or are interrupted by combat. *Two exceptions today: after the safety gate trips, Backlot deliberately makes no further game calls, so nothing it changed is restored; and save/load recovery is not yet called by the in-game session. Exact outfit snapshot/restore is still open work.*
@@ -64,7 +64,7 @@ These are the design guarantees. They are enforced by offline tests; none has be
 
 ## Project Status
 
-Three labels are used across the docs, defined in [`roadmap.md`](docs/src/content/docs/contributing/roadmap.md#status-labels):
+Three labels are used across the docs, defined in [Roadmap & Stage Tracker](https://backlot-docs.clocks.workers.dev/contributing/roadmap/#status-labels):
 
 - **offline-only**: implemented and tested against mocks; nothing reaches the live game (or the live backend forwards the call to a stub).
 - **wired-but-unverified**: a code path into the live game exists, but no per-feature in-game verification is recorded.
@@ -83,7 +83,7 @@ Three labels are used across the docs, defined in [`roadmap.md`](docs/src/conten
 | Native G-buffer soft-tissue deformation (`VS2`), `fiDevice` asset mounting and XML patching (`backlot-vfs`, `VS3`), Euphoria/event/environment primitives (`VS4`) | offline-only | No hook into the game's renderer or asset loader exists yet, and most world-primitive calls end in a recording stub. |
 | GTA VI (`rage9`) | planned | Blocked on the PC release; all GTA VI signatures are placeholders. |
 
-The full per-feature breakdown and a list of confirmed gaps are in [`roadmap.md`](docs/src/content/docs/contributing/roadmap.md#known-gaps). Until the game ships, everything runs against a deterministic headless mock bridge, so you can author and test packs and plugins today.
+The full per-feature breakdown and a list of confirmed gaps are in [Roadmap & Stage Tracker](https://backlot-docs.clocks.workers.dev/contributing/roadmap/#known-gaps). Until the game ships, everything runs against a deterministic headless mock bridge, so you can author and test packs and plugins today.
 
 ---
 
@@ -131,13 +131,13 @@ On Windows, compile the C++ template with `cl /nologo /LD /std:c++17 /Iinclude t
 
 ## Documentation
 
-Browse the searchable docs site at **[https://backlot-docs.clocks.workers.dev](https://backlot-docs.clocks.workers.dev)** or read the Markdown sources under `docs/src/content/docs/`:
+Browse the searchable docs site at **[https://backlot-docs.clocks.workers.dev](https://backlot-docs.clocks.workers.dev)** (Markdown sources live under `docs/src/content/docs/`):
 
-- **Start Here:** [Player & Modpack Guide](docs/src/content/docs/start/player-guide.md) · [Your First Mod in 5 Minutes](docs/src/content/docs/start/quickstart-first-mod.md) · [Live QA Guide](docs/src/content/docs/start/live-qa-guide.md) · [Troubleshooting](docs/src/content/docs/start/troubleshooting.md)
-- **Animators & Custom Bodies:** [Animator & Pack Creator Guide](docs/src/content/docs/animators/animator-guide.md) · [Blender, Overrides & Layers](docs/src/content/docs/animators/blender-and-overrides.md) · [Lint & Audit Reference](docs/src/content/docs/animators/lint-and-audit-reference.md) · [Body & Wardrobe Override Guide](docs/src/content/docs/animators/body-wardrobe-override-guide.md) · [Custom Body Framework](docs/src/content/docs/animators/custom-body-framework-guide.md) · [Blender Rig Spec](docs/src/content/docs/animators/blender-rig-spec.md)
-- **Plugins & Scripting:** [Plugin SDK Guide](docs/src/content/docs/plugins/plugin-sdk-guide.mdx) (`C-ABI v0.12`, `39` vtable fns, `27` hooks) · [Lua 5.4 API Reference](docs/src/content/docs/plugins/lua-api-reference.md) (`93` `host.*` APIs) · [Lua 5.4 Modder Cookbook](docs/src/content/docs/plugins/lua-cookbook.md) (`11` CI-tested recipes) · [RAGE World Primitives SDK](docs/src/content/docs/plugins/rage-world-primitives-sdk.md) · [LuaLS Types](types/backlot.lua)
-- **Architecture & Reference:** [Universal Architecture](docs/src/content/docs/contributing/architecture.md) · [Roadmap & Stage Tracker](docs/src/content/docs/contributing/roadmap.md) · [Discovery Playbook](docs/src/content/docs/contributing/discovery-playbook.md) · [Publishing & Release Plan](docs/src/content/docs/contributing/publishing.md) · [Glossary](docs/src/content/docs/reference/glossary.md) · [Contributing](CONTRIBUTING.md)
-- **AI Agents & Schemas:** [AI Agent Index (`llms.txt`)](docs/llms.txt) · [Full AI Bundle (`llms-full.txt`)](docs/llms-full.txt) · [Historical Stage 10C Spec](docs-internal/future/sdk-primitives-roadmap.md)
+- **Start Here:** [Player & Modpack Guide](https://backlot-docs.clocks.workers.dev/start/player-guide/) · [Your First Mod in 5 Minutes](https://backlot-docs.clocks.workers.dev/start/quickstart-first-mod/) · [Live QA Guide](https://backlot-docs.clocks.workers.dev/start/live-qa-guide/) · [Troubleshooting](https://backlot-docs.clocks.workers.dev/start/troubleshooting/)
+- **Animators & Custom Bodies:** [Animator & Pack Creator Guide](https://backlot-docs.clocks.workers.dev/animators/animator-guide/) · [Blender, Overrides & Layers](https://backlot-docs.clocks.workers.dev/animators/blender-and-overrides/) · [Lint & Audit Reference](https://backlot-docs.clocks.workers.dev/animators/lint-and-audit-reference/) · [Body & Wardrobe Override Guide](https://backlot-docs.clocks.workers.dev/animators/body-wardrobe-override-guide/) · [Custom Body Framework](https://backlot-docs.clocks.workers.dev/animators/custom-body-framework-guide/) · [Blender Rig Spec](https://backlot-docs.clocks.workers.dev/animators/blender-rig-spec/)
+- **Plugins & Scripting:** [Plugin SDK Guide](https://backlot-docs.clocks.workers.dev/plugins/plugin-sdk-guide/) (`C-ABI v0.12`, `39` vtable fns, `27` hooks) · [Lua 5.4 API Reference](https://backlot-docs.clocks.workers.dev/plugins/lua-api-reference/) (`93` `host.*` APIs) · [Lua 5.4 Modder Cookbook](https://backlot-docs.clocks.workers.dev/plugins/lua-cookbook/) (`11` CI-tested recipes) · [RAGE World Primitives SDK](https://backlot-docs.clocks.workers.dev/plugins/rage-world-primitives-sdk/) · [LuaLS Types](types/backlot.lua)
+- **Architecture & Reference:** [Universal Architecture](https://backlot-docs.clocks.workers.dev/contributing/architecture/) · [Roadmap & Stage Tracker](https://backlot-docs.clocks.workers.dev/contributing/roadmap/) · [Discovery Playbook](https://backlot-docs.clocks.workers.dev/contributing/discovery-playbook/) · [Publishing & Release Plan](https://backlot-docs.clocks.workers.dev/contributing/publishing/) · [Glossary](https://backlot-docs.clocks.workers.dev/reference/glossary/) · [Contributing](CONTRIBUTING.md)
+- **AI Agents & Schemas:** [AI Agent Index (`llms.txt`)](https://backlot-docs.clocks.workers.dev/llms.txt) · [Full AI Bundle (`llms-full.txt`)](https://backlot-docs.clocks.workers.dev/llms-full.txt) · [Historical Stage 10C Spec](docs-internal/future/sdk-primitives-roadmap.md)
 
 ---
 

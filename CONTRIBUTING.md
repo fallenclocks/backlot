@@ -1,6 +1,6 @@
 # Contributing to Backlot
 
-Backlot is an open-source (`MIT OR Apache-2.0`), **strictly single-player** modding platform. This page is the short version of the rules; [`AGENTS.md`](AGENTS.md) holds the full engineering standards and [`docs/src/content/docs/contributing/architecture.md`](docs/src/content/docs/contributing/architecture.md) the design.
+Backlot is an open-source (`MIT OR Apache-2.0`), **strictly single-player** modding platform. This page is the short version of the rules; [`AGENTS.md`](AGENTS.md) holds the full engineering standards and [Universal Architecture](https://backlot-docs.clocks.workers.dev/contributing/architecture/) the design.
 
 ## Ground Rules
 
@@ -31,16 +31,16 @@ Run the Python test when you touch the body kit, `.bmesh` files or Blender scrip
 
 ## Saying What Was Verified
 
-Use the three status labels defined in [`docs/src/content/docs/contributing/roadmap.md`](docs/src/content/docs/contributing/roadmap.md#status-labels): **offline-only**, **wired-but-unverified**, **live-verified**. Label from the code, and pick the weaker label when unsure.
+Use the three status labels defined in [Roadmap — Status Labels](https://backlot-docs.clocks.workers.dev/contributing/roadmap/#status-labels): **offline-only**, **wired-but-unverified**, **live-verified**. Label from the code, and pick the weaker label when unsure.
 
 - A changelog entry ends with what was actually done: "Offline tests only", or what was seen in a dated live session.
 - A feature becomes live-verified only when dated evidence is committed and cited.
 - An issue that needs in-game verification stays open until then.
-- The manual in-game loop is described in the [Live QA Guide](docs/src/content/docs/start/live-qa-guide.md).
+- The manual in-game loop is described in the [Live QA Guide](https://backlot-docs.clocks.workers.dev/start/live-qa-guide/).
 
 ## Commits and Documentation
 
 - Commit subjects follow `type(scope): summary`, for example `fix(native): ...` or `docs(audits): ...`.
 - Update [`CHANGELOG.md`](CHANGELOG.md) under Unreleased for anything a user or pack author would notice.
-- A new manifest key is documented in the [Animator Guide](docs/src/content/docs/animators/animator-guide.md) in the same change. A new page under `docs/src/content/docs/` is added to the sidebar in [`docs/astro.config.mjs`](docs/astro.config.mjs).
+- A new manifest key is documented in the [Animator Guide](https://backlot-docs.clocks.workers.dev/animators/animator-guide/) in the same change. A new page under `docs/src/content/docs/` is added to the sidebar in [`docs/astro.config.mjs`](docs/astro.config.mjs).
 - Never commit anything under `.cache/` or `target/`.
