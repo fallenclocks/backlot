@@ -31,6 +31,7 @@ use crate::cr_skeleton::{
     Stage2SkeletonApplyResult, CR_FRAME_SENTINEL_RESERVE_BYTES, MAX_ELBOW_TWIST_MILLIDEG,
     SIX_DOF_WRIST_CLAMPED_TOTAL,
 };
+#[cfg(any(target_os = "windows", test))]
 pub(crate) use crate::cr_skeleton::live_object_rot_to_canonical_world_rot;
 use crate::{
     cr_skeleton::{

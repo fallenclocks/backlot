@@ -16,4 +16,6 @@ workspace = true
 
 [dependencies]
 backlot-bridge.workspace = true
+
+[target.'cfg(windows)'.dependencies]
 backlot-native.workspace = true
