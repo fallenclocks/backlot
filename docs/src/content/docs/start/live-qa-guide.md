@@ -17,29 +17,21 @@ How to build and deploy Backlot into **RDR2 Story Mode (`RDR2.exe`)**, drive it 
 - **Windows 10/11 (x64)** with **Rust (stable)** and **Visual Studio Build Tools** (*Desktop development with C++* + Windows SDK, required by `crates/backlot-native/build.rs` for `seh_shim.c` and `dx12_overlay_renderer.cpp`).
 - **RDR2 Graphics API:** Set RDR2 to **DirectX 12** in in-game Graphics settings (DX12 is required for `live screenshot` readback and custom-body cutaway rendering; Vulkan has overlay-only support without readback/custom bodies).
 - **Disable competing overlays while diagnosing:** Temporarily turn off Discord, GeForce Experience, Steam Overlay, or RivaTuner if a build crashes on hook install.
-- **DirectRage vs. ScriptHookRDR2:** `Win32Rage9Ops` supports both `ScriptHookRDR2.dll` (classic script fiber) and `DirectRage` (no ScriptHook required; Backlot hooks its own fiber). `ProcessHooksGate` serializes graphics hook installation and teardown across threads on both backends, and `Backlot.asi` acts as a permanent pinned loader shim for the hot-reloadable `BacklotCore.dll` runtime (`#12`, `wired-but-unverified`).
+- **DirectRage vs. ScriptHookRDR2:** `Win32Rage9Ops` supports both `ScriptHookRDR2.dll` (classic script fiber) and `DirectRage` (no ScriptHook required; Backlot hooks its own fiber). `DirectRage` arms and uninstalls graphics hooks on a single thread; `ScriptHookRdr2` has a known teardown race ([Known Gaps](/contributing/roadmap/#known-gaps)).
 
-### Build and Copy Files (Game Must Be Closed for Initial Install)
+### Build and Copy Files (Game Must Be Closed)
 
 Use `--profile dev-fast` for fast local iteration, or `--release` for shipping/cycle runs:
 
 ```powershell
-cargo build --profile dev-fast -p backlot-asi -p backlot-core -p backlot-loader -p backlot-cli; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+cargo build --profile dev-fast -p backlot-asi -p backlot-loader -p backlot-cli; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 # (Use target\dev-fast\ below, or swap --profile dev-fast for --release -> target\release\)
-```
-
-After editing runtime code (`backlot-core`, `backlot-runtime`, `backlot-stage`, etc.), rebuild only `backlot-core` and hot-reload without restarting:
-
-```powershell
-cargo build --profile dev-fast -p backlot-core; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-backlot-cli live reload-core --game-root "<GAME_ROOT>" --profile dev-fast
 ```
 
 | Copy from (`target\dev-fast\` or `target\release\`) | To | Required? |
 | :--- | :--- | :--- |
 | `backlot_loader.dll` | `<GAME_ROOT>\version.dll` | **Yes** (unless another ASI loader is already loading `<GAME_ROOT>\Backlot\Backlot.asi`) |
-| `backlot_asi.dll` | `<GAME_ROOT>\Backlot\Backlot.asi` | **Yes** (permanent pinned shim; game restart required to update) |
-| `backlot_core.dll` | `<GAME_ROOT>\Backlot\BacklotCore.dll` | **Yes** (hot-reloadable without restarting the game) |
+| `backlot_asi.dll` | `<GAME_ROOT>\Backlot\Backlot.asi` | **Yes** |
 | Showcase pack, e.g. `showcase\phase1-pocs\tonic-care\packs\backlot.poc.tonic-care` | `<GAME_ROOT>\Backlot\packs\` | Optional |
 | Showcase plugin, e.g. `showcase\phase1-pocs\tonic-care\plugins\tonic-care` | `<GAME_ROOT>\Backlot\plugins\` | Optional |
 
@@ -78,7 +70,6 @@ All commands follow `backlot-cli live <command>` (`--port 7879`, `--format human
 | `call-native <NAME_OR_HASH> [args...]` | Calls one game native on the script fiber (`i:` int, `f:` float, `b:` bool, `s:` string). `call-native-batch --call "..."` runs up to 32 in one tick. |
 | `skeleton` | Compares the skeleton Backlot reads from memory with the game's bone natives. |
 | `reload` | Hot-reloads packs and plugins. |
-| `reload-core` | Rebuilds/stages a new `BacklotCore.dll` and hot-reloads the runtime inside the running game without restarting (`Ctrl+Shift+F11` hotkey or `%LOCALAPPDATA%\Backlot\tmp\reload_core.trigger` fallback; rolls back on failure). |
 | `direct-touch`, `tether`, `compose` | Drive Direct Touch grabs, XPBD tethers and the Pose Composer. |
 | `export-rig-calibration`, `custom-body` | Rig calibration export and the debug custom-body overlay. |
 | `cycle` | Unattended build, deploy, launch, check and quit (Section 7). |
@@ -135,7 +126,7 @@ backlot-cli live call-native RENDER_SCRIPT_CAMS b:false b:false i:0 b:true b:fal
 
 Check logs in this exact order when diagnosing a live session:
 1. **`<GAME_ROOT>\BacklotLoader.log`** — Confirms `version.dll` loaded `Backlot.asi` and shows early anti-cheat / loader checks.
-2. **`%LOCALAPPDATA%\Backlot\logs\backlot.log`, `backlot_shim.log`, and `crash_*.json`** — Runtime session logs, `#12` shim reload/rollback logs (`backlot_shim.log`), and VEH crash blame (`backlot-cli logs` tails `backlot.log`; `backlot-cli doctor --game-root "<GAME_ROOT>" --bundle support.zip` collects a redacted archive).
+2. **`%LOCALAPPDATA%\Backlot\logs\backlot.log` and `crash_*.json`** — Runtime session logs and VEH crash blame (`backlot-cli logs` tails them; `backlot-cli doctor --game-root "<GAME_ROOT>" --bundle support.zip` collects a redacted archive).
 3. **Launcher & RDR2 logs** — Rockstar Launcher exit code under `Documents\Rockstar Games\Launcher`; game minidumps under `%LOCALAPPDATA%\Rockstar Games\Red Dead Redemption 2\CrashLogs`.
 4. **Hook & overlay crashes:** If the game crashes within seconds of entering Story Mode before any scene starts, test with Discord/Steam/RTSS overlays off, or check [Pack & QA Troubleshooting](/animators/lint-and-audit-reference/#2-pack-and-qa-troubleshooting) and [Player Troubleshooting](/start/troubleshooting/).
 
@@ -159,7 +150,7 @@ process_name = "RDR2.exe"
 settle_sec = 5
 ```
 
-*(Replace the `launch` path with your real `steam.exe` or Rockstar launcher executable; run `backlot-cli live cycle --dry-run` first to validate your plan without launching anything. See [Discovery Playbook — Section 5](/contributing/discovery-playbook/#5-live-checks-hot-core-reload-12--the-unattended-restart-loop-live-smoke-live-screenshot-live-reload-core-live-cycle) for all flags and report fields.)*
+*(Replace the `launch` path with your real `steam.exe` or Rockstar launcher executable; run `backlot-cli live cycle --dry-run` first to validate your plan without launching anything. See [Discovery Playbook — Section 5](/contributing/discovery-playbook/#5-live-checks--the-unattended-restart-loop-live-smoke-live-screenshot-live-cycle) for all flags and report fields.)*
 
 ### Recording Verification Evidence
 A change is not `live-verified` because someone watched it work. Follow the promotion rules in [`ROADMAP.md` — Status Labels](/contributing/roadmap/#status-labels):
