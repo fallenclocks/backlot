@@ -98,7 +98,9 @@ pub use streaming::{
 };
 pub use trace::{diff_traces, TraceDivergence, TraceFrame, TraceRecorder};
 pub use types::{
-    hash_canonical_str, is_closed_loop_procedural_clip_hash, joaat, quantize_mm_5,
+    hash_canonical_str, is_closed_loop_procedural_clip_hash, is_pre_expr_ik_clip_hash, joaat,
+    quantize_mm_5, PRE_EXPR_IK_CLIP_HASH, PRE_EXPR_IK_CLIP_NAME, PRE_EXPR_IK_MASK_HASH,
+    PRE_EXPR_IK_MASK_NAME,
     ActorSnapshot, ActorStateFlags, AnatomyIdentityKey, AnchorSnapshot, AnimClipHash,
     AnimDictHash, AttachedPropSnapshot, BodyBuild, BonePoseOverride, EntityHandle,
     EnvironmentTelemetrySnapshot, GarmentActionKind, GarmentSlotId, InternedId, LimbSlot,

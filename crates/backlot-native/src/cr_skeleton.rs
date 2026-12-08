@@ -809,17 +809,26 @@ pub fn retarget_local_translation(
     )
 }
 
+/// Number of 64-bit words in the Stage-1 pre-expression bone coverage bitmask (`20 * 64 = 1280`
+/// bones, covering Arthur's full 1,050-bone skeleton including `SKEL_R_UpperArm=280`,
+/// `SKEL_R_Forearm=281`, `SKEL_R_Hand=282`, right-hand fingers, and `762+` facial bones).
+pub const STAGE1_BONE_MASK_WORDS: usize = 20;
+/// Maximum bone index tracked by [`Stage1BoneMask`] (exclusive).
+pub const STAGE1_BONE_MASK_MAX_BONES: usize = STAGE1_BONE_MASK_WORDS * 64;
+/// Fixed-size zero-allocation bitmask tracking up to `1,280` Stage-1 `crFrame` bone writes.
+pub type Stage1BoneMask = [u64; STAGE1_BONE_MASK_WORDS];
+
 #[inline]
-fn bone_mask_contains(mask: &[u64; 4], bone_idx: usize) -> bool {
-    if bone_idx >= 256 {
+fn bone_mask_contains(mask: &Stage1BoneMask, bone_idx: usize) -> bool {
+    if bone_idx >= STAGE1_BONE_MASK_MAX_BONES {
         return false;
     }
     (mask[bone_idx / 64] & (1u64 << (bone_idx % 64))) != 0
 }
 
 #[inline]
-fn bone_mask_set(mask: &mut [u64; 4], bone_idx: usize) {
-    if bone_idx < 256 {
+fn bone_mask_set(mask: &mut Stage1BoneMask, bone_idx: usize) {
+    if bone_idx < STAGE1_BONE_MASK_MAX_BONES {
         mask[bone_idx / 64] |= 1u64 << (bone_idx % 64);
     }
 }
@@ -900,8 +909,8 @@ fn find_dof_offset_in_framedata(
 }
 
 #[inline]
-fn bone_mask_clear(mask: &mut [u64; 4], bone_idx: usize) {
-    if bone_idx < 256 {
+fn bone_mask_clear(mask: &mut Stage1BoneMask, bone_idx: usize) {
+    if bone_idx < STAGE1_BONE_MASK_MAX_BONES {
         mask[bone_idx / 64] &= !(1u64 << (bone_idx % 64));
     }
 }
@@ -931,8 +940,43 @@ pub fn apply_resolved_pose_layers_to_cr_frame_buffer(
     pose_entries: Option<&[u8]>,
     dofs_bytes: Option<&[u8]>,
     num_dofs: usize,
-    written_rot_mask: &mut [u64; 4],
-    written_trans_mask: &mut [u64; 4],
+    written_rot_mask: &mut Stage1BoneMask,
+    written_trans_mask: &mut Stage1BoneMask,
+) -> CrFrameInjectionResult {
+    apply_resolved_pose_layers_to_cr_frame_buffer_with_skip(
+        layers,
+        skel_scale,
+        already_applied_additive_this_frame,
+        zero_mover_tracks,
+        layout,
+        frame_buffer,
+        pose_entries,
+        dofs_bytes,
+        num_dofs,
+        None,
+        None,
+        written_rot_mask,
+        written_trans_mask,
+    )
+}
+
+/// Variant of [`apply_resolved_pose_layers_to_cr_frame_buffer`] that skips bones already written
+/// into the same `crFrame` buffer by an earlier expression sub-task on the same frame.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_resolved_pose_layers_to_cr_frame_buffer_with_skip(
+    layers: &[ResolvedPoseLayer],
+    skel_scale: f32,
+    already_applied_additive_this_frame: bool,
+    zero_mover_tracks: bool,
+    layout: &CrFrameLayoutSpec,
+    frame_buffer: &mut [u8],
+    pose_entries: Option<&[u8]>,
+    dofs_bytes: Option<&[u8]>,
+    num_dofs: usize,
+    skip_rot_mask: Option<&Stage1BoneMask>,
+    skip_trans_mask: Option<&Stage1BoneMask>,
+    written_rot_mask: &mut Stage1BoneMask,
+    written_trans_mask: &mut Stage1BoneMask,
 ) -> CrFrameInjectionResult {
     let mut res = CrFrameInjectionResult::default();
     if !layout.is_verified() || frame_buffer.len() <= CR_FRAME_SENTINEL_RESERVE_BYTES {
@@ -940,8 +984,8 @@ pub fn apply_resolved_pose_layers_to_cr_frame_buffer(
     }
     let safe_write_limit = frame_buffer.len() - CR_FRAME_SENTINEL_RESERVE_BYTES;
     let mut saw_pre_skin_write = false;
-    let mut failed_rot_mask = [0u64; 4];
-    let mut failed_trans_mask = [0u64; 4];
+    let mut failed_rot_mask = [0u64; STAGE1_BONE_MASK_WORDS];
+    let mut failed_trans_mask = [0u64; STAGE1_BONE_MASK_WORDS];
 
     for layer in layers {
         if layer.pass != CrSkeletonPassOrder::PostAnimPreSkinning {
@@ -1023,76 +1067,34 @@ pub fn apply_resolved_pose_layers_to_cr_frame_buffer(
             let mut entry_complete = true;
 
             if let Some(rot_in) = w_entry.local_rotation {
-                let rest_loc = Quat::from_xyzw(
-                    w_entry.rest_local_rot[0],
-                    w_entry.rest_local_rot[1],
-                    w_entry.rest_local_rot[2],
-                    w_entry.rest_local_rot[3],
-                );
-                let cur_q = rot_offs
-                    .0
-                    .and_then(|ro| read_cr_frame_vec4_if_valid(frame_buffer, ro, safe_write_limit))
-                    .map(|q| Quat::from_xyzw(q[0], q[1], q[2], q[3]))
-                    .filter(|q| q.is_finite() && q.length_squared() > 1e-10)
-                    .unwrap_or(rest_loc);
-                let writable_rot = rot_offs
-                    .1
-                    .filter(|&wo| is_safe_cr_frame_slot(wo, safe_write_limit));
-                if let Some(wo) = writable_rot {
-                    if let Some(new_q) = retarget_local_rotation_with_align(
-                        cur_q,
-                        rest_loc,
-                        parent_obj,
-                        rot_in,
-                        layer.mode,
-                        layer.retarget,
-                        effective_w,
-                        canon_to_rest_obj,
-                    ) {
-                        if write_cr_frame_vec4_safe(
-                            frame_buffer,
-                            wo,
-                            safe_write_limit,
-                            [new_q.x, new_q.y, new_q.z, new_q.w],
-                        ) {
-                            res.dofs_written += 1;
-                            if !bone_mask_contains(&failed_rot_mask, bone_idx) {
-                                bone_mask_set(written_rot_mask, bone_idx);
-                            }
-                        } else {
-                            entry_complete = false;
-                            bone_mask_set(&mut failed_rot_mask, bone_idx);
-                            bone_mask_clear(written_rot_mask, bone_idx);
-                        }
-                    }
+                let already_covered_rot =
+                    skip_rot_mask.is_some_and(|m| bone_mask_contains(m, bone_idx));
+                if already_covered_rot {
+                    bone_mask_set(written_rot_mask, bone_idx);
                 } else {
-                    entry_complete = false;
-                    bone_mask_set(&mut failed_rot_mask, bone_idx);
-                    bone_mask_clear(written_rot_mask, bone_idx);
-                }
-            }
-
-            if w_entry.apply_translation {
-                if let Some(pos_in) = w_entry.local_translation {
-                    let rest_pos = Vec3::from_array(w_entry.rest_local_pos);
-                    let cur_p = trans_offs
+                    let rest_loc = Quat::from_xyzw(
+                        w_entry.rest_local_rot[0],
+                        w_entry.rest_local_rot[1],
+                        w_entry.rest_local_rot[2],
+                        w_entry.rest_local_rot[3],
+                    );
+                    let cur_q = rot_offs
                         .0
-                        .and_then(|to| {
-                            read_cr_frame_vec4_if_valid(frame_buffer, to, safe_write_limit)
+                        .and_then(|ro| {
+                            read_cr_frame_vec4_if_valid(frame_buffer, ro, safe_write_limit)
                         })
-                        .map(|v| Vec3::new(v[0], v[1], v[2]))
-                        .filter(|v| v.is_finite())
-                        .unwrap_or(rest_pos);
-                    let writable_trans = trans_offs
+                        .map(|q| Quat::from_xyzw(q[0], q[1], q[2], q[3]))
+                        .filter(|q| q.is_finite() && q.length_squared() > 1e-10)
+                        .unwrap_or(rest_loc);
+                    let writable_rot = rot_offs
                         .1
                         .filter(|&wo| is_safe_cr_frame_slot(wo, safe_write_limit));
-                    if let Some(wo) = writable_trans {
-                        if let Some(new_p) = retarget_local_translation_with_align(
-                            cur_p,
-                            rest_pos,
+                    if let Some(wo) = writable_rot {
+                        if let Some(new_q) = retarget_local_rotation_with_align(
+                            cur_q,
+                            rest_loc,
                             parent_obj,
-                            pos_in,
-                            skel_scale,
+                            rot_in,
                             layer.mode,
                             layer.retarget,
                             effective_w,
@@ -1102,22 +1104,78 @@ pub fn apply_resolved_pose_layers_to_cr_frame_buffer(
                                 frame_buffer,
                                 wo,
                                 safe_write_limit,
-                                [new_p.x, new_p.y, new_p.z, 0.0],
+                                [new_q.x, new_q.y, new_q.z, new_q.w],
                             ) {
                                 res.dofs_written += 1;
-                                if !bone_mask_contains(&failed_trans_mask, bone_idx) {
-                                    bone_mask_set(written_trans_mask, bone_idx);
+                                if !bone_mask_contains(&failed_rot_mask, bone_idx) {
+                                    bone_mask_set(written_rot_mask, bone_idx);
                                 }
                             } else {
                                 entry_complete = false;
-                                bone_mask_set(&mut failed_trans_mask, bone_idx);
-                                bone_mask_clear(written_trans_mask, bone_idx);
+                                bone_mask_set(&mut failed_rot_mask, bone_idx);
+                                bone_mask_clear(written_rot_mask, bone_idx);
                             }
                         }
                     } else {
                         entry_complete = false;
-                        bone_mask_set(&mut failed_trans_mask, bone_idx);
-                        bone_mask_clear(written_trans_mask, bone_idx);
+                        bone_mask_set(&mut failed_rot_mask, bone_idx);
+                        bone_mask_clear(written_rot_mask, bone_idx);
+                    }
+                }
+            }
+
+            if w_entry.apply_translation {
+                if let Some(pos_in) = w_entry.local_translation {
+                    let already_covered_trans =
+                        skip_trans_mask.is_some_and(|m| bone_mask_contains(m, bone_idx));
+                    if already_covered_trans {
+                        bone_mask_set(written_trans_mask, bone_idx);
+                    } else {
+                        let rest_pos = Vec3::from_array(w_entry.rest_local_pos);
+                        let cur_p = trans_offs
+                            .0
+                            .and_then(|to| {
+                                read_cr_frame_vec4_if_valid(frame_buffer, to, safe_write_limit)
+                            })
+                            .map(|v| Vec3::new(v[0], v[1], v[2]))
+                            .filter(|v| v.is_finite())
+                            .unwrap_or(rest_pos);
+                        let writable_trans = trans_offs
+                            .1
+                            .filter(|&wo| is_safe_cr_frame_slot(wo, safe_write_limit));
+                        if let Some(wo) = writable_trans {
+                            if let Some(new_p) = retarget_local_translation_with_align(
+                                cur_p,
+                                rest_pos,
+                                parent_obj,
+                                pos_in,
+                                skel_scale,
+                                layer.mode,
+                                layer.retarget,
+                                effective_w,
+                                canon_to_rest_obj,
+                            ) {
+                                if write_cr_frame_vec4_safe(
+                                    frame_buffer,
+                                    wo,
+                                    safe_write_limit,
+                                    [new_p.x, new_p.y, new_p.z, 0.0],
+                                ) {
+                                    res.dofs_written += 1;
+                                    if !bone_mask_contains(&failed_trans_mask, bone_idx) {
+                                        bone_mask_set(written_trans_mask, bone_idx);
+                                    }
+                                } else {
+                                    entry_complete = false;
+                                    bone_mask_set(&mut failed_trans_mask, bone_idx);
+                                    bone_mask_clear(written_trans_mask, bone_idx);
+                                }
+                            }
+                        } else {
+                            entry_complete = false;
+                            bone_mask_set(&mut failed_trans_mask, bone_idx);
+                            bone_mask_clear(written_trans_mask, bone_idx);
+                        }
                     }
                 }
             }
@@ -1223,8 +1281,8 @@ pub fn apply_resolved_pose_layers_to_transform_v_with_skip_mask(
     pass: CrSkeletonPassOrder,
     skel_scale: f32,
     already_applied_additive_this_frame: bool,
-    pre_expr_rot_mask: Option<&[u64; 4]>,
-    pre_expr_trans_mask: Option<&[u64; 4]>,
+    pre_expr_rot_mask: Option<&Stage1BoneMask>,
+    pre_expr_trans_mask: Option<&Stage1BoneMask>,
     local_transforms: &mut [RageTransformV],
 ) -> usize {
     let mut written = 0usize;
@@ -5265,9 +5323,10 @@ struct ActorSlotExecState {
     pelvis_offset_applied_tick: AtomicU64,
     pre_expr_additive_applied_tick: AtomicU64,
     pre_expr_gen: AtomicU64,
+    pre_expr_last_buf_ptr: AtomicUsize,
     pre_expr_all_covered: AtomicBool,
-    pre_expr_rot_mask: [AtomicU64; 4],
-    pre_expr_trans_mask: [AtomicU64; 4],
+    pre_expr_rot_mask: [AtomicU64; STAGE1_BONE_MASK_WORDS],
+    pre_expr_trans_mask: [AtomicU64; STAGE1_BONE_MASK_WORDS],
 }
 
 impl ActorSlotExecState {
@@ -5278,8 +5337,9 @@ impl ActorSlotExecState {
         *self.pelvis_offset_applied_tick.get_mut() = 0;
         *self.pre_expr_additive_applied_tick.get_mut() = 0;
         *self.pre_expr_gen.get_mut() = 0;
+        *self.pre_expr_last_buf_ptr.get_mut() = 0;
         *self.pre_expr_all_covered.get_mut() = false;
-        for w in 0..4 {
+        for w in 0..STAGE1_BONE_MASK_WORDS {
             *self.pre_expr_rot_mask[w].get_mut() = 0;
             *self.pre_expr_trans_mask[w].get_mut() = 0;
         }
@@ -5348,28 +5408,47 @@ impl CrSkeletonSnapshotGuard<'_> {
             }
             matched = true;
 
+            // Epic #34 Phase 2 Stage-1 multi-task fix: RDR2 executes up to ~6 `crmtNodeExpressions`
+            // tasks per actor per frame (facial, holster/cloth, and main body `.yed`). Never let an
+            // early 0-write or partial sub-task lock out subsequent expression tasks on the same tick!
+            let buf_ptr = frame_buffer.as_ptr() as usize;
+            let mut same_gen_already_seen = false;
+            let mut same_buf_as_prev = false;
+            let mut prev_rot_mask = [0u64; STAGE1_BONE_MASK_WORDS];
+            let mut prev_trans_mask = [0u64; STAGE1_BONE_MASK_WORDS];
             if let Some(state) = slot.actor_exec_states.get(idx) {
                 if state.pre_expr_gen.load(Ordering::Acquire) == pre_expr_gen {
-                    continue;
+                    same_gen_already_seen = true;
+                    same_buf_as_prev =
+                        state.pre_expr_last_buf_ptr.load(Ordering::Relaxed) == buf_ptr;
+                    if same_buf_as_prev && state.pre_expr_all_covered.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    if same_buf_as_prev {
+                        for w in 0..STAGE1_BONE_MASK_WORDS {
+                            prev_rot_mask[w] = state.pre_expr_rot_mask[w].load(Ordering::Relaxed);
+                            prev_trans_mask[w] =
+                                state.pre_expr_trans_mask[w].load(Ordering::Relaxed);
+                        }
+                    }
                 }
             }
 
-            let already_applied_pre_expr_additive = if entry.resolved_layers.iter().any(|l| {
+            let has_pre_expr_additive = entry.resolved_layers.iter().any(|l| {
                 l.pass == CrSkeletonPassOrder::PostAnimPreSkinning
                     && l.mode == PoseLayerMode::Additive
-            }) {
+            });
+            let already_applied_pre_expr_additive = if has_pre_expr_additive {
                 slot.actor_exec_states.get(idx).is_some_and(|st| {
-                    st.pre_expr_additive_applied_tick
-                        .swap(pre_expr_gen, Ordering::AcqRel)
-                        == pre_expr_gen
+                    st.pre_expr_additive_applied_tick.load(Ordering::Acquire) == pre_expr_gen
                 })
             } else {
                 false
             };
 
-            let mut rot_mask = [0u64; 4];
-            let mut trans_mask = [0u64; 4];
-            let res = apply_resolved_pose_layers_to_cr_frame_buffer(
+            let mut rot_mask = [0u64; STAGE1_BONE_MASK_WORDS];
+            let mut trans_mask = [0u64; STAGE1_BONE_MASK_WORDS];
+            let res = apply_resolved_pose_layers_to_cr_frame_buffer_with_skip(
                 &entry.resolved_layers,
                 entry.skel_scale,
                 already_applied_pre_expr_additive,
@@ -5379,29 +5458,45 @@ impl CrSkeletonSnapshotGuard<'_> {
                 pose_entries,
                 dofs_bytes,
                 num_dofs,
+                same_buf_as_prev.then_some(&prev_rot_mask),
+                same_buf_as_prev.then_some(&prev_trans_mask),
                 &mut rot_mask,
                 &mut trans_mask,
             );
 
             if let Some(state) = slot.actor_exec_states.get(idx) {
-                if already_applied_pre_expr_additive {
-                    for w in 0..4 {
-                        state.pre_expr_rot_mask[w].fetch_or(rot_mask[w], Ordering::Relaxed);
-                        state.pre_expr_trans_mask[w].fetch_or(trans_mask[w], Ordering::Relaxed);
+                if res.dofs_written > 0
+                    || res.mover_tracks_zeroed > 0
+                    || already_applied_pre_expr_additive
+                {
+                    if has_pre_expr_additive && !already_applied_pre_expr_additive {
+                        state
+                            .pre_expr_additive_applied_tick
+                            .store(pre_expr_gen, Ordering::Release);
                     }
-                    if res.bone_writes_fallback > 0 {
-                        state.pre_expr_all_covered.store(false, Ordering::Relaxed);
+                    if same_gen_already_seen || already_applied_pre_expr_additive {
+                        for w in 0..STAGE1_BONE_MASK_WORDS {
+                            state.pre_expr_rot_mask[w].fetch_or(rot_mask[w], Ordering::Relaxed);
+                            state.pre_expr_trans_mask[w]
+                                .fetch_or(trans_mask[w], Ordering::Relaxed);
+                        }
+                        if res.all_pre_skin_covered {
+                            state.pre_expr_all_covered.store(true, Ordering::Release);
+                        } else if res.bone_writes_fallback > 0 {
+                            state.pre_expr_all_covered.store(false, Ordering::Relaxed);
+                        }
+                    } else {
+                        for w in 0..STAGE1_BONE_MASK_WORDS {
+                            state.pre_expr_rot_mask[w].store(rot_mask[w], Ordering::Relaxed);
+                            state.pre_expr_trans_mask[w].store(trans_mask[w], Ordering::Relaxed);
+                        }
+                        state
+                            .pre_expr_all_covered
+                            .store(res.all_pre_skin_covered, Ordering::Release);
                     }
-                } else {
-                    for w in 0..4 {
-                        state.pre_expr_rot_mask[w].store(rot_mask[w], Ordering::Relaxed);
-                        state.pre_expr_trans_mask[w].store(trans_mask[w], Ordering::Relaxed);
-                    }
-                    state
-                        .pre_expr_all_covered
-                        .store(res.all_pre_skin_covered, Ordering::Relaxed);
+                    state.pre_expr_last_buf_ptr.store(buf_ptr, Ordering::Relaxed);
+                    state.pre_expr_gen.store(pre_expr_gen, Ordering::Release);
                 }
-                state.pre_expr_gen.store(pre_expr_gen, Ordering::Release);
             }
 
             agg.dofs_written += res.dofs_written;
@@ -5449,24 +5544,28 @@ impl CrSkeletonSnapshotGuard<'_> {
                     let prev_gen = state.pre_expr_gen.swap(0, Ordering::AcqRel);
                     if prev_gen == pre_expr_gen {
                         let all_cov = state.pre_expr_all_covered.load(Ordering::Acquire);
-                        let rm = [
-                            state.pre_expr_rot_mask[0].load(Ordering::Relaxed),
-                            state.pre_expr_rot_mask[1].load(Ordering::Relaxed),
-                            state.pre_expr_rot_mask[2].load(Ordering::Relaxed),
-                            state.pre_expr_rot_mask[3].load(Ordering::Relaxed),
-                        ];
-                        let tm = [
-                            state.pre_expr_trans_mask[0].load(Ordering::Relaxed),
-                            state.pre_expr_trans_mask[1].load(Ordering::Relaxed),
-                            state.pre_expr_trans_mask[2].load(Ordering::Relaxed),
-                            state.pre_expr_trans_mask[3].load(Ordering::Relaxed),
-                        ];
+                        let mut rm = [0u64; STAGE1_BONE_MASK_WORDS];
+                        let mut tm = [0u64; STAGE1_BONE_MASK_WORDS];
+                        for w in 0..STAGE1_BONE_MASK_WORDS {
+                            rm[w] = state.pre_expr_rot_mask[w].load(Ordering::Relaxed);
+                            tm[w] = state.pre_expr_trans_mask[w].load(Ordering::Relaxed);
+                        }
                         (true, all_cov, rm, tm)
                     } else {
-                        (false, false, [0u64; 4], [0u64; 4])
+                        (
+                            false,
+                            false,
+                            [0u64; STAGE1_BONE_MASK_WORDS],
+                            [0u64; STAGE1_BONE_MASK_WORDS],
+                        )
                     }
                 } else {
-                    (false, false, [0u64; 4], [0u64; 4])
+                    (
+                        false,
+                        false,
+                        [0u64; STAGE1_BONE_MASK_WORDS],
+                        [0u64; STAGE1_BONE_MASK_WORDS],
+                    )
                 };
 
             if pre_expr_ran {
@@ -6904,8 +7003,8 @@ mod tests {
 
         // Unverified layout must write 0 bytes into frame buffer.
         let mut buf = [0xAAu8; 0x80];
-        let mut rot_m = [0u64; 4];
-        let mut trans_m = [0u64; 4];
+        let mut rot_m = [0u64; STAGE1_BONE_MASK_WORDS];
+        let mut trans_m = [0u64; STAGE1_BONE_MASK_WORDS];
         let res = apply_resolved_pose_layers_to_cr_frame_buffer(
             &[],
             1.0,
@@ -7038,8 +7137,8 @@ mod tests {
             ],
         }];
 
-        let mut rot_mask = [0u64; 4];
-        let mut trans_mask = [0u64; 4];
+        let mut rot_mask = [0u64; STAGE1_BONE_MASK_WORDS];
+        let mut trans_mask = [0u64; STAGE1_BONE_MASK_WORDS];
         let res = apply_resolved_pose_layers_to_cr_frame_buffer(
             &layers,
             1.0,
@@ -8093,8 +8192,8 @@ mod tests {
             write_u16_le(&mut pose_entries, 0x08, 0x10); // rot_write
             write_u16_le(&mut pose_entries, 0x0A, sentinel_off as u16);
 
-            let mut rot_mask = [0u64; 4];
-            let mut trans_mask = [0u64; 4];
+            let mut rot_mask = [0u64; STAGE1_BONE_MASK_WORDS];
+            let mut trans_mask = [0u64; STAGE1_BONE_MASK_WORDS];
             let res = apply_resolved_pose_layers_to_cr_frame_buffer(
                 &layers,
                 1.0,
@@ -10094,5 +10193,156 @@ mod tests {
         assert!((out[1].1.position[0] - 0.25).abs() < 1e-5);
         assert!((out[1].1.position[1] - 0.40).abs() < 1e-5);
         assert!((out[1].1.position[2] - 1.15).abs() < 1e-5);
+    }
+
+    #[test]
+    fn epic34_stage1_handles_bones_above_256_and_multi_task_expression_frames() {
+        // Verify all 3 Spike 0.2 Stage-1 fixes:
+        // 1. Right-arm bone indices >= 256 (`280, 281, 282`) and facial bones (`800`) are tracked
+        //    in the 1,280-bit `Stage1BoneMask` and properly skipped in Stage 2 (`pre_skin_written == 0`).
+        // 2. An early 0-write expression sub-task (e.g. facial-only node) never locks out the
+        //    subsequent body `.yed` expression sub-task on the same frame.
+        // 3. Distinct `crFrame` buffers on the same tick each receive `Override` layers cleanly.
+        let layout = CrFrameLayoutSpec::rdr2_rage8();
+        let total_bones = 1050usize;
+        let skel_ptr = 0x7FF6_5500_0000usize;
+        let q_arm = Quat::from_rotation_x(0.42).normalize();
+        let q_hand = Quat::from_rotation_x(0.55).normalize();
+
+        let mk_write = |bone_index: u16, q: Quat| ResolvedBoneWrite {
+            bone_index,
+            engine_bone_id: bone_index,
+            local_rotation: Some(q.to_array()),
+            local_translation: None,
+            local_scale: None,
+            rest_local_rot: [0.0, 0.0, 0.0, 1.0],
+            rest_local_pos: [0.0; 3],
+            parent_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+            weight: 1.0,
+            apply_translation: false,
+        };
+
+        let layer = ResolvedPoseLayer {
+            layer_id: 1,
+            priority: 10,
+            pass: CrSkeletonPassOrder::PostAnimPreSkinning,
+            mode: PoseLayerMode::Override,
+            retarget: PoseRetargetMode::CanonicalDelta,
+            weight: 1.0,
+            canon_to_rest_obj_rot: [0.0, 0.0, 0.0, 1.0],
+            writes: vec![
+                mk_write(280, q_arm),
+                mk_write(281, q_arm),
+                mk_write(282, q_hand),
+                mk_write(800, q_hand),
+            ],
+        };
+
+        let queue = CrSkeletonWriteQueue::new();
+        assert!(queue.publish_tick(99, |actors| {
+            actors.push(CrActorSkeletonOverride {
+                actor: EntityHandle::new(66818, 1),
+                cr_skeleton_ptr: skel_ptr,
+                expected_bone_count: total_bones as u16,
+                skel_scale: 1.0,
+                resolved_layers: vec![layer],
+                ..Default::default()
+            });
+        }));
+
+        let sentinel_off = 0x100usize;
+        let frame_size = sentinel_off + CR_FRAME_SENTINEL_RESERVE_BYTES;
+
+        // Task 1: facial/cloth subset crFrame where none of {280, 281, 282, 800} are writable (0 writes).
+        let mut buf_empty = vec![0u8; frame_size];
+        buf_empty[sentinel_off..sentinel_off + 0x10].fill(0xFF);
+        let mut pe_empty = vec![0u8; total_bones * layout.pose_entry_stride];
+        for b in 0..total_bones {
+            let base = b * layout.pose_entry_stride;
+            for f in (0..12).step_by(2) {
+                write_u16_le(&mut pe_empty, base + f, sentinel_off as u16);
+            }
+        }
+        let (m0, r0) = queue.try_apply_pre_expression_cr_frame(
+            skel_ptr,
+            total_bones as u32,
+            &layout,
+            &mut buf_empty,
+            Some(&pe_empty),
+            None,
+            0,
+        );
+        assert!(m0);
+        assert_eq!(r0.dofs_written, 0);
+
+        // Task 2: main body `.yed` crFrame containing writable slots for bones 280, 281, 282, 800!
+        let mut buf_body = vec![0u8; frame_size];
+        buf_body[sentinel_off..sentinel_off + 0x10].fill(0xFF);
+        let mut pe_body = pe_empty.clone();
+        for (slot, &b_idx) in [280usize, 281, 282, 800].iter().enumerate() {
+            let off = (slot * 0x10) as u16;
+            write_vec4_le(&mut buf_body, off as usize, [0.0, 0.0, 0.0, 1.0]);
+            let base = b_idx * layout.pose_entry_stride;
+            write_u16_le(&mut pe_body, base + 0x02, off); // rot_read
+            write_u16_le(&mut pe_body, base + 0x08, off); // rot_write
+        }
+        let (m1, r1) = queue.try_apply_pre_expression_cr_frame(
+            skel_ptr,
+            total_bones as u32,
+            &layout,
+            &mut buf_body,
+            Some(&pe_body),
+            None,
+            0,
+        );
+        assert!(m1);
+        assert_eq!(
+            r1.dofs_written, 4,
+            "body expression task after 0-write sub-task must write all 4 bones >= 256"
+        );
+        assert!(r1.all_pre_skin_covered);
+        assert!(
+            Quat::from_array(read_vec4_le(&buf_body, 0x20)).angle_between(q_hand) < 1e-4,
+            "SKEL_R_Hand (idx=282) must be written pre-expression into crFrame"
+        );
+
+        // Task 3: distinct crFrame buffer on the SAME tick must also receive Override writes!
+        let mut buf_body_2 = vec![0u8; frame_size];
+        buf_body_2[sentinel_off..sentinel_off + 0x10].fill(0xFF);
+        for slot in 0..4usize {
+            write_vec4_le(&mut buf_body_2, slot * 0x10, [0.0, 0.0, 0.0, 1.0]);
+        }
+        let (m2, r2) = queue.try_apply_pre_expression_cr_frame(
+            skel_ptr,
+            total_bones as u32,
+            &layout,
+            &mut buf_body_2,
+            Some(&pe_body),
+            None,
+            0,
+        );
+        assert!(m2);
+        assert_eq!(
+            r2.dofs_written, 4,
+            "distinct crFrame buffer on same frame must also receive Override layers"
+        );
+
+        // Stage 2: must recognize ALL 4 bones >= 256 via 1,280-bit Stage1BoneMask -> 0 Stage-2 writes!
+        let mut locals = vec![RageTransformV::IDENTITY; total_bones];
+        locals[280].rotation = read_vec4_le(&buf_body, 0x00);
+        locals[281].rotation = read_vec4_le(&buf_body, 0x10);
+        locals[282].rotation = read_vec4_le(&buf_body, 0x20);
+        locals[800].rotation = read_vec4_le(&buf_body, 0x30);
+        let st2 = queue.try_apply_stage2_for_transform_v_skeleton(
+            skel_ptr,
+            total_bones as u32,
+            true,
+            &mut locals,
+        );
+        assert!(st2.matched && st2.pre_expr_ran);
+        assert_eq!(
+            st2.pre_skin_written, 0,
+            "Stage 2 must NOT overwrite bones >= 256 already written in Stage 1"
+        );
     }
 }

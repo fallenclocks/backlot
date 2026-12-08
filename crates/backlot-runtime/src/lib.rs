@@ -6792,6 +6792,8 @@ impl<B: GameBridge> RuntimeHost<B> {
                 self.dispatch_scene_end_into(sid, tick, true);
             }
         }
+        self.runner
+            .cancel_all_fading_releases(&mut self.cmd_scratch);
         self.direct_clips
             .stop_all(Some(&mut self.manifests.ledger), &mut self.cmd_scratch);
         self.leases.clear_all(&mut self.cmd_scratch);
@@ -6861,6 +6863,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                 torn_down += 1;
             }
         }
+        self.runner.clear_fading_releases_silent();
         self.direct_clips
             .stop_all(Some(&mut self.manifests.ledger), &mut self.cmd_scratch);
         self.leases.clear_all(&mut self.cmd_scratch);
@@ -12193,6 +12196,7 @@ pub struct LiveBootstrapSession<B: GameBridge> {
     processed_dump_count: u64,
     recent_dumps: Vec<(DumpKind, std::path::PathBuf)>,
     halted_by_safety_gate: bool,
+    restored_game_state: bool,
     gate: SessionGate,
     safe_mode_path: std::path::PathBuf,
     safe_mode_state: SafeModeState,
@@ -12475,6 +12479,7 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             processed_dump_count: 0,
             recent_dumps: Vec::new(),
             halted_by_safety_gate: false,
+            restored_game_state: false,
             gate: SessionGate::Owned(backlot_bridge::SafetyGate::new(1)),
             safe_mode_path: safe_mode_file,
             safe_mode_state,
@@ -12647,6 +12652,7 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             return false;
         }
         let torn_down = self.host.restore_native_state(self.tick);
+        self.restored_game_state = true;
         if let Some(log) = &self.logger {
             let _ = log.log(
                 "INFO",
@@ -13390,6 +13396,14 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
     }
 
     pub fn shutdown(&mut self) {
+        // Active-scene teardown guard: if the caller invoked `shutdown()` directly without first
+        // calling `restore_game_state()` (and the safety gate is still confirmed), abort any
+        // active scenes, zero detached fading releases, and release kinematic shells / AI locks
+        // cleanly. When `prepare_unload` already restored on the script fiber, this is a no-op;
+        // when the safety gate has tripped, `restore_game_state()` fails closed with zero natives.
+        if !self.restored_game_state {
+            let _ = self.restore_game_state();
+        }
         if !self.halted_by_safety_gate {
             self.safe_mode_state.mark_boot_healthy(now_unix_ms());
             let _ = save_safe_mode_state_atomic(&self.safe_mode_path, &self.safe_mode_state);
@@ -21817,5 +21831,83 @@ target_bone = "pelvis_corridor"
             host.is_live_camera_unlocked(),
             "new scene must auto-unlock after previous scene ended"
         );
+    }
+
+    #[test]
+    fn shutdown_tears_down_active_scenes_and_respects_safety_gate() {
+        let tmp = std::env::temp_dir().join(format!(
+            "backlot_shutdown_guard_test_{}_{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let packs_dir = tmp.join("Backlot").join("packs").join("sample-pack");
+        std::fs::create_dir_all(&packs_dir).unwrap();
+        std::fs::write(packs_dir.join("manifest.toml"), SAMPLE_PACK).unwrap();
+
+        // 1. Confirmed session: calling `shutdown()` directly with an active scene must abort the
+        //    scene, release `SetKinematicSceneShell`, and unlock `SetAmbientAiLock`.
+        let mut bridge = MockBridge::default();
+        let a = bridge.spawn_actor(1, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+        let b = bridge.spawn_actor(
+            2,
+            TransformPod {
+                position: [0.0, -0.55, 0.0],
+                rotation: [0.0, 0.0, 1.0, 0.0],
+            },
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+        let mut session = LiveBootstrapSession::start(bridge, tmp.clone(), "RDR2.exe", 0, None);
+        session.step_once();
+        assert!(session.gate.get().is_confirmed());
+
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".into(), a);
+        roles.insert("target".into(), b);
+        let scene_hash = hash_canonical_str("acme.grappling-core:cqc_wall_pin");
+        let _sid = session.host.start_scene(scene_hash, roles.clone(), None).unwrap();
+        session.step_once();
+        assert_eq!(session.host.runner.active_count(), 1);
+        assert_eq!(session.host.bridge.ai_locked_count(), 2);
+
+        session.shutdown();
+        assert_eq!(session.host.runner.active_count(), 0);
+        assert_eq!(session.host.runner.active_fading_release_count(), 0);
+        assert_eq!(session.host.bridge.ai_locked_count(), 0);
+        assert!(!session.host.bridge.is_kinematic_shell_active(a));
+        assert!(!session.host.bridge.is_kinematic_shell_active(b));
+
+        // 2. Tripped SafetyGate: `shutdown()` must issue ZERO native commands (fail-closed).
+        let mut bridge2 = MockBridge::default();
+        let a2 = bridge2.spawn_actor(11, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+        let b2 = bridge2.spawn_actor(
+            12,
+            TransformPod {
+                position: [0.0, -0.55, 0.0],
+                rotation: [0.0, 0.0, 1.0, 0.0],
+            },
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+        let mut session2 = LiveBootstrapSession::start(bridge2, tmp.clone(), "RDR2.exe", 0, None);
+        session2.step_once();
+        let mut roles2 = BTreeMap::new();
+        roles2.insert("initiator".into(), a2);
+        roles2.insert("target".into(), b2);
+        let _sid2 = session2.host.start_scene(scene_hash, roles2, None).unwrap();
+        session2.step_once();
+        assert_eq!(session2.host.bridge.ai_locked_count(), 2);
+
+        session2.gate.get().trip();
+        session2.halted_by_safety_gate = true;
+        let cmds_before = session2.host.bridge.executed_command_total;
+        session2.shutdown();
+        assert_eq!(
+            session2.host.bridge.executed_command_total,
+            cmds_before,
+            "tripped safety gate must execute zero native commands during shutdown"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

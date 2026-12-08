@@ -2111,6 +2111,12 @@ fn update_procedural_state_from_commands(
                 overrides,
                 ..
             } => {
+                // Studio preview evaluates `active_pelvis` + `active_ik` directly on top of
+                // base `.bclip` or smoothly crossfaded procedural postures; do not treat the
+                // Stage-1 pre-expression IK layer as a base `.bclip` or double-solve pins.
+                if backlot_bridge::is_pre_expr_ik_clip_hash(*clip_hash) {
+                    continue;
+                }
                 let entry = active_layers.entry(*actor).or_default();
                 if *weight > 1e-4 && weight.is_finite() && !overrides.is_empty() {
                     entry.insert(

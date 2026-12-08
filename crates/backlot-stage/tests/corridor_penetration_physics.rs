@@ -4505,3 +4505,276 @@ fn tapered_bottle_oral_corridor_tracks_entry_rim_and_engages_shoulder_stop_befor
     assert!((clamped_out.base.base.clamped_depth_m - stop_short).abs() < 1e-5);
     assert!((clamped_out.rim_radius_at_entry_m - 0.026).abs() < 1e-5);
 }
+
+#[test]
+fn tonic_care_zero_arm_snapping_across_heights_and_elevated_deck() {
+    use backlot_bridge::bones::{SKEL_HEAD, SKEL_R_FOREARM, SKEL_R_UPPER_ARM};
+
+    let pack_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../showcase/phase1-pocs/tonic-care/packs/backlot.poc.tonic-care");
+    let loaded = load_packs_from_dir(&pack_dir).expect("load tonic-care pack");
+    let pack = &loaded.packs[0];
+    let mut clips = BclipLibrary::new();
+    clips
+        .load_dir_for_pack(&pack.pack.id, &pack_dir, "clips")
+        .expect("load clips");
+
+    // Exact live RDR2 `export-rig-calibration` metrics captured from Arthur (66818) & Dutch (287259).
+    let mut live_arthur = SkeletonMetrics::preset_average();
+    live_arthur.pelvis_height_mm = 985;
+    live_arthur.shoulder_height_mm = 1310;
+    live_arthur.shoulder_width_mm = 370;
+    live_arthur.arm_span_mm = 1565;
+    live_arthur.chest_width_mm = 445;
+    live_arthur.chest_anterior_mm = 55;
+    live_arthur.chest_posterior_mm = 220;
+    live_arthur.waist_width_mm = 375;
+    live_arthur.arm_radius_mm = 45;
+
+    let mut live_dutch = SkeletonMetrics::preset_average();
+    live_dutch.pelvis_height_mm = 985;
+    live_dutch.shoulder_height_mm = 1310;
+    live_dutch.shoulder_width_mm = 370;
+    live_dutch.arm_span_mm = 1565;
+    live_dutch.chest_width_mm = 195;
+    live_dutch.chest_anterior_mm = 40;
+    live_dutch.chest_posterior_mm = 260;
+    live_dutch.waist_width_mm = 420;
+    live_dutch.arm_radius_mm = 45;
+
+    let cases = [
+        (
+            "molly_5ft0_level",
+            SkeletonMetrics::preset_average(),
+            SkeletonMetrics::preset_5ft0(),
+            0.0f32,
+            0.0f32,
+        ),
+        (
+            "dutch_avg_level",
+            SkeletonMetrics::preset_average(),
+            SkeletonMetrics::preset_average(),
+            0.0f32,
+            0.0f32,
+        ),
+        ("live_arthur_dutch_exact", live_arthur, live_dutch, 0.0f32, 0.0f32),
+        (
+            "live_arthur_dutch_elevated_5cm",
+            live_arthur,
+            live_dutch,
+            0.05f32,
+            0.0f32,
+        ),
+        (
+            "live_arthur_dutch_rotated_137deg",
+            live_arthur,
+            live_dutch,
+            0.0f32,
+            137.0f32.to_radians(),
+        ),
+        (
+            "petite_5ft0_initiator_tall_6ft5_target",
+            SkeletonMetrics::preset_5ft0(),
+            SkeletonMetrics::preset_6ft5(),
+            0.0f32,
+            0.0f32,
+        ),
+        (
+            "tall_6ft5_initiator_petite_5ft0_target",
+            SkeletonMetrics::preset_6ft5(),
+            SkeletonMetrics::preset_5ft0(),
+            0.0f32,
+            0.0f32,
+        ),
+    ];
+
+    let bottle_hash = hash_canonical_str("p_bottlemedicine01x");
+
+    for (label, init_skel, targ_skel, target_dz, world_yaw) in cases {
+        let mut bridge = MockBridge::new(1.0 / 60.0);
+        for scene in &pack.scenes {
+            for node in &scene.nodes {
+                for clip_spec in &node.clips {
+                    if let Some(rel) = clip_spec.bclip_path.as_deref() {
+                        if let Some(bclip) = clips.get_for_pack(Some(&pack.pack.id), rel) {
+                            if bclip.header.flags.contains(BclipFlags::TPOSE_REFERENCE) {
+                                let clip_hash = joaat(&clip_spec.anim_clip) as u64;
+                                bridge.register_tpose_clip(clip_hash);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Spawn within capture radius facing each other under arbitrary world yaw.
+        let q_world = Quat::from_rotation_z(world_yaw);
+        let init_pos = q_world * Vec3::new(0.0, 0.645, 0.0);
+        let h_init = bridge.spawn_actor(
+            1,
+            TransformPod::from_glam(init_pos, q_world),
+            init_skel,
+            true,
+        );
+        let h_targ = bridge.spawn_actor(
+            2,
+            TransformPod::from_glam(
+                Vec3::new(0.0, 0.0, target_dz),
+                (q_world * Quat::from_rotation_z(std::f32::consts::PI)).normalize(),
+            ),
+            targ_skel,
+            false,
+        );
+
+        let mut init_cmds = Vec::new();
+        let mut manager = ManifestManager::new(&loaded.packs, &mut init_cmds);
+        let mut runner = SceneRunner::new(4);
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".into(), h_init);
+        roles.insert("target".into(), h_targ);
+        let scene_hash = hash_canonical_str("backlot.poc.tonic-care:tonic_care_feed");
+        let sid = runner
+            .start_scene(&mut manager, scene_hash, roles, None, &mut init_cmds)
+            .expect("start scene");
+        bridge.execute_commands(0, &stamp(0, &init_cmds));
+
+        let mut world = WorldSnapshot::with_capacity(4, 64, 2, 2);
+        let mut cmds = Vec::new();
+        let mut prev_elbow: Option<Vec3> = None;
+        let mut prev_u_rot: Option<Quat> = None;
+        let mut max_ik_elbow_step_mm = 0.0f32;
+        let mut max_ik_elbow_step_frame = 0usize;
+        let mut max_ik_u_rot_step_deg = 0.0f32;
+        let mut max_ik_u_rot_step_frame = 0usize;
+        let mut max_all_elbow_step_mm = 0.0f32;
+        let mut max_all_u_rot_step_deg = 0.0f32;
+        let mut worst_elbow_dz = f32::NEG_INFINITY;
+        let mut worst_elbow_dz_frame = 0usize;
+        let mut worst_hand_above_head = f32::NEG_INFINITY;
+        let mut worst_hand_above_head_frame = 0usize;
+        let mut ik_active_frames = 0usize;
+
+        let mut playing_frames = 0usize;
+        for tick in 1u64..=360 {
+            bridge.capture_snapshot(tick, &mut world);
+            world.delta_sec = 1.0 / 60.0;
+            world.attached_props.clear();
+            world
+                .attached_props
+                .push(AttachedPropSnapshot::from_half_extents(
+                    h_init,
+                    bottle_hash,
+                    SKEL_R_HAND,
+                    [0.034, 0.033, 0.109],
+                ));
+            cmds.clear();
+            runner.tick_with_clips(&world, &mut manager, &TestActorCtx, None, Some(&clips), &mut cmds);
+            let ik_pos_w = cmds
+                .iter()
+                .rev()
+                .find_map(|c| match c {
+                    SceneCommand::ApplyBonePoseOverrides {
+                        actor,
+                        clip_hash,
+                        weight,
+                        overrides,
+                        ..
+                    } if *actor == h_init && *clip_hash == backlot_bridge::PRE_EXPR_IK_CLIP_HASH => {
+                        overrides
+                            .iter()
+                            .find(|o| o.bone_id == SKEL_R_UPPER_ARM)
+                            .map(|o| (o.weight * *weight).clamp(0.0, 1.0))
+                    }
+                    _ => None,
+                })
+                .unwrap_or(0.0);
+            bridge.execute_commands(tick, &stamp(tick, &cmds));
+
+            if runner.scene_phase(sid) == Some(&ScenePhase::Playing) {
+                playing_frames += 1;
+                bridge.capture_snapshot(tick, &mut world);
+                let init_snap = world.actors.iter().find(|a| a.handle == h_init).unwrap();
+                let targ_snap = world.actors.iter().find(|a| a.handle == h_targ).unwrap();
+                let init_bones = world.bones_for(init_snap);
+                let targ_bones = world.bones_for(targ_snap);
+                let sh = init_bones.iter().find(|&&(id, _)| id == SKEL_R_UPPER_ARM).unwrap().1;
+                let el = init_bones.iter().find(|&&(id, _)| id == SKEL_R_FOREARM).unwrap().1;
+                let ha = init_bones.iter().find(|&&(id, _)| id == SKEL_R_HAND).unwrap().1;
+                let hd = targ_bones.iter().find(|&&(id, _)| id == SKEL_HEAD).unwrap().1;
+
+                let el_dz = el.position[2] - sh.position[2];
+                if el_dz > worst_elbow_dz {
+                    worst_elbow_dz = el_dz;
+                    worst_elbow_dz_frame = playing_frames;
+                }
+                if ik_pos_w > 0.85 {
+                    let ha_above_hd = ha.position[2] - hd.position[2];
+                    if ha_above_hd > worst_hand_above_head {
+                        worst_hand_above_head = ha_above_hd;
+                        worst_hand_above_head_frame = playing_frames;
+                    }
+                }
+                let el_v = el.position_vec3();
+                let u_q = sh.rotation_quat();
+                if ik_pos_w > 0.01 {
+                    ik_active_frames += 1;
+                }
+                if let (Some(pe), Some(pu)) = (prev_elbow, prev_u_rot) {
+                    if playing_frames > 5 {
+                        let step_mm = el_v.distance(pe) * 1000.0;
+                        let ang_deg = u_q.angle_between(pu).to_degrees();
+                        max_all_elbow_step_mm = max_all_elbow_step_mm.max(step_mm);
+                        max_all_u_rot_step_deg = max_all_u_rot_step_deg.max(ang_deg);
+                        if ik_pos_w > 0.01 {
+                            if step_mm > max_ik_elbow_step_mm {
+                                max_ik_elbow_step_mm = step_mm;
+                                max_ik_elbow_step_frame = playing_frames;
+                            }
+                            if ang_deg > max_ik_u_rot_step_deg {
+                                max_ik_u_rot_step_deg = ang_deg;
+                                max_ik_u_rot_step_frame = playing_frames;
+                            }
+                        }
+                    }
+                }
+                prev_elbow = Some(el_v);
+                prev_u_rot = Some(u_q);
+                if playing_frames >= 240 {
+                    break;
+                }
+            }
+        }
+        assert!(
+            ik_active_frames >= 100,
+            "{label}: expected >= 100 active IK frames, got {ik_active_frames}"
+        );
+        assert!(
+            max_ik_elbow_step_mm < 42.0,
+            "{label}: active-IK elbow snap detected: {max_ik_elbow_step_mm:.1} mm at f{max_ik_elbow_step_frame} (max_all={max_all_elbow_step_mm:.1} mm)"
+        );
+        assert!(
+            max_ik_u_rot_step_deg < 9.5,
+            "{label}: active-IK upper-arm snap detected: {max_ik_u_rot_step_deg:.1} deg at f{max_ik_u_rot_step_frame} (max_all={max_all_u_rot_step_deg:.1} deg)"
+        );
+        assert!(
+            max_all_elbow_step_mm < 45.0 && max_all_u_rot_step_deg < 10.0,
+            "{label}: all-frame discontinuity: el_step={max_all_elbow_step_mm:.1} mm u_step={max_all_u_rot_step_deg:.1} deg"
+        );
+        // When initiator is at least as tall as (or near) target, target's kneeling mouth sits
+        // below initiator's shoulder so the elbow must remain strictly below shoulder level.
+        // Only extreme shorter-initiator -> taller-target overhead reaches may elevate the elbow.
+        let max_allowed_el_dz = if init_skel.shoulder_height_mm + 80 >= targ_skel.shoulder_height_mm
+        {
+            -0.10
+        } else {
+            0.20
+        };
+        assert!(
+            worst_elbow_dz < max_allowed_el_dz,
+            "{label}: elbow rose above anatomical ceiling ({max_allowed_el_dz:.2} m): worst_el_dz={worst_elbow_dz:.3} m at f{worst_elbow_dz_frame}"
+        );
+        assert!(
+            worst_hand_above_head < 0.14,
+            "{label}: hand flipped above partner forehead: worst_ha_above_hd={worst_hand_above_head:.3} m at f{worst_hand_above_head_frame}"
+        );
+    }
+}

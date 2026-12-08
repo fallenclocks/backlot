@@ -27,6 +27,7 @@ pub mod grounding;
 pub mod ik;
 pub mod inertialize;
 pub mod interaction_mesh;
+pub mod island_solver;
 pub mod island_solver_proto;
 pub mod lease;
 pub mod linter;
@@ -4730,10 +4731,13 @@ inertialize_half_life_sec = 0.15
             runner.tick_with_clips(&snap, &mut manager, &DummyCtx, None, Some(&clip_lib), &mut cmds);
             if let Some(ov) = cmds.iter().rev().find_map(|c| match c {
                 SceneCommand::ApplyBonePoseOverrides {
+                    clip_hash,
                     additive: false,
                     overrides,
                     ..
-                } => Some(overrides.clone()),
+                } if !backlot_bridge::is_pre_expr_ik_clip_hash(*clip_hash) => {
+                    Some(overrides.clone())
+                }
                 _ => None,
             }) {
                 let x = ov[0].local_translation.unwrap()[0];

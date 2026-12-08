@@ -1325,7 +1325,9 @@ impl MockBridge {
                 } else {
                     self.pose_override_apply_count += 1;
                     self.last_pose_overrides.insert(*actor, overrides.clone());
-                    let is_tpose = !*additive && self.tpose_clip_hashes.contains(clip_hash);
+                    let is_tpose = !*additive
+                        && (self.tpose_clip_hashes.contains(clip_hash)
+                            || crate::types::is_pre_expr_ik_clip_hash(*clip_hash));
                     if let Some(a) = self.actors.get_mut(&actor.raw) {
                         let mut stored = overrides.clone();
                         if is_tpose {
@@ -2406,14 +2408,28 @@ fn solve_mock_fk_bones_filtered(
     let pelvis_scale = (rest_pelvis_z / avg_pelvis_z).clamp(0.5, 1.8);
 
     let mut owned: Vec<(Vec<BonePoseOverride>, bool, f32)> = Vec::with_capacity(map.len());
-    for pass_additive in [false, true] {
+    // Deterministic 3-pass ordering matching `backlot-native`:
+    // pass 0 = non-additive base `.bclip` / partial override layers
+    // pass 1 = non-additive `PRE_EXPR_IK` layer (strictly after base `.bclip`)
+    // pass 2 = additive layers
+    for pass in 0u8..3 {
+        let pass_additive = pass == 2;
         for (mask_hash, (additive, weight, overrides)) in map {
             if *additive != pass_additive {
                 continue;
             }
+            let is_pre_expr_mask = *mask_hash == crate::types::PRE_EXPR_IK_MASK_HASH;
+            if pass == 0 && is_pre_expr_mask {
+                continue;
+            }
+            if pass == 1 && !is_pre_expr_mask {
+                continue;
+            }
             if let Some(clips) = exclude_closed_loop_clips {
                 if let Some(&clip_hash) = clips.get(mask_hash) {
-                    if crate::types::is_closed_loop_procedural_clip_hash(clip_hash) {
+                    if crate::types::is_closed_loop_procedural_clip_hash(clip_hash)
+                        || crate::types::is_pre_expr_ik_clip_hash(clip_hash)
+                    {
                         continue;
                     }
                 }

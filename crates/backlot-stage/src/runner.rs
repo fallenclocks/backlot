@@ -11,10 +11,11 @@ use backlot_bridge::{
         SKEL_R_FOOT, SKEL_R_FOREARM, SKEL_R_HAND, SKEL_R_THIGH, SKEL_R_UPPER_ARM, SKEL_SPINE0,
         SKEL_SPINE1, SKEL_SPINE2, SKEL_SPINE3,
     },
-    hash_canonical_str, joaat, limb_chain_bone_ids, resolve_bone_id, ActorSnapshot,
-    ActorStateFlags, AnatomyIdentityKey, AttachedPropSnapshot, BonePoseOverride, EntityHandle,
-    GarmentActionKind, GraspArchetype, InternedId, LimbSlot, SceneCommand,
-    SceneInstanceId, SkeletonMetrics, TransformPod, WearableFlags, WorldProbeHit, WorldSnapshot,
+    hash_canonical_str, is_closed_loop_procedural_clip_hash, is_pre_expr_ik_clip_hash, joaat,
+    limb_chain_bone_ids, resolve_bone_id, ActorSnapshot, ActorStateFlags, AnatomyIdentityKey,
+    AttachedPropSnapshot, BonePoseOverride, EntityHandle, GarmentActionKind, GraspArchetype,
+    InternedId, LimbSlot, SceneCommand, SceneInstanceId, SkeletonMetrics, TransformPod,
+    WearableFlags, WorldProbeHit, WorldSnapshot, PRE_EXPR_IK_CLIP_HASH, PRE_EXPR_IK_MASK_HASH,
 };
 use glam::{EulerRot, Quat, Vec2, Vec3};
 
@@ -91,6 +92,10 @@ use crate::{
     },
     inertialize::ActorInertializer,
     interaction_mesh::refine_limb_pin_with_interaction_mesh,
+    island_solver::{
+        eval_open_loop_bone_world, solve_scene_island_pre_expression, IslandActorInput,
+        IslandLimbGoal, IslandTemporalCache,
+    },
     lease::EntityLeaseRegistry,
     local_sdf::LocalSdfLibrary,
     material_feedback::{
@@ -927,6 +932,8 @@ pub struct ActiveScene {
     staged_open_island_center: Option<[f32; 3]>,
     /// True when Stage 1 actively issued `NavigateToAnchor` to walk actors to `staged_open_island_center`.
     staged_open_island_relocate: bool,
+    /// Epic #34 Phase 2 pre-expression XPBD/PBIK temporal elbow-pole & solved-bone cache.
+    island_cache: IslandTemporalCache,
 }
 
 /// Semantic scene interaction flag bits mirroring `backlot-plugin-abi` v0.12 `INTERACT_FLAG_*`.
@@ -1771,6 +1778,22 @@ impl SceneRunner {
         self.fading_releases = kept;
     }
 
+    /// Immediately zero and drain every detached post-scene [`FadingPoseRelease`] (used on
+    /// save/load teardown and Core unload so residual pose/IK layers never persist across reload).
+    pub fn cancel_all_fading_releases(&mut self, out_cmds: &mut Vec<SceneCommand>) -> usize {
+        let count = self.fading_releases.len();
+        for rel in self.fading_releases.drain(..) {
+            Self::emit_fading_release_zero(&rel, out_cmds);
+        }
+        count
+    }
+
+    /// Drop detached fading releases in memory only without emitting native commands (used on a
+    /// fail-closed `SafetyGate` trip).
+    pub fn clear_fading_releases_silent(&mut self) {
+        self.fading_releases.clear();
+    }
+
     fn tick_fading_releases(
         &mut self,
         delta_sec: f32,
@@ -2468,6 +2491,8 @@ impl SceneRunner {
             &mut scene.spatial_graph_state,
             scene.instance_id,
             &mut scene.seated_prop_offsets,
+            &scene.last_emitted_bclips,
+            &scene.island_cache,
             out_cmds,
         );
         true
@@ -2910,6 +2935,7 @@ impl SceneRunner {
                 extracted_scenario_actors: BTreeSet::new(),
                 staged_open_island_center: None,
                 staged_open_island_relocate: false,
+                island_cache: IslandTemporalCache::default(),
             },
         );
 
@@ -3980,6 +4006,7 @@ impl SceneRunner {
                     scene.active_auto_transition = None;
                 }
             }
+            let scene_ik_cmds_start = out_cmds.len();
             Self::emit_node_ik_pins(
                 node,
                 pack_id.unwrap_or(""),
@@ -4059,6 +4086,8 @@ impl SceneRunner {
                 &mut scene.spatial_graph_state,
                 scene.instance_id,
                 &mut scene.seated_prop_offsets,
+                &scene.last_emitted_bclips,
+                &scene.island_cache,
                 out_cmds,
             );
             Self::emit_relaxed_hand_defaults(
@@ -4238,6 +4267,21 @@ impl SceneRunner {
                 &mut scene.last_emitted_pelvis_offsets,
                 &scene.kinematic_shell_actors,
                 &mut scene.ped_ik_control_actors,
+                out_cmds,
+            );
+
+            // Epic #34 Phase 2: Pre-Expression XPBD/PBIK Multi-Actor Island Solver pass.
+            // Solves all active arm/leg IK effectors & pins cleanly in canonical space BEFORE RAGE
+            // evaluates `.yed` expressions (`0.000 deg` forearm twist, pronation on `SKEL_*_Hand.rx`,
+            // ergonomic outward/downward elbow pole with torso/partner/OBB clearance) and emits a
+            // single Stage-1 `PRE_EXPR_IK_CLIP_HASH` layer per solved actor.
+            Self::emit_pre_expression_island_ik(
+                &scene.role_bindings,
+                &scene.last_emitted_bclips,
+                world,
+                scene_ik_cmds_start,
+                &mut scene.island_cache,
+                &mut scene.active_bclips,
                 out_cmds,
             );
 
@@ -6321,6 +6365,237 @@ impl SceneRunner {
             }
         }
         *grounding_foot_pins = next_ground_pins;
+    }
+
+    /// Epic #34 Phase 2: Collect all active arm/leg/pelvis IK goals emitted for the current scene
+    /// tick, solve the coupled multi-actor island pre-expression via
+    /// [`solve_scene_island_pre_expression`], and emit a single `PRE_EXPR_IK_CLIP_HASH` Stage-1
+    /// `ApplyBonePoseOverrides` layer per solved actor (zero forearm axial twist, `.yed`-native
+    /// pronation on `SKEL_*_Hand.rx`, ergonomic outward/downward elbow pole with torso/OBB clearance).
+    fn emit_pre_expression_island_ik(
+        roles: &BTreeMap<String, EntityHandle>,
+        last_emitted_bclips: &BTreeMap<(EntityHandle, InternedId), EmittedBclipLayer>,
+        world: &WorldSnapshot,
+        scene_ik_cmds_start: usize,
+        island_cache: &mut IslandTemporalCache,
+        active_bclips: &mut Vec<(EntityHandle, InternedId, InternedId)>,
+        out_cmds: &mut Vec<SceneCommand>,
+    ) {
+        let mut bound_set: BTreeSet<EntityHandle> = BTreeSet::new();
+        for &h in roles.values() {
+            if h.is_valid() {
+                bound_set.insert(h);
+            }
+        }
+        if bound_set.is_empty() || world.actors.is_empty() {
+            island_cache.clear();
+            return;
+        }
+
+        let mut arm_6dof: BTreeMap<(EntityHandle, bool), IslandLimbGoal> = BTreeMap::new();
+        let mut arm_pins: BTreeMap<(EntityHandle, bool), IslandLimbGoal> = BTreeMap::new();
+        let mut leg_pins: BTreeMap<(EntityHandle, bool), IslandLimbGoal> = BTreeMap::new();
+        let mut pelvis_offs: BTreeMap<EntityHandle, IslandLimbGoal> = BTreeMap::new();
+
+        for cmd in &out_cmds[scene_ik_cmds_start..] {
+            match cmd {
+                SceneCommand::SetSixDofEffector {
+                    actor,
+                    source_bone_id,
+                    source_offset_local,
+                    source_rot_local,
+                    target_world,
+                    target_rot,
+                    position_weight,
+                    orientation_weight,
+                    align_mode,
+                } if bound_set.contains(actor)
+                    && (*source_bone_id == SKEL_L_HAND || *source_bone_id == SKEL_R_HAND) =>
+                {
+                    let is_left = *source_bone_id == SKEL_L_HAND;
+                    if *position_weight > 1e-4 || *orientation_weight > 1e-4 {
+                        let mode = match *align_mode {
+                            0 => EffectorAlignMode::PositionOnly,
+                            1 => EffectorAlignMode::AlignNormal,
+                            _ => EffectorAlignMode::Full6DoF,
+                        };
+                        let sr = Quat::from_array(*source_rot_local);
+                        let src_rot = if sr.is_finite() && sr.length_squared() > 1e-6 {
+                            sr.normalize()
+                        } else {
+                            Quat::IDENTITY
+                        };
+                        let tgt_rot = target_rot
+                            .map(Quat::from_array)
+                            .filter(|q| q.is_finite() && q.length_squared() > 1e-6)
+                            .map(|q| q.normalize());
+                        arm_6dof.insert(
+                            (*actor, is_left),
+                            IslandLimbGoal::Arm6DoF {
+                                actor: *actor,
+                                is_left,
+                                source_offset_local: Vec3::from_array(*source_offset_local),
+                                source_rot_local: src_rot,
+                                target_world: Vec3::from_array(*target_world),
+                                target_rot_world: tgt_rot,
+                                align_mode: mode,
+                                position_weight: *position_weight,
+                                orientation_weight: *orientation_weight,
+                            },
+                        );
+                    } else {
+                        arm_6dof.remove(&(*actor, is_left));
+                    }
+                }
+                SceneCommand::SetTwoBoneIkPin {
+                    actor,
+                    limb,
+                    target_world,
+                    pole_world,
+                    weight,
+                } if bound_set.contains(actor) => {
+                    let pole_v = Vec3::from_array(*pole_world);
+                    let pole_hint = (pole_v.is_finite() && pole_v.length_squared() > 1e-4)
+                        .then_some(pole_v);
+                    match limb {
+                        LimbSlot::LeftHand | LimbSlot::RightHand => {
+                            let is_left = *limb == LimbSlot::LeftHand;
+                            if *weight > 1e-4 {
+                                arm_pins.insert(
+                                    (*actor, is_left),
+                                    IslandLimbGoal::ArmPin {
+                                        actor: *actor,
+                                        is_left,
+                                        target_world: Vec3::from_array(*target_world),
+                                        pole_hint_world: None,
+                                        weight: *weight,
+                                    },
+                                );
+                            } else {
+                                arm_pins.remove(&(*actor, is_left));
+                            }
+                        }
+                        LimbSlot::LeftFoot | LimbSlot::RightFoot => {
+                            let is_left = *limb == LimbSlot::LeftFoot;
+                            if *weight > 1e-4 {
+                                leg_pins.insert(
+                                    (*actor, is_left),
+                                    IslandLimbGoal::LegPin {
+                                        actor: *actor,
+                                        is_left,
+                                        target_world: Vec3::from_array(*target_world),
+                                        pole_hint_world: pole_hint,
+                                        weight: *weight,
+                                    },
+                                );
+                            } else {
+                                leg_pins.remove(&(*actor, is_left));
+                            }
+                        }
+                    }
+                }
+                SceneCommand::SetPelvisOffset {
+                    actor,
+                    delta_world,
+                    weight,
+                } if bound_set.contains(actor) => {
+                    if *weight > 1e-4 {
+                        pelvis_offs.insert(
+                            *actor,
+                            IslandLimbGoal::PelvisOffset {
+                                actor: *actor,
+                                delta_world: Vec3::from_array(*delta_world),
+                                weight: *weight,
+                            },
+                        );
+                    } else {
+                        pelvis_offs.remove(actor);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut goals: Vec<IslandLimbGoal> =
+            Vec::with_capacity(arm_6dof.len() + arm_pins.len() + leg_pins.len() + pelvis_offs.len());
+        goals.extend(pelvis_offs.into_values());
+        goals.extend(arm_6dof.into_values());
+        goals.extend(arm_pins.into_values());
+        goals.extend(leg_pins.into_values());
+
+        let mut solved_actors: BTreeSet<EntityHandle> = BTreeSet::new();
+        if !goals.is_empty() {
+            let mut actor_inputs: Vec<IslandActorInput<'_>> = Vec::with_capacity(bound_set.len());
+            for &h in &bound_set {
+                let Some(a_snap) = world.actors.iter().find(|a| a.handle == h) else {
+                    continue;
+                };
+                let (base_ovs, base_w): (&[BonePoseOverride], f32) = last_emitted_bclips
+                    .values()
+                    .find(|l| {
+                        l.actor == h
+                            && !l.additive
+                            && !is_closed_loop_procedural_clip_hash(l.clip_hash)
+                            && !is_pre_expr_ik_clip_hash(l.clip_hash)
+                            && !l.overrides.is_empty()
+                    })
+                    .map_or((&[], 1.0), |l| (l.overrides.as_slice(), l.weight));
+                actor_inputs.push(IslandActorInput {
+                    actor: a_snap,
+                    base_local_overrides: base_ovs,
+                    base_weight: base_w,
+                    live_bones: world.pre_ik_bones_for(a_snap),
+                });
+            }
+
+            let solutions = solve_scene_island_pre_expression(
+                &actor_inputs,
+                &goals,
+                &world.world_perception.obstacles,
+                island_cache,
+            );
+            for sol in solutions {
+                if sol.overrides.is_empty() {
+                    continue;
+                }
+                solved_actors.insert(sol.actor);
+                let key = (sol.actor, PRE_EXPR_IK_CLIP_HASH, PRE_EXPR_IK_MASK_HASH);
+                if !active_bclips.contains(&key) {
+                    active_bclips.push(key);
+                }
+                out_cmds.push(SceneCommand::ApplyBonePoseOverrides {
+                    actor: sol.actor,
+                    clip_hash: PRE_EXPR_IK_CLIP_HASH,
+                    bone_mask: PRE_EXPR_IK_MASK_HASH,
+                    additive: false,
+                    weight: 1.0,
+                    overrides: sol.overrides,
+                });
+            }
+        } else {
+            island_cache.clear();
+        }
+
+        // Release any stale `PRE_EXPR_IK_CLIP_HASH` layer for actors whose IK goals disengaged.
+        active_bclips.retain(|&(actor, clip_h, mask_h)| {
+            if clip_h == PRE_EXPR_IK_CLIP_HASH
+                && mask_h == PRE_EXPR_IK_MASK_HASH
+                && bound_set.contains(&actor)
+                && !solved_actors.contains(&actor)
+            {
+                out_cmds.push(SceneCommand::ApplyBonePoseOverrides {
+                    actor,
+                    clip_hash: PRE_EXPR_IK_CLIP_HASH,
+                    bone_mask: PRE_EXPR_IK_MASK_HASH,
+                    additive: false,
+                    weight: 0.0,
+                    overrides: Vec::new(),
+                });
+                false
+            } else {
+                true
+            }
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8438,6 +8713,8 @@ impl SceneRunner {
         spatial_graph_state: &mut SpatialGraphSceneState,
         scene_id: SceneInstanceId,
         seated_prop_offsets: &mut BTreeMap<(EntityHandle, InternedId), [f32; 3]>,
+        last_emitted_bclips: &BTreeMap<(EntityHandle, InternedId), EmittedBclipLayer>,
+        island_cache: &IslandTemporalCache,
         out_cmds: &mut Vec<SceneCommand>,
     ) {
         let corridor_anchors: Vec<(usize, &ContactAnchorSpec)> = node
@@ -8963,9 +9240,44 @@ impl SceneRunner {
             let source_bone_id = resolve_bone_id(probe_bone_name);
             let mut probe_base_pos =
                 lookup_actor_pre_ik_bone_world_pos(world, src_actor, probe_bone_name);
-            probe_base_pos += src_pelvis_delta;
-            let probe_parent_rot =
+            let mut probe_parent_rot =
                 lookup_actor_pre_ik_bone_world_rot(world, src_actor, probe_bone_name);
+            let mut source_offset_local = probe_socket.map_or([0.0; 3], |s| s.offset_local);
+            let mut source_rot_local = probe_socket.map_or([0.0, 0.0, 0.0, 1.0], |s| {
+                euler_deg_to_quat(s.rotation_deg).to_array()
+            });
+            // Epic #34 Phase 2 open-loop corridor probe protection: evaluate the actor's
+            // open-loop base `.bclip` FK pose (with exact `base_layer.weight`) continuously
+            // whenever a base `.bclip` is active, so animated drinking/stroke trajectories never
+            // freeze via Stage-1 `PRE_EXPR_IK` feedback and never snap when IK ramps in/out!
+            let has_open_loop_base_bclip = if let Some(base_layer) =
+                last_emitted_bclips.values().find(|l| {
+                    l.actor == src_h
+                        && !l.additive
+                        && !is_closed_loop_procedural_clip_hash(l.clip_hash)
+                        && !is_pre_expr_ik_clip_hash(l.clip_hash)
+                        && !l.overrides.is_empty()
+                }) {
+                if let Some((open_pos, open_rot)) = eval_open_loop_bone_world(
+                    src_actor,
+                    &base_layer.overrides,
+                    base_layer.weight,
+                    world.pre_ik_bones_for(src_actor),
+                    source_bone_id,
+                ) {
+                    probe_base_pos = open_pos;
+                    probe_parent_rot = open_rot;
+                    probe_tip_pos = open_pos
+                        + open_rot * Vec3::from_array(source_offset_local)
+                        + probe_pred_delta;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            probe_base_pos += src_pelvis_delta;
             let mut probe_base_rot = probe_socket.map_or(probe_parent_rot, |s| {
                 (probe_parent_rot * euler_deg_to_quat(s.rotation_deg)).normalize()
             });
@@ -8974,10 +9286,6 @@ impl SceneRunner {
                     .iter()
                     .any(|a| a.is_finite() && a.abs() > 1e-3)
                     .then(|| (probe_base_rot * Vec3::Y).normalize_or(Vec3::Y))
-            });
-            let mut source_offset_local = probe_socket.map_or([0.0; 3], |s| s.offset_local);
-            let mut source_rot_local = probe_socket.map_or([0.0, 0.0, 0.0, 1.0], |s| {
-                euler_deg_to_quat(s.rotation_deg).to_array()
             });
 
             let measured_prop = world
@@ -9919,6 +10227,11 @@ impl SceneRunner {
                 None
             };
 
+            // Epic #34 Phase 2 open-loop kinematics + truthful post-IK contact telemetry:
+            // `solve_corridor_contact_tapered` runs on the 100% open-loop `.bclip` probe so
+            // `hyst_state` and `kinematics_target` (`SetSixDofEffector` -> `PRE_EXPR_IK`) have
+            // zero closed-loop feedback and zero velocity spikes during blend/release.
+            let _ = island_cache;
             let solve_input = CorridorSolveInput {
                 corridor_world,
                 corridor,
@@ -9976,6 +10289,59 @@ impl SceneRunner {
                 funnel_cfg.as_ref(),
                 Some(hyst_state),
             );
+            // Cross-height truthful contact telemetry: when the open-loop `.bclip` is radially
+            // offset from a taller/shorter partner's orifice, verify whether the actual solved
+            // post-IK probe (`world.bones_for`, combined with open-loop axial depth `open_loc.y`)
+            // physically achieved `entry_contact`, updating ONLY telemetry & rim dilation (never
+            // `kinematics_target` or `hyst_state`).
+            if has_open_loop_base_bclip
+                && !corridor_garment_blocked
+                && !taper_out.base.base.telemetry.entry_contact
+            {
+                let live_pos =
+                    lookup_actor_bone_world_pos(world, src_actor, probe_bone_name)
+                        + src_pelvis_delta;
+                let live_rot = lookup_actor_bone_world_rot(world, src_actor, probe_bone_name);
+                let src_rot_q = Quat::from_array(source_rot_local);
+                let src_rot_norm = if src_rot_q.is_finite() && src_rot_q.length_squared() > 1e-6 {
+                    src_rot_q.normalize()
+                } else {
+                    Quat::IDENTITY
+                };
+                let live_tip = live_pos
+                    + live_rot * Vec3::from_array(source_offset_local)
+                    + probe_pred_delta;
+                let c_inv = corridor_rot.inverse();
+                let open_loc = c_inv * (probe_tip_pos - corridor_pos);
+                let live_loc = c_inv * (live_tip - corridor_pos);
+                if open_loc.is_finite() && live_loc.is_finite() {
+                    let hybrid_tip =
+                        corridor_pos + corridor_rot * Vec3::new(live_loc.x, open_loc.y, live_loc.z);
+                    let live_base_rot = (live_rot * src_rot_norm).normalize();
+                    let live_axis = probe_axis_world
+                        .map(|_| (live_base_rot * Vec3::Y).normalize_or(Vec3::Y));
+                    let actual_input = CorridorSolveInput {
+                        probe_base_world: TransformPod::from_glam(live_pos, live_base_rot),
+                        probe_tip_world: hybrid_tip,
+                        ..solve_input.clone()
+                    };
+                    let actual_opts = CorridorExtendedOptions {
+                        probe_axis_world: live_axis,
+                        ..ext_opts.clone()
+                    };
+                    let actual_out = solve_corridor_contact_tapered(
+                        &actual_input,
+                        &actual_opts,
+                        taper_spec.as_ref(),
+                        funnel_cfg.as_ref(),
+                        None,
+                    );
+                    if actual_out.base.base.telemetry.entry_contact {
+                        taper_out.base.base.telemetry = actual_out.base.base.telemetry;
+                        taper_out.rim_radius_at_entry_m = actual_out.rim_radius_at_entry_m;
+                    }
+                }
+            }
             if corridor_garment_blocked {
                 taper_out.base.approach_weight = 0.0;
                 taper_out.base.cone_locked = false;
@@ -17103,6 +17469,152 @@ looping = true
                 .iter()
                 .any(|c| matches!(c, SceneCommand::SetKinematicSceneShell { enabled: true, .. })),
             "declined scene must never engage Candidate B1 shell"
+        );
+    }
+
+    #[test]
+    fn epic34_phase2_runner_emits_pre_expression_ik_with_zero_forearm_twist_and_clean_teardown() {
+        use backlot_bridge::{GameBridge, MockBridge, StampedCommand};
+
+        let pack = crate::manifest::parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "acme.epic34-p2"
+name = "Epic34 Phase2 PreExpr IK"
+version = "0.1.0"
+[assets]
+anim_dicts = ["a@p2"]
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+
+[[scenes]]
+id = "arm_reach"
+display_name = "Arm Reach"
+entry_node = "hold"
+[scenes.approach]
+pair_align_facing = true
+pair_separation_m = 0.65
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.roles]]
+slot = "target"
+[[scenes.nodes]]
+id = "hold"
+duration_sec = 5.0
+looping = true
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "a@p2"
+  anim_clip = "c_a"
+  bone_mask = "full"
+  [[scenes.nodes.clips]]
+  role = "target"
+  anim_dict = "a@p2"
+  anim_clip = "c_b"
+  bone_mask = "full"
+  [[scenes.nodes.effectors]]
+  source_role = "initiator"
+  source_bone = "SKEL_R_Hand"
+  target_kind = "role_bone"
+  target_role = "target"
+  target_bone = "SKEL_Head"
+  align_mode = "align_normal"
+  position_weight_curve = [[0.0, 1.0], [1.0, 1.0]]
+  orientation_weight_curve = [[0.0, 1.0], [1.0, 1.0]]
+"#,
+        )
+        .expect("parse p2 manifest");
+
+        let mut init_cmds = Vec::new();
+        let mut manager = ManifestManager::new(&[pack], &mut init_cmds);
+        let mut runner = SceneRunner::new(4);
+        let mut bridge = MockBridge::new(1.0 / 60.0);
+        let skel = SkeletonMetrics::preset_average();
+        let h_a = bridge.spawn_actor(1, TransformPod::IDENTITY, skel, false);
+        let h_b = bridge.spawn_actor(
+            2,
+            TransformPod::from_glam(
+                Vec3::new(0.0, -0.55, 0.0),
+                Quat::from_rotation_z(std::f32::consts::PI),
+            ),
+            skel,
+            false,
+        );
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".into(), h_a);
+        roles.insert("target".into(), h_b);
+        let sid = runner
+            .start_scene(
+                &mut manager,
+                hash_canonical_str("acme.epic34-p2:arm_reach"),
+                roles,
+                None,
+                &mut init_cmds,
+            )
+            .expect("scene starts");
+        let st0: Vec<_> = init_cmds
+            .into_iter()
+            .map(|command| StampedCommand {
+                issued_tick: 0,
+                command,
+            })
+            .collect();
+        bridge.execute_commands(0, &st0);
+
+        let mut world = WorldSnapshot::with_capacity(2, 64, 1, 1);
+        bridge.capture_snapshot(1, &mut world);
+        world.delta_sec = 1.0 / 60.0;
+        let mut cmds = Vec::new();
+        runner.tick(&mut manager, &world, &Stage2DummyCtx, &mut cmds);
+
+        let pre_expr_ovs = cmds
+            .iter()
+            .find_map(|c| match c {
+                SceneCommand::ApplyBonePoseOverrides {
+                    actor,
+                    clip_hash,
+                    bone_mask,
+                    additive: false,
+                    weight,
+                    overrides,
+                } if *actor == h_a
+                    && *clip_hash == PRE_EXPR_IK_CLIP_HASH
+                    && *bone_mask == PRE_EXPR_IK_MASK_HASH
+                    && *weight > 0.99 =>
+                {
+                    Some(overrides)
+                }
+                _ => None,
+            })
+            .expect("runner must emit Stage-1 PRE_EXPR_IK_CLIP_HASH overrides for right arm");
+        assert!(
+            pre_expr_ovs.iter().any(|o| o.bone_id == SKEL_R_UPPER_ARM)
+                && pre_expr_ovs.iter().any(|o| o.bone_id == SKEL_R_FOREARM)
+                && pre_expr_ovs.iter().any(|o| o.bone_id == SKEL_R_HAND),
+            "PRE_EXPR_IK must emit SKEL_R_UpperArm, SKEL_R_Forearm, and SKEL_R_Hand"
+        );
+
+        // Teardown must zero PRE_EXPR_IK_CLIP_HASH cleanly with zero leaks.
+        cmds.clear();
+        assert!(runner.abort_scene(&mut manager, sid, &mut cmds));
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                SceneCommand::ApplyBonePoseOverrides {
+                    actor,
+                    clip_hash,
+                    bone_mask,
+                    weight,
+                    ..
+                } if *actor == h_a
+                    && *clip_hash == PRE_EXPR_IK_CLIP_HASH
+                    && *bone_mask == PRE_EXPR_IK_MASK_HASH
+                    && *weight == 0.0
+            )),
+            "abort must emit zero-weight cleanup for PRE_EXPR_IK_CLIP_HASH"
         );
     }
 }

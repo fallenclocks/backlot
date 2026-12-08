@@ -1165,6 +1165,13 @@ fn audit_single_pair(
                     overrides,
                     ..
                 } => {
+                    // Offline audit evaluates `SetPelvisOffset`, `SetTwoBoneIkPin`, and
+                    // `SetSixDofEffector` directly via `evaluate_actor_rig_pose_with_effectors`
+                    // (populating `pose.ik_pins_applied`), while `MockBridge` still executes the
+                    // live `PRE_EXPR_IK_CLIP_HASH` layer cleanly with open-loop `pre_ik_bones`.
+                    if backlot_bridge::is_pre_expr_ik_clip_hash(*clip_hash) {
+                        continue;
+                    }
                     if !*additive && tpose_clip_hashes.contains(clip_hash) && !overrides.is_empty() {
                         let skel = role_skels
                             .get(actor)
