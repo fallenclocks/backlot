@@ -27,6 +27,7 @@ pub mod grounding;
 pub mod ik;
 pub mod inertialize;
 pub mod interaction_mesh;
+pub mod island_solver_proto;
 pub mod lease;
 pub mod linter;
 pub mod local_sdf;

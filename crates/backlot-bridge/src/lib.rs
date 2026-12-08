@@ -81,12 +81,12 @@ pub use intercept::{
     EventInterceptionStats, EventSource, InterceptedGameEvent,
 };
 pub use ipc::{
-    decode_ipc_line, encode_ipc_line, DumpKind, LiveActorSummary, LiveFrameCaptureStatus,
-    LiveLogEntry, LiveNativeArg, LiveNativeCallResult, LiveNativeCallSpec, LiveNativeTraceEntry,
-    LivePerfSummary,
-    LivePluginProfileEntry, LiveSessionStatus, LiveSkeletonBoneSample, LiveSkeletonInspectResult,
-    LiveStreamDictEntry, LiveStreamingSnapshot, LiveStructDiffEntry, LiveWorldSummary,
-    StudioIpcRequest, StudioIpcResponse, DEFAULT_STUDIO_IPC_PORT, MAX_IPC_LINE_BYTES,
+    decode_ipc_line, encode_ipc_line, DumpKind, LiveActorSummary, LiveCrFrameDofCensus,
+    LiveFrameCaptureStatus, LiveLogEntry, LiveNativeArg, LiveNativeCallResult, LiveNativeCallSpec,
+    LiveNativeTraceEntry, LivePerfSummary, LivePluginProfileEntry, LiveSessionStatus,
+    LiveSkeletonBoneSample, LiveSkeletonInspectResult, LiveStreamDictEntry, LiveStreamingSnapshot,
+    LiveStructDiffEntry, LiveWorldSummary, PreExprTestBone, StudioIpcRequest, StudioIpcResponse,
+    DEFAULT_STUDIO_IPC_PORT, MAX_IPC_LINE_BYTES,
 };
 #[cfg(feature = "mock")]
 pub use mock::{MockBridge, MockProbeSurface};

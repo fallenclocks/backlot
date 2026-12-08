@@ -461,6 +461,47 @@ pub fn sample_live_world_bones_fast(
     }
 }
 
+/// Raw lock-free snapshot of `crFrame` DOF writability captured across all expression tasks
+/// (`crmtNodeExpressions::Task` / `crmtNodeExpression::Task`) for bone indices `0..1280` on a
+/// watched `crSkeleton*`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RawCrFrameDofCensus {
+    pub skeleton_ptr: usize,
+    pub frame_size: u32,
+    pub num_dofs: u32,
+    pub has_pose_entries: bool,
+    pub samples: u64,
+    pub mover_trans_writable: bool,
+    pub mover_rot_writable: bool,
+    pub rot_writable_mask: [u64; 20],
+    pub trans_writable_mask: [u64; 20],
+}
+
+/// Set the `crSkeleton*` pointer watched for live Stage-1 `crFrame` DOF census capture (`0` disables).
+pub fn set_cr_frame_census_watch(skeleton_ptr: usize) {
+    #[cfg(target_os = "windows")]
+    {
+        win32::set_cr_frame_census_watch(skeleton_ptr);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = skeleton_ptr;
+    }
+}
+
+/// Read the latest Stage-1 `crFrame` DOF census captured for `skeleton_ptr`, if any samples landed.
+pub fn read_cr_frame_census(skeleton_ptr: usize) -> Option<RawCrFrameDofCensus> {
+    #[cfg(target_os = "windows")]
+    {
+        win32::read_cr_frame_census(skeleton_ptr)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = skeleton_ptr;
+        None
+    }
+}
+
 /// Query live telemetry for the `crSkeleton::Update` hook.
 pub fn cr_skeleton_hook_stats() -> CrSkeletonHookStats {
     #[cfg(target_os = "windows")]
@@ -720,6 +761,65 @@ mod win32 {
     static SKEL_PARENT_MATRIX_OFF: AtomicUsize = AtomicUsize::new(0x08);
     static SKEL_TOTAL_BONES_OFF: AtomicUsize = AtomicUsize::new(0x108);
     static ACTIVE_QUEUE: OnceLock<RwLock<Option<Arc<CrSkeletonWriteQueue>>>> = OnceLock::new();
+
+    // Lock-free Spike 0.2 `crFrame` DOF census watch state (covers bone indices `0..1280`,
+    // unioned across all `crmtNodeExpression(s)::Task` invocations per frame on the watched rig).
+    static CENSUS_WATCH_SKEL_PTR: AtomicUsize = AtomicUsize::new(0);
+    static CENSUS_CAPTURED_SKEL_PTR: AtomicUsize = AtomicUsize::new(0);
+    static CENSUS_SAMPLES: AtomicU64 = AtomicU64::new(0);
+    static CENSUS_FRAME_SIZE: AtomicU32 = AtomicU32::new(0);
+    static CENSUS_NUM_DOFS: AtomicU32 = AtomicU32::new(0);
+    static CENSUS_HAS_POSE_ENTRIES: AtomicBool = AtomicBool::new(false);
+    static CENSUS_MOVER_MASK: AtomicU32 = AtomicU32::new(0);
+    static CENSUS_ROT_MASK: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
+    static CENSUS_TRANS_MASK: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
+
+    pub fn set_cr_frame_census_watch(skeleton_ptr: usize) {
+        let prev = CENSUS_WATCH_SKEL_PTR.swap(skeleton_ptr, Ordering::AcqRel);
+        if prev != skeleton_ptr {
+            CENSUS_SAMPLES.store(0, Ordering::Release);
+            CENSUS_CAPTURED_SKEL_PTR.store(0, Ordering::Release);
+            CENSUS_FRAME_SIZE.store(0, Ordering::Relaxed);
+            CENSUS_NUM_DOFS.store(0, Ordering::Relaxed);
+            CENSUS_HAS_POSE_ENTRIES.store(false, Ordering::Relaxed);
+            CENSUS_MOVER_MASK.store(0, Ordering::Relaxed);
+            for slot in &CENSUS_ROT_MASK {
+                slot.store(0, Ordering::Relaxed);
+            }
+            for slot in &CENSUS_TRANS_MASK {
+                slot.store(0, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn read_cr_frame_census(skeleton_ptr: usize) -> Option<super::RawCrFrameDofCensus> {
+        if skeleton_ptr == 0 {
+            return None;
+        }
+        let samples = CENSUS_SAMPLES.load(Ordering::Acquire);
+        let captured_ptr = CENSUS_CAPTURED_SKEL_PTR.load(Ordering::Acquire);
+        if samples == 0 || captured_ptr != skeleton_ptr {
+            return None;
+        }
+        let mut rot_writable_mask = [0u64; 20];
+        let mut trans_writable_mask = [0u64; 20];
+        for i in 0..20 {
+            rot_writable_mask[i] = CENSUS_ROT_MASK[i].load(Ordering::Relaxed);
+            trans_writable_mask[i] = CENSUS_TRANS_MASK[i].load(Ordering::Relaxed);
+        }
+        let mover_mask = CENSUS_MOVER_MASK.load(Ordering::Relaxed);
+        Some(super::RawCrFrameDofCensus {
+            skeleton_ptr: captured_ptr,
+            frame_size: CENSUS_FRAME_SIZE.load(Ordering::Relaxed),
+            num_dofs: CENSUS_NUM_DOFS.load(Ordering::Relaxed),
+            has_pose_entries: CENSUS_HAS_POSE_ENTRIES.load(Ordering::Relaxed),
+            samples,
+            mover_trans_writable: (mover_mask & 1) != 0,
+            mover_rot_writable: (mover_mask & 2) != 0,
+            rot_writable_mask,
+            trans_writable_mask,
+        })
+    }
 
     // Wait-free atomic snapshot of the active verified `CrFrameLayoutSpec` for worker threads.
     static CF_VERIFIED: AtomicBool = AtomicBool::new(false);
@@ -1854,16 +1954,165 @@ mod win32 {
         run_live_pelvis_offset_and_ik(skel, is_fresh_pose, orig_upd);
     }
 
+    #[inline]
+    unsafe fn capture_cr_frame_census_for_task(task: *mut c_void, is_plural_expressions: bool) {
+        let watch_ptr = CENSUS_WATCH_SKEL_PTR.load(Ordering::Acquire);
+        if task.is_null() || watch_ptr == 0 {
+            return;
+        }
+        let layout = load_cr_frame_layout();
+        if !layout.is_verified() {
+            return;
+        }
+        let task_addr = task as usize;
+        let (creature_off, fd_off, pose_off) = if is_plural_expressions {
+            (
+                layout.exprs_task_creature_offset,
+                layout.exprs_task_framedata_offset,
+                layout.exprs_task_pose_entries_offset,
+            )
+        } else {
+            (
+                layout.expr_task_creature_offset,
+                layout.expr_task_framedata_offset,
+                layout.expr_task_pose_entries_offset,
+            )
+        };
+        let res = seh::try_seh(|| {
+            let creature_ptr = *((task_addr + creature_off) as *const usize);
+            if !is_plausible_user_ptr(creature_ptr) {
+                return None;
+            }
+            let skel_ptr = *((creature_ptr + layout.creature_skeleton_offset) as *const usize);
+            if skel_ptr != watch_ptr {
+                return None;
+            }
+            let total_bones =
+                *((skel_ptr + SKEL_TOTAL_BONES_OFF.load(Ordering::Relaxed)) as *const u32);
+            let fd_ptr = *((task_addr + fd_off) as *const usize);
+            let pose_ptr = *((task_addr + pose_off) as *const usize);
+            if total_bones == 0 || total_bones > 2048 || !is_plausible_user_ptr(fd_ptr) {
+                return None;
+            }
+            let frame_size =
+                *((fd_ptr + layout.framedata_frame_size_offset) as *const u16) as usize;
+            if frame_size <= CR_FRAME_SENTINEL_RESERVE_BYTES {
+                return None;
+            }
+            let safe_limit = frame_size - CR_FRAME_SENTINEL_RESERVE_BYTES;
+            let num_dofs = *((fd_ptr + layout.framedata_num_dofs_offset) as *const u32) as usize;
+            let dofs_ptr = *((fd_ptr + layout.framedata_dofs_offset) as *const usize);
+
+            let mut rot_mask = [0u64; 20];
+            let mut trans_mask = [0u64; 20];
+            let has_pose_entries = is_plausible_user_ptr(pose_ptr);
+            if has_pose_entries {
+                let pe_len = (total_bones as usize) * layout.pose_entry_stride;
+                let pe = core::slice::from_raw_parts(pose_ptr as *const u8, pe_len);
+                let bone_cap = (total_bones as usize).min(1280);
+                for bone_idx in 0..bone_cap {
+                    let base = bone_idx * layout.pose_entry_stride;
+                    let tw_idx = base + layout.pose_entry_trans_write_offset;
+                    let rw_idx = base + layout.pose_entry_rot_write_offset;
+                    if tw_idx + 2 <= pe.len() {
+                        let tw = u16::from_le_bytes([pe[tw_idx], pe[tw_idx + 1]]) as usize;
+                        if tw + 16 <= safe_limit {
+                            trans_mask[bone_idx >> 6] |= 1u64 << (bone_idx & 63);
+                        }
+                    }
+                    if rw_idx + 2 <= pe.len() {
+                        let rw = u16::from_le_bytes([pe[rw_idx], pe[rw_idx + 1]]) as usize;
+                        if rw + 16 <= safe_limit {
+                            rot_mask[bone_idx >> 6] |= 1u64 << (bone_idx & 63);
+                        }
+                    }
+                }
+            }
+
+            let mut mover_mask = 0u32;
+            if num_dofs > 0 && num_dofs <= 4096 && is_plausible_user_ptr(dofs_ptr) {
+                let dofs = core::slice::from_raw_parts(
+                    dofs_ptr as *const u8,
+                    num_dofs * layout.dof_stride,
+                );
+                for i in 0..num_dofs {
+                    let base = i * layout.dof_stride;
+                    let track = dofs[base + layout.dof_track_field];
+                    let off_idx = base + layout.dof_offset_field;
+                    if off_idx + 2 > dofs.len() {
+                        continue;
+                    }
+                    let off = u16::from_le_bytes([dofs[off_idx], dofs[off_idx + 1]]) as usize;
+                    if off + 16 <= safe_limit {
+                        if track == layout.track_mover_translation {
+                            mover_mask |= 1;
+                        } else if track == layout.track_mover_rotation {
+                            mover_mask |= 2;
+                        }
+                    }
+                }
+            }
+
+            Some((
+                skel_ptr,
+                frame_size as u32,
+                num_dofs as u32,
+                has_pose_entries,
+                mover_mask,
+                rot_mask,
+                trans_mask,
+            ))
+        });
+
+        match res {
+            Ok(Some((
+                skel_ptr,
+                frame_size,
+                num_dofs,
+                has_pose_entries,
+                mover_mask,
+                rot_mask,
+                trans_mask,
+            ))) => {
+                CENSUS_FRAME_SIZE.fetch_max(frame_size, Ordering::Relaxed);
+                CENSUS_NUM_DOFS.fetch_max(num_dofs, Ordering::Relaxed);
+                if has_pose_entries {
+                    CENSUS_HAS_POSE_ENTRIES.store(true, Ordering::Relaxed);
+                }
+                CENSUS_MOVER_MASK.fetch_or(mover_mask, Ordering::Relaxed);
+                for i in 0..20 {
+                    if rot_mask[i] != 0 {
+                        CENSUS_ROT_MASK[i].fetch_or(rot_mask[i], Ordering::Relaxed);
+                    }
+                    if trans_mask[i] != 0 {
+                        CENSUS_TRANS_MASK[i].fetch_or(trans_mask[i], Ordering::Relaxed);
+                    }
+                }
+                CENSUS_CAPTURED_SKEL_PTR.store(skel_ptr, Ordering::Release);
+                CENSUS_SAMPLES.fetch_add(1, Ordering::Release);
+            }
+            Ok(None) => {}
+            Err(_) => {
+                SEH_FAULTS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
     unsafe extern "C" fn crmt_node_expressions_task_detour_entry(task: *mut c_void) -> u8 {
         IN_FLIGHT_DETOUR_CALLS.fetch_add(1, Ordering::AcqRel);
-        if !task.is_null()
-            && WRITE_ENABLED.load(Ordering::Relaxed)
-            && HAS_ACTIVE_OVERRIDES.load(Ordering::Acquire)
-        {
-            // Gate check + panic guard: pass straight through unless single-player is proved.
-            let _ = crate::safety_gate::hook_entry_guard(|| {
-                apply_pre_expression_for_task(task, true);
-            });
+        if !task.is_null() {
+            if CENSUS_WATCH_SKEL_PTR.load(Ordering::Relaxed) != 0 {
+                let _ = crate::safety_gate::hook_entry_guard(|| {
+                    capture_cr_frame_census_for_task(task, true);
+                });
+            }
+            if WRITE_ENABLED.load(Ordering::Relaxed) && HAS_ACTIVE_OVERRIDES.load(Ordering::Acquire)
+            {
+                // Gate check + panic guard: pass straight through unless single-player is proved.
+                let _ = crate::safety_gate::hook_entry_guard(|| {
+                    apply_pre_expression_for_task(task, true);
+                });
+            }
         }
         let orig_va = ORIG_EXPRS_TASK_TRAMPOLINE_VA.load(Ordering::Acquire);
         let ret = if orig_va != 0 {
@@ -1881,13 +2130,18 @@ mod win32 {
 
     unsafe extern "C" fn crmt_node_expression_task_detour_entry(task: *mut c_void) -> u8 {
         IN_FLIGHT_DETOUR_CALLS.fetch_add(1, Ordering::AcqRel);
-        if !task.is_null()
-            && WRITE_ENABLED.load(Ordering::Relaxed)
-            && HAS_ACTIVE_OVERRIDES.load(Ordering::Acquire)
-        {
-            let _ = crate::safety_gate::hook_entry_guard(|| {
-                apply_pre_expression_for_task(task, false);
-            });
+        if !task.is_null() {
+            if CENSUS_WATCH_SKEL_PTR.load(Ordering::Relaxed) != 0 {
+                let _ = crate::safety_gate::hook_entry_guard(|| {
+                    capture_cr_frame_census_for_task(task, false);
+                });
+            }
+            if WRITE_ENABLED.load(Ordering::Relaxed) && HAS_ACTIVE_OVERRIDES.load(Ordering::Acquire)
+            {
+                let _ = crate::safety_gate::hook_entry_guard(|| {
+                    apply_pre_expression_for_task(task, false);
+                });
+            }
         }
         let orig_va = ORIG_EXPR_TASK_TRAMPOLINE_VA.load(Ordering::Acquire);
         let ret = if orig_va != 0 {

@@ -156,6 +156,30 @@ pub struct LiveSkeletonBoneSample {
     pub delta_m: Option<f32>,
 }
 
+/// Live Stage-1 `crFrame` DOF writability census captured inside `crmtNodeExpressions::Task`
+/// (Spike 0.2 diagnostic verifying which canonical & helper bones carry writable `crFrame` slots).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiveCrFrameDofCensus {
+    pub frame_size: u32,
+    pub num_dofs: u32,
+    pub has_pose_entries: bool,
+    pub samples: u64,
+    pub mover_trans_writable: bool,
+    pub mover_rot_writable: bool,
+    pub canonical_rot_writable: Vec<String>,
+    pub canonical_rot_missing: Vec<String>,
+    pub canonical_trans_writable: Vec<String>,
+    pub helper_rot_writable: Vec<String>,
+}
+
+/// Single controlled bone rotation override for Stage-1 pre-expression `.yed` probe tests.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PreExprTestBone {
+    pub bone_name: String,
+    pub euler_xyz_deg: [f32; 3],
+}
+
 /// Full read-only `crSkeleton` diagnostic + `crSkeleton::Update` hook telemetry payload.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -206,6 +230,9 @@ pub struct LiveSkeletonInspectResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub facial_roles: Vec<String>,
     pub bones: Vec<LiveSkeletonBoneSample>,
+    /// Stage-1 `crFrame` DOF writability census captured inside `crmtNodeExpressions::Task`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cr_frame_census: Option<LiveCrFrameDofCensus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -558,6 +585,18 @@ pub enum StudioIpcRequest {
         out_dir: Option<String>,
         #[serde(default)]
         roles: Vec<String>,
+    },
+    /// Inject or clear controlled Stage-1 pre-expression (`crFrame`) test bone rotations with
+    /// zero Stage-2 IK so RAGE's native `.yed` helper-bone transfer function can be measured live.
+    SetPreExprTestPose {
+        #[serde(default)]
+        actor_raw: u32,
+        #[serde(default)]
+        bones: Vec<PreExprTestBone>,
+        #[serde(default)]
+        additive: bool,
+        #[serde(default)]
+        clear: bool,
     },
     /// Request the `Backlot.asi` permanent shim to unload and hot-reload `BacklotCore.dll`.
     ReloadCore {

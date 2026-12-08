@@ -73,12 +73,12 @@ pub use cr_skeleton::{
 pub use cr_skeleton_hook::{
     cr_skeleton_hook_stats, discover_cr_frame_symbols_from_pe,
     discover_cr_skeleton_symbols_from_pe, discover_live_cr_frame_symbols,
-    discover_live_cr_skeleton_symbols, read_live_entity_skeleton, sample_live_world_bones_fast,
-    set_cr_skeleton_has_active_overrides, set_cr_skeleton_hook_write_enabled, CrSkeletonHookStats,
-    CrSkeletonUpdateDetour, DiscoveredCrFrameSymbols, DiscoveredCrSkeletonSymbols,
-    LiveEntitySkeletonSnapshot, RDR2_CRMT_MOTION_TREE_POSE_TASK_SIG,
-    RDR2_CRMT_NODE_EXPRESSIONS_TASK_SIG, RDR2_CRMT_NODE_EXPRESSION_TASK_SIG,
-    RDR2_CR_FRAME_FAST_POSE_SIG, RDR2_CR_SKELETON_UPDATE_SIG,
+    discover_live_cr_skeleton_symbols, read_cr_frame_census, read_live_entity_skeleton,
+    sample_live_world_bones_fast, set_cr_frame_census_watch, set_cr_skeleton_has_active_overrides,
+    set_cr_skeleton_hook_write_enabled, CrSkeletonHookStats, CrSkeletonUpdateDetour,
+    DiscoveredCrFrameSymbols, DiscoveredCrSkeletonSymbols, LiveEntitySkeletonSnapshot,
+    RawCrFrameDofCensus, RDR2_CRMT_MOTION_TREE_POSE_TASK_SIG, RDR2_CRMT_NODE_EXPRESSIONS_TASK_SIG,
+    RDR2_CRMT_NODE_EXPRESSION_TASK_SIG, RDR2_CR_FRAME_FAST_POSE_SIG, RDR2_CR_SKELETON_UPDATE_SIG,
 };
 pub use ragdoll_bounds::{
     calibrate_skeleton_metrics_from_capsules, read_live_ragdoll_capsules, RagdollBoundsLayoutSpec,
@@ -6916,6 +6916,115 @@ impl Rage9NativeOps for Win32Rage9Ops {
                     delta_m,
                 });
             }
+        }
+        // Spike 0.2: append key right-arm `.yed` expression helper & sleeve bones so live
+        // pre-expression transfer functions can be measured directly via `live skeleton`.
+        const HELPER_PROBE_NAMES: &[&str] = &[
+            "SKEL_R_Clavicle",
+            "RB_R_ArmRoll",
+            "RB_R_Shoulder01",
+            "RB_R_Shoulder02",
+            "MSL_R_Deltoid",
+            "PH_R_ShoulderRootTwist",
+            "SCALE_R_Forearm",
+            "RB_R_ForeArmRoll",
+            "RB_R_Wrist01",
+            "RB_R_Wrist02",
+            "RB_R_Wrist03",
+            "MH_R_SleeveScaleSpring",
+            "MH_R_SleeveScale01",
+            "MH_R_SleeveScale02",
+            "MH_R_CuffFlare",
+            "PH_R_Hand",
+            "UV_R_Wrist",
+            "UV_R_WristJacket",
+        ];
+        for &helper_name in HELPER_PROBE_NAMES {
+            if let Some(bone) = snap
+                .rest_bones
+                .iter()
+                .find(|b| b.name.eq_ignore_ascii_case(helper_name))
+            {
+                let idx = bone.bone_index as usize;
+                out.bones.push(LiveSkeletonBoneSample {
+                    name: bone.name.clone(),
+                    canonical_bone_id: backlot_bridge::resolve_bone_id(&bone.name),
+                    engine_bone_id: bone.engine_bone_id,
+                    bone_index: bone.bone_index,
+                    parent_index: bone.parent_index,
+                    object_pos: snap.object_positions.get(idx).copied().unwrap_or([0.0; 3]),
+                    default_rot: Some(bone.default_rot),
+                    local_rot: snap.local_rotations.get(idx).copied(),
+                    local_pos: snap.local_positions.get(idx).copied(),
+                    computed_world_pos: snap.bone_world_pos(idx),
+                    native_world_pos: None,
+                    delta_m: None,
+                });
+            }
+        }
+
+        // Watch this skeleton in `crmtNodeExpression(s)::Task` and report any captured `crFrame`
+        // DOF writability census (`0..1280` bone indices + mover tracks, unioned across all
+        // expression tasks executed on this skeleton).
+        set_cr_frame_census_watch(snap.cr_skeleton_ptr);
+        if let Some(raw) = read_cr_frame_census(snap.cr_skeleton_ptr) {
+            let bit_set = |mask: &[u64; 20], idx: usize| -> bool {
+                idx < 1280 && ((mask[idx >> 6] >> (idx & 63)) & 1) != 0
+            };
+            let mut canonical_rot_writable = Vec::new();
+            let mut canonical_rot_missing = Vec::new();
+            let mut canonical_trans_writable = Vec::new();
+            for &(bone_name, canon_id) in backlot_bridge::bones::RAGE9_BIPED_V1_EXTENDED_BONES {
+                let name = bone_name.to_string();
+                let eng_id = self.bone_map.to_engine(CanonicalBoneId(canon_id)).0;
+                let bone_opt = if canon_id == backlot_bridge::bones::SKEL_ROOT {
+                    snap.rest_bones.first()
+                } else {
+                    snap.rest_bones
+                        .iter()
+                        .find(|b| {
+                            !b.name.is_empty() && backlot_bridge::resolve_bone_id(&b.name) == canon_id
+                        })
+                        .or_else(|| snap.find_bone_by_engine_id(eng_id))
+                };
+                if let Some(b) = bone_opt {
+                    let idx = b.bone_index as usize;
+                    if bit_set(&raw.rot_writable_mask, idx) {
+                        canonical_rot_writable.push(name.clone());
+                    } else {
+                        canonical_rot_missing.push(name.clone());
+                    }
+                    if bit_set(&raw.trans_writable_mask, idx) {
+                        canonical_trans_writable.push(name);
+                    }
+                } else {
+                    canonical_rot_missing.push(format!("{name}(absent)"));
+                }
+            }
+            let mut helper_rot_writable = Vec::new();
+            for &helper_name in HELPER_PROBE_NAMES {
+                if let Some(b) = snap
+                    .rest_bones
+                    .iter()
+                    .find(|b| b.name.eq_ignore_ascii_case(helper_name))
+                {
+                    if bit_set(&raw.rot_writable_mask, b.bone_index as usize) {
+                        helper_rot_writable.push(b.name.clone());
+                    }
+                }
+            }
+            out.cr_frame_census = Some(backlot_bridge::LiveCrFrameDofCensus {
+                frame_size: raw.frame_size,
+                num_dofs: raw.num_dofs,
+                has_pose_entries: raw.has_pose_entries,
+                samples: raw.samples,
+                mover_trans_writable: raw.mover_trans_writable,
+                mover_rot_writable: raw.mover_rot_writable,
+                canonical_rot_writable,
+                canonical_rot_missing,
+                canonical_trans_writable,
+                helper_rot_writable,
+            });
         }
         // Inspect live `@role:face.*` semantic facial bone resolution strictly within head-attached sub-skeletons.
         let inspect_comp_parents: Vec<i16> = (0..snap.rest_bones.len())

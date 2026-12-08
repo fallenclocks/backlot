@@ -111,6 +111,15 @@ pub struct PendingPoseComposer {
     pub reply: std::sync::mpsc::SyncSender<StudioIpcResponse>,
 }
 
+/// Queued `SetPreExprTestPose` request `(actor_raw, bones, additive, clear, reply)`.
+pub type PendingPreExprTestPose = (
+    u32,
+    Vec<backlot_bridge::PreExprTestBone>,
+    bool,
+    bool,
+    std::sync::mpsc::SyncSender<StudioIpcResponse>,
+);
+
 /// Handler invoked by `StudioIpcRequest::ReloadCore`.
 pub type CoreReloadHandler = Arc<dyn Fn(Option<String>) -> Result<String, String> + Send + Sync>;
 
@@ -157,6 +166,7 @@ pub struct LiveIpcState {
     pub pending_direct_touch_impulses: Vec<PendingDirectTouchImpulse>,
     pub pending_xpbd_tethers: Vec<PendingXpbdTether>,
     pub pending_pose_composers: Vec<PendingPoseComposer>,
+    pub pending_pre_expr_test_poses: Vec<PendingPreExprTestPose>,
     pub pending_injected_keys: Vec<u32>,
     pub struct_probe_snapshots: BTreeMap<String, (u64, Vec<u8>)>,
     pub mock_probe_memory: BTreeMap<u64, Vec<u8>>,
@@ -800,6 +810,24 @@ fn process_request(req: StudioIpcRequest, state: &Arc<Mutex<LiveIpcState>>) -> S
                 Ok(resp) => resp,
                 Err(_) => StudioIpcResponse::Error {
                     message: "timed out waiting for live runtime to apply PoseComposer action".into(),
+                },
+            }
+        }
+        StudioIpcRequest::SetPreExprTestPose {
+            actor_raw,
+            bones,
+            additive,
+            clear,
+        } => {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            guard
+                .pending_pre_expr_test_poses
+                .push((actor_raw, bones, additive, clear, tx));
+            drop(guard);
+            match rx.recv_timeout(Duration::from_millis(1500)) {
+                Ok(resp) => resp,
+                Err(_) => StudioIpcResponse::Error {
+                    message: "timed out waiting for live script fiber to apply pre-expression test pose".into(),
                 },
             }
         }

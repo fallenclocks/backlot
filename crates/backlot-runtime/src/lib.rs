@@ -1190,6 +1190,7 @@ struct DrainedIpcDevtools {
     direct_touch_impulses: Vec<ipc_server::PendingDirectTouchImpulse>,
     xpbd_tethers: Vec<ipc_server::PendingXpbdTether>,
     pose_composers: Vec<ipc_server::PendingPoseComposer>,
+    pre_expr_test_poses: Vec<ipc_server::PendingPreExprTestPose>,
     injected_keys: Vec<u32>,
 }
 
@@ -1209,6 +1210,7 @@ impl DrainedIpcDevtools {
             direct_touch_impulses: std::mem::take(&mut guard.pending_direct_touch_impulses),
             xpbd_tethers: std::mem::take(&mut guard.pending_xpbd_tethers),
             pose_composers: std::mem::take(&mut guard.pending_pose_composers),
+            pre_expr_test_poses: std::mem::take(&mut guard.pending_pre_expr_test_poses),
             injected_keys: std::mem::take(&mut guard.pending_injected_keys),
         }
     }
@@ -1227,6 +1229,7 @@ impl DrainedIpcDevtools {
             && self.direct_touch_impulses.is_empty()
             && self.xpbd_tethers.is_empty()
             && self.pose_composers.is_empty()
+            && self.pre_expr_test_poses.is_empty()
             && self.injected_keys.is_empty()
     }
 }
@@ -3853,6 +3856,11 @@ impl<B: GameBridge> RuntimeHost<B> {
         for req in batch.pose_composers {
             let resp = self.apply_pose_composer_ipc(&req);
             let _ = req.reply.send(resp);
+            applied += 1;
+        }
+        for (actor_raw, bones, additive, clear, tx) in batch.pre_expr_test_poses {
+            let resp = self.apply_pre_expr_test_pose_ipc(actor_raw, &bones, additive, clear);
+            let _ = tx.send(resp);
             applied += 1;
         }
         for vk in batch.injected_keys {
@@ -7042,6 +7050,82 @@ impl<B: GameBridge> RuntimeHost<B> {
         };
         self.resolve_custom_body_actor(req)
             .ok_or_else(|| format!("actor handle {actor_handle} could not be resolved"))
+    }
+
+    /// Apply or clear a controlled Stage-1 pre-expression (`crFrame`) test pose for Spike 0.2
+    /// `.yed` helper-bone transfer function measurements (zero Stage-2 IK).
+    pub fn apply_pre_expr_test_pose_ipc(
+        &mut self,
+        actor_raw: u32,
+        bones: &[backlot_bridge::PreExprTestBone],
+        additive: bool,
+        clear: bool,
+    ) -> StudioIpcResponse {
+        let actor = if actor_raw == 0 {
+            if self.main_snapshot.player_handle.is_valid() {
+                Ok(self.main_snapshot.player_handle)
+            } else {
+                self.resolve_ipc_actor_for_touch(1)
+            }
+        } else {
+            self.resolve_ipc_actor_for_touch(actor_raw)
+        };
+        let actor = match actor {
+            Ok(a) => a,
+            Err(message) => return StudioIpcResponse::ActionAck { ok: false, message },
+        };
+        let clip_hash = backlot_bridge::hash_canonical_str("__backlot_spike02_pre_expr:clip");
+        let bone_mask = backlot_bridge::hash_canonical_str("__backlot_spike02_pre_expr");
+        let (weight, overrides) = if clear || bones.is_empty() {
+            (0.0f32, Vec::new())
+        } else {
+            let mut ovs = Vec::with_capacity(bones.len());
+            for b in bones {
+                let id = resolve_bone_id(&b.bone_name);
+                // Intrinsic/extrinsic XYZ Euler -> unit quaternion `[x, y, z, w]`.
+                let (sx, cx) = (0.5 * b.euler_xyz_deg[0].to_radians()).sin_cos();
+                let (sy, cy) = (0.5 * b.euler_xyz_deg[1].to_radians()).sin_cos();
+                let (sz, cz) = (0.5 * b.euler_xyz_deg[2].to_radians()).sin_cos();
+                let qx = sx * cy * cz + cx * sy * sz;
+                let qy = cx * sy * cz - sx * cy * sz;
+                let qz = cx * cy * sz + sx * sy * cz;
+                let qw = cx * cy * cz - sx * sy * sz;
+                let norm = (qx * qx + qy * qy + qz * qz + qw * qw).sqrt().max(1e-8);
+                ovs.push(BonePoseOverride::new(
+                    id,
+                    None,
+                    Some([qx / norm, qy / norm, qz / norm, qw / norm]),
+                    1.0,
+                ));
+            }
+            (1.0f32, ovs)
+        };
+        let n = overrides.len();
+        let cmd = StampedCommand {
+            issued_tick: self.last_tick.saturating_add(1),
+            command: SceneCommand::ApplyBonePoseOverrides {
+                actor,
+                clip_hash,
+                bone_mask,
+                additive,
+                weight,
+                overrides,
+            },
+        };
+        let failed = self
+            .bridge
+            .execute_commands(self.last_tick.saturating_add(1), &[cmd]);
+        StudioIpcResponse::ActionAck {
+            ok: failed == 0,
+            message: if clear || n == 0 {
+                format!("cleared pre-expression test pose on actor {}", actor.raw)
+            } else {
+                format!(
+                    "applied {n} pre-expression test bone override(s) on actor {} (additive={additive})",
+                    actor.raw
+                )
+            },
+        }
     }
 
     /// Apply a Direct Touch grab/update/release request received over IPC.
