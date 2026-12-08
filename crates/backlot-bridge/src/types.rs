@@ -1053,6 +1053,10 @@ bitflags! {
         /// (e.g., RAGE `crSkeleton::m_ObjectTransforms * m_ParentMatrix`) and are already in
         /// current world space — grounding must never re-anchor them against `SKEL_ROOT`.
         const BONES_LIVE_WORLD_SPACE = 1 << 8;
+        /// Ped is currently executing a native RAGE world scenario (`IS_PED_USING_ANY_SCENARIO`).
+        const USING_SCENARIO = 1 << 9;
+        /// Entity is currently attached to a prop/seat/vehicle (`IS_ENTITY_ATTACHED`).
+        const ATTACHED_TO_PROP = 1 << 10;
     }
 }
 

@@ -46,6 +46,7 @@ pub mod runner;
 pub mod snapshot;
 pub mod soft_tissue;
 pub mod spring_bones;
+pub mod staging;
 pub mod subtle_contact;
 pub mod user_overrides;
 

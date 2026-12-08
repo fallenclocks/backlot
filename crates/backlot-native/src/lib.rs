@@ -739,6 +739,20 @@ pub trait Rage9NativeOps: Send + std::fmt::Debug + 'static {
 
     fn set_pairwise_no_collision(&mut self, a: EntityHandle, b: EntityHandle, suppress: bool);
     fn set_ambient_ai_lock(&mut self, actor: EntityHandle, locked: bool);
+    fn set_kinematic_scene_shell(
+        &mut self,
+        _actor: EntityHandle,
+        _enabled: bool,
+        _disable_native_ik: bool,
+    ) {
+    }
+    fn extract_from_scenario(
+        &mut self,
+        _actor: EntityHandle,
+        _step_out_pos: Option<[f32; 3]>,
+        _heading_rad: f32,
+    ) {
+    }
 
     fn reserve_anchor(&mut self, anchor_id: u64, scene: Option<SceneInstanceId>) -> bool;
     fn navigate_to_anchor(
@@ -1221,6 +1235,16 @@ pub enum RecordedNativeCall {
     SetAmbientAiLock {
         actor: EntityHandle,
         locked: bool,
+    },
+    SetKinematicSceneShell {
+        actor: EntityHandle,
+        enabled: bool,
+        disable_native_ik: bool,
+    },
+    ExtractFromScenario {
+        actor: EntityHandle,
+        step_out_pos: Option<[f32; 3]>,
+        heading_rad: f32,
     },
     ReserveAnchor {
         anchor_id: u64,
@@ -1980,6 +2004,34 @@ impl Rage9NativeOps for StubNativeOps {
     fn set_ambient_ai_lock(&mut self, actor: EntityHandle, locked: bool) {
         self.recorded_calls
             .push(RecordedNativeCall::SetAmbientAiLock { actor, locked });
+    }
+
+    fn set_kinematic_scene_shell(
+        &mut self,
+        actor: EntityHandle,
+        enabled: bool,
+        disable_native_ik: bool,
+    ) {
+        self.recorded_calls
+            .push(RecordedNativeCall::SetKinematicSceneShell {
+                actor,
+                enabled,
+                disable_native_ik,
+            });
+    }
+
+    fn extract_from_scenario(
+        &mut self,
+        actor: EntityHandle,
+        step_out_pos: Option<[f32; 3]>,
+        heading_rad: f32,
+    ) {
+        self.recorded_calls
+            .push(RecordedNativeCall::ExtractFromScenario {
+                actor,
+                step_out_pos,
+                heading_rad,
+            });
     }
 
     fn reserve_anchor(&mut self, anchor_id: u64, scene: Option<SceneInstanceId>) -> bool {
@@ -4685,6 +4737,10 @@ pub struct Win32Rage9Ops {
     last_player_ped_id: i32,
     /// Non-player scene actors currently held in place; see [`SceneHold`].
     scene_holds: Vec<SceneHold>,
+    /// Live ped handles currently held under Epic #34 Layer-1 `Candidate B1` kinematic shell
+    /// (`FREEZE_ENTITY_POSITION(true)` + collision ON + native IK disabled). Guaranteed unfrozen
+    /// on release, unlock, or teardown.
+    kinematic_shell_peds: BTreeSet<i32>,
     skeleton_tick: u64,
     last_published_skeleton_tick: u64,
     active_skeleton_actors: BTreeMap<EntityHandle, ActiveActorSkeletonState>,
@@ -4796,6 +4852,7 @@ impl Win32Rage9Ops {
             last_ground_offset_m: BTreeMap::new(),
             last_player_ped_id: 0,
             scene_holds: Vec::new(),
+            kinematic_shell_peds: BTreeSet::new(),
             skeleton_tick: 0,
             last_published_skeleton_tick: 0,
             active_skeleton_actors: BTreeMap::new(),
@@ -4902,7 +4959,7 @@ impl Win32Rage9Ops {
                 self.scene_holds.remove(i);
                 continue;
             }
-            if hold.navigating {
+            if hold.navigating || self.kinematic_shell_peds.contains(&ped) {
                 i += 1;
                 continue;
             }
@@ -7530,6 +7587,12 @@ impl Rage9NativeOps for Win32Rage9Ops {
             let in_vehicle = self
                 .call_native_readonly(rdr2_natives::IS_PED_IN_ANY_VEHICLE, &[ped_arg, arg_bool(false)])
                 .is_some_and(|r| (r[0] & 1) != 0);
+            let using_scenario = self
+                .call_native_readonly(rdr2_natives::IS_PED_USING_ANY_SCENARIO, &[ped_arg])
+                .is_some_and(|r| (r[0] & 1) != 0);
+            let attached_to_prop = self
+                .call_native_readonly(rdr2_natives::IS_ENTITY_ATTACHED, &[ped_arg])
+                .is_some_and(|r| (r[0] & 1) != 0);
             let vehicle_handle = if in_vehicle {
                 self.call_native_readonly(
                     rdr2_natives::GET_VEHICLE_PED_IS_IN,
@@ -7557,6 +7620,12 @@ impl Rage9NativeOps for Win32Rage9Ops {
             }
             if in_vehicle {
                 flags.insert(ActorStateFlags::IN_VEHICLE);
+            }
+            if using_scenario {
+                flags.insert(ActorStateFlags::USING_SCENARIO);
+            }
+            if attached_to_prop {
+                flags.insert(ActorStateFlags::ATTACHED_TO_PROP);
             }
 
             let handle = EntityHandle::new(ped_id as u32, 1);
@@ -8027,7 +8096,159 @@ impl Rage9NativeOps for Win32Rage9Ops {
                     self.scene_holds.retain(|h| h.ped != ped);
                 }
             }
+            // Fail-safe guard: unlocking ambient AI always guarantees any active Layer-1
+            // kinematic shell on this ped (including the player!) is released cleanly.
+            if !locked && self.kinematic_shell_peds.contains(&ped) {
+                self.set_kinematic_scene_shell(actor, false, false);
+            }
         }
+    }
+
+    fn set_kinematic_scene_shell(
+        &mut self,
+        actor: EntityHandle,
+        enabled: bool,
+        disable_native_ik: bool,
+    ) {
+        self.inner
+            .set_kinematic_scene_shell(actor, enabled, disable_native_ik);
+        if self.mode == LiveBackendMode::StubFallback {
+            return;
+        }
+        let ped = Self::resolve_entity_id(actor);
+        if ped == 0 {
+            return;
+        }
+        use crate::rdr2_natives;
+        use crate::scripthook_rdr2::{arg_bool, arg_i32};
+
+        // Candidate B1 (Epic #34 Spike 0.1 winner): freeze entity position while keeping world
+        // collision ON (zero floor-fall risk, live combat/damage detection preserved) and toggle
+        // RDR2's four verified `CBaseIkManager` natives.
+        let _ = self.call_native_readonly(
+            rdr2_natives::FREEZE_ENTITY_POSITION,
+            &[arg_i32(ped), arg_bool(enabled)],
+        );
+        let ik_allow = !enabled || !disable_native_ik;
+        for hash in [
+            rdr2_natives::SET_PED_CAN_LEG_IK,
+            rdr2_natives::SET_PED_CAN_TORSO_IK,
+            rdr2_natives::SET_PED_CAN_TORSO_REACT_IK,
+            rdr2_natives::SET_PED_CAN_HEAD_IK,
+        ] {
+            let _ = self.call_native_readonly(hash, &[arg_i32(ped), arg_bool(ik_allow)]);
+        }
+        if enabled {
+            self.kinematic_shell_peds.insert(ped);
+        } else {
+            self.kinematic_shell_peds.remove(&ped);
+        }
+        self.record_native_trace(
+            "KINEMATIC_SHELL",
+            format!("ped={ped} enabled={enabled} ik_allow={ik_allow}"),
+            true,
+        );
+    }
+
+    fn extract_from_scenario(
+        &mut self,
+        actor: EntityHandle,
+        step_out_pos: Option<[f32; 3]>,
+        heading_rad: f32,
+    ) {
+        self.inner
+            .extract_from_scenario(actor, step_out_pos, heading_rad);
+        if self.mode == LiveBackendMode::StubFallback {
+            return;
+        }
+        let ped = Self::resolve_entity_id(actor);
+        if ped == 0 {
+            return;
+        }
+        use crate::rdr2_natives;
+        use crate::scripthook_rdr2::{arg_bool, arg_f32, arg_i32, decode_vec3};
+
+        // Live RDR2 seated camp scenarios (logs, benches, chairs) often report
+        // `IS_PED_USING_ANY_SCENARIO == true` with `IS_ENTITY_ATTACHED == false` and
+        // `height_above_ground ~ 0.51 m` (vs `~0.99 m` standing). When no explicit
+        // `step_out_pos` was computed from dynamic `CObject` OBBs, detect low seated HAG
+        // BEFORE clearing tasks and synthesize a `+0.65 m` front-normal step-out so the
+        // ped steps cleanly clear of static bench/log geometry instead of popping on top of it.
+        let mut effective_rage_step_out: Option<([f32; 3], f32)> = step_out_pos.map(|pos| {
+            let ground_offset_m = self
+                .last_ground_offset_m
+                .get(&ped)
+                .copied()
+                .unwrap_or(0.95)
+                .max(0.95);
+            (
+                ground_root_to_rage_entity_coords(pos, ground_offset_m),
+                backlot_heading_rad_to_rage_deg(heading_rad),
+            )
+        });
+        if effective_rage_step_out.is_none() {
+            let pre_hag: f32 = self
+                .call_native_readonly(
+                    rdr2_natives::GET_ENTITY_HEIGHT_ABOVE_GROUND,
+                    &[arg_i32(ped)],
+                )
+                .map(|r| f32::from_bits(r[0] as u32))
+                .unwrap_or(1.0);
+            if pre_hag.is_finite() && pre_hag > 0.05 && pre_hag < 0.78 {
+                if let (Some(coords), Some(hdg_deg)) = (
+                    self.call_native_readonly(
+                        rdr2_natives::GET_ENTITY_COORDS,
+                        &[arg_i32(ped), arg_bool(false), arg_bool(false)],
+                    )
+                    .map(decode_vec3),
+                    self.call_native_readonly(rdr2_natives::GET_ENTITY_HEADING, &[arg_i32(ped)])
+                        .map(|r| f32::from_bits(r[0] as u32)),
+                ) {
+                    let h = hdg_deg.to_radians();
+                    let step = 0.65f32;
+                    let lift_z = (0.98f32 - pre_hag).clamp(0.0, 0.50);
+                    effective_rage_step_out = Some((
+                        [
+                            coords[0] - h.sin() * step,
+                            coords[1] + h.cos() * step,
+                            coords[2] + lift_z,
+                        ],
+                        hdg_deg,
+                    ));
+                }
+            }
+        }
+
+        // Spike 0.1C verified 1-frame scenario/attachment release:
+        let _ = self.call_native_readonly(
+            rdr2_natives::CLEAR_PED_TASKS_IMMEDIATELY,
+            &[arg_i32(ped), arg_bool(true), arg_bool(true)],
+        );
+        let did_step_out = effective_rage_step_out.is_some();
+        if let Some((rage_pos, heading_deg)) = effective_rage_step_out {
+            let _ = self.call_native_readonly(
+                rdr2_natives::SET_ENTITY_COORDS_NO_OFFSET,
+                &[
+                    arg_i32(ped),
+                    arg_f32(rage_pos[0]),
+                    arg_f32(rage_pos[1]),
+                    arg_f32(rage_pos[2]),
+                    arg_bool(false),
+                    arg_bool(false),
+                    arg_bool(false),
+                ],
+            );
+            let _ = self.call_native_readonly(
+                rdr2_natives::SET_ENTITY_HEADING,
+                &[arg_i32(ped), arg_f32(heading_deg)],
+            );
+            self.scene_hold_note_scene_moved(ped);
+        }
+        self.record_native_trace(
+            "SCENARIO_EXTRACT",
+            format!("ped={ped} step_out={did_step_out}"),
+            true,
+        );
     }
 
     fn reserve_anchor(&mut self, anchor_id: u64, scene: Option<SceneInstanceId>) -> bool {
@@ -8069,10 +8290,10 @@ impl Rage9NativeOps for Win32Rage9Ops {
             let horiz_dist = ped_coords.map_or(0.0, |c| {
                 (target_world[0] - c[0]).hypot(target_world[1] - c[1])
             });
-            // Use direct straight-line approach within 4.5 m so RAGE navmesh ped-avoidance does
-            // not stall the actor ~1 m short of a paired partner; fall back to navmesh routing
-            // farther away so the ped walks cleanly around fences/obstacles first.
-            let (mode_label, ok) = if horiz_dist <= 4.5 {
+            // Epic #34 Decision #4: use straight-line approach ONLY within 1.8 m so actors do not
+            // walk blindly into camp tables/benches; use verified 9-arg `TASK_FOLLOW_NAV_MESH_TO_COORD`
+            // beyond 1.8 m so RAGE routes cleanly around world furniture and obstacles.
+            let (mode_label, ok) = if horiz_dist <= 1.8 {
                 let res = self.call_native_readonly(
                     crate::rdr2_natives::TASK_GO_STRAIGHT_TO_COORD,
                     &[
@@ -8090,17 +8311,17 @@ impl Rage9NativeOps for Win32Rage9Ops {
                 ("straight", res.is_some())
             } else {
                 let res = self.call_native_readonly(
-                    crate::rdr2_natives::TASK_GO_TO_COORD_ANY_MEANS,
+                    crate::rdr2_natives::TASK_FOLLOW_NAV_MESH_TO_COORD,
                     &[
                         arg_i32(ped),
                         arg_f32(target_world[0]),
                         arg_f32(target_world[1]),
                         arg_f32(target_world[2]),
                         arg_f32(move_blend),
-                        0,
-                        arg_bool(false),
+                        arg_i32(12000),
+                        arg_f32(stop_r.max(0.20)),
                         arg_i32(0),
-                        arg_f32(stop_r),
+                        arg_f32(heading_deg),
                     ],
                 );
                 ("navmesh", res.is_some())
@@ -9852,6 +10073,24 @@ impl Rage9NativeOps for Win32Rage9Ops {
         use crate::rdr2_natives;
         use crate::scripthook_rdr2::{arg_bool, arg_i32};
 
+        // Call instruction-verified RDR2 `CBaseIkManager::SetDisabled` natives directly (Spike 0.1).
+        let _ = self.call_native_readonly(
+            rdr2_natives::SET_PED_CAN_LEG_IK,
+            &[arg_i32(ped), arg_bool(!disable_leg_ik)],
+        );
+        let _ = self.call_native_readonly(
+            rdr2_natives::SET_PED_CAN_TORSO_IK,
+            &[arg_i32(ped), arg_bool(!disable_torso_ik)],
+        );
+        let _ = self.call_native_readonly(
+            rdr2_natives::SET_PED_CAN_TORSO_REACT_IK,
+            &[arg_i32(ped), arg_bool(!disable_torso_ik)],
+        );
+        let _ = self.call_native_readonly(
+            rdr2_natives::SET_PED_CAN_HEAD_IK,
+            &[arg_i32(ped), arg_bool(!disable_head_ik)],
+        );
+
         // Strictly config-driven optional flag IDs: never guess an unverified reset flag index.
         let pairs = [
             (disable_leg_ik, self.ped_ik_reset_flags.disable_leg_ik_flag),
@@ -10084,16 +10323,17 @@ impl Rage9NativeOps for Win32Rage9Ops {
             let tf = TransformPod { position, rotation };
             let (yaw_z, _, _) = tf.rotation_quat().to_euler(glam::EulerRot::ZXY);
             let heading_deg = backlot_heading_rad_to_rage_deg(yaw_z);
+            let pelvis_m = self
+                .live_skeleton_cache
+                .get(&ped)
+                .map(|c| (f32::from(c.rest_metrics.pelvis_height_mm) / 1000.0).clamp(0.40, 1.20))
+                .unwrap_or(0.98);
             let ground_offset_m = self
                 .last_ground_offset_m
                 .get(&ped)
                 .copied()
-                .or_else(|| {
-                    self.live_skeleton_cache
-                        .get(&ped)
-                        .map(|c| (f32::from(c.rest_metrics.pelvis_height_mm) / 1000.0).clamp(0.40, 1.40))
-                })
-                .unwrap_or(0.95);
+                .map(|h| h.clamp((pelvis_m - 0.12).max(0.40), (pelvis_m + 0.12).min(1.15)))
+                .unwrap_or(pelvis_m);
             let rage_pos = ground_root_to_rage_entity_coords(position, ground_offset_m);
             let _ = self.call_native_readonly(
                 rdr2_natives::SET_ENTITY_COORDS_NO_OFFSET,
@@ -10933,14 +11173,25 @@ impl Rage9NativeOps for Win32Rage9Ops {
         }
         let ent = Self::resolve_entity_id(ped);
         if ent != 0 {
-            let _ = self.call_native_readonly(
-                crate::rdr2_natives::CLEAR_PED_TASKS,
-                &[
-                    crate::scripthook_rdr2::arg_i32(ent),
-                    crate::scripthook_rdr2::arg_bool(immediately),
-                    crate::scripthook_rdr2::arg_bool(false),
-                ],
-            );
+            if immediately {
+                let _ = self.call_native_readonly(
+                    crate::rdr2_natives::CLEAR_PED_TASKS_IMMEDIATELY,
+                    &[
+                        crate::scripthook_rdr2::arg_i32(ent),
+                        crate::scripthook_rdr2::arg_bool(true),
+                        crate::scripthook_rdr2::arg_bool(true),
+                    ],
+                );
+            } else {
+                let _ = self.call_native_readonly(
+                    crate::rdr2_natives::CLEAR_PED_TASKS,
+                    &[
+                        crate::scripthook_rdr2::arg_i32(ent),
+                        crate::scripthook_rdr2::arg_bool(true),
+                        crate::scripthook_rdr2::arg_bool(false),
+                    ],
+                );
+            }
         }
     }
 
@@ -12087,6 +12338,30 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
                     return;
                 }
                 self.ops.set_ambient_ai_lock(*actor, *locked);
+            }
+            SceneCommand::SetKinematicSceneShell {
+                actor,
+                enabled,
+                disable_native_ik,
+            } => {
+                if !self.is_valid_entity(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                self.ops
+                    .set_kinematic_scene_shell(*actor, *enabled, *disable_native_ik);
+            }
+            SceneCommand::ExtractFromScenario {
+                actor,
+                step_out_pos,
+                heading_rad,
+            } => {
+                if !self.is_valid_entity(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                self.ops
+                    .extract_from_scenario(*actor, *step_out_pos, *heading_rad);
             }
             SceneCommand::ReserveAnchor { anchor_id, scene } => {
                 if !self.ops.reserve_anchor(*anchor_id, *scene) {

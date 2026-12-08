@@ -2245,6 +2245,26 @@ pub fn solve_obstacle_free_paired_staging(
     actor_radius_m: f32,
     perception: &WorldPerceptionSnapshot,
 ) -> StagedPairPlacement {
+    solve_obstacle_free_paired_staging_with_ignore(
+        anchor_pos,
+        preferred_yaw_rad,
+        separation_m,
+        actor_radius_m,
+        perception,
+        None,
+    )
+}
+
+/// Obstacle-free paired staging solver with optional `ignore_entity` so a matched contextual
+/// furniture anchor (chair, bench, table, counter) never repels the scene staged directly on it.
+pub fn solve_obstacle_free_paired_staging_with_ignore(
+    anchor_pos: Vec3,
+    preferred_yaw_rad: f32,
+    separation_m: f32,
+    actor_radius_m: f32,
+    perception: &WorldPerceptionSnapshot,
+    ignore_entity: Option<EntityHandle>,
+) -> StagedPairPlacement {
     let base_anchor = if anchor_pos.is_finite() {
         anchor_pos
     } else {
@@ -2370,6 +2390,11 @@ pub fn solve_obstacle_free_paired_staging(
         ];
 
         for obs in &perception.obstacles {
+            if let (Some(ign), Some(ent)) = (ignore_entity, obs.entity) {
+                if ign == ent {
+                    continue;
+                }
+            }
             for (pt, r_req) in samples {
                 if let Some(sdist) = obstacle_horizontal_signed_dist(obs, pt, z_lo, z_hi) {
                     let clearance = sdist - r_req;

@@ -80,7 +80,7 @@ use crate::{
     grounding::{
         compute_obstacle_avoidance_pole_bias, compute_posture_surface_support,
         root_snap_needs_cloth_reset, should_disable_native_leg_ik,
-        solve_kneeling_terrain_adaptation, solve_obstacle_free_paired_staging,
+        solve_kneeling_terrain_adaptation, solve_obstacle_free_paired_staging_with_ignore,
         solve_paired_slope_placement, ActorGroundingState, FootLockCache,
     },
     ik::{
@@ -119,6 +119,10 @@ use crate::{
         SpatialCorridorEdge, SpatialEdgePrediction, SpatialGraphConfig, SpatialGraphSceneState,
     },
     spring_bones::{ActorSpringBoneRuntime, BreathingPhaseState, SpringBoneSpec},
+    staging::{
+        plan_open_world_staging, OpenWorldStagingConfig, OpenWorldStagingDecision,
+        STRAIGHT_LINE_MAX_DIST_M,
+    },
     subtle_contact::{HandSide, LuGreFrictionState, SurfaceWrapTarget},
     ActorContextView, CoreMeter, RelMetric,
 };
@@ -909,6 +913,20 @@ pub struct ActiveScene {
     last_micro_intent_sig: Option<(String, u32)>,
     spatial_graph_state: SpatialGraphSceneState,
     spatial_graph_hand_pins: BTreeMap<(EntityHandle, u32), LimbSlot>,
+    /// Actors held under Epic #34 Phase 1A `Candidate B1` kinematic scene shell
+    /// (`FREEZE_ENTITY_POSITION(true)` with collision ON + native IK disabled).
+    kinematic_shell_actors: BTreeSet<EntityHandle>,
+    /// High-water normalized health (`0.0..=1.0`) per bound actor for 1-tick damage interruption.
+    actor_health_watermarks: BTreeMap<EntityHandle, f32>,
+    /// Perceived furniture/prop entity matched by contextual-first staging so obstacle repulsion
+    /// never pushes actors off the matched anchor prop.
+    staged_ignore_entity: Option<EntityHandle>,
+    /// Actors already issued an atomic `ExtractFromScenario` during Stage-1 staging.
+    extracted_scenario_actors: BTreeSet<EntityHandle>,
+    /// Open-island destination resolved by `plan_open_world_staging` when local clutter forces shift.
+    staged_open_island_center: Option<[f32; 3]>,
+    /// True when Stage 1 actively issued `NavigateToAnchor` to walk actors to `staged_open_island_center`.
+    staged_open_island_relocate: bool,
 }
 
 /// Semantic scene interaction flag bits mirroring `backlot-plugin-abi` v0.12 `INTERACT_FLAG_*`.
@@ -2886,6 +2904,12 @@ impl SceneRunner {
                 last_micro_intent_sig: None,
                 spatial_graph_state: SpatialGraphSceneState::default(),
                 spatial_graph_hand_pins: BTreeMap::new(),
+                kinematic_shell_actors: BTreeSet::new(),
+                actor_health_watermarks: BTreeMap::new(),
+                staged_ignore_entity: None,
+                extracted_scenario_actors: BTreeSet::new(),
+                staged_open_island_center: None,
+                staged_open_island_relocate: false,
             },
         );
 
@@ -3061,7 +3085,28 @@ impl SceneRunner {
                         .is_some_and(|a| !a.flags.intersects(disallowed_flags))
                 })
             };
-            if !actors_healthy {
+            // Smart Interruptible Kinematic Lock (Epic #34 Phase 1A): if any bound actor takes
+            // live combat/melee/fall damage (`health_norm` drops >= 2%), abort in 1 tick so the
+            // Candidate B1 shell drops instantly for Euphoria / combat handoff.
+            let mut any_actor_damaged = false;
+            if !(world.tick == 0 && world.actors.is_empty()) && !spec.allow_combat_or_downed {
+                for &h in scene.role_bindings.values() {
+                    if let Some(a) = world.actors.iter().find(|a| a.handle == h) {
+                        if a.health_norm.is_finite() {
+                            let wm = scene
+                                .actor_health_watermarks
+                                .entry(h)
+                                .or_insert(a.health_norm);
+                            if a.health_norm > *wm {
+                                *wm = a.health_norm;
+                            } else if (*wm - a.health_norm) >= 0.02 {
+                                any_actor_damaged = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !actors_healthy || any_actor_damaged {
                 finished.push((id, true));
                 continue;
             }
@@ -3095,6 +3140,115 @@ impl SceneRunner {
                         finished.push((id, true));
                         continue;
                     }
+                    // Epic #34 Phase 1B: Contextual-First Open-World Staging & Clean Scenario Extraction.
+                    // When the caller explicitly bound an `anchor_id` (e.g., moving vehicle/world anchor),
+                    // honor that anchor directly and record its `parent_entity` as `staged_ignore_entity`.
+                    let mut island_relocate_target: Option<([f32; 3], f32)> = None;
+                    scene.staged_open_island_relocate = false;
+                    if let Some(aid) = scene.anchor_id {
+                        scene.staged_open_island_center = None;
+                        scene.staged_ignore_entity = world
+                            .anchors
+                            .iter()
+                            .find(|a| a.anchor_id == aid)
+                            .and_then(|a| a.parent_entity);
+                    } else if !world.actors.is_empty() {
+                        let bound_actors: Vec<EntityHandle> =
+                            scene.role_bindings.values().copied().collect();
+                        let staging_cfg = OpenWorldStagingConfig {
+                            max_slope_deg: spec.approach.max_slope_deg,
+                            ..OpenWorldStagingConfig::default()
+                        };
+                        let decision = plan_open_world_staging(
+                            &spec.allowed_anchors,
+                            &bound_actors,
+                            world,
+                            &staging_cfg,
+                        );
+                        match decision {
+                            OpenWorldStagingDecision::Declined { .. } => {
+                                // Blocked in clutter within 6.0 m with no contextual match: decline cleanly.
+                                finished.push((id, true));
+                                continue;
+                            }
+                            OpenWorldStagingDecision::ContextualInPlace {
+                                affordance,
+                                ignore_entity,
+                                extractions,
+                                ..
+                            } => {
+                                scene.staged_ignore_entity = ignore_entity;
+                                scene.staged_surface_height_m = affordance.surface_height_m;
+                                scene.staged_open_island_center = None;
+                                let mut extracted_now = false;
+                                for ext in extractions {
+                                    if scene.extracted_scenario_actors.insert(ext.actor) {
+                                        out_cmds.push(SceneCommand::ExtractFromScenario {
+                                            actor: ext.actor,
+                                            step_out_pos: ext.step_out_pos,
+                                            heading_rad: ext.heading_rad,
+                                        });
+                                        extracted_now = true;
+                                    }
+                                }
+                                if extracted_now {
+                                    // Yield 1 tick so the game executes `CLEAR_PED_TASKS_IMMEDIATELY`
+                                    // + step-out before Stage-1 approach or Stage-2 shell lock.
+                                    scene.pending_inputs.clear();
+                                    continue;
+                                }
+                            }
+                            OpenWorldStagingDecision::OpenIsland {
+                                center,
+                                yaw_rad,
+                                extractions,
+                                ..
+                            } => {
+                                scene.staged_ignore_entity = None;
+                                let mut extracted_now = false;
+                                for ext in extractions {
+                                    if scene.extracted_scenario_actors.insert(ext.actor) {
+                                        out_cmds.push(SceneCommand::ExtractFromScenario {
+                                            actor: ext.actor,
+                                            step_out_pos: ext.step_out_pos,
+                                            heading_rad: ext.heading_rad,
+                                        });
+                                        extracted_now = true;
+                                    }
+                                }
+                                if extracted_now {
+                                    scene.pending_inputs.clear();
+                                    continue;
+                                }
+                                if !world.world_perception.obstacles.is_empty() {
+                                    let mut mid = Vec3::ZERO;
+                                    let mut count = 0usize;
+                                    for &h in &bound_actors {
+                                        if let Some(a) = world.actors.iter().find(|a| a.handle == h) {
+                                            mid += a.root.position_vec3();
+                                            count += 1;
+                                        }
+                                    }
+                                    if count > 0 {
+                                        mid /= count as f32;
+                                        let shift = (center[0] - mid.x).hypot(center[1] - mid.y);
+                                        if shift > 0.15 {
+                                            scene.staged_open_island_center = Some(center);
+                                        } else {
+                                            scene.staged_open_island_center = None;
+                                        }
+                                        if shift > 1.20 {
+                                            island_relocate_target = Some((center, yaw_rad));
+                                            scene.staged_open_island_relocate = true;
+                                        }
+                                    }
+                                } else {
+                                    scene.staged_open_island_center = None;
+                                }
+                            }
+                        }
+                    }
+
                     if let Some(ApproachPair {
                         mover,
                         init_pos,
@@ -3109,10 +3263,71 @@ impl SceneRunner {
                         let dy = targ_pos[1] - init_pos[1];
                         let dz = targ_pos[2] - init_pos[2];
                         let dist = dx.hypot(dy);
-                        let within_capture = dist <= capture_radius_m + 0.02 && dz.abs() <= 1.5;
+                        let within_capture = dist <= capture_radius_m + 0.02
+                            && dz.abs() <= 1.5
+                            && island_relocate_target.is_none();
                         if !within_capture || !dicts_ready {
                             let mut nav_dest = init_pos;
-                            if !within_capture {
+                            if let Some((island_c, island_yaw)) = island_relocate_target {
+                                let stop_radius_m = 0.05f32;
+                                let pack_id = scene
+                                    .snapshot
+                                    .scene_packs
+                                    .get(&scene.scene_hash)
+                                    .map(String::as_str)
+                                    .unwrap_or("");
+                                let desired_sep = resolve_desired_pair_separation_m(
+                                    spec,
+                                    &scene.snapshot,
+                                    pack_id,
+                                    init_skel,
+                                    targ_skel,
+                                    capture_radius_m,
+                                    stop_radius_m,
+                                    true,
+                                );
+                                let fwd = Quat::from_rotation_z(island_yaw) * Vec3::NEG_Y;
+                                let (fx, fy) = {
+                                    let l = fwd.x.hypot(fwd.y);
+                                    if l > 1e-4 {
+                                        (fwd.x / l, fwd.y / l)
+                                    } else {
+                                        (0.0, -1.0)
+                                    }
+                                };
+                                let init_slot = [
+                                    island_c[0] - fx * (0.5 * desired_sep),
+                                    island_c[1] - fy * (0.5 * desired_sep),
+                                    island_c[2],
+                                ];
+                                let targ_slot = [
+                                    island_c[0] + fx * (0.5 * desired_sep),
+                                    island_c[1] + fy * (0.5 * desired_sep),
+                                    island_c[2],
+                                ];
+                                nav_dest = init_slot;
+                                out_cmds.push(SceneCommand::NavigateToAnchor {
+                                    actor: mover,
+                                    target_world: init_slot,
+                                    heading_rad: island_yaw,
+                                    stop_radius_m,
+                                    speed_mps: spec.approach.move_speed.speed_mps(),
+                                });
+                                let target_slot_name = spec.roles.get(1).map(|r| r.slot.as_str());
+                                if let Some(targ_h) = target_slot_name
+                                    .and_then(|s| scene.role_bindings.get(s).copied())
+                                {
+                                    if targ_h != mover {
+                                        out_cmds.push(SceneCommand::NavigateToAnchor {
+                                            actor: targ_h,
+                                            target_world: targ_slot,
+                                            heading_rad: island_yaw + std::f32::consts::PI,
+                                            stop_radius_m,
+                                            speed_mps: spec.approach.move_speed.speed_mps(),
+                                        });
+                                    }
+                                }
+                            } else if !within_capture {
                                 let (ux, uy) = if dist > 1e-4 {
                                     (dx / dist, dy / dist)
                                 } else {
@@ -3158,6 +3373,29 @@ impl SceneRunner {
                                 capture_radius_m,
                                 initial_dist_m: dist,
                                 last_nav_dest: nav_dest,
+                                repath_timer_sec: 0.0,
+                                settled_sec: 0.0,
+                                has_moved: false,
+                            };
+                            scene.pending_inputs.clear();
+                            continue;
+                        }
+                    } else if let Some((island_c, island_yaw)) = island_relocate_target {
+                        if let Some(&solo_h) = scene.role_bindings.values().next() {
+                            out_cmds.push(SceneCommand::NavigateToAnchor {
+                                actor: solo_h,
+                                target_world: island_c,
+                                heading_rad: island_yaw,
+                                stop_radius_m: 0.20,
+                                speed_mps: spec.approach.move_speed.speed_mps(),
+                            });
+                            scene.phase = ScenePhase::Approaching {
+                                mover: solo_h,
+                                elapsed_sec: 0.0,
+                                timeout_sec: spec.approach.timeout_sec,
+                                capture_radius_m: 0.50,
+                                initial_dist_m: 2.0,
+                                last_nav_dest: island_c,
                                 repath_timer_sec: 0.0,
                                 settled_sec: 0.0,
                                 has_moved: false,
@@ -3225,7 +3463,13 @@ impl SceneRunner {
                                 *has_moved = true;
                             }
 
-                            if dist <= cap_r + 0.02 && dz <= 1.5 {
+                            let island_ready = !scene.staged_open_island_relocate
+                                || scene.staged_open_island_center.is_none_or(|c| {
+                                    let mid_x = 0.5 * (pair.init_pos[0] + pair.targ_pos[0]);
+                                    let mid_y = 0.5 * (pair.init_pos[1] + pair.targ_pos[1]);
+                                    (mid_x - c[0]).hypot(mid_y - c[1]) <= 0.75
+                                });
+                            if dist <= cap_r + 0.02 && dz <= 1.5 && island_ready {
                                 arrived = true;
                             } else {
                                 // Geometry-derived settled handoff: if live engine locomotion
@@ -3239,6 +3483,7 @@ impl SceneRunner {
                                 if *has_moved
                                     && dist <= handoff_radius_m
                                     && dz <= 1.5
+                                    && island_ready
                                     && mover_horiz_speed < 0.12
                                 {
                                     *settled_sec += effective_delta_sec;
@@ -3266,15 +3511,27 @@ impl SceneRunner {
                                         stop_radius_m,
                                         true,
                                     );
-                                    let dest = [
-                                        pair.targ_pos[0] - ux * desired_sep,
-                                        pair.targ_pos[1] - uy * desired_sep,
-                                        pair.targ_pos[2],
-                                    ];
+                                    let dest = if let Some(c) =
+                                        scene.staged_open_island_center.filter(|_| !island_ready)
+                                    {
+                                        [
+                                            c[0] - ux * (0.5 * desired_sep),
+                                            c[1] - uy * (0.5 * desired_sep),
+                                            c[2],
+                                        ]
+                                    } else {
+                                        [
+                                            pair.targ_pos[0] - ux * desired_sep,
+                                            pair.targ_pos[1] - uy * desired_sep,
+                                            pair.targ_pos[2],
+                                        ]
+                                    };
                                     let dest_drift = (dest[0] - last_nav_dest[0])
                                         .hypot(dest[1] - last_nav_dest[1]);
-                                    let switched_to_straight =
-                                        *initial_dist_m > 4.5 && dist <= 4.2 && *last_nav_dest != dest;
+                                    let switched_to_straight = *initial_dist_m
+                                        > STRAIGHT_LINE_MAX_DIST_M
+                                        && dist <= (STRAIGHT_LINE_MAX_DIST_M - 0.2)
+                                        && *last_nav_dest != dest;
                                     if dest_drift > 0.30 || switched_to_straight {
                                         let heading_rad = dx.atan2(-dy);
                                         out_cmds.push(SceneCommand::NavigateToAnchor {
@@ -3287,6 +3544,14 @@ impl SceneRunner {
                                         *last_nav_dest = dest;
                                         *repath_timer_sec = 0.0;
                                     }
+                                }
+                            }
+                        } else if let Some(c) = scene.staged_open_island_center {
+                            if let Some(a) = world.actors.iter().find(|a| a.handle == mover_h) {
+                                let d = (a.root.position[0] - c[0])
+                                    .hypot(a.root.position[1] - c[1]);
+                                if d <= 0.65 {
+                                    arrived = true;
                                 }
                             }
                         }
@@ -3971,6 +4236,7 @@ impl SceneRunner {
                 &mut scene.grounding_foot_pins,
                 &mut scene.last_emitted_foot_pins,
                 &mut scene.last_emitted_pelvis_offsets,
+                &scene.kinematic_shell_actors,
                 &mut scene.ped_ik_control_actors,
                 out_cmds,
             );
@@ -4233,10 +4499,14 @@ impl SceneRunner {
             | ActorStateFlags::IN_COMBAT;
         let any_actor_emergency = world.is_some_and(|w| {
             scene.role_bindings.values().any(|&h| {
-                w.actors
-                    .iter()
-                    .find(|a| a.handle == h)
-                    .is_some_and(|a| a.flags.intersects(emergency_flags))
+                w.actors.iter().find(|a| a.handle == h).is_some_and(|a| {
+                    a.flags.intersects(emergency_flags)
+                        || (a.health_norm.is_finite()
+                            && scene
+                                .actor_health_watermarks
+                                .get(&h)
+                                .is_some_and(|&wm| (wm - a.health_norm) >= 0.02))
+                })
             })
         });
         let allow_graceful_fade = graceful
@@ -4363,6 +4633,13 @@ impl SceneRunner {
             }
         }
 
+        for &actor in &scene.kinematic_shell_actors {
+            out_cmds.push(SceneCommand::SetKinematicSceneShell {
+                actor,
+                enabled: false,
+                disable_native_ik: false,
+            });
+        }
         for &actor in &scene.ped_ik_control_actors {
             out_cmds.push(SceneCommand::SetPedIkControl {
                 actor,
@@ -5681,6 +5958,7 @@ impl SceneRunner {
         grounding_foot_pins: &mut BTreeMap<(EntityHandle, u32), LimbSlot>,
         last_emitted_foot_pins: &mut EmittedFootPinMap,
         last_emitted_pelvis_offsets: &mut BTreeMap<EntityHandle, ([f32; 3], f32)>,
+        kinematic_shell_actors: &BTreeSet<EntityHandle>,
         ped_ik_control_actors: &mut BTreeSet<EntityHandle>,
         out_cmds: &mut Vec<SceneCommand>,
     ) {
@@ -6007,15 +6285,18 @@ impl SceneRunner {
             }
 
             // Emit native RAGE IK arbitration: keep native leg IK enabled for upper-body masks,
-            // disable when Backlot owns full-body legs or active foot pins.
+            // disable when Backlot owns full-body legs, active foot pins, or Candidate B1 shell.
+            let in_shell = kinematic_shell_actors.contains(&actor_h);
             let has_foot_pins = l_owned_by_l2 || r_owned_by_l2 || l0_active_foot;
-            let disable_leg_ik = should_disable_native_leg_ik(&role_masks, has_foot_pins);
-            let disable_torso_ik =
-            node.all_contact_anchors().next().is_some() || !node.effectors.is_empty();
-            let disable_head_ik = node.effectors.iter().any(|e| {
-                e.source_role == *role
-                    && (e.source_bone.contains("Head") || e.source_bone.contains("Neck"))
-            });
+            let disable_leg_ik = in_shell || should_disable_native_leg_ik(&role_masks, has_foot_pins);
+            let disable_torso_ik = in_shell
+                || node.all_contact_anchors().next().is_some()
+                || !node.effectors.is_empty();
+            let disable_head_ik = in_shell
+                || node.effectors.iter().any(|e| {
+                    e.source_role == *role
+                        && (e.source_bone.contains("Head") || e.source_bone.contains("Neck"))
+                });
             ped_ik_control_actors.insert(actor_h);
             out_cmds.push(SceneCommand::SetPedIkControl {
                 actor: actor_h,
@@ -10878,6 +11159,7 @@ impl SceneRunner {
             .filter(|a| !a.eq_ignore_ascii_case("open_ground"))
             .cloned()
             .collect();
+        let mut matched_affordance = false;
         if !non_ground_anchors.is_empty() && !world.world_perception.affordances.is_empty() {
             if let Some(aff_snap) = resolve_perceived_affordance_staging(
                 &non_ground_anchors,
@@ -10885,6 +11167,8 @@ impl SceneRunner {
                 init_yaw,
                 &world.world_perception,
             ) {
+                matched_affordance = true;
+                scene.staged_ignore_entity = aff_snap.parent_entity;
                 scene.staged_surface_height_m = aff_snap.surface_height_m;
                 stage_origin_init = Vec3::from_array(aff_snap.snapped_origin);
                 init_yaw = aff_snap.snapped_yaw_rad;
@@ -10919,11 +11203,20 @@ impl SceneRunner {
         if !world.world_perception.obstacles.is_empty()
             || !world.world_perception.actor_terrain.is_empty()
         {
-            let pair_midpoint = Vec3::new(
+            let mut pair_midpoint = Vec3::new(
                 stage_origin_init.x + eff_ux * (0.5 * desired_sep),
                 stage_origin_init.y + eff_uy * (0.5 * desired_sep),
                 targ_dest.z,
             );
+            if !matched_affordance {
+                if let Some(island_c) = scene.staged_open_island_center {
+                    let ic = Vec3::from_array(island_c);
+                    if (ic.x - pair_midpoint.x).hypot(ic.y - pair_midpoint.y) <= 2.0 {
+                        pair_midpoint.x = ic.x;
+                        pair_midpoint.y = ic.y;
+                    }
+                }
+            }
             let mut n_sum = Vec3::ZERO;
             let mut gz_a = init_start_pos.z;
             let mut gz_b = targ_start_pos.z;
@@ -10960,12 +11253,13 @@ impl SceneRunner {
                 true,
                 init_yaw,
             );
-            let staged = solve_obstacle_free_paired_staging(
+            let staged = solve_obstacle_free_paired_staging_with_ignore(
                 pair_midpoint,
                 slope_staged.resolved_yaw_rad,
                 desired_sep,
                 0.30,
                 &world.world_perception,
+                scene.staged_ignore_entity,
             );
             init_rot = Quat::from_rotation_z(staged.resolved_yaw_rad).normalize();
             targ_rot =
@@ -11087,6 +11381,36 @@ impl SceneRunner {
             for &actor in scene.role_bindings.values() {
                 if actor.is_valid() {
                     out_cmds.push(SceneCommand::CancelNavigation { actor });
+                }
+            }
+        }
+        // Epic #34 Phase 1A (`Candidate B1`): engage kinematic scene shell (`FREEZE_ENTITY_POSITION(true)`
+        // with collision ON + native IK disabled) BEFORE `PairAlignBlend` / `SetActorRootTransform`
+        // so Havok never applies a 1-tick capsule push-out at close range (`<= 0.45 m`) while preserving
+        // live combat/damage detection and zero floor-fall risk.
+        {
+            let pack_id = snapshot.scene_packs.get(&scene.scene_hash).map(String::as_str);
+            let eff_clips = Self::resolve_effective_clips(entry_node, entry_ov);
+            let is_multi_actor = scene.role_bindings.len() >= 2;
+            for (role, &actor) in &scene.role_bindings {
+                if !actor.is_valid() {
+                    continue;
+                }
+                let role_masks: Vec<_> = eff_clips
+                    .iter()
+                    .filter(|c| c.role == *role)
+                    .map(|c| resolve_bone_mask(&snapshot, pack_id, &c.bone_mask))
+                    .collect();
+                let actor_needs_shell =
+                    is_multi_actor || should_disable_native_leg_ik(&role_masks, false);
+                if actor_needs_shell {
+                    scene.kinematic_shell_actors.insert(actor);
+                    scene.ped_ik_control_actors.insert(actor);
+                    out_cmds.push(SceneCommand::SetKinematicSceneShell {
+                        actor,
+                        enabled: true,
+                        disable_native_ik: true,
+                    });
                 }
             }
         }
@@ -11609,6 +11933,7 @@ posture_out = "standing"
                 &mut grounding_foot_pins,
                 &mut BTreeMap::new(),
                 &mut BTreeMap::new(),
+                &BTreeSet::new(),
                 &mut ped_ik_control_actors,
                 &mut cmds,
             );
@@ -11655,6 +11980,7 @@ posture_out = "standing"
                 &mut grounding_foot_pins,
                 &mut BTreeMap::new(),
                 &mut BTreeMap::new(),
+                &BTreeSet::new(),
                 &mut ped_ik_control_actors,
                 &mut cmds,
             );
@@ -11711,6 +12037,7 @@ posture_out = "standing"
             &mut grounding_foot_pins,
             &mut BTreeMap::new(),
             &mut BTreeMap::new(),
+            &BTreeSet::new(),
             &mut ped_ik_control_actors,
             &mut cmds,
         );
@@ -11756,6 +12083,7 @@ posture_out = "standing"
             &mut grounding_foot_pins,
             &mut BTreeMap::new(),
             &mut BTreeMap::new(),
+            &BTreeSet::new(),
             &mut ped_ik_control_actors,
             &mut cmds,
         );
@@ -11805,6 +12133,7 @@ posture_out = "standing"
             &mut grounding_foot_pins,
             &mut BTreeMap::new(),
             &mut BTreeMap::new(),
+            &BTreeSet::new(),
             &mut ped_ik_control_actors,
             &mut cmds,
         );
@@ -16233,6 +16562,547 @@ looping = true
         assert!(
             max_tail_drift < 1e-4,
             "120-tick pre-IK steady state must have zero drift/oscillation (< 0.1 mm/tick), got {max_tail_drift:.5} m"
+        );
+    }
+
+    #[test]
+    fn epic34_phase1_kinematic_shell_engages_and_drops_immediately_on_damage() {
+        use backlot_bridge::{GameBridge, MockBridge, StampedCommand};
+
+        let pack = crate::manifest::parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "acme.epic34-p1"
+name = "Epic34 Phase1 Shell"
+version = "0.1.0"
+[assets]
+anim_dicts = ["a@p1"]
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+
+[[scenes]]
+id = "shell_pair"
+display_name = "Shell Pair"
+entry_node = "hold"
+[scenes.approach]
+pair_align_facing = true
+pair_separation_m = 0.45
+warp_duration_sec = 0.25
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.roles]]
+slot = "target"
+[[scenes.nodes]]
+id = "hold"
+duration_sec = 5.0
+looping = true
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "a@p1"
+  anim_clip = "c_a"
+  bone_mask = "full"
+  blend_in_sec = 0.0
+  blend_out_sec = 0.30
+  [[scenes.nodes.clips]]
+  role = "target"
+  anim_dict = "a@p1"
+  anim_clip = "c_b"
+  bone_mask = "full"
+  blend_in_sec = 0.0
+  blend_out_sec = 0.30
+"#,
+        )
+        .expect("parse epic34 p1 manifest");
+
+        let mut init_cmds = Vec::new();
+        let mut manager = ManifestManager::new(&[pack], &mut init_cmds);
+        let mut runner = SceneRunner::new(4);
+        let mut bridge = MockBridge::new(1.0 / 60.0);
+        let skel = SkeletonMetrics::preset_average();
+        let h_a = bridge.spawn_actor(1, TransformPod::IDENTITY, skel, false);
+        let h_b = bridge.spawn_actor(
+            2,
+            TransformPod::from_glam(Vec3::new(0.0, -0.45, 0.0), Quat::IDENTITY),
+            skel,
+            false,
+        );
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".into(), h_a);
+        roles.insert("target".into(), h_b);
+        let _sid = runner
+            .start_scene(
+                &mut manager,
+                hash_canonical_str("acme.epic34-p1:shell_pair"),
+                roles,
+                None,
+                &mut init_cmds,
+            )
+            .expect("scene starts");
+        let stamped: Vec<_> = init_cmds
+            .into_iter()
+            .map(|command| StampedCommand {
+                issued_tick: 0,
+                command,
+            })
+            .collect();
+        bridge.execute_commands(0, &stamped);
+
+        let mut world = WorldSnapshot::with_capacity(2, 64, 1, 1);
+        bridge.capture_snapshot(1, &mut world);
+        world.delta_sec = 1.0 / 60.0;
+        let mut cmds = Vec::new();
+        runner.tick(&mut manager, &world, &Stage2DummyCtx, &mut cmds);
+
+        // Candidate B1 shell must engage for BOTH actors BEFORE any root transform on entry.
+        let first_shell_idx = cmds
+            .iter()
+            .position(|c| {
+                matches!(
+                    c,
+                    SceneCommand::SetKinematicSceneShell {
+                        enabled: true,
+                        disable_native_ik: true,
+                        ..
+                    }
+                )
+            })
+            .expect("Candidate B1 SetKinematicSceneShell(enabled=true) must emit on entry");
+        if let Some(first_root_idx) = cmds
+            .iter()
+            .position(|c| matches!(c, SceneCommand::SetActorRootTransform { .. }))
+        {
+            assert!(
+                first_shell_idx < first_root_idx,
+                "SetKinematicSceneShell(enabled=true) must precede SetActorRootTransform"
+            );
+        }
+        for h in [h_a, h_b] {
+            assert!(
+                cmds.iter().any(|c| matches!(
+                    c,
+                    SceneCommand::SetKinematicSceneShell {
+                        actor,
+                        enabled: true,
+                        disable_native_ik: true,
+                    } if *actor == h
+                )),
+                "actor {h:?} must receive SetKinematicSceneShell(enabled=true)"
+            );
+        }
+        let step1: Vec<_> = cmds
+            .iter()
+            .cloned()
+            .map(|command| StampedCommand {
+                issued_tick: 1,
+                command,
+            })
+            .collect();
+        bridge.execute_commands(1, &step1);
+        assert!(bridge.is_kinematic_shell_active(h_a));
+        assert!(bridge.is_kinematic_shell_active(h_b));
+
+        // Simulate bullet/melee hit on actor A (`health_norm: 1.0 -> 0.85`): smart interruptible
+        // lock must abort in 1 tick with ZERO fade delay and release both kinematic shells!
+        bridge.capture_snapshot(2, &mut world);
+        world.delta_sec = 1.0 / 60.0;
+        for a in &mut world.actors {
+            if a.handle == h_a {
+                a.health_norm = 0.85;
+            }
+        }
+        cmds.clear();
+        runner.tick(&mut manager, &world, &Stage2DummyCtx, &mut cmds);
+        assert_eq!(runner.active_count(), 0, "damage must abort scene in 1 tick");
+        assert_eq!(
+            runner.active_fading_release_count(),
+            0,
+            "damage abort must be instant (zero fade delay)"
+        );
+        for h in [h_a, h_b] {
+            assert!(
+                cmds.iter().any(|c| matches!(
+                    c,
+                    SceneCommand::SetKinematicSceneShell {
+                        actor,
+                        enabled: false,
+                        disable_native_ik: false,
+                    } if *actor == h
+                )),
+                "actor {h:?} must release SetKinematicSceneShell(enabled=false) on damage abort"
+            );
+        }
+        let step2: Vec<_> = cmds
+            .iter()
+            .cloned()
+            .map(|command| StampedCommand {
+                issued_tick: 2,
+                command,
+            })
+            .collect();
+        bridge.execute_commands(2, &step2);
+        assert!(!bridge.is_kinematic_shell_active(h_a));
+        assert!(!bridge.is_kinematic_shell_active(h_b));
+    }
+
+    #[test]
+    fn epic34_phase1_scenario_extraction_yields_one_tick_then_enters_cleanly() {
+        use backlot_bridge::{GameBridge, MockBridge, StampedCommand};
+
+        let pack = crate::manifest::parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "acme.epic34-ext"
+name = "Epic34 Extract"
+version = "0.1.0"
+[assets]
+anim_dicts = ["a@ext"]
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+
+[[scenes]]
+id = "open_pair"
+display_name = "Open Pair"
+entry_node = "hold"
+allowed_anchors = ["open_ground"]
+[scenes.approach]
+pair_align_facing = true
+pair_separation_m = 0.55
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.roles]]
+slot = "target"
+[[scenes.nodes]]
+id = "hold"
+duration_sec = 5.0
+looping = true
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "a@ext"
+  anim_clip = "c_a"
+  bone_mask = "full"
+  [[scenes.nodes.clips]]
+  role = "target"
+  anim_dict = "a@ext"
+  anim_clip = "c_b"
+  bone_mask = "full"
+"#,
+        )
+        .expect("parse extract manifest");
+
+        let mut init_cmds = Vec::new();
+        let mut manager = ManifestManager::new(&[pack], &mut init_cmds);
+        let mut runner = SceneRunner::new(4);
+        let mut bridge = MockBridge::new(1.0 / 60.0);
+        let skel = SkeletonMetrics::preset_average();
+        let h_a = bridge.spawn_actor(1, TransformPod::IDENTITY, skel, false);
+        // Seat NPC B at `(0, -0.75, 0)` facing `+Y` (toward Arthur) so front-normal `+0.55 m`
+        // step-out places NPC B cleanly at `(0, -0.20, 0)` within capture radius.
+        let h_b = bridge.spawn_actor(
+            2,
+            TransformPod::from_glam(
+                Vec3::new(0.0, -0.75, 0.0),
+                Quat::from_rotation_z(std::f32::consts::PI),
+            ),
+            skel,
+            false,
+        );
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".into(), h_a);
+        roles.insert("target".into(), h_b);
+        let sid = runner
+            .start_scene(
+                &mut manager,
+                hash_canonical_str("acme.epic34-ext:open_pair"),
+                roles,
+                None,
+                &mut init_cmds,
+            )
+            .expect("scene starts");
+        let stamped: Vec<_> = init_cmds
+            .into_iter()
+            .map(|command| StampedCommand {
+                issued_tick: 0,
+                command,
+            })
+            .collect();
+        bridge.execute_commands(0, &stamped);
+
+        // Tick 1: NPC B is seated/prop-attached -> emits ExtractFromScenario and yields 1 tick.
+        let mut world = WorldSnapshot::with_capacity(2, 64, 1, 1);
+        bridge.capture_snapshot(1, &mut world);
+        world.delta_sec = 1.0 / 60.0;
+        for a in &mut world.actors {
+            if a.handle == h_b {
+                a.flags
+                    .insert(ActorStateFlags::USING_SCENARIO | ActorStateFlags::ATTACHED_TO_PROP);
+            }
+        }
+        let mut cmds = Vec::new();
+        runner.tick(&mut manager, &world, &Stage2DummyCtx, &mut cmds);
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                SceneCommand::ExtractFromScenario {
+                    actor,
+                    step_out_pos: Some(_),
+                    ..
+                } if *actor == h_b
+            )),
+            "tick 1 must emit atomic ExtractFromScenario with step_out_pos for attached NPC"
+        );
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| matches!(c, SceneCommand::SetKinematicSceneShell { .. })),
+            "tick 1 must yield 1 tick before engaging Candidate B1 shell"
+        );
+        let step1: Vec<_> = cmds
+            .iter()
+            .cloned()
+            .map(|command| StampedCommand {
+                issued_tick: 1,
+                command,
+            })
+            .collect();
+        bridge.execute_commands(1, &step1);
+        assert_eq!(bridge.scenario_extraction_count(h_b), 1);
+
+        // Tick 2: NPC B is now clear -> transitions cleanly to Playing & engages shell without re-extracting.
+        bridge.capture_snapshot(2, &mut world);
+        world.delta_sec = 1.0 / 60.0;
+        cmds.clear();
+        runner.tick(&mut manager, &world, &Stage2DummyCtx, &mut cmds);
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| matches!(c, SceneCommand::ExtractFromScenario { .. })),
+            "tick 2 must not emit duplicate ExtractFromScenario"
+        );
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                SceneCommand::SetKinematicSceneShell {
+                    actor,
+                    enabled: true,
+                    ..
+                } if *actor == h_b
+            )),
+            "tick 2 must enter Playing and engage Candidate B1 shell for scene {sid}"
+        );
+    }
+
+    #[test]
+    fn epic34_phase1_contextual_bench_ignores_prop_obb_and_boxed_in_declines() {
+        use backlot_bridge::mock::MockObstacle;
+        use backlot_bridge::perception::{ObstacleKind, PerceivedAffordance};
+        use backlot_bridge::{GameBridge, MockBridge, StampedCommand};
+
+        let pack = crate::manifest::parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "acme.epic34-stage"
+name = "Epic34 Staging"
+version = "0.1.0"
+[assets]
+anim_dicts = ["a@st"]
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+
+[[scenes]]
+id = "bench_pair"
+display_name = "Bench Pair"
+entry_node = "hold"
+allowed_anchors = ["bench", "open_ground"]
+[scenes.approach]
+pair_align_facing = true
+pair_separation_m = 0.65
+warp_duration_sec = 0.25
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.roles]]
+slot = "target"
+[[scenes.nodes]]
+id = "hold"
+duration_sec = 5.0
+looping = true
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "a@st"
+  anim_clip = "c_a"
+  bone_mask = "full"
+  [[scenes.nodes.clips]]
+  role = "target"
+  anim_dict = "a@st"
+  anim_clip = "c_b"
+  bone_mask = "full"
+
+[[scenes]]
+id = "open_only"
+display_name = "Open Only"
+entry_node = "hold"
+allowed_anchors = ["open_ground"]
+[scenes.approach]
+pair_align_facing = true
+pair_separation_m = 0.65
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.roles]]
+slot = "target"
+[[scenes.nodes]]
+id = "hold"
+duration_sec = 5.0
+looping = true
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "a@st"
+  anim_clip = "c_a"
+  bone_mask = "full"
+  [[scenes.nodes.clips]]
+  role = "target"
+  anim_dict = "a@st"
+  anim_clip = "c_b"
+  bone_mask = "full"
+"#,
+        )
+        .expect("parse staging manifest");
+
+        // Part A: Contextual bench staging must ignore the matched bench's own OBB!
+        let mut init_cmds = Vec::new();
+        let mut manager = ManifestManager::new(&[pack], &mut init_cmds);
+        let mut runner = SceneRunner::new(4);
+        let mut bridge = MockBridge::new(1.0 / 60.0);
+        let bench_ent = EntityHandle::new(888, 1);
+        bridge.set_mock_obstacles(vec![MockObstacle::new(
+            ObstacleKind::Furniture,
+            [0.0, 0.0, 0.45],
+            [0.75, 0.35, 0.45],
+        )
+        .with_entity(bench_ent)]);
+        let skel = SkeletonMetrics::preset_average();
+        let h_a = bridge.spawn_actor(
+            1,
+            TransformPod::from_glam(Vec3::new(0.0, -0.50, 0.0), Quat::IDENTITY),
+            skel,
+            false,
+        );
+        let h_b = bridge.spawn_actor(2, TransformPod::IDENTITY, skel, false);
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".into(), h_a);
+        roles.insert("target".into(), h_b);
+        let _sid = runner
+            .start_scene(
+                &mut manager,
+                hash_canonical_str("acme.epic34-stage:bench_pair"),
+                roles,
+                None,
+                &mut init_cmds,
+            )
+            .expect("bench scene starts");
+        let stamped: Vec<_> = init_cmds
+            .into_iter()
+            .map(|command| StampedCommand {
+                issued_tick: 0,
+                command,
+            })
+            .collect();
+        bridge.execute_commands(0, &stamped);
+
+        let mut world = WorldSnapshot::with_capacity(2, 64, 1, 1);
+        bridge.capture_snapshot(1, &mut world);
+        world.delta_sec = 1.0 / 60.0;
+        world.world_perception.affordances.push(PerceivedAffordance {
+            id: 77,
+            kind: "bench".to_string(),
+            edge_world: [0.0, 0.0, 0.48],
+            normal: [0.0, -1.0, 0.0],
+            height_above_ground_m: 0.48,
+            span_m: 1.50,
+            free_depth_m: 1.40,
+            parent_entity: Some(bench_ent),
+        });
+        for a in &mut world.actors {
+            if a.handle == h_b {
+                a.flags
+                    .insert(ActorStateFlags::USING_SCENARIO | ActorStateFlags::ATTACHED_TO_PROP);
+            }
+        }
+        let mut cmds = Vec::new();
+        runner.tick(&mut manager, &world, &Stage2DummyCtx, &mut cmds);
+        assert_eq!(runner.active_count(), 1, "contextual bench scene must stay active");
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| matches!(c, SceneCommand::ExtractFromScenario { .. })),
+            "contextual bench scene must keep seated anchor actor on bench"
+        );
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                SceneCommand::SetKinematicSceneShell { enabled: true, .. }
+            )),
+            "contextual bench scene must enter Playing immediately with bench OBB ignored"
+        );
+
+        // Part B: Boxed-in clutter covering the full 6.0 m search radius must decline cleanly.
+        let mut runner_box = SceneRunner::new(4);
+        let mut bridge_box = MockBridge::new(1.0 / 60.0);
+        bridge_box.set_mock_obstacles(vec![MockObstacle::new(
+            ObstacleKind::Wall,
+            [0.0, 0.0, 1.0],
+            [7.5, 7.5, 1.5],
+        )]);
+        let b_a = bridge_box.spawn_actor(1, TransformPod::IDENTITY, skel, false);
+        let b_b = bridge_box.spawn_actor(
+            2,
+            TransformPod::from_glam(Vec3::new(0.0, -0.60, 0.0), Quat::IDENTITY),
+            skel,
+            false,
+        );
+        let mut roles_box = BTreeMap::new();
+        roles_box.insert("initiator".into(), b_a);
+        roles_box.insert("target".into(), b_b);
+        let mut box_init = Vec::new();
+        let _sid_box = runner_box
+            .start_scene(
+                &mut manager,
+                hash_canonical_str("acme.epic34-stage:open_only"),
+                roles_box,
+                None,
+                &mut box_init,
+            )
+            .expect("boxed scene starts before pre-flight decline");
+        let st_box: Vec<_> = box_init
+            .into_iter()
+            .map(|command| StampedCommand {
+                issued_tick: 0,
+                command,
+            })
+            .collect();
+        bridge_box.execute_commands(0, &st_box);
+        let mut world_box = WorldSnapshot::with_capacity(2, 64, 1, 1);
+        bridge_box.capture_snapshot(1, &mut world_box);
+        world_box.delta_sec = 1.0 / 60.0;
+        let mut cmds_box = Vec::new();
+        runner_box.tick(&mut manager, &world_box, &Stage2DummyCtx, &mut cmds_box);
+        assert_eq!(
+            runner_box.active_count(),
+            0,
+            "boxed-in clutter within 6.0 m must decline cleanly before Stage 2"
+        );
+        assert!(
+            !cmds_box
+                .iter()
+                .any(|c| matches!(c, SceneCommand::SetKinematicSceneShell { enabled: true, .. })),
+            "declined scene must never engage Candidate B1 shell"
         );
     }
 }

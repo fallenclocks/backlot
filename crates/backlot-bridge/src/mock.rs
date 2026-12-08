@@ -227,6 +227,10 @@ pub struct MockBridge {
     suppressed_collisions: BTreeSet<(EntityHandle, EntityHandle)>,
     /// Actors with ambient AI locked
     ai_locked_actors: BTreeSet<EntityHandle>,
+    /// Actors currently held under Epic #34 Layer-1 `SetKinematicSceneShell` (`Candidate B1`)
+    kinematic_shell_actors: BTreeSet<EntityHandle>,
+    /// Count of scenario extractions executed per actor (for deterministic staging tests)
+    scenario_extractions: BTreeMap<EntityHandle, u32>,
     /// Active Stage 1 locomotion goals simulated deterministically per tick
     active_nav: BTreeMap<EntityHandle, NavGoal>,
     /// Active cinematic cameras keyed by scene instance
@@ -324,6 +328,8 @@ impl MockBridge {
             active_appearance_snapshots: BTreeMap::new(),
             suppressed_collisions: BTreeSet::new(),
             ai_locked_actors: BTreeSet::new(),
+            kinematic_shell_actors: BTreeSet::new(),
+            scenario_extractions: BTreeMap::new(),
             active_nav: BTreeMap::new(),
             active_cameras: BTreeSet::new(),
             cleared_camera_ticks: BTreeMap::new(),
@@ -933,6 +939,8 @@ impl MockBridge {
             if actor.snapshot.handle.gen == handle.gen {
                 self.actors.remove(&handle.raw);
                 self.ai_locked_actors.remove(&handle);
+                self.kinematic_shell_actors.remove(&handle);
+                self.scenario_extractions.remove(&handle);
                 self.active_nav.remove(&handle);
                 self.suppressed_collisions
                     .retain(|&(a, b)| a != handle && b != handle);
@@ -968,6 +976,18 @@ impl MockBridge {
 
     pub fn ai_locked_count(&self) -> usize {
         self.ai_locked_actors.len()
+    }
+
+    pub fn is_kinematic_shell_active(&self, actor: EntityHandle) -> bool {
+        self.kinematic_shell_actors.contains(&actor)
+    }
+
+    pub fn kinematic_shell_count(&self) -> usize {
+        self.kinematic_shell_actors.len()
+    }
+
+    pub fn scenario_extraction_count(&self, actor: EntityHandle) -> u32 {
+        self.scenario_extractions.get(&actor).copied().unwrap_or(0)
     }
 
     pub fn active_camera_count(&self) -> usize {
@@ -1423,6 +1443,49 @@ impl MockBridge {
                     self.ai_locked_actors.insert(*actor);
                 } else {
                     self.ai_locked_actors.remove(actor);
+                }
+            }
+            SceneCommand::SetKinematicSceneShell {
+                actor,
+                enabled,
+                disable_native_ik,
+            } => {
+                if !self.is_valid_actor(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                if *enabled {
+                    self.kinematic_shell_actors.insert(*actor);
+                    if let Some(a) = self.actors.get_mut(&actor.raw) {
+                        a.snapshot.velocity = [0.0; 3];
+                        a.ik_control = (*disable_native_ik, *disable_native_ik, *disable_native_ik);
+                    }
+                } else {
+                    self.kinematic_shell_actors.remove(actor);
+                    if let Some(a) = self.actors.get_mut(&actor.raw) {
+                        a.ik_control = (false, false, false);
+                    }
+                }
+            }
+            SceneCommand::ExtractFromScenario {
+                actor,
+                step_out_pos,
+                heading_rad,
+            } => {
+                if !self.is_valid_actor(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                *self.scenario_extractions.entry(*actor).or_insert(0) += 1;
+                if let Some(a) = self.actors.get_mut(&actor.raw) {
+                    a.snapshot.flags.remove(
+                        ActorStateFlags::USING_SCENARIO | ActorStateFlags::ATTACHED_TO_PROP,
+                    );
+                    if let Some(pos) = step_out_pos {
+                        a.snapshot.root.position = *pos;
+                        let q = glam::Quat::from_rotation_z(*heading_rad).normalize();
+                        a.snapshot.root.rotation = [q.x, q.y, q.z, q.w];
+                    }
                 }
             }
             SceneCommand::ReserveAnchor { anchor_id, scene } => {
