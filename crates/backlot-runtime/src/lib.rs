@@ -8779,7 +8779,7 @@ impl<B: GameBridge> RuntimeHost<B> {
             self.menu_host.is_open() || self.ui_ctrl.creator.visible,
         );
         #[cfg(not(feature = "menu"))]
-        let (speed_mps, menu_fov_override, ui_blocks_movement) = (6.0f32, None, false);
+        let (speed_mps, menu_fov_override, ui_blocks_movement) = (6.0f32, None::<f32>, false);
 
         if let Some(fov_deg) = menu_fov_override {
             self.live_freecam_fov_deg = fov_deg.clamp(25.0, 120.0);
