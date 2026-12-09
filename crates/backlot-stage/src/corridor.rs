@@ -932,9 +932,13 @@ pub struct CorridorExtendedOptions<'a> {
     /// Optional depth-varying taper radii in meters (`index 0` = base/widest -> `last` = tip/cap)
     /// for rigid props or probes that do not define `chain_bones`.
     pub probe_segment_radii_m: &'a [f32],
+    /// Optional `.bsdf` cavity signed-distance grid + parent-bone world transform for real-time
+    /// lumen-radius refinement and tissue-wall keep-in projection (Tier 1 Body Contract).
+    pub corridor_sdf: Option<(&'a crate::local_sdf::LocalSdfGrid, TransformPod)>,
 }
 
-/// Extended corridor output bundling base [`CorridorSolveOutput`] with cone lock & hand-grip data.
+/// Extended corridor output bundling base [`CorridorSolveOutput`] with cone lock, hand-grip, and
+/// `.bsdf` lumen/clearance telemetry.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CorridorExtendedOutput {
     pub base: CorridorSolveOutput,
@@ -942,6 +946,12 @@ pub struct CorridorExtendedOutput {
     pub cone_locked: bool,
     pub effective_cone_limit_deg: f32,
     pub hand_grip: HandGripConformingOutput,
+    /// `true` when a `.bsdf` [`LocalSdfGrid`] was sampled during this corridor solve.
+    pub sdf_sampled: bool,
+    /// Signed clearance (`tip_sdf - probe_radius`, meters) from `.bsdf` cavity walls when sampled.
+    pub sdf_clearance_m: Option<f32>,
+    /// Positive lumen radius (meters) measured at the current depth from `.bsdf` when sampled.
+    pub sdf_lumen_radius_m: Option<f32>,
 }
 
 /// Tapered probe cross-section specification ordered from distal tip (`s = 0`)
@@ -2823,10 +2833,9 @@ fn solve_corridor_contact_inner(
         scale,
         has_curve_bend,
     );
-    let c0_world = corridor_pos + corridor_rot * c0_local;
     let t0_world = (corridor_rot * t0_local).normalize_or(corridor_inward_world);
 
-    let kinematics_target = if approach_hemi_rejected || radial_capture_rejected {
+    let mut kinematics_target = if approach_hemi_rejected || radial_capture_rejected {
         KinematicsTarget {
             centerline_world: probe_tip_pos,
             tangent_world: t0_world,
@@ -2863,7 +2872,24 @@ fn solve_corridor_contact_inner(
         if arc.w < 0.0 {
             arc = -arc;
         }
-        let rot_w = cone_weight.clamp(0.0, 1.0);
+        // When engaged inside the corridor (`depth_m >= 0`) from the valid front hemisphere and
+        // within `85°` of the corridor inward axis, align `target_rot_world` smoothly and
+        // continuously with ZERO cliff at `aim_angle_deg`: exact coaxial (`0°` margin) up to `55°`
+        // (covering all standing/tilted-head feeding poses), then C^1 tapering a comfort margin up
+        // to `16°` across `[55°, 85°]` so extreme mismatches (`6'5"` -> kneeling `5'0"`) stay ergonomic.
+        let engaged_align_w = if current_angle_deg.is_finite() && current_angle_deg <= 85.0 {
+            let margin_t = ((current_angle_deg - 55.0) / 30.0).clamp(0.0, 1.0);
+            let margin_deg = 16.0 * (margin_t * margin_t * (3.0 - 2.0 * margin_t));
+            let excess_pull = if current_angle_deg <= margin_deg.max(1e-3) {
+                1.0
+            } else {
+                ((current_angle_deg - margin_deg) / current_angle_deg).clamp(0.0, 1.0)
+            };
+            (excess_pull * hemi_weight).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let rot_w = cone_weight.max(engaged_align_w).clamp(0.0, 1.0);
         let rot_delta = Quat::IDENTITY.slerp(arc, rot_w).normalize();
         KinematicsTarget {
             centerline_world,
@@ -2873,20 +2899,41 @@ fn solve_corridor_contact_inner(
             is_engaged: true,
         }
     } else if approach_weight > 1e-4 {
-        let dist = (c0_world - probe_tip_pos).length().max(1e-4);
-        let m0 = probe_axis_world * dist;
-        let m1 = t0_world * dist;
+        // Corridor-local C^1 radial-first funnel convergence: eliminates outward Hermite S-bulge
+        // and centers the probe radially (>95% by 3.5 cm before entry) while advancing smoothly
+        // and monotonically to `C(0)` with zero overshoot and single-stage coaxial orientation blend.
         let u_lead = (1.0 + depth_m / entry_capture_m).clamp(0.0, 1.0);
         let u_smooth = u_lead * u_lead * (3.0 - 2.0 * u_lead);
-        let (p_lead, t_lead_raw) = eval_cubic_hermite(probe_tip_pos, m0, c0_world, m1, u_smooth);
-        let t_lead = t_lead_raw.try_normalize().unwrap_or(t0_world);
+        let u_r = u_lead.sqrt();
+        let u_rad = u_r * u_r * (3.0 - 2.0 * u_r);
+        let y_lead = depth_m * (1.0 - u_smooth);
+        let p_lead = corridor_pos
+            + corridor_rot
+                * Vec3::new(
+                    c0_local.x + dx * (1.0 - u_rad),
+                    c0_local.y + y_lead,
+                    c0_local.z + dz * (1.0 - u_rad),
+                );
+        let t_lead = t0_world;
         let align_arc =
             corridor_safe_rotation_arc(probe_axis_world, t_lead, probe_base_rot * Vec3::X);
         let mut arc = align_arc.normalize();
         if arc.w < 0.0 {
             arc = -arc;
         }
-        let rot_w = cone_weight.clamp(0.0, 1.0);
+        let pre_align_w = if current_angle_deg.is_finite() && current_angle_deg <= 85.0 {
+            let margin_t = ((current_angle_deg - 55.0) / 30.0).clamp(0.0, 1.0);
+            let margin_deg = 16.0 * (margin_t * margin_t * (3.0 - 2.0 * margin_t));
+            let excess_pull = if current_angle_deg <= margin_deg.max(1e-3) {
+                1.0
+            } else {
+                ((current_angle_deg - margin_deg) / current_angle_deg).clamp(0.0, 1.0)
+            };
+            (u_smooth * excess_pull * hemi_weight).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let rot_w = cone_weight.max(pre_align_w).clamp(0.0, 1.0);
         let rot_delta = Quat::IDENTITY.slerp(arc, rot_w).normalize();
         KinematicsTarget {
             centerline_world: p_lead,
@@ -2905,6 +2952,39 @@ fn solve_corridor_contact_inner(
         }
     };
 
+    // 8b. Optional `.bsdf` cavity signed-distance refinement (Tier 1 Body Contract):
+    //     measure actual positive lumen radius at current centerline depth, refine `radial_strain`,
+    //     and project solid-wall penetrations (`tip_sdf < 0`) gently back into the open lumen.
+    let mut sdf_sampled = false;
+    let mut sdf_clearance_m: Option<f32> = None;
+    let mut sdf_lumen_radius_m: Option<f32> = None;
+    let mut effective_radial_strain = radial_strain;
+    if let Some((sdf_grid, parent_bone_world)) = opts.corridor_sdf {
+        if let Some((c_dist, _)) =
+            sdf_grid.sample_world_scaled(parent_bone_world, scale, kinematics_target.centerline_world)
+        {
+            sdf_sampled = true;
+            if c_dist > 0.003 {
+                sdf_lumen_radius_m = Some(c_dist);
+                if entry_contact {
+                    let sdf_strain =
+                        (effective_probe_radius_m / c_dist).clamp(0.0, 4.0) * yield_gate;
+                    effective_radial_strain = effective_radial_strain.max(sdf_strain);
+                }
+            }
+        }
+        if let Some((tip_dist, tip_normal_world)) =
+            sdf_grid.sample_world_scaled(parent_bone_world, scale, probe_tip_pos)
+        {
+            sdf_sampled = true;
+            sdf_clearance_m = Some(tip_dist - effective_probe_radius_m);
+            if entry_contact && tip_dist < 0.0 && tip_normal_world.is_finite() {
+                let push_m = (-tip_dist).min(0.025 * scale);
+                kinematics_target.centerline_world += tip_normal_world * push_m;
+            }
+        }
+    }
+
     let base = CorridorSolveOutput {
         probe_position_correction_world,
         corridor_position_correction_world,
@@ -2916,7 +2996,7 @@ fn solve_corridor_contact_inner(
             depth_m,
             normalized_depth,
             radial_offset_m: [dx, dz],
-            radial_strain,
+            radial_strain: effective_radial_strain,
             axial_velocity_mps,
             entry_contact,
             effective_probe_radius_m,
@@ -2940,6 +3020,9 @@ fn solve_corridor_contact_inner(
             cone_locked,
             effective_cone_limit_deg,
             hand_grip,
+            sdf_sampled,
+            sdf_clearance_m,
+            sdf_lumen_radius_m,
         },
         max_depth,
     )
@@ -4711,6 +4794,7 @@ default_opening_radii_m = [0.012, 0.026]
             parent_scale: 1.0,
             probe_axis_world: None,
             probe_segment_radii_m: &[],
+            corridor_sdf: None,
         };
         // Straight-line probe at y=0.10, z=0.0 must be pulled UP (+Z) toward the curved spline centerline!
         let input = CorridorSolveInput {
@@ -4881,6 +4965,54 @@ default_opening_radii_m = [0.012, 0.026]
         assert!(
             kt_pre.centerline_world.length() < pre_in.probe_tip_world.length(),
             "Hermite pre-entry lead-in must guide smoothly from probe tip toward C(0)"
+        );
+    }
+
+    #[test]
+    fn engaged_coaxial_alignment_smoothly_aligns_steep_tilted_head_beyond_aim_angle() {
+        // Reproduces a kneeling partner tilted back +35° while an open-loop `.bclip` approaches
+        // at +20° up (55° total angle > `aim_angle_deg = 38°`, <= 85°): `cone_locked` preserves
+        // hysteresis (`false`), while `kinematics_target.target_rot_world` still aligns coaxially
+        // into the corridor once engaged (`depth_m >= 0`) and ramps C^1 smoothly on approach.
+        let corridor = CorridorGeometry {
+            entry_radius_m: 0.024,
+            min_depth_m: 0.0,
+            max_depth_m: 0.065,
+            curve_bend_deg: [0.0, 0.0],
+            max_cone_deg: 38.0,
+        };
+        let tilted_55 = Quat::from_rotation_x(55.0_f32.to_radians());
+        let mut hyst = CorridorHysteresisState::default();
+        let opts = CorridorExtendedOptions {
+            cone_hysteresis: Some(CorridorConeHysteresisConfig {
+                aim_angle_deg: 38.0,
+                hold_aim_angle_deg: 42.0,
+                approach_angle_deg: Some(120.0),
+            }),
+            probe_axis_world: Some((tilted_55 * Vec3::Y).normalize()),
+            ..CorridorExtendedOptions::default()
+        };
+        let input = CorridorSolveInput {
+            corridor_world: TransformPod::IDENTITY,
+            corridor,
+            probe_base_world: TransformPod::from_glam(Vec3::new(0.0, -0.14, -0.05), tilted_55),
+            probe_tip_world: Vec3::new(0.0, 0.020, 0.0),
+            probe_radius_m: 0.012,
+            chain: None,
+            prev_depth_m: Some(0.015),
+            dt: 1.0 / 60.0,
+            probe_yield: 1.0,
+            corridor_yield: 0.0,
+        };
+        let out = solve_corridor_contact_extended(&input, &opts, Some(&mut hyst));
+        assert!(!out.cone_locked, "55 deg > aim 38 deg must preserve cone_locked == false");
+        let kt = out.base.kinematics_target;
+        assert!(kt.is_engaged);
+        let aligned_axis = ((kt.target_rot_world * tilted_55.inverse()) * (tilted_55 * Vec3::Y)).normalize();
+        let err_deg = aligned_axis.dot(Vec3::Y).clamp(-1.0, 1.0).acos().to_degrees();
+        assert!(
+            err_deg <= 18.5,
+            "engaged corridor probe within 85 deg must pull into comfort margin (<= 18 deg), got {err_deg:.2} deg"
         );
     }
 }

@@ -2724,6 +2724,7 @@ fn adversarial_fuzz_nan_inf_teleports_and_extreme_dt_stability() {
                 None
             },
             probe_segment_radii_m: &[],
+            corridor_sdf: None,
         };
 
         let ext = solve_corridor_contact_extended(&solve_in, &opts, Some(&mut hyst));
@@ -4772,9 +4773,12 @@ fn tonic_care_zero_arm_snapping_across_heights_and_elevated_deck() {
             worst_elbow_dz < max_allowed_el_dz,
             "{label}: elbow rose above anatomical ceiling ({max_allowed_el_dz:.2} m): worst_el_dz={worst_elbow_dz:.3} m at f{worst_elbow_dz_frame}"
         );
+        // Note: on `6'5"` -> kneeling `5'0"`, a natural `-30°` downward pouring tilt places the
+        // wrist `~8 cm` above the tilted-back mouth (`~16–17 cm` above skull-base `SKEL_Head`),
+        // whereas an inverted overhead hand flip pushes `ha_above_hd > 0.25 m` and `el_dz > 0`.
         assert!(
-            worst_hand_above_head < 0.14,
-            "{label}: hand flipped above partner forehead: worst_ha_above_hd={worst_hand_above_head:.3} m at f{worst_hand_above_head_frame}"
+            worst_hand_above_head < 0.19,
+            "{label}: hand flipped above partner forehead: worst_ha_above_hd={worst_hand_above_head:.3} m at f{worst_hand_above_head_frame} (el_dz={worst_elbow_dz:.3})"
         );
     }
 }

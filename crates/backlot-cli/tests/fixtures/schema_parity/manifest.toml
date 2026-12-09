@@ -189,6 +189,29 @@ max_cone_deg = 30.0
 min_depth_m = 0.0
 max_depth_m = 0.05
 
+[scenes.nodes.postures.initiator]
+posture = "standing"
+anchor_slot = "adjacent_floor"
+surface_offset_m = 0.0
+facing_override_deg = 0.0
+
+[scenes.nodes.postures.receiver]
+posture = "seated"
+anchor_slot = "on_surface"
+surface_offset_m = 0.02
+facing_override_deg = 180.0
+
+[[scenes.nodes.contacts]]
+source_role = "initiator"
+target_role = "receiver"
+kind = "corridor_align"
+source_socket = "pelvic_probe"
+target_socket = "fixture_corridor"
+candidate_targets = ["fixture_corridor", "oral_cavity"]
+max_cone_deg = 42.0
+min_depth_m = 0.0
+max_depth_m = 0.135
+
 [[scenes.nodes.contact_rules]]
 part_a = "chest"
 part_b = "chest"

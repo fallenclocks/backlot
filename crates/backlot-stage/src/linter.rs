@@ -167,8 +167,13 @@ fn lint_bone_or_socket_ref(
         let local_bare = name
             .strip_prefix(&format!("{}:", manifest.pack.id))
             .unwrap_or(name);
+        let in_body_profiles = manifest
+            .body_profiles
+            .iter()
+            .any(|bp| bp.sockets.contains_key(name) || bp.sockets.contains_key(local_bare));
         if !manifest.sockets.contains_key(name)
             && !manifest.sockets.contains_key(local_bare)
+            && !in_body_profiles
             && !external_sockets.contains(name)
         {
             issues.push(LintIssue {
@@ -194,10 +199,46 @@ pub fn lint_manifest(manifest: &PackManifest) -> Vec<LintIssue> {
     )
 }
 
+/// Discover socket names declared in a pack directory's optional sibling `body_profile.toml`
+/// or `body_profiles/*.toml` files so `schema_version = 2` manifests can reference anatomy sockets
+/// without duplicating them inside `manifest.toml`.
+pub(crate) fn discover_pack_body_profile_sockets(pack_dir: &std::path::Path) -> BTreeSet<String> {
+    let mut sockets = BTreeSet::new();
+    let mut collect_from = |path: &std::path::Path| {
+        if let Ok(bp) = crate::body_profile::load_body_profile_from_file(path) {
+            for name in bp.sockets.keys() {
+                sockets.insert(name.clone());
+            }
+        }
+    };
+    let root_bp = pack_dir.join("body_profile.toml");
+    if root_bp.is_file() {
+        collect_from(&root_bp);
+    }
+    let bp_dir = pack_dir.join("body_profiles");
+    if bp_dir.is_dir() {
+        if let Ok(rd) = std::fs::read_dir(&bp_dir) {
+            let mut paths: Vec<std::path::PathBuf> = rd
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("toml"))
+                .collect();
+            paths.sort();
+            for p in paths {
+                collect_from(&p);
+            }
+        }
+    }
+    sockets
+}
+
 /// Lint `manifest` and additionally verify that every referenced `bclip_path` resolves to an
-/// existing `.bclip` file inside `pack_dir` (honoring `assets.clips_dir`, defaulting to `"clips"`).
+/// existing `.bclip` file inside `pack_dir` (honoring `assets.clips_dir`, defaulting to `"clips"`),
+/// while also resolving socket names declared in sibling `body_profile.toml` / `body_profiles/*.toml`.
 pub fn lint_manifest_in_dir(manifest: &PackManifest, pack_dir: &std::path::Path) -> Vec<LintIssue> {
-    let mut issues = lint_manifest(manifest);
+    let bp_sockets = discover_pack_body_profile_sockets(pack_dir);
+    let empty = BTreeSet::new();
+    let mut issues = lint_manifest_with_externals(manifest, &empty, &empty, &bp_sockets);
     let clips_dir = manifest
         .assets
         .clips_dir
@@ -711,17 +752,70 @@ pub fn lint_manifest_with_externals(
                 );
             }
 
-            let all_anchors: Vec<(String, &crate::manifest::ContactAnchorSpec)> = node
-                .contact_anchor
-                .iter()
-                .map(|ca| (format!("scenes[{s_idx}].nodes[{n_idx}].contact_anchor"), ca))
-                .chain(node.contact_anchors.iter().enumerate().map(|(a_idx, ca)| {
-                    (
-                        format!("scenes[{s_idx}].nodes[{n_idx}].contact_anchors[{a_idx}]"),
-                        ca,
-                    )
-                }))
-                .collect();
+            for (role_key, rpost) in &node.postures {
+                if !roles.contains(role_key.as_str()) {
+                    issues.push(LintIssue {
+                        code: "E0205",
+                        severity: LintSeverity::Error,
+                        field: format!("scenes[{s_idx}].nodes[{n_idx}].postures.{role_key}"),
+                        message: format!(
+                            "per-role posture references unknown role `{role_key}`"
+                        ),
+                        hint: Some("Match a `slot` declared in `[[scenes.roles]]`.".into()),
+                    });
+                }
+                if !rpost.surface_offset_m.is_finite()
+                    || rpost.surface_offset_m.abs() > 2.0
+                {
+                    issues.push(LintIssue {
+                        code: "E0209",
+                        severity: LintSeverity::Error,
+                        field: format!(
+                            "scenes[{s_idx}].nodes[{n_idx}].postures.{role_key}.surface_offset_m"
+                        ),
+                        message: "role posture surface_offset_m must be finite and within [-2.0, 2.0] m"
+                            .into(),
+                        hint: None,
+                    });
+                }
+                if let Some(yaw) = rpost.facing_override_deg {
+                    if !yaw.is_finite() || yaw.abs() > 360.0 {
+                        issues.push(LintIssue {
+                            code: "E0209",
+                            severity: LintSeverity::Error,
+                            field: format!(
+                                "scenes[{s_idx}].nodes[{n_idx}].postures.{role_key}.facing_override_deg"
+                            ),
+                            message: "role posture facing_override_deg must be finite and within [-360, 360] deg"
+                                .into(),
+                            hint: None,
+                        });
+                    }
+                }
+            }
+
+            let all_anchors: Vec<(String, std::borrow::Cow<'_, crate::manifest::ContactAnchorSpec>)> =
+                node.contact_anchor
+                    .iter()
+                    .map(|ca| {
+                        (
+                            format!("scenes[{s_idx}].nodes[{n_idx}].contact_anchor"),
+                            std::borrow::Cow::Borrowed(ca),
+                        )
+                    })
+                    .chain(node.contact_anchors.iter().enumerate().map(|(a_idx, ca)| {
+                        (
+                            format!("scenes[{s_idx}].nodes[{n_idx}].contact_anchors[{a_idx}]"),
+                            std::borrow::Cow::Borrowed(ca),
+                        )
+                    }))
+                    .chain(node.contacts.iter().enumerate().map(|(c_idx, sc)| {
+                        (
+                            format!("scenes[{s_idx}].nodes[{n_idx}].contacts[{c_idx}]"),
+                            std::borrow::Cow::Owned(sc.to_contact_anchor()),
+                        )
+                    }))
+                    .collect();
 
             for (ca_prefix, ca) in all_anchors {
                 if !roles.contains(ca.source_role.as_str()) {

@@ -1,4 +1,4 @@
-schema_version = 1
+schema_version = 2
 
 [pack]
 id = "backlot.living-world"
@@ -57,8 +57,14 @@ camera_hint = "close_orbit_soft"
   id = "greet_nod"
   duration_sec = 1.6
   looping = false
-  posture_in = "standing"
-  posture_out = "standing"
+
+    [scenes.nodes.postures.initiator]
+    posture = "standing"
+    anchor_slot = "open_ground"
+
+    [scenes.nodes.postures.target]
+    posture = "standing"
+    anchor_slot = "open_ground"
 
     [[scenes.nodes.clips]]
     role = "initiator"
@@ -123,8 +129,14 @@ camera_hint = "tight_shoulder_orbit"
   id = "standoff"
   duration_sec = 2.0
   looping = false
-  posture_in = "standing"
-  posture_out = "standing"
+
+    [scenes.nodes.postures.initiator]
+    posture = "standing"
+    anchor_slot = "open_ground"
+
+    [scenes.nodes.postures.target]
+    posture = "standing"
+    anchor_slot = "open_ground"
 
     [[scenes.nodes.clips]]
     role = "initiator"
@@ -149,8 +161,14 @@ camera_hint = "tight_shoulder_orbit"
   id = "deescalate_exit"
   duration_sec = 1.2
   looping = false
-  posture_in = "standing"
-  posture_out = "standing"
+
+    [scenes.nodes.postures.initiator]
+    posture = "standing"
+    anchor_slot = "open_ground"
+
+    [scenes.nodes.postures.target]
+    posture = "standing"
+    anchor_slot = "open_ground"
 
     [[scenes.nodes.clips]]
     role = "initiator"

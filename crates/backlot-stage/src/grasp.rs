@@ -1666,6 +1666,204 @@ pub fn synthesize_relaxed_hand_overrides(
     overrides
 }
 
+/// Maximum angular back-off (degrees) applied when locally SDF-clamping artist-authored `.bclip`
+/// finger tracks against a held prop (Epic #34 Decision #5b / Epic #35 contract).
+pub const MAX_AUTHORED_FINGER_SDF_CLAMP_DEG: f32 = 15.0;
+
+/// Returns `true` when `overrides` carries explicit artist-authored finger phalanx tracks for
+/// `side` (either `>= 6` phalanx bones present on that hand, or `>= 3` phalanx bones with
+/// non-identity rotation `> 1.0°`).
+pub fn has_authored_finger_tracks(overrides: &[BonePoseOverride], side: HandSide) -> bool {
+    let mut present = 0usize;
+    let mut active = 0usize;
+    for ov in overrides {
+        if finger_bone_hand_side(ov.bone_id) != Some(side) {
+            continue;
+        }
+        let Some(r) = ov.local_rotation else {
+            continue;
+        };
+        let q = Quat::from_array(r);
+        if !q.is_finite() || q.length_squared() <= 1e-6 {
+            continue;
+        }
+        present += 1;
+        if q.normalize().angle_between(Quat::IDENTITY).to_degrees() > 1.0 {
+            active += 1;
+        }
+    }
+    present >= 6 || active >= 3
+}
+
+/// Preserve artist-authored `.bclip` finger tracks verbatim whenever they clear the held prop's
+/// analytic SDF (`sdf >= -0.001 m`), applying ONLY the minimum outward extension clamp
+/// (`<= MAX_AUTHORED_FINGER_SDF_CLAMP_DEG = 15.0°`) on digits that penetrate the prop surface.
+///
+/// Returns `(clamped_overrides, clamped_digit_count, max_applied_clamp_deg)`.
+pub fn clamp_authored_fingers_to_prop_sdf(
+    req: &GraspRequest,
+    prop_centroid_in_hand: [f32; 3],
+    prop_rot_in_hand: Quat,
+    segment_radii_base_to_tip_m: &[f32],
+    calibrated_hand: Option<&CalibratedHandGeometry>,
+    authored_overrides: &[BonePoseOverride],
+) -> (Vec<BonePoseOverride>, usize, f32) {
+    let params = sanitize_grasp_params(req);
+    let side_sign = match req.side {
+        HandSide::Left => 1.0_f32,
+        HandSide::Right => -1.0_f32,
+    };
+    let scale = params.scale;
+    let sdf = HandLocalPropSdf {
+        archetype: req.archetype,
+        centroid_in_hand: Vec3::from_array(prop_centroid_in_hand),
+        rot_in_hand: if prop_rot_in_hand.is_finite() && prop_rot_in_hand.length_squared() > 1e-6 {
+            prop_rot_in_hand.normalize()
+        } else {
+            Quat::IDENTITY
+        },
+        principal_axis_local: params.principal_axis_local,
+        half_extents: params.half_extents,
+        radius_m: params.radius_m,
+        length_m: params.length_m,
+        segment_radii_base_to_tip_m: segment_radii_base_to_tip_m.to_vec(),
+    };
+    let lookup_authored = |bone_id: u16| -> Quat {
+        authored_overrides
+            .iter()
+            .find(|ov| ov.bone_id == bone_id)
+            .and_then(|ov| ov.local_rotation)
+            .map(Quat::from_array)
+            .filter(|q| q.is_finite() && q.length_squared() > 1e-6)
+            .map_or(Quat::IDENTITY, |q| q.normalize())
+    };
+    let max_clamp_rad = MAX_AUTHORED_FINGER_SDF_CLAMP_DEG.to_radians();
+    let mut clamped_overrides = Vec::new();
+    let mut clamped_digits = 0usize;
+    let mut max_applied_deg = 0.0_f32;
+
+    for digit_idx in 0..5 {
+        let spec = resolve_digit_spec(digit_idx, calibrated_hand);
+        let num_bones = if digit_idx == 0 {
+            3
+        } else if req.has_four_phalanx_fingers {
+            4
+        } else {
+            3
+        };
+        let bone_ids = match req.side {
+            HandSide::Left => &spec.bone_ids_l,
+            HandSide::Right => &spec.bone_ids_r,
+        };
+        let base_quats: [Quat; 4] = [
+            lookup_authored(bone_ids[0]),
+            lookup_authored(bone_ids[1]),
+            lookup_authored(bone_ids[2]),
+            if num_bones == 4 {
+                lookup_authored(bone_ids[3])
+            } else {
+                Quat::IDENTITY
+            },
+        ];
+        let weights = digit_curl_weights(digit_idx, num_bones);
+        let flex_axis = if digit_idx == 0 {
+            Vec3::new(0.28, -0.96 * side_sign, 0.0).normalize()
+        } else {
+            Vec3::new(0.0, side_sign, 0.0)
+        };
+        let eval_backoff = |backoff_rad: f32| -> (f32, [Quat; 4]) {
+            let mut pos = Vec3::new(
+                spec.base_pos_l.x * side_sign,
+                spec.base_pos_l.y,
+                spec.base_pos_l.z,
+            ) * scale;
+            let mut accum = Quat::IDENTITY;
+            let mut min_clear = f32::INFINITY;
+            let mut quats = base_quats;
+            for k in 0..num_bones {
+                if digit_idx > 0 && num_bones == 4 && k == 0 {
+                    // Rigid palm metacarpal (`Finger*0`) sits inside the palm; propagate its
+                    // rotation without advancing from the MCP knuckle or colliding with the prop.
+                    let q_k = base_quats[0];
+                    quats[0] = q_k;
+                    accum = (accum * q_k).normalize();
+                    continue;
+                }
+                let delta_q = if backoff_rad > 1e-6 && weights[k] > 1e-4 {
+                    Quat::from_axis_angle(flex_axis, -backoff_rad * weights[k])
+                } else {
+                    Quat::IDENTITY
+                };
+                let q_k = (base_quats[k] * delta_q).normalize();
+                quats[k] = q_k;
+                accum = (accum * q_k).normalize();
+                let (raw_seg_l, r) = if digit_idx > 0 && num_bones == 4 {
+                    match k {
+                        1 => (spec.seg_vecs_l[0], spec.phalanx_radii_m[0] * scale),
+                        2 => (spec.seg_vecs_l[1], spec.phalanx_radii_m[1] * scale),
+                        _ => (
+                            spec.seg_vecs_l[2] + spec.seg_vecs_l[3],
+                            spec.phalanx_radii_m[2] * scale,
+                        ),
+                    }
+                } else if num_bones == 3 && digit_idx > 0 && k == 2 {
+                    (
+                        spec.seg_vecs_l[2] + spec.seg_vecs_l[3],
+                        spec.phalanx_radii_m[k] * scale,
+                    )
+                } else {
+                    (spec.seg_vecs_l[k], spec.phalanx_radii_m[k] * scale)
+                };
+                let seg = Vec3::new(raw_seg_l.x * side_sign, raw_seg_l.y, raw_seg_l.z) * scale;
+                let next_pos = pos + accum * seg;
+                let mid = pos.lerp(next_pos, 0.5);
+                let c_mid = sdf.signed_distance(mid) - r;
+                let c_end = sdf.signed_distance(next_pos) - r;
+                min_clear = min_clear.min(c_mid).min(c_end);
+                pos = next_pos;
+            }
+            (min_clear, quats)
+        };
+
+        let allowed_overlap_m = (0.0015 * scale).max(0.0012 * params.pressure * scale);
+        let (base_clear, _) = eval_backoff(0.0);
+        if base_clear >= -allowed_overlap_m {
+            // Artist-authored digit already clears the prop surface (within soft skin-pad tolerance)
+            // -> leave 100% untouched!
+            continue;
+        }
+        // Bisect minimum outward uncurl within `[0, 15°]` to resolve surface penetration.
+        let mut lo = 0.0_f32;
+        let mut hi = max_clamp_rad;
+        for _ in 0..8 {
+            let mid = 0.5 * (lo + hi);
+            let (c, _) = eval_backoff(mid);
+            if c >= -allowed_overlap_m {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        let (_, clamped_quats) = eval_backoff(hi);
+        clamped_digits += 1;
+        max_applied_deg = max_applied_deg.max(hi.to_degrees());
+        for k in 0..num_bones {
+            if weights[k] <= 1e-4 {
+                continue;
+            }
+            clamped_overrides.push(BonePoseOverride {
+                bone_id: bone_ids[k],
+                local_translation: None,
+                local_rotation: Some(clamped_quats[k].to_array()),
+                local_scale: None,
+                weight: 1.0,
+            });
+        }
+    }
+
+    (clamped_overrides, clamped_digits, max_applied_deg)
+}
+
 /// Returns `Some(HandSide)` if `bone_id` belongs to a canonical left or right finger/thumb chain.
 pub fn finger_bone_hand_side(bone_id: u16) -> Option<HandSide> {
     for spec in &DIGIT_SPECS {

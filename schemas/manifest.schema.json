@@ -28,8 +28,8 @@
   "properties": {
     "schema_version": {
       "type": "integer",
-      "const": 1,
-      "description": "Manifest schema version."
+      "enum": [1, 2],
+      "description": "Manifest schema version (1 = legacy, 2 = per-role postures + body-owned semantic contacts)."
     },
     "pack": {
       "type": "object",
@@ -716,6 +716,45 @@
         }
       }
     },
+    "AnchorSlotKind": {
+      "type": "string",
+      "enum": ["open_ground", "on_surface", "adjacent_floor"]
+    },
+    "RolePostureSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["posture"],
+      "properties": {
+        "posture": { "$ref": "#/$defs/PostureState" },
+        "anchor_slot": { "$ref": "#/$defs/AnchorSlotKind", "default": "open_ground" },
+        "surface_offset_m": { "type": "number", "default": 0.0 },
+        "facing_override_deg": { "type": "number", "minimum": -360.0, "maximum": 360.0 }
+      }
+    },
+    "SemanticContactKind": {
+      "type": "string",
+      "enum": ["corridor_align", "surface_wrap", "kiss", "grip", "tether"]
+    },
+    "SemanticContactSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source_role", "target_role", "kind", "source_socket", "target_socket"],
+      "properties": {
+        "source_role": { "type": "string", "pattern": "^[a-z0-9_]+$" },
+        "target_role": { "type": "string", "pattern": "^[a-z0-9_]+$" },
+        "kind": { "$ref": "#/$defs/SemanticContactKind" },
+        "source_socket": { "type": "string", "minLength": 1 },
+        "target_socket": { "type": "string", "minLength": 1 },
+        "candidate_targets": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "default": []
+        },
+        "max_cone_deg": { "type": "number", "minimum": 0.0, "maximum": 180.0 },
+        "min_depth_m": { "type": "number" },
+        "max_depth_m": { "type": "number" }
+      }
+    },
     "NodeSpec": {
       "type": "object",
       "additionalProperties": false,
@@ -726,6 +765,12 @@
         "looping": { "type": "boolean", "default": false },
         "posture_in": { "$ref": "#/$defs/PostureState" },
         "posture_out": { "$ref": "#/$defs/PostureState" },
+        "postures": {
+          "type": "object",
+          "propertyNames": { "pattern": "^[a-z0-9_]+$" },
+          "additionalProperties": { "$ref": "#/$defs/RolePostureSpec" },
+          "default": {}
+        },
         "euphoria_stiffness": {
           "type": "object",
           "propertyNames": { "pattern": "^[a-z0-9_]+$" },
@@ -737,6 +782,12 @@
           "type": "array",
           "description": "Additional simultaneous contact anchors evaluated alongside `contact_anchor`.",
           "items": { "$ref": "#/$defs/ContactAnchorSpec" },
+          "default": []
+        },
+        "contacts": {
+          "type": "array",
+          "description": "Slim schema_version = 2 semantic contact intents resolved via the Actor Body Contract.",
+          "items": { "$ref": "#/$defs/SemanticContactSpec" },
           "default": []
         },
         "contact_profile": {

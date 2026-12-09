@@ -1,4 +1,4 @@
-schema_version = 1
+schema_version = 2
 
 [pack]
 id = "backlot.poc.floss"
@@ -64,8 +64,10 @@ max_knee_flex_deg = 48.0
 id = "floss_loop"
 duration_sec = 2.667
 looping = true
-posture_in = "standing"
-posture_out = "standing"
+
+  [scenes.nodes.postures.initiator]
+  posture = "standing"
+  anchor_slot = "open_ground"
 
   [[scenes.nodes.clips]]
   role = "initiator"

@@ -9346,6 +9346,7 @@ impl Rage9NativeOps for Win32Rage9Ops {
         let mut pre_skin_writes = Vec::new();
         let mut post_facial_writes = Vec::new();
         let mut layer_batch = CrSkeletonWriteBatch::new();
+        let is_pre_expr_ik = backlot_bridge::is_pre_expr_ik_clip_hash(clip_hash);
         let non_facial_pass = if backlot_bridge::is_closed_loop_procedural_clip_hash(clip_hash) {
             CrSkeletonPassOrder::PostBasePoseProcedural
         } else {
@@ -9385,21 +9386,27 @@ impl Rage9NativeOps for Win32Rage9Ops {
                     .or_else(|| bone_id_to_name(ov.bone_id));
 
                 // Preserve native cloth/muscle/helper physics bones matching data-driven
-                // `physics_bone_prefixes` unless explicitly driven in `explicitly_driven_physics_bones`.
-                if let Some(name) = bone_name {
-                    let preserve = should_preserve_physics_bone_with_prefixes(
-                        name,
-                        &self.physics_bone_prefixes,
-                        &self.explicitly_driven_physics_bones,
-                        ov.bone_id,
-                    ) && should_preserve_physics_bone_with_prefixes(
-                        name,
-                        &self.physics_bone_prefixes,
-                        &self.explicitly_driven_physics_bones,
-                        live_bone.engine_bone_id,
-                    );
-                    if preserve {
-                        continue;
+                // `physics_bone_prefixes` unless explicitly driven in `explicitly_driven_physics_bones`
+                // — EXCEPT canonical palm prop-attachment sockets (`PH_L_Hand` / `PH_R_Hand`) driven
+                // by `PRE_EXPR_IK` to zero native cowboy/idle socket twist off IK-solved hands.
+                let admit_pre_expr_prop_socket = is_pre_expr_ik
+                    && backlot_bridge::bones::is_canonical_prop_socket(ov.bone_id);
+                if !admit_pre_expr_prop_socket {
+                    if let Some(name) = bone_name {
+                        let preserve = should_preserve_physics_bone_with_prefixes(
+                            name,
+                            &self.physics_bone_prefixes,
+                            &self.explicitly_driven_physics_bones,
+                            ov.bone_id,
+                        ) && should_preserve_physics_bone_with_prefixes(
+                            name,
+                            &self.physics_bone_prefixes,
+                            &self.explicitly_driven_physics_bones,
+                            live_bone.engine_bone_id,
+                        );
+                        if preserve {
+                            continue;
+                        }
                     }
                 }
 
@@ -9601,14 +9608,18 @@ impl Rage9NativeOps for Win32Rage9Ops {
                     .get(&ov.bone_id)
                     .map(String::as_str)
                     .or_else(|| bone_id_to_name(ov.bone_id));
-                if let Some(name) = bone_name {
-                    if should_preserve_physics_bone_with_prefixes(
-                        name,
-                        &self.physics_bone_prefixes,
-                        &self.explicitly_driven_physics_bones,
-                        ov.bone_id,
-                    ) {
-                        continue;
+                let admit_pre_expr_prop_socket = is_pre_expr_ik
+                    && backlot_bridge::bones::is_canonical_prop_socket(ov.bone_id);
+                if !admit_pre_expr_prop_socket {
+                    if let Some(name) = bone_name {
+                        if should_preserve_physics_bone_with_prefixes(
+                            name,
+                            &self.physics_bone_prefixes,
+                            &self.explicitly_driven_physics_bones,
+                            ov.bone_id,
+                        ) {
+                            continue;
+                        }
                     }
                 }
                 let mat = CrBoneMatrix3x4::from_transform_pod(TransformPod {
@@ -19853,6 +19864,15 @@ mod tests {
                 local_scale: None,
                 weight: 1.0,
             },
+            // Neutral palm prop socket (`PH_R_Hand`) must pass through the `PH_*` physics filter
+            // when driven by `PRE_EXPR_IK` so native idle twist never skews held props.
+            BonePoseOverride {
+                bone_id: backlot_bridge::bones::PH_R_HAND,
+                local_translation: None,
+                local_rotation: Some([0.0, 0.0, 0.0, 1.0]),
+                local_scale: None,
+                weight: 1.0,
+            },
         ];
         ops.apply_bone_pose_overrides(
             actor,
@@ -19883,6 +19903,22 @@ mod tests {
         assert!(
             pre_skin_priorities.windows(2).all(|w| w[0] <= w[1]),
             "PRE_EXPR_IK (18) must sort strictly after base clip (10)"
+        );
+        let ph_r_idx = ops
+            .live_skeleton_cache
+            .get(&77)
+            .expect("cached skeleton")
+            .resolve_bone(backlot_bridge::bones::PH_R_HAND, &ops.bone_map)
+            .expect("PH_R_Hand bone present in synthetic skeleton")
+            .bone_index;
+        let pre_expr_layer = ov
+            .resolved_layers
+            .iter()
+            .find(|l| l.pass == CrSkeletonPassOrder::PostAnimPreSkinning && l.priority == 18)
+            .expect("PRE_EXPR_IK layer published");
+        assert!(
+            pre_expr_layer.writes.iter().any(|w| w.bone_index == ph_r_idx),
+            "PRE_EXPR_IK must admit canonical PH_R_Hand prop socket (idx={ph_r_idx}) through PH_* filter"
         );
         assert!(
             ov.live_six_dof_effectors[LimbSlot::RightHand as usize].is_none(),

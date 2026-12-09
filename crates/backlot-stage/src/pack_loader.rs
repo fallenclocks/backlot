@@ -10,7 +10,7 @@ use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    linter::{lint_manifest_with_externals, LintSeverity},
+    linter::{discover_pack_body_profile_sockets, lint_manifest_with_externals, LintSeverity},
     manifest::{parse_manifest_toml, PackManifest},
 };
 
@@ -389,14 +389,19 @@ pub fn load_packs_from_dir(dir: &Path) -> Result<LoadedPackSet, Vec<PackLoadIssu
     let mut accumulated_sockets: BTreeSet<String> = BTreeSet::new();
     let mut lint_issues = Vec::new();
     for manifest in &sorted {
-        let path_str = id_to_path
-            .get(&manifest.pack.id)
-            .map(|p| p.display().to_string());
+        let pack_path = id_to_path.get(&manifest.pack.id);
+        let path_str = pack_path.map(|p| p.display().to_string());
+        let bp_sockets = pack_path
+            .and_then(|p| p.parent())
+            .map(discover_pack_body_profile_sockets)
+            .unwrap_or_default();
+        let mut effective_sockets = accumulated_sockets.clone();
+        effective_sockets.extend(bp_sockets.iter().cloned());
         for li in lint_manifest_with_externals(
             manifest,
             &accumulated_masks,
             &accumulated_profiles,
-            &accumulated_sockets,
+            &effective_sockets,
         ) {
             if li.severity == LintSeverity::Error {
                 lint_issues.push(PackLoadIssue {
@@ -421,6 +426,20 @@ pub fn load_packs_from_dir(dir: &Path) -> Result<LoadedPackSet, Vec<PackLoadIssu
                 accumulated_sockets.insert(format!("{}:{socket_name}", manifest.pack.id));
             }
             accumulated_sockets.insert(socket_name.clone());
+        }
+        for socket_name in bp_sockets {
+            if !socket_name.contains(':') {
+                accumulated_sockets.insert(format!("{}:{socket_name}", manifest.pack.id));
+            }
+            accumulated_sockets.insert(socket_name);
+        }
+        for bp in &manifest.body_profiles {
+            for socket_name in bp.sockets.keys() {
+                if !socket_name.contains(':') {
+                    accumulated_sockets.insert(format!("{}:{socket_name}", manifest.pack.id));
+                }
+                accumulated_sockets.insert(socket_name.clone());
+            }
         }
     }
 
@@ -712,12 +731,18 @@ pub fn load_packs_quarantined(dir: &Path) -> Result<QuarantinedPackSet, PackLoad
         for id in &ordered_ids {
             if let Some((path, manifest)) = candidates.get(id) {
                 let path_str = path.display().to_string();
+                let bp_sockets = path
+                    .parent()
+                    .map(discover_pack_body_profile_sockets)
+                    .unwrap_or_default();
+                let mut effective_sockets = accumulated_sockets.clone();
+                effective_sockets.extend(bp_sockets.iter().cloned());
                 let mut err_issues = Vec::new();
                 for li in lint_manifest_with_externals(
                     manifest,
                     &accumulated_masks,
                     &accumulated_profiles,
-                    &accumulated_sockets,
+                    &effective_sockets,
                 ) {
                     if li.severity == LintSeverity::Error {
                         err_issues.push(PackLoadIssue {
@@ -745,6 +770,21 @@ pub fn load_packs_quarantined(dir: &Path) -> Result<QuarantinedPackSet, PackLoad
                             accumulated_sockets.insert(format!("{}:{socket_name}", manifest.pack.id));
                         }
                         accumulated_sockets.insert(socket_name.clone());
+                    }
+                    for socket_name in bp_sockets {
+                        if !socket_name.contains(':') {
+                            accumulated_sockets.insert(format!("{}:{socket_name}", manifest.pack.id));
+                        }
+                        accumulated_sockets.insert(socket_name);
+                    }
+                    for bp in &manifest.body_profiles {
+                        for socket_name in bp.sockets.keys() {
+                            if !socket_name.contains(':') {
+                                accumulated_sockets
+                                    .insert(format!("{}:{socket_name}", manifest.pack.id));
+                            }
+                            accumulated_sockets.insert(socket_name.clone());
+                        }
                     }
                 }
             }

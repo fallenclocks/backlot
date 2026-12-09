@@ -344,37 +344,68 @@ struct ZoneEnvelope {
     count: u32,
     min_x: f32,
     max_x: f32,
-    max_ant_y: f32,
-    max_post_y: f32,
+    min_y: f32,
+    max_y: f32,
+    max_single_depth_y: f32,
 }
 
 impl ZoneEnvelope {
-    fn include(&mut self, c: &RagdollCapsule) {
+    fn include(&mut self, c: &RagdollCapsule, ref_x: f32, ref_y: f32) {
         let ex = c.half_height_m * c.axis_local[0].abs() + c.radius_m;
         let ey = c.half_height_m * c.axis_local[1].abs() + c.radius_m;
-        let x0 = c.center_local[0] - ex;
-        let x1 = c.center_local[0] + ex;
-        // RAGE character object space: `+Y` anterior (front), `-Y` posterior (rear).
-        let ant = (c.center_local[1] + ey).max(0.0);
-        let post = (-c.center_local[1] + ey).max(0.0);
+        let cx = c.center_local[0] - ref_x;
+        let cy = c.center_local[1] - ref_y;
+        let x0 = cx - ex;
+        let x1 = cx + ex;
+        let y0 = cy - ey;
+        let y1 = cy + ey;
+        let single_depth_y = 2.0 * ey;
         if self.count == 0 {
             self.min_x = x0;
             self.max_x = x1;
-            self.max_ant_y = ant;
-            self.max_post_y = post;
+            self.min_y = y0;
+            self.max_y = y1;
+            self.max_single_depth_y = single_depth_y;
         } else {
             self.min_x = self.min_x.min(x0);
             self.max_x = self.max_x.max(x1);
-            self.max_ant_y = self.max_ant_y.max(ant);
-            self.max_post_y = self.max_post_y.max(post);
+            self.min_y = self.min_y.min(y0);
+            self.max_y = self.max_y.max(y1);
+            self.max_single_depth_y = self.max_single_depth_y.max(single_depth_y);
         }
         self.count += 1;
     }
 
+    /// Translation-invariant lateral span of the zone.
     fn width_m(&self) -> f32 {
-        let span = (self.max_x - self.min_x).max(0.0);
-        let sym = 2.0 * self.min_x.abs().max(self.max_x.abs());
-        span.max(sym)
+        (self.max_x - self.min_x).max(0.0)
+    }
+
+    /// Translation-invariant anterior (`+Y`) and posterior (`-Y`) extents whose sum never exceeds
+    /// the true physical front-to-back capsule thickness, even when live
+    /// `fragCacheEntry::m_CurrentMatrices` are shifted or hunched/staggered in `phInst` space.
+    fn ant_post_m(&self) -> (f32, f32) {
+        let raw_span_y = (self.max_y - self.min_y).max(0.08);
+        // Prevent two slouched/staggered spine capsules inside the same height band from adding
+        // their forward lean offset into an artificial barrel-chest depth.
+        let max_phys_span_y = (self.max_single_depth_y.max(0.08) * 1.15).max(0.08);
+        let span_y = raw_span_y.min(max_phys_span_y);
+        let y_ref = 0.0_f32.clamp(self.min_y + 0.25 * raw_span_y, self.max_y - 0.25 * raw_span_y);
+        let ant_frac = ((self.max_y - y_ref) / raw_span_y).clamp(0.20, 0.80);
+        (span_y * ant_frac, span_y * (1.0 - ant_frac))
+    }
+}
+
+fn median_f32(vals: &mut [f32]) -> f32 {
+    if vals.is_empty() {
+        return 0.0;
+    }
+    vals.sort_by(f32::total_cmp);
+    let mid = vals.len() / 2;
+    if vals.len() % 2 == 1 {
+        vals[mid]
+    } else {
+        0.5 * (vals[mid - 1] + vals[mid])
     }
 }
 
@@ -399,7 +430,8 @@ pub fn calibrate_skeleton_metrics_from_capsules(
 ) -> SkeletonMetrics {
     let mut min_z = f32::INFINITY;
     let mut max_z = f32::NEG_INFINITY;
-    let mut valid_count = 0usize;
+    let mut xs: Vec<f32> = Vec::with_capacity(capsules.len());
+    let mut ys: Vec<f32> = Vec::with_capacity(capsules.len());
 
     for c in capsules {
         if !c.is_valid() {
@@ -408,13 +440,27 @@ pub fn calibrate_skeleton_metrics_from_capsules(
         let ez = c.half_height_m * c.axis_local[2].abs() + c.radius_m;
         min_z = min_z.min(c.center_local[2] - ez);
         max_z = max_z.max(c.center_local[2] + ez);
-        valid_count += 1;
+        xs.push(c.center_local[0]);
+        ys.push(c.center_local[1]);
     }
-    if valid_count == 0 || !min_z.is_finite() || !max_z.is_finite() {
+    if xs.is_empty() || !min_z.is_finite() || !max_z.is_finite() {
         return base;
     }
 
-    let span_z = (max_z - min_z).max(0.60);
+    let raw_span_z = max_z - min_z;
+    // Posture guard: full-body sitting/crouching/prone NPCs (`>= 6` capsules) have collapsed
+    // vertical ragdoll spans and forward-folded limbs; never corrupt cached standing
+    // `SkeletonMetrics` from non-upright poses (while still permitting minimal torso-only fixtures).
+    if xs.len() >= 6 && base.shoulder_height_mm > 0 {
+        let expected_upright_m = (f32::from(base.shoulder_height_mm) / 1000.0) * 1.22;
+        if raw_span_z < 0.72 * expected_upright_m {
+            return base;
+        }
+    }
+
+    let ref_x = median_f32(&mut xs);
+    let ref_y = median_f32(&mut ys);
+    let span_z = raw_span_z.max(0.60);
     let mut pelvis_env = ZoneEnvelope::default();
     let mut belly_env = ZoneEnvelope::default();
     let mut chest_env = ZoneEnvelope::default();
@@ -429,26 +475,27 @@ pub fn calibrate_skeleton_metrics_from_capsules(
             continue;
         }
         let h_frac = ((c.center_local[2] - min_z) / span_z).clamp(0.0, 1.0);
-        let abs_x = c.center_local[0].abs();
+        let abs_x = (c.center_local[0] - ref_x).abs();
 
-        // Central torso stack (`|x| < 0.13 m`).
-        if abs_x < 0.13 {
+        // Central torso stack (`|x - ref_x| < 0.13 m`, radius `>= 75 mm` so crossed forearms,
+        // hands, or weapon straps in front of the chest never pollute torso depth).
+        if abs_x < 0.13 && c.radius_m >= 0.075 {
             if (0.44..=0.57).contains(&h_frac) {
-                pelvis_env.include(c);
+                pelvis_env.include(c, ref_x, ref_y);
             } else if h_frac > 0.57 && h_frac <= 0.68 {
-                belly_env.include(c);
+                belly_env.include(c, ref_x, ref_y);
             } else if h_frac > 0.68 && h_frac <= 0.84 {
-                chest_env.include(c);
+                chest_env.include(c, ref_x, ref_y);
             }
         }
 
-        // Thigh capsules (`0.05 <= |x| <= 0.24`, lower-mid height).
+        // Thigh capsules (`0.05 <= |x - ref_x| <= 0.24`, lower-mid height).
         if (0.05..=0.24).contains(&abs_x) && (0.24..=0.47).contains(&h_frac) {
             thigh_r_sum += c.radius_m;
             thigh_r_cnt += 1;
         }
 
-        // Upper-arm / forearm capsules (`|x| >= 0.16`, upper torso height).
+        // Upper-arm / forearm capsules (`|x - ref_x| >= 0.16`, upper torso height).
         if abs_x >= 0.16 && (0.48..=0.84).contains(&h_frac) {
             arm_r_sum += c.radius_m;
             arm_r_cnt += 1;
@@ -459,24 +506,27 @@ pub fn calibrate_skeleton_metrics_from_capsules(
     let mut modified = false;
 
     if chest_env.count > 0 {
-        out.chest_anterior_mm = meters_to_q5_mm(chest_env.max_ant_y, 40, 320);
-        out.chest_posterior_mm = meters_to_q5_mm(chest_env.max_post_y, 40, 260);
+        let (ant_m, post_m) = chest_env.ant_post_m();
+        out.chest_anterior_mm = meters_to_q5_mm(ant_m, 40, 320);
+        out.chest_posterior_mm = meters_to_q5_mm(post_m, 40, 260);
         out.chest_depth_mm = out.chest_anterior_mm.saturating_add(out.chest_posterior_mm);
         out.chest_width_mm = meters_to_q5_mm(chest_env.width_m(), 180, 620);
         modified = true;
     }
 
     if belly_env.count > 0 {
-        out.belly_anterior_mm = meters_to_q5_mm(belly_env.max_ant_y, 40, 360);
-        out.belly_posterior_mm = meters_to_q5_mm(belly_env.max_post_y, 40, 260);
+        let (ant_m, post_m) = belly_env.ant_post_m();
+        out.belly_anterior_mm = meters_to_q5_mm(ant_m, 40, 360);
+        out.belly_posterior_mm = meters_to_q5_mm(post_m, 40, 260);
         out.belly_depth_mm = out.belly_anterior_mm.saturating_add(out.belly_posterior_mm);
         out.waist_width_mm = meters_to_q5_mm(belly_env.width_m(), 160, 640);
         modified = true;
     }
 
     if pelvis_env.count > 0 {
-        out.pelvis_anterior_mm = meters_to_q5_mm(pelvis_env.max_ant_y, 40, 300);
-        out.pelvis_posterior_mm = meters_to_q5_mm(pelvis_env.max_post_y, 45, 320);
+        let (ant_m, post_m) = pelvis_env.ant_post_m();
+        out.pelvis_anterior_mm = meters_to_q5_mm(ant_m, 40, 300);
+        out.pelvis_posterior_mm = meters_to_q5_mm(post_m, 45, 320);
         out.pelvis_depth_mm = out.pelvis_anterior_mm.saturating_add(out.pelvis_posterior_mm);
         out.hip_width_mm = meters_to_q5_mm(pelvis_env.width_m(), 180, 620);
         modified = true;
@@ -600,5 +650,72 @@ mod tests {
         assert_eq!(calibrated.torso_depth_mm, 290);
         assert_eq!(calibrated.chest_anterior_mm % 5, 0);
         assert_eq!(calibrated.belly_anterior_mm % 5, 0);
+    }
+
+    #[test]
+    fn shifted_and_sitting_capsules_preserve_true_depth_without_phantom_inflation() {
+        let base = SkeletonMetrics::preset_average();
+        let slim_standing = vec![
+            mk_capsule(0, [-0.10, 0.0, -0.72], [0.0, 0.0, 1.0], 0.05, 0.13),
+            mk_capsule(1, [0.10, 0.0, -0.72], [0.0, 0.0, 1.0], 0.05, 0.13),
+            mk_capsule(2, [0.0, 0.0, 0.72], [0.0, 0.0, 1.0], 0.10, 0.03),
+            mk_capsule(3, [0.0, 0.0, 0.00], [1.0, 0.0, 0.0], 0.105, 0.09),
+            mk_capsule(4, [0.0, 0.0, 0.19], [1.0, 0.0, 0.0], 0.105, 0.08),
+            mk_capsule(5, [0.0, 0.0, 0.41], [1.0, 0.0, 0.0], 0.110, 0.09),
+            mk_capsule(6, [-0.10, 0.0, -0.27], [0.0, 0.0, 1.0], 0.08, 0.14),
+            mk_capsule(7, [0.10, 0.0, -0.27], [0.0, 0.0, 1.0], 0.08, 0.14),
+            mk_capsule(8, [-0.22, 0.0, 0.29], [0.0, 0.0, 1.0], 0.05, 0.12),
+            mk_capsule(9, [0.22, 0.0, 0.29], [0.0, 0.0, 1.0], 0.05, 0.12),
+        ];
+        // Reproduces live RDR2 `fragCacheEntry::m_CurrentMatrices` shifted `+24 cm` in Y and `+6 cm`
+        // in X inside `phInst` space: previously inflated `belly_depth_mm` from 210 mm to 375+ mm.
+        let shifted: Vec<RagdollCapsule> = slim_standing
+            .iter()
+            .map(|c| {
+                let mut sc = *c;
+                sc.center_local[0] += 0.06;
+                sc.center_local[1] += 0.24;
+                sc
+            })
+            .collect();
+
+        let cal_centered = calibrate_skeleton_metrics_from_capsules(base, &slim_standing);
+        let cal_shifted = calibrate_skeleton_metrics_from_capsules(base, &shifted);
+        assert_eq!(cal_shifted.chest_depth_mm, cal_centered.chest_depth_mm);
+        assert_eq!(cal_shifted.belly_depth_mm, cal_centered.belly_depth_mm);
+        assert_eq!(cal_shifted.pelvis_depth_mm, cal_centered.pelvis_depth_mm);
+        assert_eq!(cal_shifted.chest_width_mm, cal_centered.chest_width_mm);
+        assert_eq!(cal_shifted.waist_width_mm, cal_centered.waist_width_mm);
+        assert_eq!(cal_shifted.hip_width_mm, cal_centered.hip_width_mm);
+        assert!(
+            cal_shifted.belly_depth_mm <= 220,
+            "shifted slim ped must stay <= 220 mm, got {}",
+            cal_shifted.belly_depth_mm
+        );
+
+        // Sitting NPC (collapsed vertical span ~1.05 m vs 1.78 m upright): preserve base untouched.
+        let sitting: Vec<RagdollCapsule> = slim_standing
+            .iter()
+            .map(|c| {
+                let mut sc = *c;
+                sc.center_local[2] *= 0.55;
+                sc.center_local[1] += 0.20;
+                sc
+            })
+            .collect();
+        assert_eq!(calibrate_skeleton_metrics_from_capsules(base, &sitting), base);
+
+        // Crossed forearm in front of chest (`radius = 0.045 < 0.075`) + staggered hunched upper
+        // spine capsules (`cy = -0.07` & `+0.07`): must NOT inflate `chest_depth_mm` to 385 mm!
+        let mut hunched_crossed = slim_standing.clone();
+        hunched_crossed.push(mk_capsule(10, [0.02, 0.22, 0.42], [1.0, 0.0, 0.0], 0.045, 0.12));
+        hunched_crossed.push(mk_capsule(11, [0.0, -0.07, 0.36], [1.0, 0.0, 0.0], 0.110, 0.09));
+        hunched_crossed.push(mk_capsule(12, [0.0, 0.07, 0.46], [1.0, 0.0, 0.0], 0.110, 0.09));
+        let cal_hunched = calibrate_skeleton_metrics_from_capsules(base, &hunched_crossed);
+        assert!(
+            cal_hunched.chest_depth_mm <= 265,
+            "crossed forearms and hunched spine must not inflate chest_depth_mm, got {}",
+            cal_hunched.chest_depth_mm
+        );
     }
 }
