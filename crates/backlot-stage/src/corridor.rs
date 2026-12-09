@@ -892,8 +892,6 @@ pub struct CorridorHysteresisState {
     pub smoothed_coop_sec_rot: Option<[f32; 4]>,
     /// Previous smoothed additive local rotation applied to cooperative primary bone (`Head`/`Pelvis`).
     pub smoothed_coop_pri_rot: Option<[f32; 4]>,
-    /// Previous smoothed additive local rotation applied to whole-body spine lean (`SKEL_Spine2`).
-    pub smoothed_wb_spine2_rot: Option<[f32; 4]>,
     /// Explicit capture/engagement hysteresis state (`Missed` -> `Approaching` -> `Engaged` -> `Disengaged`).
     pub capture_state: CorridorCaptureState,
 }

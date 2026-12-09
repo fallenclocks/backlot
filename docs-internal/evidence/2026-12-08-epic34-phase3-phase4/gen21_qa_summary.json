@@ -1,0 +1,417 @@
+{
+  "date": "2026-12-08",
+  "core_gen": 21,
+  "scenario": "backlot.poc.tonic-care:tonic_care_feed",
+  "evaluation": "10/10 Epic #17 gates PASS (--strict)",
+  "camera_angle": "closeup",
+  "fps": 20,
+  "duration_sec": 6,
+  "capture_backend": "dx12_readback",
+  "capture_stats": {
+    "active": false,
+    "done": true,
+    "session_id": 1,
+    "out_dir": "C:\\Users\\dnhes\\.gemini\\antigravity\\brain\\86990a3f-c5e1-4a17-a396-5fd2fdd46adc\\scratch\\phase3_gen21_closeup\\_frames",
+    "target_frames": 120,
+    "target_fps": 20,
+    "max_width": 960,
+    "captured_frames": 120,
+    "written_frames": 120,
+    "dropped_frames": 0,
+    "width": 960,
+    "height": 540,
+    "backend": "dx12_readback"
+  },
+  "metrics": {
+    "prop_tip_to_mouth_error_mm": 9.71,
+    "prop_tip_to_mouth_mean_mm": 9.71,
+    "prop_tip_to_mouth_p95_mm": 19.51,
+    "prop_tip_to_mouth_max_mm": 19.51,
+    "prop_grip_to_ph_hand_error_mm": 3.06,
+    "prop_axis_to_ph_hand_mm": 37.06,
+    "contact_sample_count": 10,
+    "lip_source": "native_facial_bones",
+    "active_curled_fingers": 19,
+    "invalid_facial_bindings": 0,
+    "facial_max_scale_deviation": 0,
+    "max_terrain_clearance_error_mm": 2.21,
+    "obstacle_clip_count": 0,
+    "seh_fault_count": 0,
+    "wrist_clamped_frames": 0,
+    "max_elbow_twist_deg": 0,
+    "pre_ik_vs_post_ik_err_mm": 3.12
+  },
+  "ph_r_hand_socket": {
+    "bone_index": 329,
+    "in_active_layer_bone_indices": true,
+    "local_rot": [
+      0.0,
+      0.0,
+      -1e-06,
+      1.0
+    ],
+    "local_rot_angle_deg": 0.0
+  },
+  "probe_samples": [
+    {
+      "ok": true,
+      "target_raw": 345138,
+      "prop_tip_to_mouth_error_mm": 9.44,
+      "prop_grip_to_ph_hand_error_mm": 3.07,
+      "prop_axis_to_ph_hand_mm": 37.07,
+      "lip_source": "native_facial_bones",
+      "prop_pos": [
+        -138.8805,
+        -16.9827,
+        96.4002
+      ],
+      "prop_rot": [
+        -62.89,
+        167.51,
+        -49.6
+      ],
+      "prop_tip_world": [
+        -138.9943,
+        -17.1414,
+        96.3032
+      ],
+      "mouth_world": [
+        -138.9768,
+        -17.1157,
+        96.3082
+      ],
+      "ph_hand_world": [
+        -138.9093,
+        -17.0315,
+        96.3312
+      ],
+      "prop_tip_raw_3d_mm": 31.49,
+      "prop_axial_depth_mm": 30.05,
+      "prop_radial_error_mm": 9.44
+    },
+    {
+      "ok": true,
+      "target_raw": 345138,
+      "prop_tip_to_mouth_error_mm": 6.04,
+      "prop_grip_to_ph_hand_error_mm": 3.06,
+      "prop_axis_to_ph_hand_mm": 37.06,
+      "lip_source": "native_facial_bones",
+      "prop_pos": [
+        -138.9056,
+        -17.0498,
+        96.4483
+      ],
+      "prop_rot": [
+        -48.42,
+        164.37,
+        -61.38
+      ],
+      "prop_tip_world": [
+        -139.0153,
+        -17.1766,
+        96.309
+      ],
+      "mouth_world": [
+        -138.9905,
+        -17.1467,
+        96.3334
+      ],
+      "ph_hand_world": [
+        -138.9243,
+        -17.086,
+        96.3688
+      ],
+      "prop_tip_raw_3d_mm": 45.86,
+      "prop_axial_depth_mm": 45.46,
+      "prop_radial_error_mm": 6.04
+    },
+    {
+      "ok": true,
+      "target_raw": 345138,
+      "prop_tip_to_mouth_error_mm": 12.92,
+      "prop_grip_to_ph_hand_error_mm": 3.06,
+      "prop_axis_to_ph_hand_mm": 37.06,
+      "lip_source": "native_facial_bones",
+      "prop_pos": [
+        -138.8805,
+        -16.9975,
+        96.4214
+      ],
+      "prop_rot": [
+        -53.98,
+        153.89,
+        -67.27
+      ],
+      "prop_tip_world": [
+        -138.9894,
+        -17.1471,
+        96.3063
+      ],
+      "mouth_world": [
+        -138.9629,
+        -17.1112,
+        96.3189
+      ],
+      "ph_hand_world": [
+        -138.9003,
+        -17.0455,
+        96.3488
+      ],
+      "prop_tip_raw_3d_mm": 46.34,
+      "prop_axial_depth_mm": 44.5,
+      "prop_radial_error_mm": 12.92
+    },
+    {
+      "ok": true,
+      "target_raw": 345138,
+      "prop_tip_to_mouth_error_mm": 9.05,
+      "prop_grip_to_ph_hand_error_mm": 3.06,
+      "prop_axis_to_ph_hand_mm": 37.06,
+      "lip_source": "native_facial_bones",
+      "prop_pos": [
+        -138.8527,
+        -16.9404,
+        96.3889
+      ],
+      "prop_rot": [
+        -67.29,
+        158.53,
+        -57.6
+      ],
+      "prop_tip_world": [
+        -138.9679,
+        -17.108,
+        96.3105
+      ],
+      "mouth_world": [
+        -138.9546,
+        -17.1034,
+        96.311
+      ],
+      "ph_hand_world": [
+        -138.8828,
+        -16.9958,
+        96.3257
+      ],
+      "prop_tip_raw_3d_mm": 14.08,
+      "prop_axial_depth_mm": 10.79,
+      "prop_radial_error_mm": 9.05
+    },
+    {
+      "ok": true,
+      "target_raw": 345138,
+      "prop_tip_to_mouth_error_mm": 4.72,
+      "prop_grip_to_ph_hand_error_mm": 3.06,
+      "prop_axis_to_ph_hand_mm": 37.06,
+      "lip_source": "native_facial_bones",
+      "prop_pos": [
+        -138.851,
+        -16.9445,
+        96.3866
+      ],
+      "prop_rot": [
+        -68.97,
+        162.62,
+        -52.19
+      ],
+      "prop_tip_world": [
+        -138.9645,
+        -17.115,
+        96.3119
+      ],
+      "mouth_world": [
+        -138.9574,
+        -17.1102,
+        96.3111
+      ],
+      "ph_hand_world": [
+        -138.882,
+        -17.0005,
+        96.3243
+      ],
+      "prop_tip_raw_3d_mm": 8.59,
+      "prop_axial_depth_mm": 7.18,
+      "prop_radial_error_mm": 4.72
+    },
+    {
+      "ok": true,
+      "target_raw": 345138,
+      "prop_tip_to_mouth_error_mm": 6.7,
+      "prop_grip_to_ph_hand_error_mm": 3.06,
+      "prop_axis_to_ph_hand_mm": 37.06,
+      "lip_source": "native_facial_bones",
+      "prop_pos": [
+        -138.8879,
+        -17.004,
+        96.4064
+      ],
+      "prop_rot": [
+        -56.07,
+        155.78,
+        -64.29
+      ],
+      "prop_tip_world": [
+        -138.9978,
+        -17.1561,
+        96.2954
+      ],
+      "mouth_world": [
+        -138.9665,
+        -17.1165,
+        96.3178
+      ],
+      "ph_hand_world": [
+        -138.9095,
+        -17.0523,
+        96.3345
+      ],
+      "prop_tip_raw_3d_mm": 55.21,
+      "prop_axial_depth_mm": 54.8,
+      "prop_radial_error_mm": 6.7
+    },
+    {
+      "ok": true,
+      "target_raw": 345138,
+      "prop_tip_to_mouth_error_mm": 9.75,
+      "prop_grip_to_ph_hand_error_mm": 3.06,
+      "prop_axis_to_ph_hand_mm": 37.06,
+      "lip_source": "native_facial_bones",
+      "prop_pos": [
+        -138.9097,
+        -17.0785,
+        96.4592
+      ],
+      "prop_rot": [
+        -45.64,
+        165.96,
+        -61.84
+      ],
+      "prop_tip_world": [
+        -139.018,
+        -17.1965,
+        96.3113
+      ],
+      "mouth_world": [
+        -138.9949,
+        -17.1636,
+        96.337
+      ],
+      "ph_hand_world": [
+        -138.9266,
+        -17.111,
+        96.3778
+      ],
+      "prop_tip_raw_3d_mm": 47.72,
+      "prop_axial_depth_mm": 46.71,
+      "prop_radial_error_mm": 9.75
+    },
+    {
+      "ok": true,
+      "target_raw": 345138,
+      "prop_tip_to_mouth_error_mm": 13.63,
+      "prop_grip_to_ph_hand_error_mm": 3.06,
+      "prop_axis_to_ph_hand_mm": 37.06,
+      "lip_source": "native_facial_bones",
+      "prop_pos": [
+        -138.8891,
+        -16.9916,
+        96.4133
+      ],
+      "prop_rot": [
+        -53.74,
+        144.63,
+        -74.76
+      ],
+      "prop_tip_world": [
+        -138.9942,
+        -17.1511,
+        96.3082
+      ],
+      "mouth_world": [
+        -138.9764,
+        -17.1212,
+        96.3119
+      ],
+      "ph_hand_world": [
+        -138.9065,
+        -17.0459,
+        96.3446
+      ],
+      "prop_tip_raw_3d_mm": 34.98,
+      "prop_axial_depth_mm": 32.22,
+      "prop_radial_error_mm": 13.63
+    },
+    {
+      "ok": true,
+      "target_raw": 345138,
+      "prop_tip_to_mouth_error_mm": 5.31,
+      "prop_grip_to_ph_hand_error_mm": 3.06,
+      "prop_axis_to_ph_hand_mm": 37.06,
+      "lip_source": "native_facial_bones",
+      "prop_pos": [
+        -138.8959,
+        -17.008,
+        96.4154
+      ],
+      "prop_rot": [
+        -53.63,
+        156.03,
+        -64.59
+      ],
+      "prop_tip_world": [
+        -139.0028,
+        -17.1568,
+        96.2973
+      ],
+      "mouth_world": [
+        -138.978,
+        -17.1179,
+        96.3214
+      ],
+      "ph_hand_world": [
+        -138.9152,
+        -17.0547,
+        96.3417
+      ],
+      "prop_tip_raw_3d_mm": 52.09,
+      "prop_axial_depth_mm": 51.82,
+      "prop_radial_error_mm": 5.31
+    },
+    {
+      "ok": true,
+      "target_raw": 345138,
+      "prop_tip_to_mouth_error_mm": 19.51,
+      "prop_grip_to_ph_hand_error_mm": 3.06,
+      "prop_axis_to_ph_hand_mm": 37.06,
+      "lip_source": "native_facial_bones",
+      "prop_pos": [
+        -138.9041,
+        -17.0484,
+        96.4489
+      ],
+      "prop_rot": [
+        -45.1,
+        158.91,
+        -66.71
+      ],
+      "prop_tip_world": [
+        -139.0054,
+        -17.1774,
+        96.3053
+      ],
+      "mouth_world": [
+        -138.9836,
+        -17.1268,
+        96.334
+      ],
+      "ph_hand_world": [
+        -138.9172,
+        -17.0868,
+        96.3694
+      ],
+      "prop_tip_raw_3d_mm": 62.08,
+      "prop_axial_depth_mm": 58.94,
+      "prop_radial_error_mm": 19.51
+    }
+  ]
+}

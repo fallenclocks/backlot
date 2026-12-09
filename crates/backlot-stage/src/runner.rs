@@ -6,10 +6,10 @@ use std::{
 use backlot_bridge::{
     bones::{
         solve_fk_world_bones_layered, PH_L_HAND, PH_R_HAND, SKEL_HEAD, SKEL_L_CALF,
-        SKEL_L_CLAVICLE, SKEL_L_FINGER13, SKEL_L_FOOT, SKEL_L_FOREARM, SKEL_L_HAND, SKEL_L_THIGH,
-        SKEL_L_UPPER_ARM, SKEL_NECK_1, SKEL_PELVIS, SKEL_R_CALF, SKEL_R_CLAVICLE, SKEL_R_FINGER13,
-        SKEL_R_FOOT, SKEL_R_FOREARM, SKEL_R_HAND, SKEL_R_THIGH, SKEL_R_UPPER_ARM, SKEL_SPINE0,
-        SKEL_SPINE1, SKEL_SPINE2, SKEL_SPINE3,
+        SKEL_L_FINGER13, SKEL_L_FOOT, SKEL_L_FOREARM, SKEL_L_HAND, SKEL_L_THIGH, SKEL_L_UPPER_ARM,
+        SKEL_NECK_1, SKEL_PELVIS, SKEL_R_CALF, SKEL_R_FINGER13, SKEL_R_FOOT, SKEL_R_FOREARM,
+        SKEL_R_HAND, SKEL_R_THIGH, SKEL_R_UPPER_ARM, SKEL_SPINE0, SKEL_SPINE1, SKEL_SPINE2,
+        SKEL_SPINE3,
     },
     hash_canonical_str, is_closed_loop_procedural_clip_hash, is_pre_expr_ik_clip_hash, joaat,
     limb_chain_bone_ids, resolve_bone_id, ActorSnapshot, ActorStateFlags, AnatomyIdentityKey,
@@ -2393,6 +2393,7 @@ impl SceneRunner {
         let contact_rules =
             resolve_node_contact_rules(next_node, &scene.snapshot.contact_profiles, pack_id);
         let no_warp_protected = BTreeSet::new();
+        let scene_enter_cmds_start = out_cmds.len();
         Self::emit_node_pelvis_offsets(
             spec,
             next_node,
@@ -2432,6 +2433,7 @@ impl SceneRunner {
             &mut scene.active_ik_pins,
             out_cmds,
         );
+        let mut tick_effectors: BTreeSet<(EntityHandle, u16)> = BTreeSet::new();
         Self::emit_node_effectors(
             &EffectorEmitCtx {
                 spec,
@@ -2445,7 +2447,7 @@ impl SceneRunner {
                 actor_garments: &scene.actor_garments,
                 world,
             },
-            &mut scene.active_effectors,
+            &mut tick_effectors,
             out_cmds,
         );
         scene.corridor_telemetry.clear();
@@ -2475,8 +2477,11 @@ impl SceneRunner {
             &scene.active_ik_pins,
             &mut self.active_deform_buffer,
             &mut self.active_morph_weights,
+            scene_enter_cmds_start,
             &mut scene.active_pelvis_offsets,
+            &mut scene.last_emitted_pelvis_offsets,
             &mut scene.active_effectors,
+            &mut tick_effectors,
             &mut scene.active_bclips,
             &mut scene.active_corridor_layers,
             &mut scene.spatial_graph_hand_pins,
@@ -2497,6 +2502,7 @@ impl SceneRunner {
             None,
             out_cmds,
         );
+        Self::reconcile_active_effectors(&mut scene.active_effectors, &tick_effectors, out_cmds);
         true
     }
 
@@ -3884,6 +3890,7 @@ impl SceneRunner {
                 pre_ik_hint = hooks.on_pre_ik(&micro_intent);
             }
 
+            let scene_ik_cmds_start = out_cmds.len();
             Self::emit_node_pelvis_offsets(
                 spec,
                 node,
@@ -3921,33 +3928,17 @@ impl SceneRunner {
                     0.0
                 };
                 if dx_m.abs() > 1e-5 || dy_m.abs() > 1e-5 || dz_m.abs() > 1e-5 {
-                    let target_a = micro_intent.actor_a;
-                    let mut merged_existing = false;
-                    for cmd in out_cmds.iter_mut().rev() {
-                        if let SceneCommand::SetPelvisOffset {
-                            actor,
-                            delta_world,
-                            weight,
-                        } = cmd
-                        {
-                            if *actor == target_a {
-                                delta_world[0] = (delta_world[0] + dx_m).clamp(-0.85, 0.85);
-                                delta_world[1] = (delta_world[1] + dy_m).clamp(-0.85, 0.85);
-                                delta_world[2] = (delta_world[2] + dz_m).clamp(-0.85, 0.85);
-                                *weight = (*weight).max(1.0);
-                                merged_existing = true;
-                                break;
-                            }
-                        }
-                    }
-                    if !merged_existing {
-                        out_cmds.push(SceneCommand::SetPelvisOffset {
-                            actor: target_a,
-                            delta_world: [dx_m, dy_m, dz_m],
-                            weight: 1.0,
-                        });
-                    }
-                    scene.active_pelvis_offsets.insert(target_a);
+                    Self::merge_pelvis_offset_cmd(
+                        out_cmds,
+                        scene_ik_cmds_start,
+                        &mut scene.active_pelvis_offsets,
+                        Some(&mut scene.last_emitted_pelvis_offsets),
+                        micro_intent.actor_a,
+                        [dx_m, dy_m, dz_m],
+                        1.0,
+                        0.85,
+                        (-0.85, 0.85),
+                    );
                 }
                 let pitch_rad = if pre_ik_hint.pelvis_pitch_delta_rad.is_finite() {
                     pre_ik_hint
@@ -3984,16 +3975,21 @@ impl SceneRunner {
                 for (&actor, &(delta, weight)) in &scene.warp_initial_delta {
                     let eff_w = weight * warp_decay;
                     if eff_w > 1e-4 && !scene.active_pelvis_offsets.contains(&actor) {
-                        out_cmds.push(SceneCommand::SetPelvisOffset {
+                        Self::merge_pelvis_offset_cmd(
+                            out_cmds,
+                            scene_ik_cmds_start,
+                            &mut scene.active_pelvis_offsets,
+                            Some(&mut scene.last_emitted_pelvis_offsets),
                             actor,
-                            delta_world: [
+                            [
                                 delta[0] * warp_decay,
                                 delta[1] * warp_decay,
                                 delta[2] * warp_decay,
                             ],
-                            weight: eff_w,
-                        });
-                        scene.active_pelvis_offsets.insert(actor);
+                            eff_w,
+                            0.85,
+                            (-0.85, 0.85),
+                        );
                     }
                 }
                 scene.warp_elapsed_sec += effective_delta_sec;
@@ -4006,7 +4002,6 @@ impl SceneRunner {
                     scene.active_auto_transition = None;
                 }
             }
-            let scene_ik_cmds_start = out_cmds.len();
             Self::emit_node_ik_pins(
                 node,
                 pack_id.unwrap_or(""),
@@ -4030,6 +4025,7 @@ impl SceneRunner {
                 &mut scene.active_ik_pins,
                 out_cmds,
             );
+            let mut tick_effectors: BTreeSet<(EntityHandle, u16)> = BTreeSet::new();
             Self::emit_node_effectors(
                 &EffectorEmitCtx {
                     spec,
@@ -4043,7 +4039,7 @@ impl SceneRunner {
                     actor_garments: &scene.actor_garments,
                     world,
                 },
-                &mut scene.active_effectors,
+                &mut tick_effectors,
                 out_cmds,
             );
             // A prop detached since the last tick is re-seated from scratch if it comes back.
@@ -4069,8 +4065,11 @@ impl SceneRunner {
                 &scene.active_ik_pins,
                 active_deform_buffer,
                 active_morph_weights,
+                scene_ik_cmds_start,
                 &mut scene.active_pelvis_offsets,
+                &mut scene.last_emitted_pelvis_offsets,
                 &mut scene.active_effectors,
+                &mut tick_effectors,
                 &mut scene.active_bclips,
                 &mut scene.active_corridor_layers,
                 &mut scene.spatial_graph_hand_pins,
@@ -4113,7 +4112,7 @@ impl SceneRunner {
                     for out in &dt_outs {
                         rest_bones.insert((out.actor, out.bone_id), out.solved_pos);
                         direct_touch_driven.insert((out.actor, out.bone_id));
-                        scene.active_effectors.insert((out.actor, out.bone_id));
+                        tick_effectors.insert((out.actor, out.bone_id));
                         out_cmds.push(SceneCommand::SetSixDofEffector {
                             actor: out.actor,
                             source_bone_id: out.bone_id,
@@ -4222,7 +4221,7 @@ impl SceneRunner {
                             } = ep
                             {
                                 if inv_mass > 0.0 && !direct_touch_driven.contains(&(actor, bone_id)) {
-                                    scene.active_effectors.insert((actor, bone_id));
+                                    tick_effectors.insert((actor, bone_id));
                                     out_cmds.push(SceneCommand::SetSixDofEffector {
                                         actor,
                                         source_bone_id: bone_id,
@@ -4243,6 +4242,7 @@ impl SceneRunner {
                     scene.last_tether_telemetry.clear();
                 }
             }
+            Self::reconcile_active_effectors(&mut scene.active_effectors, &tick_effectors, out_cmds);
 
             // Level 0 Grounding (strict precedence: Level 2 explicit foot pins > Level 1 > Level 0)
             // + Native Ped IK arbitration (`SetPedIkControl`).
@@ -4277,6 +4277,7 @@ impl SceneRunner {
                 ground_probes,
                 foot_lock_cache,
                 &scene.active_ik_pins,
+                scene_ik_cmds_start,
                 &mut scene.active_pelvis_offsets,
                 &mut scene.grounding_states,
                 &mut scene.grounding_foot_pins,
@@ -4336,6 +4337,7 @@ impl SceneRunner {
                 &mut scene.material_feedback_states,
                 &mut scene.last_material_feedback,
                 &mut scene.active_bclips,
+                scene_ik_cmds_start,
                 &mut scene.active_pelvis_offsets,
                 &mut scene.last_emitted_pelvis_offsets,
                 &mut scene.prev_pair_penetrations,
@@ -6018,6 +6020,7 @@ impl SceneRunner {
         ground_probes: Option<&BTreeMap<EntityHandle, [Option<WorldProbeHit>; 4]>>,
         foot_lock_cache: &mut FootLockCache,
         active_ik_pins: &BTreeMap<(EntityHandle, u32), LimbSlot>,
+        scene_cmds_start: usize,
         active_pelvis_offsets: &mut BTreeSet<EntityHandle>,
         grounding_states: &mut BTreeMap<EntityHandle, ActorGroundingState>,
         grounding_foot_pins: &mut BTreeMap<(EntityHandle, u32), LimbSlot>,
@@ -6263,60 +6266,17 @@ impl SceneRunner {
                 if (actor_probes.is_some() || kneel_sol.is_some())
                     && combined_pelvis_delta[2].abs() > 0.001
                 {
-                    if active_pelvis_offsets.contains(&actor_h) {
-                        let existing_this_tick = out_cmds.iter().rev().find_map(|c| match c {
-                            SceneCommand::SetPelvisOffset {
-                                actor,
-                                delta_world,
-                                weight,
-                            } if *actor == actor_h => Some((*delta_world, *weight)),
-                            _ => None,
-                        });
-                        let (prev_delta, prev_w) = existing_this_tick.unwrap_or_else(|| {
-                            last_emitted_pelvis_offsets
-                                .get(&actor_h)
-                                .copied()
-                                .unwrap_or(([0.0; 3], 1.0))
-                        });
-                        let merged = [
-                            prev_delta[0] + combined_pelvis_delta[0],
-                            prev_delta[1] + combined_pelvis_delta[1],
-                            (prev_delta[2] + combined_pelvis_delta[2]).clamp(-0.35, 0.35),
-                        ];
-                        let merged_w = prev_w.max(1.0);
-                        last_emitted_pelvis_offsets.insert(actor_h, (merged, merged_w));
-                        let mut updated = false;
-                        for cmd in out_cmds.iter_mut().rev() {
-                            if let SceneCommand::SetPelvisOffset {
-                                actor,
-                                delta_world,
-                                weight,
-                            } = cmd
-                            {
-                                if *actor == actor_h {
-                                    *delta_world = merged;
-                                    *weight = merged_w;
-                                    updated = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if !updated {
-                            out_cmds.push(SceneCommand::SetPelvisOffset {
-                                actor: actor_h,
-                                delta_world: merged,
-                                weight: merged_w,
-                            });
-                        }
-                    } else {
-                        active_pelvis_offsets.insert(actor_h);
-                        last_emitted_pelvis_offsets.insert(actor_h, (combined_pelvis_delta, 1.0));
-                        out_cmds.push(SceneCommand::SetPelvisOffset {
-                            actor: actor_h,
-                            delta_world: combined_pelvis_delta,
-                            weight: 1.0,
-                        });
-                    }
+                    Self::merge_pelvis_offset_cmd(
+                        out_cmds,
+                        scene_cmds_start,
+                        active_pelvis_offsets,
+                        Some(last_emitted_pelvis_offsets),
+                        actor_h,
+                        combined_pelvis_delta,
+                        1.0,
+                        0.35,
+                        (-0.35, 0.35),
+                    );
                 }
                 // Per-role anchor-surface support (`schema_version = 2` `[postures.<role>]` or
                 // legacy `posture_in` when `staged_surface_height_m > 0.01`): only apply surface
@@ -6354,34 +6314,17 @@ impl SceneRunner {
                     );
                     if support.surface_pelvis_delta_z_m.abs() > 1e-4 {
                         let add_z = support.surface_pelvis_delta_z_m.clamp(-0.35, 0.80);
-                        let mut merged = false;
-                        for cmd in out_cmds.iter_mut().rev() {
-                            if let SceneCommand::SetPelvisOffset {
-                                actor,
-                                delta_world,
-                                weight,
-                            } = cmd
-                            {
-                                if *actor == actor_h {
-                                    delta_world[2] = (delta_world[2] + add_z).clamp(-0.35, 0.85);
-                                    *weight = (*weight).max(1.0);
-                                    last_emitted_pelvis_offsets
-                                        .insert(actor_h, (*delta_world, *weight));
-                                    merged = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if !merged {
-                            let surf_delta = [0.0, 0.0, add_z];
-                            active_pelvis_offsets.insert(actor_h);
-                            last_emitted_pelvis_offsets.insert(actor_h, (surf_delta, 1.0));
-                            out_cmds.push(SceneCommand::SetPelvisOffset {
-                                actor: actor_h,
-                                delta_world: surf_delta,
-                                weight: 1.0,
-                            });
-                        }
+                        Self::merge_pelvis_offset_cmd(
+                            out_cmds,
+                            scene_cmds_start,
+                            active_pelvis_offsets,
+                            Some(last_emitted_pelvis_offsets),
+                            actor_h,
+                            [0.0, 0.0, add_z],
+                            1.0,
+                            0.35,
+                            (-0.35, 0.85),
+                        );
                     }
                 }
             }
@@ -6685,6 +6628,7 @@ impl SceneRunner {
         material_feedback_states: &mut BTreeMap<EntityHandle, ActorMaterialFeedbackState>,
         last_material_feedback: &mut BTreeMap<EntityHandle, ActorMaterialFeedbackSample>,
         active_bclips: &mut Vec<(EntityHandle, InternedId, InternedId)>,
+        scene_cmds_start: usize,
         active_pelvis_offsets: &mut BTreeSet<EntityHandle>,
         last_emitted_pelvis_offsets: &mut BTreeMap<EntityHandle, ([f32; 3], f32)>,
         prev_pair_penetrations: &mut BTreeMap<
@@ -6951,51 +6895,17 @@ impl SceneRunner {
                 continue;
             }
             let capped = raw_push.clamp_length_max(0.08);
-            let existing_this_tick = out_cmds.iter().rev().find_map(|c| match c {
-                SceneCommand::SetPelvisOffset {
-                    actor,
-                    delta_world,
-                    weight,
-                } if *actor == actor_h => Some((*delta_world, *weight)),
-                _ => None,
-            });
-            let prev = existing_this_tick.unwrap_or_else(|| {
-                last_emitted_pelvis_offsets
-                    .get(&actor_h)
-                    .copied()
-                    .unwrap_or(([0.0; 3], 1.0))
-            });
-            let merged = [
-                (prev.0[0] + capped.x).clamp(-0.35, 0.35),
-                (prev.0[1] + capped.y).clamp(-0.35, 0.35),
-                prev.0[2],
-            ];
-            let merged_w = prev.1.max(1.0);
-            active_pelvis_offsets.insert(actor_h);
-            last_emitted_pelvis_offsets.insert(actor_h, (merged, merged_w));
-            let mut updated = false;
-            for cmd in out_cmds.iter_mut().rev() {
-                if let SceneCommand::SetPelvisOffset {
-                    actor,
-                    delta_world,
-                    weight,
-                } = cmd
-                {
-                    if *actor == actor_h {
-                        *delta_world = merged;
-                        *weight = merged_w;
-                        updated = true;
-                        break;
-                    }
-                }
-            }
-            if !updated {
-                out_cmds.push(SceneCommand::SetPelvisOffset {
-                    actor: actor_h,
-                    delta_world: merged,
-                    weight: merged_w,
-                });
-            }
+            Self::merge_pelvis_offset_cmd(
+                out_cmds,
+                scene_cmds_start,
+                active_pelvis_offsets,
+                Some(last_emitted_pelvis_offsets),
+                actor_h,
+                [capped.x, capped.y, 0.0],
+                1.0,
+                0.35,
+                (-0.35, 0.85),
+            );
         }
 
         // Corridor axial-velocity recoil & peak-depth staggered impact waves scoped strictly to
@@ -7623,6 +7533,72 @@ impl SceneRunner {
             });
         }
         active_pelvis_offsets.clear();
+    }
+
+    /// Reconcile an additive world-space pelvis offset into the current scene tick's command
+    /// slice (`out_cmds[scene_cmds_start..]`), guaranteeing at most ONE `SetPelvisOffset` per actor
+    /// per tick with zero intra-tick overwrite clobbering, zero zero-then-reemit thrash, and zero
+    /// cross-tick runaway accumulation.
+    #[allow(clippy::too_many_arguments)]
+    fn merge_pelvis_offset_cmd(
+        out_cmds: &mut Vec<SceneCommand>,
+        scene_cmds_start: usize,
+        active_pelvis_offsets: &mut BTreeSet<EntityHandle>,
+        last_emitted_pelvis_offsets: Option<&mut BTreeMap<EntityHandle, ([f32; 3], f32)>>,
+        actor_h: EntityHandle,
+        add_delta: [f32; 3],
+        add_weight: f32,
+        clamp_xy: f32,
+        clamp_z: (f32, f32),
+    ) {
+        if !add_delta.iter().all(|v| v.is_finite()) || !add_weight.is_finite() || add_weight <= 1e-4 {
+            return;
+        }
+        let mut final_val = (
+            [
+                add_delta[0].clamp(-clamp_xy, clamp_xy),
+                add_delta[1].clamp(-clamp_xy, clamp_xy),
+                add_delta[2].clamp(clamp_z.0, clamp_z.1),
+            ],
+            add_weight.clamp(0.0, 1.0),
+        );
+        let mut updated = false;
+        for cmd in out_cmds[scene_cmds_start..].iter_mut().rev() {
+            if let SceneCommand::SetPelvisOffset {
+                actor,
+                delta_world,
+                weight,
+            } = cmd
+            {
+                if *actor == actor_h {
+                    if *weight <= 1e-4 {
+                        // Replace a mid-tick zero-clear in place so steady-state scenes emit zero
+                        // spurious zero-then-reemit `SetPelvisOffset` pairs.
+                        *delta_world = final_val.0;
+                        *weight = final_val.1;
+                    } else {
+                        delta_world[0] = (delta_world[0] + add_delta[0]).clamp(-clamp_xy, clamp_xy);
+                        delta_world[1] = (delta_world[1] + add_delta[1]).clamp(-clamp_xy, clamp_xy);
+                        delta_world[2] = (delta_world[2] + add_delta[2]).clamp(clamp_z.0, clamp_z.1);
+                        *weight = (*weight).max(final_val.1);
+                    }
+                    final_val = (*delta_world, *weight);
+                    updated = true;
+                    break;
+                }
+            }
+        }
+        if !updated {
+            out_cmds.push(SceneCommand::SetPelvisOffset {
+                actor: actor_h,
+                delta_world: final_val.0,
+                weight: final_val.1,
+            });
+        }
+        active_pelvis_offsets.insert(actor_h);
+        if let Some(last_map) = last_emitted_pelvis_offsets {
+            last_map.insert(actor_h, final_val);
+        }
     }
 
     fn actor_bone_world_pos(
@@ -8400,12 +8376,38 @@ impl SceneRunner {
         active_effectors.clear();
     }
 
-    fn emit_node_effectors(
-        ctx: &EffectorEmitCtx<'_>,
+    /// Reconcile the full tick's emitted 6-DoF effectors (`node.effectors` + corridors +
+    /// `DirectTouch` + `XpbdTether`) against the previous tick's active set, emitting a zero-weight
+    /// `SetSixDofEffector` ONLY for effectors that genuinely disengaged this tick.
+    fn reconcile_active_effectors(
         active_effectors: &mut BTreeSet<(EntityHandle, u16)>,
+        tick_effectors: &BTreeSet<(EntityHandle, u16)>,
         out_cmds: &mut Vec<SceneCommand>,
     ) {
-        let mut current_effectors: BTreeSet<(EntityHandle, u16)> = BTreeSet::new();
+        for &(actor, source_bone_id) in active_effectors.iter() {
+            if !tick_effectors.contains(&(actor, source_bone_id)) {
+                out_cmds.push(SceneCommand::SetSixDofEffector {
+                    actor,
+                    source_bone_id,
+                    source_offset_local: [0.0; 3],
+                    source_rot_local: [0.0, 0.0, 0.0, 1.0],
+                    target_world: [0.0; 3],
+                    target_rot: None,
+                    position_weight: 0.0,
+                    orientation_weight: 0.0,
+                    align_mode: EffectorAlignMode::PositionOnly.as_u8(),
+                });
+            }
+        }
+        active_effectors.clear();
+        active_effectors.extend(tick_effectors.iter().copied());
+    }
+
+    fn emit_node_effectors(
+        ctx: &EffectorEmitCtx<'_>,
+        tick_effectors: &mut BTreeSet<(EntityHandle, u16)>,
+        out_cmds: &mut Vec<SceneCommand>,
+    ) {
         if !ctx.world.actors.is_empty() && !ctx.node.effectors.is_empty() {
             let mut explicit_targets: BTreeSet<(EntityHandle, u16)> = BTreeSet::new();
             for eff in &ctx.node.effectors {
@@ -8559,7 +8561,7 @@ impl SceneRunner {
                                 split_delta_by_yield(delta, src_yield, dst_yield);
                             if dst_delta.length_squared() > 1e-8 && pos_w > 1e-4 {
                                 let dst_key = (dst_actor.handle, dst_bone_id);
-                                if current_effectors.insert(dst_key) {
+                                if tick_effectors.insert(dst_key) {
                                     out_cmds.push(SceneCommand::SetSixDofEffector {
                                         actor: dst_actor.handle,
                                         source_bone_id: dst_bone_id,
@@ -8612,7 +8614,7 @@ impl SceneRunner {
                     }
                 };
 
-                current_effectors.insert((src_h, source_bone_id));
+                tick_effectors.insert((src_h, source_bone_id));
                 out_cmds.push(SceneCommand::SetSixDofEffector {
                     actor: src_h,
                     source_bone_id,
@@ -8626,23 +8628,6 @@ impl SceneRunner {
                 });
             }
         }
-
-        for &(actor, source_bone_id) in active_effectors.iter() {
-            if !current_effectors.contains(&(actor, source_bone_id)) {
-                out_cmds.push(SceneCommand::SetSixDofEffector {
-                    actor,
-                    source_bone_id,
-                    source_offset_local: [0.0; 3],
-                    source_rot_local: [0.0, 0.0, 0.0, 1.0],
-                    target_world: [0.0; 3],
-                    target_rot: None,
-                    position_weight: 0.0,
-                    orientation_weight: 0.0,
-                    align_mode: EffectorAlignMode::PositionOnly.as_u8(),
-                });
-            }
-        }
-        *active_effectors = current_effectors;
     }
 
     fn tier1_deform_region_mask_for_actor(
@@ -8746,8 +8731,11 @@ impl SceneRunner {
         active_ik_pins: &BTreeMap<(EntityHandle, u32), LimbSlot>,
         active_deform_buffer: &mut ActorDeformBuffer,
         active_morph_weights: &mut BTreeMap<EntityHandle, BodyMorphWeights>,
+        scene_cmds_start: usize,
         active_pelvis_offsets: &mut BTreeSet<EntityHandle>,
+        last_emitted_pelvis_offsets: &mut BTreeMap<EntityHandle, ([f32; 3], f32)>,
         active_effectors: &mut BTreeSet<(EntityHandle, u16)>,
+        tick_effectors: &mut BTreeSet<(EntityHandle, u16)>,
         active_bclips: &mut Vec<(EntityHandle, InternedId, InternedId)>,
         active_corridor_layers: &mut BTreeSet<(EntityHandle, InternedId, InternedId)>,
         spatial_graph_hand_pins: &mut BTreeMap<(EntityHandle, u32), LimbSlot>,
@@ -10175,8 +10163,8 @@ impl SceneRunner {
             };
             let coop_blocked = match region {
                 CorridorBodyRegion::HeadFace => {
-                    active_effectors.contains(&(dst_h, SKEL_HEAD))
-                        || active_effectors.contains(&(dst_h, SKEL_NECK_1))
+                    tick_effectors.contains(&(dst_h, SKEL_HEAD))
+                        || tick_effectors.contains(&(dst_h, SKEL_NECK_1))
                 }
                 _ => false,
             };
@@ -10976,7 +10964,7 @@ impl SceneRunner {
             });
 
             if eff_w > 1e-4 {
-                active_effectors.insert((src_h, source_bone_id));
+                tick_effectors.insert((src_h, source_bone_id));
                 emitted_corridor_effectors.insert((src_h, source_bone_id));
 
                 let target_tip_pos = if out.kinematics_target.centerline_world.is_finite() {
@@ -11009,29 +10997,15 @@ impl SceneRunner {
                     align_mode: align_mode.as_u8(),
                 });
 
-                // Task-priority whole-body IK upstream reach sharing (`Spine2 -> Spine3 -> Clavicle`)
-                // when reaching hands approach extension or require obstacle-cleared elbow posture.
+                // Whole-body CoM pelvis balance bias when reaching hands approach extension
+                // (`Spine2 -> Spine3` reach assist itself is solved coherently inside Stage-1
+                // `PRE_EXPR_IK` in `island_solver.rs`).
                 if source_bone_id == SKEL_L_HAND || source_bone_id == SKEL_R_HAND {
                     let is_left_arm = source_bone_id == SKEL_L_HAND;
-                    let upper_arm_id = if is_left_arm {
-                        SKEL_L_UPPER_ARM
-                    } else {
-                        SKEL_R_UPPER_ARM
-                    };
                     let upper_arm_name = if is_left_arm {
                         "SKEL_L_UpperArm"
                     } else {
                         "SKEL_R_UpperArm"
-                    };
-                    let clavicle_id = if is_left_arm {
-                        SKEL_L_CLAVICLE
-                    } else {
-                        SKEL_R_CLAVICLE
-                    };
-                    let clavicle_name = if is_left_arm {
-                        "SKEL_L_Clavicle"
-                    } else {
-                        "SKEL_R_Clavicle"
                     };
                     let shoulder_pos = lookup_actor_pre_ik_bone_world_pos(
                         world,
@@ -11047,8 +11021,6 @@ impl SceneRunner {
                         / 1000.0)
                         .clamp(0.35, 1.0);
                     let dist_m = shoulder_pos.distance(target_tip_pos);
-                    // Engage whole-body spine lean assist ONLY smoothly beyond `0.98 * arm_reach_m`
-                    // (`SetSixDofEffector` already solves `Spine3 -> Clavicle -> Arm` within reach).
                     let overreach_blend = ((dist_m - arm_reach_m * 0.98) / 0.12).clamp(0.0, 1.0);
                     if overreach_blend > 1e-3 {
                         let reach_limb = if is_left_arm {
@@ -11136,20 +11108,8 @@ impl SceneRunner {
                                 0.0,
                             );
                         }
-                        let _ = (upper_arm_id, clavicle_id, clavicle_name, dt_eff);
-                        // NOTE (Epic #34 Phase 2/3): Upstream `Spine2 -> Spine3` reach assist is
-                        // now solved coherently inside Stage-1 `PRE_EXPR_IK` (`island_solver.rs`)
-                        // alongside the arm/wrist solver. Suppress the legacy uncoupled additive
-                        // `__backlot_wb_ik_assist` `SKEL_Spine2` layer so it never double-pitches
-                        // the solved arm downward on top of `PRE_EXPR_IK`, while keeping
-                        // `com_pelvis_bias_xy` pelvis balance above active.
-                        hyst_state.smoothed_wb_spine2_rot = None;
-                    } else {
-                        hyst_state.smoothed_wb_spine2_rot = None;
                     }
                 }
-            } else {
-                hyst_state.smoothed_wb_spine2_rot = None;
             }
 
             if !out.chain_bone_overrides.is_empty() {
@@ -11174,18 +11134,25 @@ impl SceneRunner {
         for (actor_h, delta) in desired_pelvis_deltas {
             if delta.is_finite() && delta.length_squared() > 1e-8 {
                 let clamped = delta.clamp_length_max(0.60);
-                out_cmds.push(SceneCommand::SetPelvisOffset {
-                    actor: actor_h,
-                    delta_world: clamped.to_array(),
-                    weight: 1.0,
-                });
-                active_pelvis_offsets.insert(actor_h);
+                Self::merge_pelvis_offset_cmd(
+                    out_cmds,
+                    scene_cmds_start,
+                    active_pelvis_offsets,
+                    Some(last_emitted_pelvis_offsets),
+                    actor_h,
+                    clamped.to_array(),
+                    1.0,
+                    0.60,
+                    (-0.60, 0.60),
+                );
             }
         }
 
-        // Zero any corridor-owned effectors that disengaged or switched off this tick.
+        // Zero any corridor-owned effectors that disengaged or switched off this tick (and are not
+        // owned by another effector pass), preserving their authored socket offset.
         for ((actor_h, bone_id), rel) in corridor_candidate_effectors {
             if !emitted_corridor_effectors.contains(&(actor_h, bone_id))
+                && !tick_effectors.contains(&(actor_h, bone_id))
                 && active_effectors.remove(&(actor_h, bone_id))
             {
                 out_cmds.push(SceneCommand::SetSixDofEffector {
@@ -12507,6 +12474,7 @@ posture_out = "standing"
                 None,
                 &mut foot_lock_cache,
                 &active_ik_pins,
+                0,
                 &mut active_pelvis_offsets,
                 &mut grounding_states,
                 &mut grounding_foot_pins,
@@ -12554,6 +12522,7 @@ posture_out = "standing"
                 None,
                 &mut foot_lock_cache,
                 &active_ik_pins,
+                0,
                 &mut active_pelvis_offsets,
                 &mut grounding_states,
                 &mut grounding_foot_pins,
@@ -12611,6 +12580,7 @@ posture_out = "standing"
             None,
             &mut foot_lock_cache,
             &active_ik_pins,
+            0,
             &mut active_pelvis_offsets,
             &mut grounding_states,
             &mut grounding_foot_pins,
@@ -12657,6 +12627,7 @@ posture_out = "standing"
             None,
             &mut foot_lock_cache,
             &active_ik_pins,
+            0,
             &mut active_pelvis_offsets,
             &mut grounding_states,
             &mut grounding_foot_pins,
@@ -12707,6 +12678,7 @@ posture_out = "standing"
             None,
             &mut foot_lock_cache,
             &active_ik_pins,
+            0,
             &mut active_pelvis_offsets,
             &mut grounding_states,
             &mut grounding_foot_pins,
@@ -18057,5 +18029,119 @@ looping = true
             )),
             "abort must emit zero-weight cleanup for PRE_EXPR_IK_CLIP_HASH"
         );
+    }
+
+    #[test]
+    fn epic34_phase4_zero_effector_thrash_and_single_reconciled_pelvis_offset_per_tick() {
+        let h_a = EntityHandle::new(501, 1);
+        let h_other_scene = EntityHandle::new(502, 1);
+
+        // 1) `reconcile_active_effectors` must NEVER emit spurious zero-weight commands for
+        // effectors re-emitted on the current tick (corridors / DirectTouch / XpbdTether), while
+        // still cleanly zeroing genuinely disengaged effectors once.
+        let mut active_eff: BTreeSet<(EntityHandle, u16)> =
+            [(h_a, SKEL_R_HAND), (h_a, SKEL_L_HAND)].into_iter().collect();
+        let tick_eff: BTreeSet<(EntityHandle, u16)> = [(h_a, SKEL_R_HAND)].into_iter().collect();
+        let mut cmds = Vec::new();
+        SceneRunner::reconcile_active_effectors(&mut active_eff, &tick_eff, &mut cmds);
+        assert_eq!(active_eff, tick_eff);
+        let zeroed: Vec<u16> = cmds
+            .iter()
+            .filter_map(|c| match c {
+                SceneCommand::SetSixDofEffector {
+                    actor,
+                    source_bone_id,
+                    position_weight,
+                    orientation_weight,
+                    ..
+                } if *actor == h_a && *position_weight == 0.0 && *orientation_weight == 0.0 => {
+                    Some(*source_bone_id)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            zeroed,
+            vec![SKEL_L_HAND],
+            "only disengaged SKEL_L_HAND should be zeroed; active SKEL_R_HAND must have zero thrash"
+        );
+
+        // 2) `merge_pelvis_offset_cmd` must:
+        //    - never touch an earlier scene's command before `scene_cmds_start`,
+        //    - replace a mid-tick zero-clear in-place (zero zero-then-reemit thrash), and
+        //    - accumulate companion + corridor + grounding deltas into ONE SetPelvisOffset per tick.
+        cmds.clear();
+        cmds.push(SceneCommand::SetPelvisOffset {
+            actor: h_a,
+            delta_world: [0.0, 0.0, 0.50],
+            weight: 1.0,
+        });
+        let scene_cmds_start = cmds.len();
+        cmds.push(SceneCommand::SetPelvisOffset {
+            actor: h_a,
+            delta_world: [0.0, 0.0, 0.0],
+            weight: 0.0,
+        });
+        let mut active_pelvis = BTreeSet::new();
+        let mut last_pelvis = BTreeMap::new();
+        SceneRunner::merge_pelvis_offset_cmd(
+            &mut cmds,
+            scene_cmds_start,
+            &mut active_pelvis,
+            Some(&mut last_pelvis),
+            h_a,
+            [0.02, -0.01, 0.04],
+            1.0,
+            0.35,
+            (-0.35, 0.85),
+        );
+        SceneRunner::merge_pelvis_offset_cmd(
+            &mut cmds,
+            scene_cmds_start,
+            &mut active_pelvis,
+            Some(&mut last_pelvis),
+            h_a,
+            [0.01, 0.03, 0.06],
+            1.0,
+            0.35,
+            (-0.35, 0.85),
+        );
+        SceneRunner::merge_pelvis_offset_cmd(
+            &mut cmds,
+            scene_cmds_start,
+            &mut active_pelvis,
+            Some(&mut last_pelvis),
+            h_other_scene,
+            [0.0, 0.0, -0.05],
+            0.8,
+            0.35,
+            (-0.35, 0.85),
+        );
+        // Earlier scene command at index 0 must remain untouched.
+        assert!(matches!(
+            cmds[0],
+            SceneCommand::SetPelvisOffset { actor, delta_world, .. }
+                if actor == h_a && (delta_world[2] - 0.50).abs() < 1e-6
+        ));
+        let tick_pelvis_a: Vec<([f32; 3], f32)> = cmds[scene_cmds_start..]
+            .iter()
+            .filter_map(|c| match c {
+                SceneCommand::SetPelvisOffset {
+                    actor,
+                    delta_world,
+                    weight,
+                } if *actor == h_a => Some((*delta_world, *weight)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            tick_pelvis_a.len(),
+            1,
+            "must emit exactly ONE reconciled SetPelvisOffset for h_a on this tick (no zero-then-reemit thrash): {tick_pelvis_a:?}"
+        );
+        let (d, w) = tick_pelvis_a[0];
+        assert!((d[0] - 0.03).abs() < 1e-5 && (d[1] - 0.02).abs() < 1e-5 && (d[2] - 0.10).abs() < 1e-5);
+        assert!((w - 1.0).abs() < 1e-5);
+        assert_eq!(last_pelvis.get(&h_a).copied(), Some((d, w)));
     }
 }
