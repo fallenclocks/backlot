@@ -944,7 +944,7 @@ pub struct CorridorExtendedOutput {
     pub cone_locked: bool,
     pub effective_cone_limit_deg: f32,
     pub hand_grip: HandGripConformingOutput,
-    /// `true` when a `.bsdf` [`LocalSdfGrid`] was sampled during this corridor solve.
+    /// `true` when a `.bsdf` [`crate::local_sdf::LocalSdfGrid`] was sampled during this corridor solve.
     pub sdf_sampled: bool,
     /// Signed clearance (`tip_sdf - probe_radius`, meters) from `.bsdf` cavity walls when sampled.
     pub sdf_clearance_m: Option<f32>,

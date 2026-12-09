@@ -1779,7 +1779,7 @@ impl SceneRunner {
         self.fading_releases = kept;
     }
 
-    /// Immediately zero and drain every detached post-scene [`FadingPoseRelease`] (used on
+    /// Immediately zero and drain every detached post-scene `FadingPoseRelease` (used on
     /// save/load teardown and Core unload so residual pose/IK layers never persist across reload).
     pub fn cancel_all_fading_releases(&mut self, out_cmds: &mut Vec<SceneCommand>) -> usize {
         let count = self.fading_releases.len();

@@ -1,6 +1,6 @@
 //! Epic #34 Phase 1B — Contextual-First Open-World Staging & Clean Scenario Extraction Planner.
 //!
-//! Implements Locked Decision #4 from [`docs-internal/adr/ADR_EPIC34_GATE0_NATIVE_SCENE_AUTHORITY.md`]:
+//! Implements Locked Decision #4 from `docs-internal/adr/ADR_EPIC34_GATE0_NATIVE_SCENE_AUTHORITY.md`:
 //! 1. **Contextual-First:** If the scene allows furniture/surface anchors and a matching perceived
 //!    affordance (or live seated scenario NPC) is present, anchor the scene to that affordance,
 //!    record `ignore_entity` so obstacle repulsion never fights the furniture prop itself, and
