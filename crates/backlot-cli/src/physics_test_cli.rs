@@ -2890,6 +2890,7 @@ fn build_mouth_corridor_trace() -> BlenderCorridorTrace {
             parent_scale: 1.0,
             probe_axis_world: Some(probe_axis),
             probe_segment_radii_m: &probe_radii,
+            corridor_sdf: None,
         };
         let solved = solve_corridor_contact_extended(&solve_in, &ext_opts, Some(&mut hyst));
         let tel = &solved.base.telemetry;
@@ -3566,6 +3567,7 @@ fn build_pelvis_corridor_trace() -> BlenderCorridorTrace {
             parent_scale: 1.0,
             probe_axis_world: Some(probe_axis),
             probe_segment_radii_m: &probe_radii,
+            corridor_sdf: None,
         };
         let solved = solve_corridor_contact_extended(&solve_in, &ext_opts, Some(&mut hyst));
         let tel = &solved.base.telemetry;

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use backlot_audio::{AudioOverrideSpec, RadioStationSpec};
@@ -33,7 +34,7 @@ pub const MAX_INTENSITY_RATE: f32 = 4.0;
 pub enum ManifestParseError {
     #[error("failed to parse manifest.toml: {0}")]
     Toml(#[from] toml::de::Error),
-    #[error("unsupported schema_version {0} (expected 1)")]
+    #[error("unsupported schema_version {0} (expected 1 or 2)")]
     UnsupportedSchemaVersion(u32),
     #[error("invalid intensity_rate_range [{lo}, {hi}] at `{field}`: {reason}")]
     InvalidIntensityRateRange {
@@ -647,6 +648,93 @@ impl ContactAnchorSpec {
     }
 }
 
+/// Placement slot on a matched world/furniture anchor for a single role in `schema_version = 2`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnchorSlotKind {
+    /// Open flat ground staging (default when no furniture surface is used).
+    #[default]
+    OpenGround,
+    /// Positioned directly on the anchor furniture surface (e.g., seated on chair/bench, lying on bed/table).
+    OnSurface,
+    /// Positioned on the clear floor adjacent to the anchor furniture facing inward (e.g., standing beside seated/lying partner).
+    AdjacentFloor,
+}
+
+/// Per-role posture & anchor-slot specification (`[scenes.nodes.postures.<role>]`) enabling
+/// asymmetric scenes (e.g. initiator `standing` on `adjacent_floor` + target `seated` on `on_surface`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RolePostureSpec {
+    pub posture: PostureState,
+    #[serde(default)]
+    pub anchor_slot: AnchorSlotKind,
+    /// Optional vertical fine-tune (meters) above/below the resolved anchor surface height.
+    #[serde(default)]
+    pub surface_offset_m: f32,
+    /// Optional yaw override (degrees) relative to the anchor's outward front normal.
+    #[serde(default)]
+    pub facing_override_deg: Option<f32>,
+}
+
+/// High-level semantic contact intent (`schema_version = 2`, `[[scenes.nodes.contacts]]`) resolved
+/// against the Actor Body Contract (`v0.12 SurfaceDesc -> .bmesh/.bsdf -> body_profile.toml -> [sockets]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SemanticContactKind {
+    CorridorAlign,
+    SurfaceWrap,
+    Kiss,
+    Grip,
+    Tether,
+}
+
+/// Slim `schema_version = 2` semantic contact declaration replacing verbose per-scene socket/offset
+/// duplication.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SemanticContactSpec {
+    pub source_role: String,
+    pub target_role: String,
+    pub kind: SemanticContactKind,
+    pub source_socket: String,
+    pub target_socket: String,
+    #[serde(default)]
+    pub candidate_targets: Vec<String>,
+    #[serde(default)]
+    pub max_cone_deg: Option<f32>,
+    #[serde(default)]
+    pub min_depth_m: Option<f32>,
+    #[serde(default)]
+    pub max_depth_m: Option<f32>,
+}
+
+impl SemanticContactSpec {
+    /// Convert this high-level semantic contact into the unified [`ContactAnchorSpec`] consumed by
+    /// the corridor, island-IK, and audit pipelines.
+    pub fn to_contact_anchor(&self) -> ContactAnchorSpec {
+        let kind = match self.kind {
+            SemanticContactKind::CorridorAlign => ContactAnchorKind::CorridorAlign,
+            SemanticContactKind::SurfaceWrap
+            | SemanticContactKind::Kiss
+            | SemanticContactKind::Grip
+            | SemanticContactKind::Tether => ContactAnchorKind::BoneToBone,
+        };
+        ContactAnchorSpec {
+            source_role: self.source_role.clone(),
+            target_role: self.target_role.clone(),
+            kind,
+            source_bone: Some(self.source_socket.clone()),
+            target_bone: Some(self.target_socket.clone()),
+            candidate_target_bones: self.candidate_targets.clone(),
+            offset_local: [0.0, 0.0, 0.0],
+            max_cone_deg: self.max_cone_deg,
+            min_depth_m: self.min_depth_m,
+            max_depth_m: self.max_depth_m,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeSpec {
@@ -658,6 +746,9 @@ pub struct NodeSpec {
     pub posture_in: Option<PostureState>,
     #[serde(default)]
     pub posture_out: Option<PostureState>,
+    /// Per-role postures & furniture anchor slots (`schema_version = 2`, `[scenes.nodes.postures.<role>]`).
+    #[serde(default)]
+    pub postures: BTreeMap<String, RolePostureSpec>,
     #[serde(default)]
     pub euphoria_stiffness: BTreeMap<String, f32>,
     #[serde(default)]
@@ -666,6 +757,10 @@ pub struct NodeSpec {
     /// dual-hand, mouth + pelvis, or 3+ actor scenes), evaluated alongside `contact_anchor`.
     #[serde(default)]
     pub contact_anchors: Vec<ContactAnchorSpec>,
+    /// Slim `schema_version = 2` semantic contact intents (`[[scenes.nodes.contacts]]`) resolved
+    /// through the Actor Body Contract alongside any legacy `contact_anchor` / `contact_anchors`.
+    #[serde(default)]
+    pub contacts: Vec<SemanticContactSpec>,
     #[serde(default)]
     pub contact_profile: Option<String>,
     #[serde(default)]
@@ -696,10 +791,36 @@ pub struct NodeSpec {
 }
 
 impl NodeSpec {
-    /// Iterate over every contact anchor on this node (`contact_anchor` followed by all
-    /// entries in `contact_anchors`).
-    pub fn all_contact_anchors(&self) -> impl Iterator<Item = &ContactAnchorSpec> {
-        self.contact_anchor.iter().chain(self.contact_anchors.iter())
+    /// Resolve the active [`PostureState`] for `role`, preferring per-role `[postures.<role>]`
+    /// (`schema_version = 2`) and falling back to legacy node-global `posture_in`.
+    pub fn posture_for_role(&self, role: &str) -> Option<PostureState> {
+        self.postures
+            .get(role)
+            .map(|p| p.posture)
+            .or(self.posture_in)
+    }
+
+    /// Look up the full per-role [`RolePostureSpec`] (posture + anchor slot + surface offset).
+    pub fn role_posture_spec(&self, role: &str) -> Option<&RolePostureSpec> {
+        self.postures.get(role)
+    }
+
+    /// Effective primary posture for legacy node-level callers (prefers `posture_in`, then the
+    /// first authored per-role posture).
+    pub fn primary_posture(&self) -> PostureState {
+        self.posture_in
+            .or_else(|| self.postures.values().next().map(|p| p.posture))
+            .unwrap_or(PostureState::Standing)
+    }
+
+    /// Iterate over every contact anchor on this node (`contact_anchor`, `contact_anchors`, and
+    /// `schema_version = 2` semantic `contacts`).
+    pub fn all_contact_anchors(&self) -> impl Iterator<Item = Cow<'_, ContactAnchorSpec>> {
+        self.contact_anchor
+            .iter()
+            .chain(self.contact_anchors.iter())
+            .map(Cow::Borrowed)
+            .chain(self.contacts.iter().map(|c| Cow::Owned(c.to_contact_anchor())))
     }
 }
 
@@ -1021,7 +1142,7 @@ impl PackManifest {
     /// Validate manifest-level invariants (schema version and `intensity_rate_range` bounds on all
     /// scenes and nodes).
     pub fn validate(&self) -> Result<(), ManifestParseError> {
-        if self.schema_version != 1 {
+        if self.schema_version != 1 && self.schema_version != 2 {
             return Err(ManifestParseError::UnsupportedSchemaVersion(
                 self.schema_version,
             ));

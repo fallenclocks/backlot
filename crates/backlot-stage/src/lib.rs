@@ -27,6 +27,8 @@ pub mod grounding;
 pub mod ik;
 pub mod inertialize;
 pub mod interaction_mesh;
+pub mod island_solver;
+pub mod island_solver_proto;
 pub mod lease;
 pub mod linter;
 pub mod local_sdf;
@@ -45,6 +47,7 @@ pub mod runner;
 pub mod snapshot;
 pub mod soft_tissue;
 pub mod spring_bones;
+pub mod staging;
 pub mod subtle_contact;
 pub mod user_overrides;
 
@@ -90,7 +93,7 @@ pub use body_profile::{
     BodyMetricsDeltaMm, BodyMetricsMmSpec, BodyProfileError, BodyProfileMatch, BodyProfileMeta,
     BodyProfileRegistry, BodyProfileSpec, BodyProfileTier, BoneNameOrList, CustomLandmarkSpec,
     DirectionalBodyMetricsMm, GarmentRefitConfig, GarmentRefitMode, GarmentRefitParams,
-    ResolvedBodyProfile, RuntimeAppearanceSurface, RuntimeSocketOverride,
+    ResolvedBodyProfile, RuntimeAppearanceSurface, RuntimeBodyScalars, RuntimeSocketOverride,
     SoftTissueClusterBinding, SoftTissueProfileSpec,
     SoftTissueRegionPreset, WeightMorphSpec, AUX_ROLE_BELLY, AUX_ROLE_CHEST_L, AUX_ROLE_CHEST_R,
     AUX_ROLE_CLOTH_HAIR, AUX_ROLE_GENITAL_CHAIN, AUX_ROLE_GLUTE_L, AUX_ROLE_GLUTE_R,
@@ -219,7 +222,8 @@ pub use linter::{
     LintSeverity,
 };
 pub use local_sdf::{
-    LocalSdfError, LocalSdfGrid, LocalSdfHeader, LocalSdfLibrary, LocalSdfSample,
+    BsdfCorridorSample, LocalSdfError, LocalSdfGrid, LocalSdfHeader, LocalSdfLibrary,
+    LocalSdfSample,
 };
 pub use motion_import::{
     import_motion_to_bclip, map_source_joint_to_canonical, parse_bvh_str, parse_pose_json_str,
@@ -244,12 +248,12 @@ pub use material_feedback::{
     MaterialFeedbackOverlaySpec, MaterialFeedbackSpec, DEFORM_MATERIAL_FEEDBACK_POD_BYTES,
 };
 pub use manifest::{
-    parse_manifest_toml, AnimLayerSlot, AnimLayerSpec, ApproachSpec, ApproachSpeed,
+    parse_manifest_toml, AnchorSlotKind, AnimLayerSlot, AnimLayerSpec, ApproachSpec, ApproachSpeed,
     ConditionKind, ConditionSpec, ContactAnchorKind, ContactAnchorSpec, ContactArchetype,
     ContactProfileSpec, ContactRuleMode, ContactRuleSpec, ContentRating, DistributionRuleSpec,
     DistributionTargetKind, EffectorSpec, LayerConditionNode, ManifestParseError, PackAssetsSpec,
-    PackManifest, PartialOverrideSpec, PostureState, SceneTriggerSpec, SocketKind, SocketSpec,
-    TriggerMode,
+    PackManifest, PartialOverrideSpec, PostureState, RolePostureSpec, SceneTriggerSpec,
+    SemanticContactKind, SemanticContactSpec, SocketKind, SocketSpec, TriggerMode,
 };
 pub use micro_life::{
     eval_trutoiu_blink_envelope, AffectState, AntiLoopLifeConfig, AntiLoopLifeModulator,
@@ -4728,10 +4732,13 @@ inertialize_half_life_sec = 0.15
             runner.tick_with_clips(&snap, &mut manager, &DummyCtx, None, Some(&clip_lib), &mut cmds);
             if let Some(ov) = cmds.iter().rev().find_map(|c| match c {
                 SceneCommand::ApplyBonePoseOverrides {
+                    clip_hash,
                     additive: false,
                     overrides,
                     ..
-                } => Some(overrides.clone()),
+                } if !backlot_bridge::is_pre_expr_ik_clip_hash(*clip_hash) => {
+                    Some(overrides.clone())
+                }
                 _ => None,
             }) {
                 let x = ov[0].local_translation.unwrap()[0];

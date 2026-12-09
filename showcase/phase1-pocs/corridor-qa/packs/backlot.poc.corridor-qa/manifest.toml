@@ -1,4 +1,4 @@
-schema_version = 1
+schema_version = 2
 
 [pack]
 id = "backlot.poc.corridor-qa"
@@ -60,6 +60,7 @@ hold_aim_angle_deg = 42.0
 approach_angle_deg = 120.0
 stroke_drag = 0.45
 stroke_follow_through = 0.35
+sdf_path = "sdfs/pelvis_corridor.bsdf"
 
 [sockets.pelvic_corridor.biomechanics]
 firmness = 0.35
@@ -97,6 +98,7 @@ hold_aim_angle_deg = 42.0
 approach_angle_deg = 120.0
 stroke_drag = 0.45
 stroke_follow_through = 0.35
+sdf_path = "sdfs/head_oral.bsdf"
 
 [[contact_drivers]]
 id = "pelvis_corridor_soft_tissue"
@@ -220,16 +222,22 @@ max_knee_flex_deg = 48.0
 id = "pelvis_corridor_loop"
 duration_sec = 3.0
 looping = true
-posture_in = "standing"
-posture_out = "standing"
 
-  [scenes.nodes.contact_anchor]
+  [scenes.nodes.postures.initiator]
+  posture = "standing"
+  anchor_slot = "open_ground"
+
+  [scenes.nodes.postures.target]
+  posture = "standing"
+  anchor_slot = "open_ground"
+
+  [[scenes.nodes.contacts]]
   source_role = "initiator"
   target_role = "target"
   kind = "corridor_align"
-  source_bone = "pelvic_probe"
-  target_bone = "pelvic_corridor"
-  candidate_target_bones = ["pelvic_corridor", "oral_cavity"]
+  source_socket = "pelvic_probe"
+  target_socket = "pelvic_corridor"
+  candidate_targets = ["pelvic_corridor", "oral_cavity"]
   max_cone_deg = 42.0
   min_depth_m = 0.0
   max_depth_m = 0.135

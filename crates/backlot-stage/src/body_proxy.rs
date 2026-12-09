@@ -2301,9 +2301,11 @@ mod tests {
             looping: false,
             posture_in: None,
             posture_out: None,
+            postures: BTreeMap::new(),
             euphoria_stiffness: BTreeMap::new(),
             contact_anchor: None,
             contact_anchors: Vec::new(),
+            contacts: Vec::new(),
             contact_profile: Some("base".into()),
             contact_rules: vec![
                 ContactRuleSpec {

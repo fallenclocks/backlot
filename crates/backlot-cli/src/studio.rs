@@ -2111,6 +2111,12 @@ fn update_procedural_state_from_commands(
                 overrides,
                 ..
             } => {
+                // Studio preview evaluates `active_pelvis` + `active_ik` directly on top of
+                // base `.bclip` or smoothly crossfaded procedural postures; do not treat the
+                // Stage-1 pre-expression IK layer as a base `.bclip` or double-solve pins.
+                if backlot_bridge::is_pre_expr_ik_clip_hash(*clip_hash) {
+                    continue;
+                }
                 let entry = active_layers.entry(*actor).or_default();
                 if *weight > 1e-4 && weight.is_finite() && !overrides.is_empty() {
                     entry.insert(
@@ -2703,10 +2709,20 @@ pub fn handle_sim_api(pack_path: &Path, req: SimRequest) -> Result<SimResponse, 
         };
 
         let posture = current_spec_node
-            .map(|n| match (n.posture_in, n.posture_out) {
-                (Some(a), Some(b)) if a != b => format!("{a:?} -> {b:?}").to_lowercase(),
-                (Some(a), _) => format!("{a:?}").to_lowercase(),
-                _ => "standing".to_string(),
+            .map(|n| {
+                if !n.postures.is_empty() {
+                    n.postures
+                        .iter()
+                        .map(|(r, p)| format!("{r}:{}", format!("{:?}", p.posture).to_lowercase()))
+                        .collect::<Vec<_>>()
+                        .join(" / ")
+                } else {
+                    match (n.posture_in, n.posture_out) {
+                        (Some(a), Some(b)) if a != b => format!("{a:?} -> {b:?}").to_lowercase(),
+                        (Some(a), _) => format!("{a:?}").to_lowercase(),
+                        _ => "standing".to_string(),
+                    }
+                }
             })
             .unwrap_or_else(|| {
                 if active_node.starts_with("stage1") {
@@ -2740,12 +2756,16 @@ pub fn handle_sim_api(pack_path: &Path, req: SimRequest) -> Result<SimResponse, 
             };
             let skel = *role_skels.get(&actor_h).unwrap_or(&actor_snap.skeleton);
             let actor_posture = if let Some(n) = current_spec_node {
-                let p_in = n.posture_in.unwrap_or(PostureState::Standing);
-                let p_out = n.posture_out.unwrap_or(p_in);
-                if node_t >= n.duration_sec * 0.5 {
-                    p_out
+                if let Some(rp) = n.role_posture_spec(role_name) {
+                    rp.posture
                 } else {
-                    p_in
+                    let p_in = n.posture_in.unwrap_or(PostureState::Standing);
+                    let p_out = n.posture_out.unwrap_or(p_in);
+                    if node_t >= n.duration_sec * 0.5 {
+                        p_out
+                    } else {
+                        p_in
+                    }
                 }
             } else {
                 PostureState::Standing
@@ -3195,7 +3215,11 @@ pub fn handle_sim_api(pack_path: &Path, req: SimRequest) -> Result<SimResponse, 
                     .or_else(|| node.clips.first())
                     .and_then(|c| c.bclip_path.as_deref())?;
                 let bclip = clip_lib.get_for_pack(Some(chosen_pack_id), bp)?;
-                let curve = foot_lock_cache.get_or_extract(bclip, skel_a, node.posture_in);
+                let curve = foot_lock_cache.get_or_extract(
+                    bclip,
+                    skel_a,
+                    node.posture_for_role(&first_slot),
+                );
                 Some(curve.sample(node_t, node.looping))
             });
             if let Some((al, ar)) = bclip_sample {

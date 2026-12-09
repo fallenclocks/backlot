@@ -11,8 +11,10 @@ use std::{
 };
 
 use backlot_bridge::{
-    bones::bone_name_to_id, quantize_mm_5, AnatomyIdentityKey, EntityHandle, SkeletonMetrics,
+    bones::{bone_id_to_name, bone_name_to_id},
+    hash_canonical_str, quantize_mm_5, AnatomyIdentityKey, EntityHandle, SkeletonMetrics,
 };
+use glam::{EulerRot, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -1024,6 +1026,16 @@ pub enum BodyProfileTier {
     RestPoseFallback,
 }
 
+/// Sanitized scalar body parameters pushed at runtime by a C-ABI v0.12 companion body plugin.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RuntimeBodyScalars {
+    pub age_norm: f32,
+    pub muscle_mass: f32,
+    pub body_fat: f32,
+    pub breast_volume: f32,
+    pub garment_support: f32,
+}
+
 /// Immutable resolved anatomical profile for a specific actor instance.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedBodyProfile {
@@ -1040,6 +1052,10 @@ pub struct ResolvedBodyProfile {
     pub sdf_overrides: BTreeMap<String, String>,
     pub garment_refit: GarmentRefitConfig,
     pub material_feedback: MaterialFeedbackSpec,
+    /// Active C-ABI v0.12 companion body scalars when a runtime surface is bound to this actor.
+    pub runtime_scalars: Option<RuntimeBodyScalars>,
+    /// Active C-ABI v0.12 companion dynamic socket overrides indexed by canonical `socket_hash`.
+    pub runtime_sockets_by_hash: BTreeMap<u64, RuntimeSocketOverride>,
 }
 
 impl ResolvedBodyProfile {
@@ -1050,6 +1066,24 @@ impl ResolvedBodyProfile {
         }
         if let Some((_, bare)) = name.rsplit_once(':') {
             return self.sockets.get(bare);
+        }
+        None
+    }
+
+    /// Look up a dynamic C-ABI v0.12 companion socket pose by full or bare socket name.
+    pub fn resolve_runtime_socket(&self, name: &str) -> Option<RuntimeSocketOverride> {
+        if self.runtime_sockets_by_hash.is_empty() {
+            return None;
+        }
+        let h_full = hash_canonical_str(name);
+        if let Some(&ov) = self.runtime_sockets_by_hash.get(&h_full) {
+            return Some(ov);
+        }
+        if let Some((_, bare)) = name.rsplit_once(':') {
+            let h_bare = hash_canonical_str(bare);
+            if let Some(&ov) = self.runtime_sockets_by_hash.get(&h_bare) {
+                return Some(ov);
+            }
         }
         None
     }
@@ -1248,36 +1282,211 @@ impl BodyProfileRegistry {
             return Arc::clone(hit);
         }
         let mut merged = (*base).clone();
+        let scalars = RuntimeBodyScalars {
+            age_norm: if surf.age_norm.is_finite() {
+                surf.age_norm.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            muscle_mass: if surf.muscle_mass.is_finite() {
+                surf.muscle_mass.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            body_fat: if surf.body_fat.is_finite() {
+                surf.body_fat.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            breast_volume: if surf.breast_volume.is_finite() {
+                surf.breast_volume.clamp(0.0, 2.0)
+            } else {
+                0.0
+            },
+            garment_support: if surf.garment_support.is_finite() {
+                surf.garment_support.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+        };
+        merged.runtime_scalars = Some(scalars);
+
         let mut d = merged.directional_mm;
+        let apply_delta_u16 = |cur: u16, delta_mm: f32, lo: u16, hi: u16| -> u16 {
+            ((cur as f32) + delta_mm).round().clamp(lo as f32, hi as f32) as u16
+        };
+        // Apply C-ABI v0.12 scalar body modulations to channels without explicit mm overrides.
         if surf.directional_mm.chest_anterior_mm > 0 {
             d.chest_anterior_mm = surf.directional_mm.chest_anterior_mm;
+        } else {
+            let breast_delta = if scalars.breast_volume > 1e-4 {
+                scalars.breast_volume * 35.0
+            } else {
+                0.0
+            };
+            let muscle_delta = if scalars.muscle_mass > 1e-4 {
+                (scalars.muscle_mass - 0.5) * 16.0
+            } else {
+                0.0
+            };
+            let total = breast_delta + muscle_delta;
+            if total.abs() > 0.25 {
+                d.chest_anterior_mm = apply_delta_u16(d.chest_anterior_mm, total, 60, 320);
+            }
         }
         if surf.directional_mm.chest_posterior_mm > 0 {
             d.chest_posterior_mm = surf.directional_mm.chest_posterior_mm;
         }
         if surf.directional_mm.chest_width_mm > 0 {
             d.chest_width_mm = surf.directional_mm.chest_width_mm;
+        } else if scalars.muscle_mass > 1e-4 {
+            let delta = (scalars.muscle_mass - 0.5) * 40.0;
+            if delta.abs() > 0.25 {
+                d.chest_width_mm = apply_delta_u16(d.chest_width_mm, delta, 200, 620);
+            }
         }
         if surf.directional_mm.belly_anterior_mm > 0 {
             d.belly_anterior_mm = surf.directional_mm.belly_anterior_mm;
+        } else if scalars.body_fat > 1e-4 {
+            let delta = (scalars.body_fat - 0.3) * 70.0;
+            if delta.abs() > 0.25 {
+                d.belly_anterior_mm = apply_delta_u16(d.belly_anterior_mm, delta, 60, 360);
+            }
         }
         if surf.directional_mm.belly_posterior_mm > 0 {
             d.belly_posterior_mm = surf.directional_mm.belly_posterior_mm;
         }
         if surf.directional_mm.waist_width_mm > 0 {
             d.waist_width_mm = surf.directional_mm.waist_width_mm;
+        } else if scalars.body_fat > 1e-4 {
+            let delta = (scalars.body_fat - 0.3) * 80.0;
+            if delta.abs() > 0.25 {
+                d.waist_width_mm = apply_delta_u16(d.waist_width_mm, delta, 180, 620);
+            }
         }
         if surf.directional_mm.pelvis_anterior_mm > 0 {
             d.pelvis_anterior_mm = surf.directional_mm.pelvis_anterior_mm;
         }
         if surf.directional_mm.pelvis_posterior_mm > 0 {
             d.pelvis_posterior_mm = surf.directional_mm.pelvis_posterior_mm;
+        } else if scalars.body_fat > 1e-4 {
+            let delta = (scalars.body_fat - 0.3) * 40.0;
+            if delta.abs() > 0.25 {
+                d.pelvis_posterior_mm = apply_delta_u16(d.pelvis_posterior_mm, delta, 60, 320);
+            }
         }
         if surf.directional_mm.hip_width_mm > 0 {
             d.hip_width_mm = surf.directional_mm.hip_width_mm;
+        } else if scalars.body_fat > 1e-4 {
+            let delta = (scalars.body_fat - 0.3) * 60.0;
+            if delta.abs() > 0.25 {
+                d.hip_width_mm = apply_delta_u16(d.hip_width_mm, delta, 200, 620);
+            }
+        }
+        if surf.directional_mm.shoulder_width_mm > 0 {
+            d.shoulder_width_mm = surf.directional_mm.shoulder_width_mm;
+        } else if scalars.muscle_mass > 1e-4 {
+            let delta = (scalars.muscle_mass - 0.5) * 44.0;
+            if delta.abs() > 0.25 {
+                d.shoulder_width_mm = apply_delta_u16(d.shoulder_width_mm, delta, 240, 640);
+            }
+        }
+        if surf.directional_mm.arm_radius_mm > 0 {
+            d.arm_radius_mm = surf.directional_mm.arm_radius_mm;
+        } else if scalars.muscle_mass > 1e-4 || scalars.body_fat > 1e-4 {
+            let m_delta = if scalars.muscle_mass > 1e-4 {
+                (scalars.muscle_mass - 0.5) * 18.0
+            } else {
+                0.0
+            };
+            let f_delta = if scalars.body_fat > 1e-4 {
+                (scalars.body_fat - 0.3) * 14.0
+            } else {
+                0.0
+            };
+            let delta = m_delta + f_delta;
+            if delta.abs() > 0.25 {
+                d.arm_radius_mm = apply_delta_u16(d.arm_radius_mm, delta, 30, 120);
+            }
+        }
+        if surf.directional_mm.thigh_radius_mm > 0 {
+            d.thigh_radius_mm = surf.directional_mm.thigh_radius_mm;
+        } else if scalars.muscle_mass > 1e-4 || scalars.body_fat > 1e-4 {
+            let m_delta = if scalars.muscle_mass > 1e-4 {
+                (scalars.muscle_mass - 0.5) * 20.0
+            } else {
+                0.0
+            };
+            let f_delta = if scalars.body_fat > 1e-4 {
+                (scalars.body_fat - 0.3) * 24.0
+            } else {
+                0.0
+            };
+            let delta = m_delta + f_delta;
+            if delta.abs() > 0.25 {
+                d.thigh_radius_mm = apply_delta_u16(d.thigh_radius_mm, delta, 45, 160);
+            }
         }
         merged.directional_mm = d;
         merged.effective_metrics = d.apply_to_skeleton_metrics(merged.effective_metrics, None);
+
+        // Modulate soft-tissue compliance/rebound and spring-bone jiggle by `garment_support` & `age_norm`.
+        let support_amp = (1.0 - 0.65 * scalars.garment_support).clamp(0.15, 1.0);
+        let support_damp = (1.0 + 0.50 * scalars.garment_support).clamp(1.0, 2.0);
+        let age_softness = (1.0 + 0.18 * scalars.age_norm).clamp(1.0, 1.25);
+        if scalars.garment_support > 1e-4 || scalars.age_norm > 1e-4 {
+            for sp in &mut merged.spring_bones {
+                sp.max_offset_mm = (sp.max_offset_mm * support_amp).max(0.0);
+                sp.max_rot_deg = (sp.max_rot_deg * support_amp).max(0.0);
+                sp.damping = (sp.damping * support_damp).clamp(0.05, 4.0);
+            }
+            for st in merged.soft_tissue_profiles.values_mut() {
+                st.compliance = (st.compliance * support_amp * age_softness).clamp(0.05, 1.5);
+                st.viscoelastic_rebound_sec =
+                    (st.viscoelastic_rebound_sec * age_softness).clamp(0.05, 2.0);
+                st.tier2_bulge_gain = (st.tier2_bulge_gain * support_amp).clamp(0.1, 2.0);
+            }
+        }
+
+        // Layer C-ABI v0.12 dynamic companion sockets (by canonical hash) onto `merged.sockets`
+        // and `merged.runtime_sockets_by_hash` so corridor/contact solvers consume them on Frame T.
+        for &rs in &surf.sockets {
+            if rs.socket_hash == 0
+                || !rs.offset_local_m.iter().all(|v| v.is_finite())
+                || !rs.normal_local.iter().all(|v| v.is_finite())
+            {
+                continue;
+            }
+            merged.runtime_sockets_by_hash.insert(rs.socket_hash, rs);
+            let rot_deg = Vec3::from_array(rs.normal_local)
+                .try_normalize()
+                .map(|n| {
+                    let q = Quat::from_rotation_arc(Vec3::Y, n).normalize();
+                    let (rx, ry, rz) = q.to_euler(EulerRot::XYZ);
+                    [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()]
+                });
+            for (sock_name, sock) in &mut merged.sockets {
+                let matches_full = hash_canonical_str(sock_name) == rs.socket_hash;
+                let matches_bare = sock_name
+                    .rsplit_once(':')
+                    .is_some_and(|(_, bare)| hash_canonical_str(bare) == rs.socket_hash);
+                if matches_full || matches_bare {
+                    if rs.parent_bone_id > 0 {
+                        if let Some(bname) = bone_id_to_name(rs.parent_bone_id) {
+                            sock.parent_bone = bname.to_string();
+                        }
+                    }
+                    sock.offset_local = rs.offset_local_m;
+                    if let Some(rd) = rot_deg {
+                        sock.rotation_deg = rd;
+                    }
+                    if rs.opening_radius_m.is_finite() && rs.opening_radius_m > 1e-4 {
+                        sock.entry_radius_m = Some(rs.opening_radius_m.clamp(0.004, 0.20));
+                    }
+                }
+            }
+        }
+
         let arc = Arc::new(merged);
         if self.actor_runtime_cache.len() >= self.max_cache_entries {
             self.actor_runtime_cache.clear();
@@ -1500,6 +1709,8 @@ impl BodyProfileRegistry {
                 sdf_overrides: BTreeMap::new(),
                 garment_refit: GarmentRefitConfig::default(),
                 material_feedback: resolved_material_feedback,
+                runtime_scalars: None,
+                runtime_sockets_by_hash: BTreeMap::new(),
             };
         }
 
@@ -1519,6 +1730,8 @@ impl BodyProfileRegistry {
             sdf_overrides: BTreeMap::new(),
             garment_refit: GarmentRefitConfig::default(),
             material_feedback: resolved_material_feedback,
+            runtime_scalars: None,
+            runtime_sockets_by_hash: BTreeMap::new(),
         }
     }
 
@@ -1559,6 +1772,8 @@ impl BodyProfileRegistry {
             sdf_overrides: spec.sdf_overrides.clone(),
             garment_refit: spec.garment_refit.clone(),
             material_feedback,
+            runtime_scalars: None,
+            runtime_sockets_by_hash: BTreeMap::new(),
         }
     }
 }

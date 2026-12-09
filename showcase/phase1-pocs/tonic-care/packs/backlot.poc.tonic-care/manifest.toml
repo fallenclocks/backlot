@@ -1,4 +1,4 @@
-schema_version = 1
+schema_version = 2
 
 [pack]
 id = "backlot.poc.tonic-care"
@@ -55,6 +55,7 @@ rotation_deg = [0.0, 0.0, 0.0]
 proxy_part = "head"
 kind = "corridor"
 entry_radius_m = 0.024
+max_stretch_ratio = 1.15
 min_depth_m = 0.0
 max_depth_m = 0.065
 compliance = 0.0
@@ -130,15 +131,21 @@ max_knee_flex_deg = 90.0
 id = "tonic_feed_loop"
 duration_sec = 4.0
 looping = true
-posture_in = "standing"
-posture_out = "standing"
 
-  [scenes.nodes.contact_anchor]
+  [scenes.nodes.postures.initiator]
+  posture = "standing"
+  anchor_slot = "open_ground"
+
+  [scenes.nodes.postures.target]
+  posture = "standing"
+  anchor_slot = "open_ground"
+
+  [[scenes.nodes.contacts]]
   source_role = "initiator"
   target_role = "target"
   kind = "corridor_align"
-  source_bone = "tonic_vial_tip"
-  target_bone = "mouth_entry"
+  source_socket = "tonic_vial_tip"
+  target_socket = "mouth_entry"
   max_cone_deg = 38.0
   min_depth_m = 0.0
   max_depth_m = 0.065

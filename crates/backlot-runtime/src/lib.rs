@@ -1190,6 +1190,7 @@ struct DrainedIpcDevtools {
     direct_touch_impulses: Vec<ipc_server::PendingDirectTouchImpulse>,
     xpbd_tethers: Vec<ipc_server::PendingXpbdTether>,
     pose_composers: Vec<ipc_server::PendingPoseComposer>,
+    pre_expr_test_poses: Vec<ipc_server::PendingPreExprTestPose>,
     injected_keys: Vec<u32>,
 }
 
@@ -1209,6 +1210,7 @@ impl DrainedIpcDevtools {
             direct_touch_impulses: std::mem::take(&mut guard.pending_direct_touch_impulses),
             xpbd_tethers: std::mem::take(&mut guard.pending_xpbd_tethers),
             pose_composers: std::mem::take(&mut guard.pending_pose_composers),
+            pre_expr_test_poses: std::mem::take(&mut guard.pending_pre_expr_test_poses),
             injected_keys: std::mem::take(&mut guard.pending_injected_keys),
         }
     }
@@ -1227,6 +1229,7 @@ impl DrainedIpcDevtools {
             && self.direct_touch_impulses.is_empty()
             && self.xpbd_tethers.is_empty()
             && self.pose_composers.is_empty()
+            && self.pre_expr_test_poses.is_empty()
             && self.injected_keys.is_empty()
     }
 }
@@ -3853,6 +3856,11 @@ impl<B: GameBridge> RuntimeHost<B> {
         for req in batch.pose_composers {
             let resp = self.apply_pose_composer_ipc(&req);
             let _ = req.reply.send(resp);
+            applied += 1;
+        }
+        for (actor_raw, bones, additive, clear, tx) in batch.pre_expr_test_poses {
+            let resp = self.apply_pre_expr_test_pose_ipc(actor_raw, &bones, additive, clear);
+            let _ = tx.send(resp);
             applied += 1;
         }
         for vk in batch.injected_keys {
@@ -6784,6 +6792,8 @@ impl<B: GameBridge> RuntimeHost<B> {
                 self.dispatch_scene_end_into(sid, tick, true);
             }
         }
+        self.runner
+            .cancel_all_fading_releases(&mut self.cmd_scratch);
         self.direct_clips
             .stop_all(Some(&mut self.manifests.ledger), &mut self.cmd_scratch);
         self.leases.clear_all(&mut self.cmd_scratch);
@@ -6853,6 +6863,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                 torn_down += 1;
             }
         }
+        self.runner.clear_fading_releases_silent();
         self.direct_clips
             .stop_all(Some(&mut self.manifests.ledger), &mut self.cmd_scratch);
         self.leases.clear_all(&mut self.cmd_scratch);
@@ -7042,6 +7053,82 @@ impl<B: GameBridge> RuntimeHost<B> {
         };
         self.resolve_custom_body_actor(req)
             .ok_or_else(|| format!("actor handle {actor_handle} could not be resolved"))
+    }
+
+    /// Apply or clear a controlled Stage-1 pre-expression (`crFrame`) test pose for Spike 0.2
+    /// `.yed` helper-bone transfer function measurements (zero Stage-2 IK).
+    pub fn apply_pre_expr_test_pose_ipc(
+        &mut self,
+        actor_raw: u32,
+        bones: &[backlot_bridge::PreExprTestBone],
+        additive: bool,
+        clear: bool,
+    ) -> StudioIpcResponse {
+        let actor = if actor_raw == 0 {
+            if self.main_snapshot.player_handle.is_valid() {
+                Ok(self.main_snapshot.player_handle)
+            } else {
+                self.resolve_ipc_actor_for_touch(1)
+            }
+        } else {
+            self.resolve_ipc_actor_for_touch(actor_raw)
+        };
+        let actor = match actor {
+            Ok(a) => a,
+            Err(message) => return StudioIpcResponse::ActionAck { ok: false, message },
+        };
+        let clip_hash = backlot_bridge::hash_canonical_str("__backlot_spike02_pre_expr:clip");
+        let bone_mask = backlot_bridge::hash_canonical_str("__backlot_spike02_pre_expr");
+        let (weight, overrides) = if clear || bones.is_empty() {
+            (0.0f32, Vec::new())
+        } else {
+            let mut ovs = Vec::with_capacity(bones.len());
+            for b in bones {
+                let id = resolve_bone_id(&b.bone_name);
+                // Intrinsic/extrinsic XYZ Euler -> unit quaternion `[x, y, z, w]`.
+                let (sx, cx) = (0.5 * b.euler_xyz_deg[0].to_radians()).sin_cos();
+                let (sy, cy) = (0.5 * b.euler_xyz_deg[1].to_radians()).sin_cos();
+                let (sz, cz) = (0.5 * b.euler_xyz_deg[2].to_radians()).sin_cos();
+                let qx = sx * cy * cz + cx * sy * sz;
+                let qy = cx * sy * cz - sx * cy * sz;
+                let qz = cx * cy * sz + sx * sy * cz;
+                let qw = cx * cy * cz - sx * sy * sz;
+                let norm = (qx * qx + qy * qy + qz * qz + qw * qw).sqrt().max(1e-8);
+                ovs.push(BonePoseOverride::new(
+                    id,
+                    None,
+                    Some([qx / norm, qy / norm, qz / norm, qw / norm]),
+                    1.0,
+                ));
+            }
+            (1.0f32, ovs)
+        };
+        let n = overrides.len();
+        let cmd = StampedCommand {
+            issued_tick: self.last_tick.saturating_add(1),
+            command: SceneCommand::ApplyBonePoseOverrides {
+                actor,
+                clip_hash,
+                bone_mask,
+                additive,
+                weight,
+                overrides,
+            },
+        };
+        let failed = self
+            .bridge
+            .execute_commands(self.last_tick.saturating_add(1), &[cmd]);
+        StudioIpcResponse::ActionAck {
+            ok: failed == 0,
+            message: if clear || n == 0 {
+                format!("cleared pre-expression test pose on actor {}", actor.raw)
+            } else {
+                format!(
+                    "applied {n} pre-expression test bone override(s) on actor {} (additive={additive})",
+                    actor.raw
+                )
+            },
+        }
     }
 
     /// Apply a Direct Touch grab/update/release request received over IPC.
@@ -8692,7 +8779,7 @@ impl<B: GameBridge> RuntimeHost<B> {
             self.menu_host.is_open() || self.ui_ctrl.creator.visible,
         );
         #[cfg(not(feature = "menu"))]
-        let (speed_mps, menu_fov_override, ui_blocks_movement) = (6.0f32, None, false);
+        let (speed_mps, menu_fov_override, ui_blocks_movement) = (6.0f32, None::<f32>, false);
 
         if let Some(fov_deg) = menu_fov_override {
             self.live_freecam_fov_deg = fov_deg.clamp(25.0, 120.0);
@@ -12109,6 +12196,7 @@ pub struct LiveBootstrapSession<B: GameBridge> {
     processed_dump_count: u64,
     recent_dumps: Vec<(DumpKind, std::path::PathBuf)>,
     halted_by_safety_gate: bool,
+    restored_game_state: bool,
     gate: SessionGate,
     safe_mode_path: std::path::PathBuf,
     safe_mode_state: SafeModeState,
@@ -12391,6 +12479,7 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             processed_dump_count: 0,
             recent_dumps: Vec::new(),
             halted_by_safety_gate: false,
+            restored_game_state: false,
             gate: SessionGate::Owned(backlot_bridge::SafetyGate::new(1)),
             safe_mode_path: safe_mode_file,
             safe_mode_state,
@@ -12563,6 +12652,7 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             return false;
         }
         let torn_down = self.host.restore_native_state(self.tick);
+        self.restored_game_state = true;
         if let Some(log) = &self.logger {
             let _ = log.log(
                 "INFO",
@@ -13306,6 +13396,14 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
     }
 
     pub fn shutdown(&mut self) {
+        // Active-scene teardown guard: if the caller invoked `shutdown()` directly without first
+        // calling `restore_game_state()` (and the safety gate is still confirmed), abort any
+        // active scenes, zero detached fading releases, and release kinematic shells / AI locks
+        // cleanly. When `prepare_unload` already restored on the script fiber, this is a no-op;
+        // when the safety gate has tripped, `restore_game_state()` fails closed with zero natives.
+        if !self.restored_game_state {
+            let _ = self.restore_game_state();
+        }
         if !self.halted_by_safety_gate {
             self.safe_mode_state.mark_boot_healthy(now_unix_ms());
             let _ = save_safe_mode_state_atomic(&self.safe_mode_path, &self.safe_mode_state);
@@ -21733,5 +21831,83 @@ target_bone = "pelvis_corridor"
             host.is_live_camera_unlocked(),
             "new scene must auto-unlock after previous scene ended"
         );
+    }
+
+    #[test]
+    fn shutdown_tears_down_active_scenes_and_respects_safety_gate() {
+        let tmp = std::env::temp_dir().join(format!(
+            "backlot_shutdown_guard_test_{}_{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let packs_dir = tmp.join("Backlot").join("packs").join("sample-pack");
+        std::fs::create_dir_all(&packs_dir).unwrap();
+        std::fs::write(packs_dir.join("manifest.toml"), SAMPLE_PACK).unwrap();
+
+        // 1. Confirmed session: calling `shutdown()` directly with an active scene must abort the
+        //    scene, release `SetKinematicSceneShell`, and unlock `SetAmbientAiLock`.
+        let mut bridge = MockBridge::default();
+        let a = bridge.spawn_actor(1, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+        let b = bridge.spawn_actor(
+            2,
+            TransformPod {
+                position: [0.0, -0.55, 0.0],
+                rotation: [0.0, 0.0, 1.0, 0.0],
+            },
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+        let mut session = LiveBootstrapSession::start(bridge, tmp.clone(), "RDR2.exe", 0, None);
+        session.step_once();
+        assert!(session.gate.get().is_confirmed());
+
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".into(), a);
+        roles.insert("target".into(), b);
+        let scene_hash = hash_canonical_str("acme.grappling-core:cqc_wall_pin");
+        let _sid = session.host.start_scene(scene_hash, roles.clone(), None).unwrap();
+        session.step_once();
+        assert_eq!(session.host.runner.active_count(), 1);
+        assert_eq!(session.host.bridge.ai_locked_count(), 2);
+
+        session.shutdown();
+        assert_eq!(session.host.runner.active_count(), 0);
+        assert_eq!(session.host.runner.active_fading_release_count(), 0);
+        assert_eq!(session.host.bridge.ai_locked_count(), 0);
+        assert!(!session.host.bridge.is_kinematic_shell_active(a));
+        assert!(!session.host.bridge.is_kinematic_shell_active(b));
+
+        // 2. Tripped SafetyGate: `shutdown()` must issue ZERO native commands (fail-closed).
+        let mut bridge2 = MockBridge::default();
+        let a2 = bridge2.spawn_actor(11, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+        let b2 = bridge2.spawn_actor(
+            12,
+            TransformPod {
+                position: [0.0, -0.55, 0.0],
+                rotation: [0.0, 0.0, 1.0, 0.0],
+            },
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+        let mut session2 = LiveBootstrapSession::start(bridge2, tmp.clone(), "RDR2.exe", 0, None);
+        session2.step_once();
+        let mut roles2 = BTreeMap::new();
+        roles2.insert("initiator".into(), a2);
+        roles2.insert("target".into(), b2);
+        let _sid2 = session2.host.start_scene(scene_hash, roles2, None).unwrap();
+        session2.step_once();
+        assert_eq!(session2.host.bridge.ai_locked_count(), 2);
+
+        session2.gate.get().trip();
+        session2.halted_by_safety_gate = true;
+        let cmds_before = session2.host.bridge.executed_command_total;
+        session2.shutdown();
+        assert_eq!(
+            session2.host.bridge.executed_command_total,
+            cmds_before,
+            "tripped safety gate must execute zero native commands during shutdown"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -2255,6 +2255,9 @@ mod tests {
             cone_locked: true,
             effective_cone_limit_deg: 28.0,
             hand_grip: Default::default(),
+            sdf_sampled: false,
+            sdf_clearance_m: None,
+            sdf_lumen_radius_m: None,
         };
 
         let n = buf.emit_facial_soft_tissue_deform_fields(
@@ -2462,6 +2465,9 @@ mod tests {
             cone_locked: true,
             effective_cone_limit_deg: 25.0,
             hand_grip: Default::default(),
+            sdf_sampled: false,
+            sdf_clearance_m: None,
+            sdf_lumen_radius_m: None,
         };
 
         // Elliptical pelvic opening (narrow X = 12 mm, taller Z = 26 mm).

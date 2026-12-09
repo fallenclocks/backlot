@@ -361,10 +361,11 @@ pub fn resolve_scene_profile(
         return requested;
     }
     let has_posture = |p: PostureState| {
-        scene
-            .nodes
-            .iter()
-            .any(|n| n.posture_in == Some(p) || n.posture_out == Some(p))
+        scene.nodes.iter().any(|n| {
+            n.posture_in == Some(p)
+                || n.posture_out == Some(p)
+                || n.postures.values().any(|rp| rp.posture == p)
+        })
     };
     if has_posture(PostureState::Prone)
         || has_posture(PostureState::Supine)
@@ -1165,6 +1166,13 @@ fn audit_single_pair(
                     overrides,
                     ..
                 } => {
+                    // Offline audit evaluates `SetPelvisOffset`, `SetTwoBoneIkPin`, and
+                    // `SetSixDofEffector` directly via `evaluate_actor_rig_pose_with_effectors`
+                    // (populating `pose.ik_pins_applied`), while `MockBridge` still executes the
+                    // live `PRE_EXPR_IK_CLIP_HASH` layer cleanly with open-loop `pre_ik_bones`.
+                    if backlot_bridge::is_pre_expr_ik_clip_hash(*clip_hash) {
+                        continue;
+                    }
                     if !*additive && tpose_clip_hashes.contains(clip_hash) && !overrides.is_empty() {
                         let skel = role_skels
                             .get(actor)
@@ -1246,12 +1254,16 @@ fn audit_single_pair(
             };
             let skel = *role_skels.get(&actor_h).unwrap_or(&actor_snap.skeleton);
             let posture = if let Some(n) = node_spec {
-                let p_in = n.posture_in.unwrap_or(PostureState::Standing);
-                let p_out = n.posture_out.unwrap_or(p_in);
-                if node_elapsed >= n.duration_sec * 0.5 {
-                    p_out
+                if let Some(rp) = n.role_posture_spec(role_name) {
+                    rp.posture
                 } else {
-                    p_in
+                    let p_in = n.posture_in.unwrap_or(PostureState::Standing);
+                    let p_out = n.posture_out.unwrap_or(p_in);
+                    if node_elapsed >= n.duration_sec * 0.5 {
+                        p_out
+                    } else {
+                        p_in
+                    }
                 }
             } else {
                 PostureState::Standing
@@ -1859,7 +1871,7 @@ pub fn audit_prop_contracts(packs: &[PackManifest]) -> Vec<PropContractIssue> {
             bone_name: &'a str,
             offset: [f32; 3],
             rot_deg: [f32; 3],
-            uses_sockets: Vec<&'a str>,
+            uses_sockets: Vec<String>,
         }
 
         let mut explicit_attaches: Vec<ExplicitPropAttach<'_>> = Vec::new();
@@ -1897,10 +1909,10 @@ pub fn audit_prop_contracts(packs: &[PackManifest]) -> Vec<PropContractIssue> {
                     if !has_manual_pose {
                         continue;
                     }
-                    let uses_sockets: Vec<&str> = node
+                    let uses_sockets: Vec<String> = node
                         .all_contact_anchors()
                         .filter(|a| a.source_role == kf.role)
-                        .filter_map(|a| a.source_bone.as_deref())
+                        .filter_map(|a| a.source_bone.clone())
                         .collect();
                     explicit_attaches.push(ExplicitPropAttach {
                         scene_id: &scene.id,
@@ -1924,7 +1936,7 @@ pub fn audit_prop_contracts(packs: &[PackManifest]) -> Vec<PropContractIssue> {
             let matching_attaches: Vec<&ExplicitPropAttach<'_>> = explicit_attaches
                 .iter()
                 .filter(|ea| {
-                    ea.uses_sockets.contains(&sock_name.as_str())
+                    ea.uses_sockets.iter().any(|s| s == sock_name)
                         || socket.prop_model.as_deref() == Some(ea.prop)
                 })
                 .collect();

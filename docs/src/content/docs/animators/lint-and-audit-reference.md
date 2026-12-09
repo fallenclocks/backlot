@@ -87,7 +87,7 @@ Symptoms seen while authoring packs and verifying scenes in RDR2 Story Mode (`D1
 
 | Code | Severity | Meaning & Fix |
 | :--- | :--- | :--- |
-| `E0200` | Error | TOML syntax error or unsupported `schema_version` (expected `1`). Validate against `schemas/manifest.schema.json`. |
+| `E0200` | Error | TOML syntax error or unsupported `schema_version` (expected `1` or `2`). Validate against `schemas/manifest.schema.json`. |
 | `E0201` | Error | Invalid `pack.id`. Must be dot-namespaced lowercase ASCII/digits/hyphens (e.g., `acme.grappling-core`). |
 | `E0202` | Error | Invalid SemVer 2.0.0 string in `pack.version`, `dependencies.*`, or `conflicts.*` (e.g., use `1.0.0`, `^1.0.0`, `>=0.1.0`). |
 | `E0203` | Error | Pack defines no content (`[[scenes]]`, `[[overrides]]`, `[[distributions]]`, `[[anim_layers]]`, `[contact_profiles]`, or `[sockets]`), or `scenes[i].entry_node` does not match any node ID in `[[scenes.nodes]]`. |

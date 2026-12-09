@@ -73,12 +73,12 @@ pub use cr_skeleton::{
 pub use cr_skeleton_hook::{
     cr_skeleton_hook_stats, discover_cr_frame_symbols_from_pe,
     discover_cr_skeleton_symbols_from_pe, discover_live_cr_frame_symbols,
-    discover_live_cr_skeleton_symbols, read_live_entity_skeleton, sample_live_world_bones_fast,
-    set_cr_skeleton_has_active_overrides, set_cr_skeleton_hook_write_enabled, CrSkeletonHookStats,
-    CrSkeletonUpdateDetour, DiscoveredCrFrameSymbols, DiscoveredCrSkeletonSymbols,
-    LiveEntitySkeletonSnapshot, RDR2_CRMT_MOTION_TREE_POSE_TASK_SIG,
-    RDR2_CRMT_NODE_EXPRESSIONS_TASK_SIG, RDR2_CRMT_NODE_EXPRESSION_TASK_SIG,
-    RDR2_CR_FRAME_FAST_POSE_SIG, RDR2_CR_SKELETON_UPDATE_SIG,
+    discover_live_cr_skeleton_symbols, read_cr_frame_census, read_live_entity_skeleton,
+    sample_live_world_bones_fast, set_cr_frame_census_watch, set_cr_skeleton_has_active_overrides,
+    set_cr_skeleton_hook_write_enabled, CrSkeletonHookStats, CrSkeletonUpdateDetour,
+    DiscoveredCrFrameSymbols, DiscoveredCrSkeletonSymbols, LiveEntitySkeletonSnapshot,
+    RawCrFrameDofCensus, RDR2_CRMT_MOTION_TREE_POSE_TASK_SIG, RDR2_CRMT_NODE_EXPRESSIONS_TASK_SIG,
+    RDR2_CRMT_NODE_EXPRESSION_TASK_SIG, RDR2_CR_FRAME_FAST_POSE_SIG, RDR2_CR_SKELETON_UPDATE_SIG,
 };
 pub use ragdoll_bounds::{
     calibrate_skeleton_metrics_from_capsules, read_live_ragdoll_capsules, RagdollBoundsLayoutSpec,
@@ -739,6 +739,20 @@ pub trait Rage9NativeOps: Send + std::fmt::Debug + 'static {
 
     fn set_pairwise_no_collision(&mut self, a: EntityHandle, b: EntityHandle, suppress: bool);
     fn set_ambient_ai_lock(&mut self, actor: EntityHandle, locked: bool);
+    fn set_kinematic_scene_shell(
+        &mut self,
+        _actor: EntityHandle,
+        _enabled: bool,
+        _disable_native_ik: bool,
+    ) {
+    }
+    fn extract_from_scenario(
+        &mut self,
+        _actor: EntityHandle,
+        _step_out_pos: Option<[f32; 3]>,
+        _heading_rad: f32,
+    ) {
+    }
 
     fn reserve_anchor(&mut self, anchor_id: u64, scene: Option<SceneInstanceId>) -> bool;
     fn navigate_to_anchor(
@@ -1221,6 +1235,16 @@ pub enum RecordedNativeCall {
     SetAmbientAiLock {
         actor: EntityHandle,
         locked: bool,
+    },
+    SetKinematicSceneShell {
+        actor: EntityHandle,
+        enabled: bool,
+        disable_native_ik: bool,
+    },
+    ExtractFromScenario {
+        actor: EntityHandle,
+        step_out_pos: Option<[f32; 3]>,
+        heading_rad: f32,
     },
     ReserveAnchor {
         anchor_id: u64,
@@ -1980,6 +2004,34 @@ impl Rage9NativeOps for StubNativeOps {
     fn set_ambient_ai_lock(&mut self, actor: EntityHandle, locked: bool) {
         self.recorded_calls
             .push(RecordedNativeCall::SetAmbientAiLock { actor, locked });
+    }
+
+    fn set_kinematic_scene_shell(
+        &mut self,
+        actor: EntityHandle,
+        enabled: bool,
+        disable_native_ik: bool,
+    ) {
+        self.recorded_calls
+            .push(RecordedNativeCall::SetKinematicSceneShell {
+                actor,
+                enabled,
+                disable_native_ik,
+            });
+    }
+
+    fn extract_from_scenario(
+        &mut self,
+        actor: EntityHandle,
+        step_out_pos: Option<[f32; 3]>,
+        heading_rad: f32,
+    ) {
+        self.recorded_calls
+            .push(RecordedNativeCall::ExtractFromScenario {
+                actor,
+                step_out_pos,
+                heading_rad,
+            });
     }
 
     fn reserve_anchor(&mut self, anchor_id: u64, scene: Option<SceneInstanceId>) -> bool {
@@ -4685,6 +4737,10 @@ pub struct Win32Rage9Ops {
     last_player_ped_id: i32,
     /// Non-player scene actors currently held in place; see [`SceneHold`].
     scene_holds: Vec<SceneHold>,
+    /// Live ped handles currently held under Epic #34 Layer-1 `Candidate B1` kinematic shell
+    /// (`FREEZE_ENTITY_POSITION(true)` + collision ON + native IK disabled). Guaranteed unfrozen
+    /// on release, unlock, or teardown.
+    kinematic_shell_peds: BTreeSet<i32>,
     skeleton_tick: u64,
     last_published_skeleton_tick: u64,
     active_skeleton_actors: BTreeMap<EntityHandle, ActiveActorSkeletonState>,
@@ -4796,6 +4852,7 @@ impl Win32Rage9Ops {
             last_ground_offset_m: BTreeMap::new(),
             last_player_ped_id: 0,
             scene_holds: Vec::new(),
+            kinematic_shell_peds: BTreeSet::new(),
             skeleton_tick: 0,
             last_published_skeleton_tick: 0,
             active_skeleton_actors: BTreeMap::new(),
@@ -4902,7 +4959,7 @@ impl Win32Rage9Ops {
                 self.scene_holds.remove(i);
                 continue;
             }
-            if hold.navigating {
+            if hold.navigating || self.kinematic_shell_peds.contains(&ped) {
                 i += 1;
                 continue;
             }
@@ -5682,8 +5739,18 @@ impl Win32Rage9Ops {
                 let mut combined_batch = CrSkeletonWriteBatch::new();
                 let mut combined_layers = Vec::new();
                 let mut owns_full_body_root = false;
-                for layer_entry in state.layers.values() {
+                let mut has_pre_expr_ik = false;
+                let mut pre_expr_ik_indices: Vec<u16> = Vec::new();
+                for (&(clip_h, _), layer_entry) in &state.layers {
                     owns_full_body_root |= layer_entry.owns_full_body_root;
+                    if backlot_bridge::is_pre_expr_ik_clip_hash(clip_h) {
+                        has_pre_expr_ik = true;
+                        for rl in &layer_entry.resolved_layers {
+                            for w in &rl.writes {
+                                pre_expr_ik_indices.push(w.bone_index);
+                            }
+                        }
+                    }
                     combined_batch
                         .post_anim_pre_skinning
                         .extend_from_slice(&layer_entry.batch.post_anim_pre_skinning);
@@ -5696,15 +5763,35 @@ impl Win32Rage9Ops {
                     combined_layers.extend(layer_entry.resolved_layers.iter().cloned());
                 }
                 combined_layers.sort_by_key(|layer| layer.priority);
+                let mut pub_ik_pins = state.live_ik_pins;
+                let mut pub_six_dof = state.live_six_dof_effectors;
                 let mut sc = state.self_collision;
+                if has_pre_expr_ik {
+                    // Epic #34 Phase 2: suppress redundant post-expression Stage-2 IK & arm-vs-torso
+                    // pushout on any limb already solved pre-expression in Stage-1 `crFrame` so RAGE
+                    // `.yed` forearm/wrist expressions evaluate cleanly with zero post-hoc fighting.
+                    sc.enabled = false;
+                    for slot in 0..4 {
+                        if let Some(ref eff) = pub_six_dof[slot] {
+                            if pre_expr_ik_indices.contains(&eff.end_idx) {
+                                pub_six_dof[slot] = None;
+                            }
+                        }
+                        if let Some(ref pin) = pub_ik_pins[slot] {
+                            if pre_expr_ik_indices.contains(&pin.end_idx) {
+                                pub_ik_pins[slot] = None;
+                            }
+                        }
+                    }
+                }
                 let mut skip_arms_mask = 0u8;
-                if state.live_six_dof_effectors[LimbSlot::LeftHand as usize].is_some()
-                    || state.live_ik_pins[LimbSlot::LeftHand as usize].is_some()
+                if pub_six_dof[LimbSlot::LeftHand as usize].is_some()
+                    || pub_ik_pins[LimbSlot::LeftHand as usize].is_some()
                 {
                     skip_arms_mask |= 1;
                 }
-                if state.live_six_dof_effectors[LimbSlot::RightHand as usize].is_some()
-                    || state.live_ik_pins[LimbSlot::RightHand as usize].is_some()
+                if pub_six_dof[LimbSlot::RightHand as usize].is_some()
+                    || pub_ik_pins[LimbSlot::RightHand as usize].is_some()
                 {
                     skip_arms_mask |= 2;
                 }
@@ -5726,8 +5813,8 @@ impl Win32Rage9Ops {
                     batch: combined_batch,
                     resolved_layers: combined_layers,
                     self_collision: sc,
-                    live_ik_pins: state.live_ik_pins,
-                    live_six_dof_effectors: state.live_six_dof_effectors,
+                    live_ik_pins: pub_ik_pins,
+                    live_six_dof_effectors: pub_six_dof,
                     live_axial_effectors: state.live_axial_effectors,
                     live_pelvis_offset_world: state.live_pelvis_offset_world,
                     pelvis_bone_idx: state.pelvis_bone_idx,
@@ -6917,6 +7004,115 @@ impl Rage9NativeOps for Win32Rage9Ops {
                 });
             }
         }
+        // Spike 0.2: append key right-arm `.yed` expression helper & sleeve bones so live
+        // pre-expression transfer functions can be measured directly via `live skeleton`.
+        const HELPER_PROBE_NAMES: &[&str] = &[
+            "SKEL_R_Clavicle",
+            "RB_R_ArmRoll",
+            "RB_R_Shoulder01",
+            "RB_R_Shoulder02",
+            "MSL_R_Deltoid",
+            "PH_R_ShoulderRootTwist",
+            "SCALE_R_Forearm",
+            "RB_R_ForeArmRoll",
+            "RB_R_Wrist01",
+            "RB_R_Wrist02",
+            "RB_R_Wrist03",
+            "MH_R_SleeveScaleSpring",
+            "MH_R_SleeveScale01",
+            "MH_R_SleeveScale02",
+            "MH_R_CuffFlare",
+            "PH_R_Hand",
+            "UV_R_Wrist",
+            "UV_R_WristJacket",
+        ];
+        for &helper_name in HELPER_PROBE_NAMES {
+            if let Some(bone) = snap
+                .rest_bones
+                .iter()
+                .find(|b| b.name.eq_ignore_ascii_case(helper_name))
+            {
+                let idx = bone.bone_index as usize;
+                out.bones.push(LiveSkeletonBoneSample {
+                    name: bone.name.clone(),
+                    canonical_bone_id: backlot_bridge::resolve_bone_id(&bone.name),
+                    engine_bone_id: bone.engine_bone_id,
+                    bone_index: bone.bone_index,
+                    parent_index: bone.parent_index,
+                    object_pos: snap.object_positions.get(idx).copied().unwrap_or([0.0; 3]),
+                    default_rot: Some(bone.default_rot),
+                    local_rot: snap.local_rotations.get(idx).copied(),
+                    local_pos: snap.local_positions.get(idx).copied(),
+                    computed_world_pos: snap.bone_world_pos(idx),
+                    native_world_pos: None,
+                    delta_m: None,
+                });
+            }
+        }
+
+        // Watch this skeleton in `crmtNodeExpression(s)::Task` and report any captured `crFrame`
+        // DOF writability census (`0..1280` bone indices + mover tracks, unioned across all
+        // expression tasks executed on this skeleton).
+        set_cr_frame_census_watch(snap.cr_skeleton_ptr);
+        if let Some(raw) = read_cr_frame_census(snap.cr_skeleton_ptr) {
+            let bit_set = |mask: &[u64; 20], idx: usize| -> bool {
+                idx < 1280 && ((mask[idx >> 6] >> (idx & 63)) & 1) != 0
+            };
+            let mut canonical_rot_writable = Vec::new();
+            let mut canonical_rot_missing = Vec::new();
+            let mut canonical_trans_writable = Vec::new();
+            for &(bone_name, canon_id) in backlot_bridge::bones::RAGE9_BIPED_V1_EXTENDED_BONES {
+                let name = bone_name.to_string();
+                let eng_id = self.bone_map.to_engine(CanonicalBoneId(canon_id)).0;
+                let bone_opt = if canon_id == backlot_bridge::bones::SKEL_ROOT {
+                    snap.rest_bones.first()
+                } else {
+                    snap.rest_bones
+                        .iter()
+                        .find(|b| {
+                            !b.name.is_empty() && backlot_bridge::resolve_bone_id(&b.name) == canon_id
+                        })
+                        .or_else(|| snap.find_bone_by_engine_id(eng_id))
+                };
+                if let Some(b) = bone_opt {
+                    let idx = b.bone_index as usize;
+                    if bit_set(&raw.rot_writable_mask, idx) {
+                        canonical_rot_writable.push(name.clone());
+                    } else {
+                        canonical_rot_missing.push(name.clone());
+                    }
+                    if bit_set(&raw.trans_writable_mask, idx) {
+                        canonical_trans_writable.push(name);
+                    }
+                } else {
+                    canonical_rot_missing.push(format!("{name}(absent)"));
+                }
+            }
+            let mut helper_rot_writable = Vec::new();
+            for &helper_name in HELPER_PROBE_NAMES {
+                if let Some(b) = snap
+                    .rest_bones
+                    .iter()
+                    .find(|b| b.name.eq_ignore_ascii_case(helper_name))
+                {
+                    if bit_set(&raw.rot_writable_mask, b.bone_index as usize) {
+                        helper_rot_writable.push(b.name.clone());
+                    }
+                }
+            }
+            out.cr_frame_census = Some(backlot_bridge::LiveCrFrameDofCensus {
+                frame_size: raw.frame_size,
+                num_dofs: raw.num_dofs,
+                has_pose_entries: raw.has_pose_entries,
+                samples: raw.samples,
+                mover_trans_writable: raw.mover_trans_writable,
+                mover_rot_writable: raw.mover_rot_writable,
+                canonical_rot_writable,
+                canonical_rot_missing,
+                canonical_trans_writable,
+                helper_rot_writable,
+            });
+        }
         // Inspect live `@role:face.*` semantic facial bone resolution strictly within head-attached sub-skeletons.
         let inspect_comp_parents: Vec<i16> = (0..snap.rest_bones.len())
             .map(|idx| snap.composite_parent_index(idx as u16))
@@ -7421,6 +7617,12 @@ impl Rage9NativeOps for Win32Rage9Ops {
             let in_vehicle = self
                 .call_native_readonly(rdr2_natives::IS_PED_IN_ANY_VEHICLE, &[ped_arg, arg_bool(false)])
                 .is_some_and(|r| (r[0] & 1) != 0);
+            let using_scenario = self
+                .call_native_readonly(rdr2_natives::IS_PED_USING_ANY_SCENARIO, &[ped_arg])
+                .is_some_and(|r| (r[0] & 1) != 0);
+            let attached_to_prop = self
+                .call_native_readonly(rdr2_natives::IS_ENTITY_ATTACHED, &[ped_arg])
+                .is_some_and(|r| (r[0] & 1) != 0);
             let vehicle_handle = if in_vehicle {
                 self.call_native_readonly(
                     rdr2_natives::GET_VEHICLE_PED_IS_IN,
@@ -7448,6 +7650,12 @@ impl Rage9NativeOps for Win32Rage9Ops {
             }
             if in_vehicle {
                 flags.insert(ActorStateFlags::IN_VEHICLE);
+            }
+            if using_scenario {
+                flags.insert(ActorStateFlags::USING_SCENARIO);
+            }
+            if attached_to_prop {
+                flags.insert(ActorStateFlags::ATTACHED_TO_PROP);
             }
 
             let handle = EntityHandle::new(ped_id as u32, 1);
@@ -7886,21 +8094,32 @@ impl Rage9NativeOps for Win32Rage9Ops {
         }
         let ped = Self::resolve_entity_id(actor);
         if ped != 0 {
-            use crate::scripthook_rdr2::{arg_bool, arg_i32};
+            use crate::rdr2_natives;
+            use crate::scripthook_rdr2::{arg_bool, arg_f32, arg_i32, decode_vec3};
+
+            // Fail-safe guard: unlocking ambient AI always guarantees any active Layer-1
+            // kinematic shell on this ped (including the player!) is released BEFORE task
+            // handoff so `FREEZE_ENTITY_POSITION` is cleared prior to ambient locomotion.
+            if !locked && self.kinematic_shell_peds.contains(&ped) {
+                self.set_kinematic_scene_shell(actor, false, false);
+            }
+
             let _ = self.call_native_readonly(
-                crate::rdr2_natives::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS,
+                rdr2_natives::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS,
                 &[arg_i32(ped), arg_bool(locked)],
             );
             // Halt ambient walking/scenario tasks on non-player NPCs immediately so they wait
-            // cleanly for Stage-1 approach instead of wandering away; restore ambient AI on unlock.
+            // cleanly for Stage-1 approach instead of wandering away; on unlock, release all
+            // task locks and jumpstart preemptable ambient wandering so camp/mission and town
+            // NPCs resume living naturally instead of idling indefinitely in `CTaskDoNothing`.
             if ped != self.last_player_ped_id {
-                let _ = self.call_native_readonly(
-                    crate::rdr2_natives::CLEAR_PED_TASKS,
-                    &[arg_i32(ped), arg_bool(true), arg_bool(false)],
-                );
                 if locked {
                     let _ = self.call_native_readonly(
-                        crate::rdr2_natives::TASK_STAND_STILL,
+                        rdr2_natives::CLEAR_PED_TASKS,
+                        &[arg_i32(ped), arg_bool(true), arg_bool(false)],
+                    );
+                    let _ = self.call_native_readonly(
+                        rdr2_natives::TASK_STAND_STILL,
                         &[arg_i32(ped), arg_i32(-1)],
                     );
                     if self.scene_hold_mut(ped).is_none() {
@@ -7916,9 +8135,237 @@ impl Rage9NativeOps for Win32Rage9Ops {
                     }
                 } else {
                     self.scene_holds.retain(|h| h.ped != ped);
+                    // Clear `keep_task` first so Rockstar's camp/story/combat scripts can
+                    // preempt our fallback ambient task on the very next tick (never hijack!).
+                    let _ = self.call_native_readonly(
+                        rdr2_natives::SET_PED_KEEP_TASK,
+                        &[arg_i32(ped), arg_bool(false)],
+                    );
+                    let _ = self.call_native_readonly(
+                        rdr2_natives::CLEAR_PED_SECONDARY_TASK,
+                        &[arg_i32(ped)],
+                    );
+                    let _ = self.call_native_readonly(
+                        rdr2_natives::CLEAR_PED_TASKS,
+                        &[arg_i32(ped), arg_bool(true), arg_bool(true)],
+                    );
+
+                    let dead = self
+                        .call_native_readonly(rdr2_natives::IS_ENTITY_DEAD, &[arg_i32(ped)])
+                        .is_some_and(|r| (r[0] & 1) != 0);
+                    let ragdoll = self
+                        .call_native_readonly(rdr2_natives::IS_PED_RAGDOLL, &[arg_i32(ped)])
+                        .is_some_and(|r| (r[0] & 1) != 0);
+                    let in_combat = self
+                        .call_native_readonly(rdr2_natives::IS_PED_IN_COMBAT, &[arg_i32(ped)])
+                        .is_some_and(|r| (r[0] & 1) != 0);
+                    let in_vehicle = self
+                        .call_native_readonly(
+                            rdr2_natives::IS_PED_IN_ANY_VEHICLE,
+                            &[arg_i32(ped), arg_bool(false)],
+                        )
+                        .is_some_and(|r| (r[0] & 1) != 0);
+                    let is_mission = self
+                        .call_native_readonly(
+                            rdr2_natives::IS_ENTITY_A_MISSION_ENTITY,
+                            &[arg_i32(ped)],
+                        )
+                        .is_some_and(|r| (r[0] & 1) != 0);
+
+                    let resume_mode = if dead || ragdoll || in_combat || in_vehicle {
+                        "clear_only"
+                    } else if is_mission {
+                        // Camp gang members & story NPCs (`IS_ENTITY_A_MISSION_ENTITY == true`):
+                        // keep them naturally wandering within a local 8 m area (never mark
+                        // no-longer-needed!) so they leave the scene spot gracefully while camp
+                        // scripts can reclaim them at any tick.
+                        if let Some(coords) = self
+                            .call_native_readonly(
+                                rdr2_natives::GET_ENTITY_COORDS,
+                                &[arg_i32(ped), arg_bool(false), arg_bool(false)],
+                            )
+                            .map(decode_vec3)
+                            .filter(|c| c.iter().all(|v| v.is_finite()))
+                        {
+                            let _ = self.call_native_readonly(
+                                rdr2_natives::TASK_WANDER_IN_AREA,
+                                &[
+                                    arg_i32(ped),
+                                    arg_f32(coords[0]),
+                                    arg_f32(coords[1]),
+                                    arg_f32(coords[2]),
+                                    arg_f32(8.0),
+                                    arg_f32(2.0),
+                                    arg_f32(3.0),
+                                    arg_i32(1),
+                                ],
+                            );
+                            "wander_in_area"
+                        } else {
+                            "clear_only"
+                        }
+                    } else {
+                        let _ = self.call_native_readonly(
+                            rdr2_natives::TASK_WANDER_STANDARD,
+                            &[arg_i32(ped), arg_f32(10.0), arg_i32(10)],
+                        );
+                        "wander_standard"
+                    };
+                    self.record_native_trace(
+                        "AI_RELEASE",
+                        format!("ped={ped} mission={is_mission} resume={resume_mode}"),
+                        true,
+                    );
                 }
             }
         }
+    }
+
+    fn set_kinematic_scene_shell(
+        &mut self,
+        actor: EntityHandle,
+        enabled: bool,
+        disable_native_ik: bool,
+    ) {
+        self.inner
+            .set_kinematic_scene_shell(actor, enabled, disable_native_ik);
+        if self.mode == LiveBackendMode::StubFallback {
+            return;
+        }
+        let ped = Self::resolve_entity_id(actor);
+        if ped == 0 {
+            return;
+        }
+        use crate::rdr2_natives;
+        use crate::scripthook_rdr2::{arg_bool, arg_i32};
+
+        // Candidate B1 (Epic #34 Spike 0.1 winner): freeze entity position while keeping world
+        // collision ON (zero floor-fall risk, live combat/damage detection preserved) and toggle
+        // RDR2's four verified `CBaseIkManager` natives.
+        let _ = self.call_native_readonly(
+            rdr2_natives::FREEZE_ENTITY_POSITION,
+            &[arg_i32(ped), arg_bool(enabled)],
+        );
+        let ik_allow = !enabled || !disable_native_ik;
+        for hash in [
+            rdr2_natives::SET_PED_CAN_LEG_IK,
+            rdr2_natives::SET_PED_CAN_TORSO_IK,
+            rdr2_natives::SET_PED_CAN_TORSO_REACT_IK,
+            rdr2_natives::SET_PED_CAN_HEAD_IK,
+        ] {
+            let _ = self.call_native_readonly(hash, &[arg_i32(ped), arg_bool(ik_allow)]);
+        }
+        if enabled {
+            self.kinematic_shell_peds.insert(ped);
+        } else {
+            self.kinematic_shell_peds.remove(&ped);
+        }
+        self.record_native_trace(
+            "KINEMATIC_SHELL",
+            format!("ped={ped} enabled={enabled} ik_allow={ik_allow}"),
+            true,
+        );
+    }
+
+    fn extract_from_scenario(
+        &mut self,
+        actor: EntityHandle,
+        step_out_pos: Option<[f32; 3]>,
+        heading_rad: f32,
+    ) {
+        self.inner
+            .extract_from_scenario(actor, step_out_pos, heading_rad);
+        if self.mode == LiveBackendMode::StubFallback {
+            return;
+        }
+        let ped = Self::resolve_entity_id(actor);
+        if ped == 0 {
+            return;
+        }
+        use crate::rdr2_natives;
+        use crate::scripthook_rdr2::{arg_bool, arg_f32, arg_i32, decode_vec3};
+
+        // Live RDR2 seated camp scenarios (logs, benches, chairs) often report
+        // `IS_PED_USING_ANY_SCENARIO == true` with `IS_ENTITY_ATTACHED == false` and
+        // `height_above_ground ~ 0.51 m` (vs `~0.99 m` standing). When no explicit
+        // `step_out_pos` was computed from dynamic `CObject` OBBs, detect low seated HAG
+        // BEFORE clearing tasks and synthesize a `+0.65 m` front-normal step-out so the
+        // ped steps cleanly clear of static bench/log geometry instead of popping on top of it.
+        let mut effective_rage_step_out: Option<([f32; 3], f32)> = step_out_pos.map(|pos| {
+            let ground_offset_m = self
+                .last_ground_offset_m
+                .get(&ped)
+                .copied()
+                .unwrap_or(0.95)
+                .max(0.95);
+            (
+                ground_root_to_rage_entity_coords(pos, ground_offset_m),
+                backlot_heading_rad_to_rage_deg(heading_rad),
+            )
+        });
+        if effective_rage_step_out.is_none() {
+            let pre_hag: f32 = self
+                .call_native_readonly(
+                    rdr2_natives::GET_ENTITY_HEIGHT_ABOVE_GROUND,
+                    &[arg_i32(ped)],
+                )
+                .map(|r| f32::from_bits(r[0] as u32))
+                .unwrap_or(1.0);
+            if pre_hag.is_finite() && pre_hag > 0.05 && pre_hag < 0.78 {
+                if let (Some(coords), Some(hdg_deg)) = (
+                    self.call_native_readonly(
+                        rdr2_natives::GET_ENTITY_COORDS,
+                        &[arg_i32(ped), arg_bool(false), arg_bool(false)],
+                    )
+                    .map(decode_vec3),
+                    self.call_native_readonly(rdr2_natives::GET_ENTITY_HEADING, &[arg_i32(ped)])
+                        .map(|r| f32::from_bits(r[0] as u32)),
+                ) {
+                    let h = hdg_deg.to_radians();
+                    let step = 0.65f32;
+                    let lift_z = (0.98f32 - pre_hag).clamp(0.0, 0.50);
+                    effective_rage_step_out = Some((
+                        [
+                            coords[0] - h.sin() * step,
+                            coords[1] + h.cos() * step,
+                            coords[2] + lift_z,
+                        ],
+                        hdg_deg,
+                    ));
+                }
+            }
+        }
+
+        // Spike 0.1C verified 1-frame scenario/attachment release:
+        let _ = self.call_native_readonly(
+            rdr2_natives::CLEAR_PED_TASKS_IMMEDIATELY,
+            &[arg_i32(ped), arg_bool(true), arg_bool(true)],
+        );
+        let did_step_out = effective_rage_step_out.is_some();
+        if let Some((rage_pos, heading_deg)) = effective_rage_step_out {
+            let _ = self.call_native_readonly(
+                rdr2_natives::SET_ENTITY_COORDS_NO_OFFSET,
+                &[
+                    arg_i32(ped),
+                    arg_f32(rage_pos[0]),
+                    arg_f32(rage_pos[1]),
+                    arg_f32(rage_pos[2]),
+                    arg_bool(false),
+                    arg_bool(false),
+                    arg_bool(false),
+                ],
+            );
+            let _ = self.call_native_readonly(
+                rdr2_natives::SET_ENTITY_HEADING,
+                &[arg_i32(ped), arg_f32(heading_deg)],
+            );
+            self.scene_hold_note_scene_moved(ped);
+        }
+        self.record_native_trace(
+            "SCENARIO_EXTRACT",
+            format!("ped={ped} step_out={did_step_out}"),
+            true,
+        );
     }
 
     fn reserve_anchor(&mut self, anchor_id: u64, scene: Option<SceneInstanceId>) -> bool {
@@ -7960,10 +8407,10 @@ impl Rage9NativeOps for Win32Rage9Ops {
             let horiz_dist = ped_coords.map_or(0.0, |c| {
                 (target_world[0] - c[0]).hypot(target_world[1] - c[1])
             });
-            // Use direct straight-line approach within 4.5 m so RAGE navmesh ped-avoidance does
-            // not stall the actor ~1 m short of a paired partner; fall back to navmesh routing
-            // farther away so the ped walks cleanly around fences/obstacles first.
-            let (mode_label, ok) = if horiz_dist <= 4.5 {
+            // Epic #34 Decision #4: use straight-line approach ONLY within 1.8 m so actors do not
+            // walk blindly into camp tables/benches; use verified 9-arg `TASK_FOLLOW_NAV_MESH_TO_COORD`
+            // beyond 1.8 m so RAGE routes cleanly around world furniture and obstacles.
+            let (mode_label, ok) = if horiz_dist <= 1.8 {
                 let res = self.call_native_readonly(
                     crate::rdr2_natives::TASK_GO_STRAIGHT_TO_COORD,
                     &[
@@ -7981,17 +8428,17 @@ impl Rage9NativeOps for Win32Rage9Ops {
                 ("straight", res.is_some())
             } else {
                 let res = self.call_native_readonly(
-                    crate::rdr2_natives::TASK_GO_TO_COORD_ANY_MEANS,
+                    crate::rdr2_natives::TASK_FOLLOW_NAV_MESH_TO_COORD,
                     &[
                         arg_i32(ped),
                         arg_f32(target_world[0]),
                         arg_f32(target_world[1]),
                         arg_f32(target_world[2]),
                         arg_f32(move_blend),
-                        0,
-                        arg_bool(false),
+                        arg_i32(12000),
+                        arg_f32(stop_r.max(0.20)),
                         arg_i32(0),
-                        arg_f32(stop_r),
+                        arg_f32(heading_deg),
                     ],
                 );
                 ("navmesh", res.is_some())
@@ -8899,6 +9346,7 @@ impl Rage9NativeOps for Win32Rage9Ops {
         let mut pre_skin_writes = Vec::new();
         let mut post_facial_writes = Vec::new();
         let mut layer_batch = CrSkeletonWriteBatch::new();
+        let is_pre_expr_ik = backlot_bridge::is_pre_expr_ik_clip_hash(clip_hash);
         let non_facial_pass = if backlot_bridge::is_closed_loop_procedural_clip_hash(clip_hash) {
             CrSkeletonPassOrder::PostBasePoseProcedural
         } else {
@@ -8938,21 +9386,27 @@ impl Rage9NativeOps for Win32Rage9Ops {
                     .or_else(|| bone_id_to_name(ov.bone_id));
 
                 // Preserve native cloth/muscle/helper physics bones matching data-driven
-                // `physics_bone_prefixes` unless explicitly driven in `explicitly_driven_physics_bones`.
-                if let Some(name) = bone_name {
-                    let preserve = should_preserve_physics_bone_with_prefixes(
-                        name,
-                        &self.physics_bone_prefixes,
-                        &self.explicitly_driven_physics_bones,
-                        ov.bone_id,
-                    ) && should_preserve_physics_bone_with_prefixes(
-                        name,
-                        &self.physics_bone_prefixes,
-                        &self.explicitly_driven_physics_bones,
-                        live_bone.engine_bone_id,
-                    );
-                    if preserve {
-                        continue;
+                // `physics_bone_prefixes` unless explicitly driven in `explicitly_driven_physics_bones`
+                // — EXCEPT canonical palm prop-attachment sockets (`PH_L_Hand` / `PH_R_Hand`) driven
+                // by `PRE_EXPR_IK` to zero native cowboy/idle socket twist off IK-solved hands.
+                let admit_pre_expr_prop_socket = is_pre_expr_ik
+                    && backlot_bridge::bones::is_canonical_prop_socket(ov.bone_id);
+                if !admit_pre_expr_prop_socket {
+                    if let Some(name) = bone_name {
+                        let preserve = should_preserve_physics_bone_with_prefixes(
+                            name,
+                            &self.physics_bone_prefixes,
+                            &self.explicitly_driven_physics_bones,
+                            ov.bone_id,
+                        ) && should_preserve_physics_bone_with_prefixes(
+                            name,
+                            &self.physics_bone_prefixes,
+                            &self.explicitly_driven_physics_bones,
+                            live_bone.engine_bone_id,
+                        );
+                        if preserve {
+                            continue;
+                        }
                     }
                 }
 
@@ -9154,14 +9608,18 @@ impl Rage9NativeOps for Win32Rage9Ops {
                     .get(&ov.bone_id)
                     .map(String::as_str)
                     .or_else(|| bone_id_to_name(ov.bone_id));
-                if let Some(name) = bone_name {
-                    if should_preserve_physics_bone_with_prefixes(
-                        name,
-                        &self.physics_bone_prefixes,
-                        &self.explicitly_driven_physics_bones,
-                        ov.bone_id,
-                    ) {
-                        continue;
+                let admit_pre_expr_prop_socket = is_pre_expr_ik
+                    && backlot_bridge::bones::is_canonical_prop_socket(ov.bone_id);
+                if !admit_pre_expr_prop_socket {
+                    if let Some(name) = bone_name {
+                        if should_preserve_physics_bone_with_prefixes(
+                            name,
+                            &self.physics_bone_prefixes,
+                            &self.explicitly_driven_physics_bones,
+                            ov.bone_id,
+                        ) {
+                            continue;
+                        }
                     }
                 }
                 let mat = CrBoneMatrix3x4::from_transform_pod(TransformPod {
@@ -9180,6 +9638,10 @@ impl Rage9NativeOps for Win32Rage9Ops {
         let layer_id = Self::compute_pose_layer_id(clip_hash, bone_mask);
         let priority = if additive {
             20
+        } else if backlot_bridge::is_pre_expr_ik_clip_hash(clip_hash) {
+            // Epic #34 Phase 2: pre-expression XPBD/PBIK solver overrides base `.bclip` (`10`)
+            // and partial masks (`15`) directly inside Stage-1 `crFrame` BEFORE `.yed` runs.
+            18
         } else if owns_full_body_root {
             10
         } else {
@@ -9743,6 +10205,24 @@ impl Rage9NativeOps for Win32Rage9Ops {
         use crate::rdr2_natives;
         use crate::scripthook_rdr2::{arg_bool, arg_i32};
 
+        // Call instruction-verified RDR2 `CBaseIkManager::SetDisabled` natives directly (Spike 0.1).
+        let _ = self.call_native_readonly(
+            rdr2_natives::SET_PED_CAN_LEG_IK,
+            &[arg_i32(ped), arg_bool(!disable_leg_ik)],
+        );
+        let _ = self.call_native_readonly(
+            rdr2_natives::SET_PED_CAN_TORSO_IK,
+            &[arg_i32(ped), arg_bool(!disable_torso_ik)],
+        );
+        let _ = self.call_native_readonly(
+            rdr2_natives::SET_PED_CAN_TORSO_REACT_IK,
+            &[arg_i32(ped), arg_bool(!disable_torso_ik)],
+        );
+        let _ = self.call_native_readonly(
+            rdr2_natives::SET_PED_CAN_HEAD_IK,
+            &[arg_i32(ped), arg_bool(!disable_head_ik)],
+        );
+
         // Strictly config-driven optional flag IDs: never guess an unverified reset flag index.
         let pairs = [
             (disable_leg_ik, self.ped_ik_reset_flags.disable_leg_ik_flag),
@@ -9975,16 +10455,17 @@ impl Rage9NativeOps for Win32Rage9Ops {
             let tf = TransformPod { position, rotation };
             let (yaw_z, _, _) = tf.rotation_quat().to_euler(glam::EulerRot::ZXY);
             let heading_deg = backlot_heading_rad_to_rage_deg(yaw_z);
+            let pelvis_m = self
+                .live_skeleton_cache
+                .get(&ped)
+                .map(|c| (f32::from(c.rest_metrics.pelvis_height_mm) / 1000.0).clamp(0.40, 1.20))
+                .unwrap_or(0.98);
             let ground_offset_m = self
                 .last_ground_offset_m
                 .get(&ped)
                 .copied()
-                .or_else(|| {
-                    self.live_skeleton_cache
-                        .get(&ped)
-                        .map(|c| (f32::from(c.rest_metrics.pelvis_height_mm) / 1000.0).clamp(0.40, 1.40))
-                })
-                .unwrap_or(0.95);
+                .map(|h| h.clamp((pelvis_m - 0.12).max(0.40), (pelvis_m + 0.12).min(1.15)))
+                .unwrap_or(pelvis_m);
             let rage_pos = ground_root_to_rage_entity_coords(position, ground_offset_m);
             let _ = self.call_native_readonly(
                 rdr2_natives::SET_ENTITY_COORDS_NO_OFFSET,
@@ -10824,14 +11305,25 @@ impl Rage9NativeOps for Win32Rage9Ops {
         }
         let ent = Self::resolve_entity_id(ped);
         if ent != 0 {
-            let _ = self.call_native_readonly(
-                crate::rdr2_natives::CLEAR_PED_TASKS,
-                &[
-                    crate::scripthook_rdr2::arg_i32(ent),
-                    crate::scripthook_rdr2::arg_bool(immediately),
-                    crate::scripthook_rdr2::arg_bool(false),
-                ],
-            );
+            if immediately {
+                let _ = self.call_native_readonly(
+                    crate::rdr2_natives::CLEAR_PED_TASKS_IMMEDIATELY,
+                    &[
+                        crate::scripthook_rdr2::arg_i32(ent),
+                        crate::scripthook_rdr2::arg_bool(true),
+                        crate::scripthook_rdr2::arg_bool(true),
+                    ],
+                );
+            } else {
+                let _ = self.call_native_readonly(
+                    crate::rdr2_natives::CLEAR_PED_TASKS,
+                    &[
+                        crate::scripthook_rdr2::arg_i32(ent),
+                        crate::scripthook_rdr2::arg_bool(true),
+                        crate::scripthook_rdr2::arg_bool(false),
+                    ],
+                );
+            }
         }
     }
 
@@ -11978,6 +12470,30 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
                     return;
                 }
                 self.ops.set_ambient_ai_lock(*actor, *locked);
+            }
+            SceneCommand::SetKinematicSceneShell {
+                actor,
+                enabled,
+                disable_native_ik,
+            } => {
+                if !self.is_valid_entity(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                self.ops
+                    .set_kinematic_scene_shell(*actor, *enabled, *disable_native_ik);
+            }
+            SceneCommand::ExtractFromScenario {
+                actor,
+                step_out_pos,
+                heading_rad,
+            } => {
+                if !self.is_valid_entity(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                self.ops
+                    .extract_from_scenario(*actor, *step_out_pos, *heading_rad);
             }
             SceneCommand::ReserveAnchor { anchor_id, scene } => {
                 if !self.ops.reserve_anchor(*anchor_id, *scene) {
@@ -19275,6 +19791,142 @@ mod tests {
                 && !ov.batch.post_base_pose_procedural.is_empty()
                 && !ov.batch.post_facial_and_helper.is_empty(),
             "Mat34V batch splits must mirror PostAnimPreSkinning, PostBasePoseProcedural, and PostFacialAndHelper"
+        );
+    }
+
+    #[test]
+    fn epic34_phase2_pre_expr_ik_sorts_after_base_clip_and_suppresses_stage2_fighting() {
+        let mut ops = Win32Rage9Ops::new_stub_fallback();
+        let snap = build_rdr2_a_pose_full_62_plus_facial_snapshot(77, true);
+        let cached = build_cached_live_skeleton_from_snapshot(
+            &snap,
+            &ops.bone_map,
+            &ops.retarget_profile,
+            1,
+            &[],
+            0,
+            0,
+        );
+        let actor = EntityHandle::new(77, 1);
+        ops.live_skeleton_cache.insert(77, cached);
+
+        let base_clip = backlot_bridge::hash_canonical_str("test_base_clip");
+        let base_mask = backlot_bridge::hash_canonical_str("full");
+        let base_ovs = vec![
+            BonePoseOverride {
+                bone_id: backlot_bridge::bones::SKEL_PELVIS,
+                local_translation: None,
+                local_rotation: Some([0.0, 0.0, 0.0, 1.0]),
+                local_scale: None,
+                weight: 1.0,
+            },
+            BonePoseOverride {
+                bone_id: backlot_bridge::bones::SKEL_R_HAND,
+                local_translation: None,
+                local_rotation: Some([0.0, 0.0, 0.0, 1.0]),
+                local_scale: None,
+                weight: 1.0,
+            },
+        ];
+        ops.apply_bone_pose_overrides(actor, base_clip, base_mask, false, 1.0, &base_ovs);
+        // Also arm legacy Stage-2 6-DoF effector & foot pin on the same actor.
+        ops.set_six_dof_effector(SixDofEffectorParams {
+            actor,
+            source_bone_id: backlot_bridge::bones::SKEL_R_HAND,
+            source_offset_local: [0.0; 3],
+            source_rot_local: [0.0, 0.0, 0.0, 1.0],
+            target_world: [0.0, -0.5, 1.2],
+            target_rot: None,
+            position_weight: 1.0,
+            orientation_weight: 0.0,
+            align_mode: 0,
+        });
+        // Now publish Stage-1 PRE_EXPR_IK covering SKEL_R_UpperArm / Forearm / Hand!
+        let pre_expr_ovs = vec![
+            BonePoseOverride {
+                bone_id: backlot_bridge::bones::SKEL_R_UPPER_ARM,
+                local_translation: None,
+                local_rotation: Some([0.0, 0.0, 0.1, 0.995]),
+                local_scale: None,
+                weight: 1.0,
+            },
+            BonePoseOverride {
+                bone_id: backlot_bridge::bones::SKEL_R_FOREARM,
+                local_translation: None,
+                local_rotation: Some([0.0, 0.0, 0.3, 0.954]),
+                local_scale: None,
+                weight: 1.0,
+            },
+            BonePoseOverride {
+                bone_id: backlot_bridge::bones::SKEL_R_HAND,
+                local_translation: None,
+                local_rotation: Some([0.2, 0.0, 0.0, 0.98]),
+                local_scale: None,
+                weight: 1.0,
+            },
+            // Neutral palm prop socket (`PH_R_Hand`) must pass through the `PH_*` physics filter
+            // when driven by `PRE_EXPR_IK` so native idle twist never skews held props.
+            BonePoseOverride {
+                bone_id: backlot_bridge::bones::PH_R_HAND,
+                local_translation: None,
+                local_rotation: Some([0.0, 0.0, 0.0, 1.0]),
+                local_scale: None,
+                weight: 1.0,
+            },
+        ];
+        ops.apply_bone_pose_overrides(
+            actor,
+            backlot_bridge::PRE_EXPR_IK_CLIP_HASH,
+            backlot_bridge::PRE_EXPR_IK_MASK_HASH,
+            false,
+            1.0,
+            &pre_expr_ovs,
+        );
+
+        let guard = ops.skeleton_queue.acquire_snapshot();
+        let ov = guard
+            .frame()
+            .actors
+            .iter()
+            .find(|a| a.actor == actor)
+            .expect("published actor override");
+        let pre_skin_priorities: Vec<i16> = ov
+            .resolved_layers
+            .iter()
+            .filter(|l| l.pass == CrSkeletonPassOrder::PostAnimPreSkinning)
+            .map(|l| l.priority)
+            .collect();
+        assert!(
+            pre_skin_priorities.contains(&10) && pre_skin_priorities.contains(&18),
+            "base clip (10) and PRE_EXPR_IK (18) must both live in PostAnimPreSkinning: {pre_skin_priorities:?}"
+        );
+        assert!(
+            pre_skin_priorities.windows(2).all(|w| w[0] <= w[1]),
+            "PRE_EXPR_IK (18) must sort strictly after base clip (10)"
+        );
+        let ph_r_idx = ops
+            .live_skeleton_cache
+            .get(&77)
+            .expect("cached skeleton")
+            .resolve_bone(backlot_bridge::bones::PH_R_HAND, &ops.bone_map)
+            .expect("PH_R_Hand bone present in synthetic skeleton")
+            .bone_index;
+        let pre_expr_layer = ov
+            .resolved_layers
+            .iter()
+            .find(|l| l.pass == CrSkeletonPassOrder::PostAnimPreSkinning && l.priority == 18)
+            .expect("PRE_EXPR_IK layer published");
+        assert!(
+            pre_expr_layer.writes.iter().any(|w| w.bone_index == ph_r_idx),
+            "PRE_EXPR_IK must admit canonical PH_R_Hand prop socket (idx={ph_r_idx}) through PH_* filter"
+        );
+        assert!(
+            ov.live_six_dof_effectors[LimbSlot::RightHand as usize].is_none(),
+            "Stage-2 live_six_dof_effectors[RightHand] must be suppressed when PRE_EXPR_IK solved SKEL_R_Hand"
+        );
+        assert!(
+            !ov.self_collision.enabled,
+            "Stage-2 arm-vs-torso self_collision pushout must be disabled when PRE_EXPR_IK is active"
         );
     }
 }

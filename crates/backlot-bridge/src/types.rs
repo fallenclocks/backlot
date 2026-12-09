@@ -41,6 +41,18 @@ const CLIP_SPATIAL_GRAPH: InternedId = hash_canonical_str("__backlot_spatial_gra
 const CLIP_SPATIAL_GRAPH_FINGERS: InternedId =
     hash_canonical_str("__backlot_spatial_graph_fingers:clip");
 
+/// Canonical clip/mask identifiers for Epic #34 Phase 2 Stage-1 pre-expression XPBD/PBIK
+/// `island_solver` overrides (routed strictly to `PostAnimPreSkinning` BEFORE RAGE `.yed`!).
+pub const PRE_EXPR_IK_CLIP_NAME: &str = "__backlot_pre_expr_ik:clip";
+pub const PRE_EXPR_IK_MASK_NAME: &str = "__backlot_pre_expr_ik";
+pub const PRE_EXPR_IK_CLIP_HASH: InternedId = hash_canonical_str(PRE_EXPR_IK_CLIP_NAME);
+pub const PRE_EXPR_IK_MASK_HASH: InternedId = hash_canonical_str(PRE_EXPR_IK_MASK_NAME);
+
+/// Returns `true` when `clip_hash` is Backlot's Stage-1 pre-expression XPBD/PBIK override layer.
+pub const fn is_pre_expr_ik_clip_hash(clip_hash: InternedId) -> bool {
+    clip_hash == PRE_EXPR_IK_CLIP_HASH
+}
+
 /// Returns `true` when `clip_hash` identifies a closed-loop procedural pose layer whose
 /// overrides are computed from live skeleton state and must not feed back into pre-IK capture.
 pub const fn is_closed_loop_procedural_clip_hash(clip_hash: InternedId) -> bool {
@@ -1053,6 +1065,10 @@ bitflags! {
         /// (e.g., RAGE `crSkeleton::m_ObjectTransforms * m_ParentMatrix`) and are already in
         /// current world space — grounding must never re-anchor them against `SKEL_ROOT`.
         const BONES_LIVE_WORLD_SPACE = 1 << 8;
+        /// Ped is currently executing a native RAGE world scenario (`IS_PED_USING_ANY_SCENARIO`).
+        const USING_SCENARIO = 1 << 9;
+        /// Entity is currently attached to a prop/seat/vehicle (`IS_ENTITY_ATTACHED`).
+        const ATTACHED_TO_PROP = 1 << 10;
     }
 }
 

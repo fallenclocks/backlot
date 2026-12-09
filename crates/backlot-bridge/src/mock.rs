@@ -227,6 +227,10 @@ pub struct MockBridge {
     suppressed_collisions: BTreeSet<(EntityHandle, EntityHandle)>,
     /// Actors with ambient AI locked
     ai_locked_actors: BTreeSet<EntityHandle>,
+    /// Actors currently held under Epic #34 Layer-1 `SetKinematicSceneShell` (`Candidate B1`)
+    kinematic_shell_actors: BTreeSet<EntityHandle>,
+    /// Count of scenario extractions executed per actor (for deterministic staging tests)
+    scenario_extractions: BTreeMap<EntityHandle, u32>,
     /// Active Stage 1 locomotion goals simulated deterministically per tick
     active_nav: BTreeMap<EntityHandle, NavGoal>,
     /// Active cinematic cameras keyed by scene instance
@@ -324,6 +328,8 @@ impl MockBridge {
             active_appearance_snapshots: BTreeMap::new(),
             suppressed_collisions: BTreeSet::new(),
             ai_locked_actors: BTreeSet::new(),
+            kinematic_shell_actors: BTreeSet::new(),
+            scenario_extractions: BTreeMap::new(),
             active_nav: BTreeMap::new(),
             active_cameras: BTreeSet::new(),
             cleared_camera_ticks: BTreeMap::new(),
@@ -933,6 +939,8 @@ impl MockBridge {
             if actor.snapshot.handle.gen == handle.gen {
                 self.actors.remove(&handle.raw);
                 self.ai_locked_actors.remove(&handle);
+                self.kinematic_shell_actors.remove(&handle);
+                self.scenario_extractions.remove(&handle);
                 self.active_nav.remove(&handle);
                 self.suppressed_collisions
                     .retain(|&(a, b)| a != handle && b != handle);
@@ -968,6 +976,18 @@ impl MockBridge {
 
     pub fn ai_locked_count(&self) -> usize {
         self.ai_locked_actors.len()
+    }
+
+    pub fn is_kinematic_shell_active(&self, actor: EntityHandle) -> bool {
+        self.kinematic_shell_actors.contains(&actor)
+    }
+
+    pub fn kinematic_shell_count(&self) -> usize {
+        self.kinematic_shell_actors.len()
+    }
+
+    pub fn scenario_extraction_count(&self, actor: EntityHandle) -> u32 {
+        self.scenario_extractions.get(&actor).copied().unwrap_or(0)
     }
 
     pub fn active_camera_count(&self) -> usize {
@@ -1305,7 +1325,9 @@ impl MockBridge {
                 } else {
                     self.pose_override_apply_count += 1;
                     self.last_pose_overrides.insert(*actor, overrides.clone());
-                    let is_tpose = !*additive && self.tpose_clip_hashes.contains(clip_hash);
+                    let is_tpose = !*additive
+                        && (self.tpose_clip_hashes.contains(clip_hash)
+                            || crate::types::is_pre_expr_ik_clip_hash(*clip_hash));
                     if let Some(a) = self.actors.get_mut(&actor.raw) {
                         let mut stored = overrides.clone();
                         if is_tpose {
@@ -1423,6 +1445,49 @@ impl MockBridge {
                     self.ai_locked_actors.insert(*actor);
                 } else {
                     self.ai_locked_actors.remove(actor);
+                }
+            }
+            SceneCommand::SetKinematicSceneShell {
+                actor,
+                enabled,
+                disable_native_ik,
+            } => {
+                if !self.is_valid_actor(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                if *enabled {
+                    self.kinematic_shell_actors.insert(*actor);
+                    if let Some(a) = self.actors.get_mut(&actor.raw) {
+                        a.snapshot.velocity = [0.0; 3];
+                        a.ik_control = (*disable_native_ik, *disable_native_ik, *disable_native_ik);
+                    }
+                } else {
+                    self.kinematic_shell_actors.remove(actor);
+                    if let Some(a) = self.actors.get_mut(&actor.raw) {
+                        a.ik_control = (false, false, false);
+                    }
+                }
+            }
+            SceneCommand::ExtractFromScenario {
+                actor,
+                step_out_pos,
+                heading_rad,
+            } => {
+                if !self.is_valid_actor(*actor) {
+                    *dropped += 1;
+                    return;
+                }
+                *self.scenario_extractions.entry(*actor).or_insert(0) += 1;
+                if let Some(a) = self.actors.get_mut(&actor.raw) {
+                    a.snapshot.flags.remove(
+                        ActorStateFlags::USING_SCENARIO | ActorStateFlags::ATTACHED_TO_PROP,
+                    );
+                    if let Some(pos) = step_out_pos {
+                        a.snapshot.root.position = *pos;
+                        let q = glam::Quat::from_rotation_z(*heading_rad).normalize();
+                        a.snapshot.root.rotation = [q.x, q.y, q.z, q.w];
+                    }
                 }
             }
             SceneCommand::ReserveAnchor { anchor_id, scene } => {
@@ -2343,14 +2408,28 @@ fn solve_mock_fk_bones_filtered(
     let pelvis_scale = (rest_pelvis_z / avg_pelvis_z).clamp(0.5, 1.8);
 
     let mut owned: Vec<(Vec<BonePoseOverride>, bool, f32)> = Vec::with_capacity(map.len());
-    for pass_additive in [false, true] {
+    // Deterministic 3-pass ordering matching `backlot-native`:
+    // pass 0 = non-additive base `.bclip` / partial override layers
+    // pass 1 = non-additive `PRE_EXPR_IK` layer (strictly after base `.bclip`)
+    // pass 2 = additive layers
+    for pass in 0u8..3 {
+        let pass_additive = pass == 2;
         for (mask_hash, (additive, weight, overrides)) in map {
             if *additive != pass_additive {
                 continue;
             }
+            let is_pre_expr_mask = *mask_hash == crate::types::PRE_EXPR_IK_MASK_HASH;
+            if pass == 0 && is_pre_expr_mask {
+                continue;
+            }
+            if pass == 1 && !is_pre_expr_mask {
+                continue;
+            }
             if let Some(clips) = exclude_closed_loop_clips {
                 if let Some(&clip_hash) = clips.get(mask_hash) {
-                    if crate::types::is_closed_loop_procedural_clip_hash(clip_hash) {
+                    if crate::types::is_closed_loop_procedural_clip_hash(clip_hash)
+                        || crate::types::is_pre_expr_ik_clip_hash(clip_hash)
+                    {
                         continue;
                     }
                 }

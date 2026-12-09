@@ -81,12 +81,12 @@ pub use intercept::{
     EventInterceptionStats, EventSource, InterceptedGameEvent,
 };
 pub use ipc::{
-    decode_ipc_line, encode_ipc_line, DumpKind, LiveActorSummary, LiveFrameCaptureStatus,
-    LiveLogEntry, LiveNativeArg, LiveNativeCallResult, LiveNativeCallSpec, LiveNativeTraceEntry,
-    LivePerfSummary,
-    LivePluginProfileEntry, LiveSessionStatus, LiveSkeletonBoneSample, LiveSkeletonInspectResult,
-    LiveStreamDictEntry, LiveStreamingSnapshot, LiveStructDiffEntry, LiveWorldSummary,
-    StudioIpcRequest, StudioIpcResponse, DEFAULT_STUDIO_IPC_PORT, MAX_IPC_LINE_BYTES,
+    decode_ipc_line, encode_ipc_line, DumpKind, LiveActorSummary, LiveCrFrameDofCensus,
+    LiveFrameCaptureStatus, LiveLogEntry, LiveNativeArg, LiveNativeCallResult, LiveNativeCallSpec,
+    LiveNativeTraceEntry, LivePerfSummary, LivePluginProfileEntry, LiveSessionStatus,
+    LiveSkeletonBoneSample, LiveSkeletonInspectResult, LiveStreamDictEntry, LiveStreamingSnapshot,
+    LiveStructDiffEntry, LiveWorldSummary, PreExprTestBone, StudioIpcRequest, StudioIpcResponse,
+    DEFAULT_STUDIO_IPC_PORT, MAX_IPC_LINE_BYTES,
 };
 #[cfg(feature = "mock")]
 pub use mock::{MockBridge, MockProbeSurface};
@@ -98,7 +98,9 @@ pub use streaming::{
 };
 pub use trace::{diff_traces, TraceDivergence, TraceFrame, TraceRecorder};
 pub use types::{
-    hash_canonical_str, is_closed_loop_procedural_clip_hash, joaat, quantize_mm_5,
+    hash_canonical_str, is_closed_loop_procedural_clip_hash, is_pre_expr_ik_clip_hash, joaat,
+    quantize_mm_5, PRE_EXPR_IK_CLIP_HASH, PRE_EXPR_IK_CLIP_NAME, PRE_EXPR_IK_MASK_HASH,
+    PRE_EXPR_IK_MASK_NAME,
     ActorSnapshot, ActorStateFlags, AnatomyIdentityKey, AnchorSnapshot, AnimClipHash,
     AnimDictHash, AttachedPropSnapshot, BodyBuild, BonePoseOverride, EntityHandle,
     EnvironmentTelemetrySnapshot, GarmentActionKind, GarmentSlotId, InternedId, LimbSlot,

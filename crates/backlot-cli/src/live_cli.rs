@@ -1,8 +1,8 @@
 use std::{process::ExitCode, time::Duration};
 
 use backlot_bridge::{
-    write_file_atomic, LiveNativeArg, LiveNativeCallSpec, RigCalibration, StudioIpcRequest,
-    StudioIpcResponse, DEFAULT_STUDIO_IPC_PORT,
+    write_file_atomic, LiveNativeArg, LiveNativeCallSpec, PreExprTestBone, RigCalibration,
+    StudioIpcRequest, StudioIpcResponse, DEFAULT_STUDIO_IPC_PORT,
 };
 use backlot_runtime::send_ipc_request;
 
@@ -153,7 +153,8 @@ fn strip_flags(args: &[String]) -> Vec<&str> {
             | "--core-dll"
             | "--profile"
             | "--repo-root"
-            | "--data-root" => {
+            | "--data-root"
+            | "--bone" => {
                 i += 2;
             }
             "--no-color"
@@ -163,6 +164,7 @@ fn strip_flags(args: &[String]) -> Vec<&str> {
             | "--hide-vanilla"
             | "--cutaway"
             | "--clear"
+            | "--additive"
             | "--require-prop-attach" => {
                 i += 1;
             }
@@ -227,6 +229,7 @@ pub fn cmd_live(args: &[String], format: OutputFormat) -> ExitCode {
         }
         "tether" => cmd_live_tether(port, args, &positional[1..], timeout, format),
         "compose" => cmd_live_compose(port, args, &positional[1..], timeout, format),
+        "pre-expr-test" | "pre_expr_test" => cmd_live_pre_expr_test(port, args, timeout, format),
         other => {
             let mut report = DiagnosticReport::new("live");
             report.push(Diagnostic {
@@ -1579,6 +1582,22 @@ fn cmd_live_skeleton(
                     println!("    {f}");
                 }
             }
+            if let Some(ref census) = res.cr_frame_census {
+                println!(
+                    "  crFrame census: samples={} frame_size={} num_dofs={} pose_entries={} mover_trans={} mover_rot={} canonical_rot={}/{} missing_rot={} canonical_trans={} helper_rot={}",
+                    census.samples,
+                    census.frame_size,
+                    census.num_dofs,
+                    census.has_pose_entries,
+                    census.mover_trans_writable,
+                    census.mover_rot_writable,
+                    census.canonical_rot_writable.len(),
+                    census.canonical_rot_writable.len() + census.canonical_rot_missing.len(),
+                    census.canonical_rot_missing.len(),
+                    census.canonical_trans_writable.len(),
+                    census.helper_rot_writable.len(),
+                );
+            }
             for b in &res.bones {
                 let w_str = b
                     .computed_world_pos
@@ -2733,6 +2752,72 @@ fn cmd_live_compose(
         roles,
     };
     send_ipc_action_ack(port, &req, timeout, format, &format!("compose {action}"))
+}
+
+fn cmd_live_pre_expr_test(
+    port: u16,
+    args: &[String],
+    timeout: Duration,
+    format: OutputFormat,
+) -> ExitCode {
+    let mut actor_raw: u32 = 0;
+    let mut bones: Vec<PreExprTestBone> = Vec::new();
+    let mut additive = false;
+    let mut clear = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--actor" if i + 1 < args.len() => {
+                actor_raw = args[i + 1].parse::<u32>().unwrap_or(0);
+                i += 2;
+            }
+            "--bone" if i + 1 < args.len() => {
+                let spec = &args[i + 1];
+                let Some((name, vals)) = spec.split_once(':') else {
+                    eprintln!("invalid --bone `{spec}` (expected NAME:rx,ry,rz)");
+                    return ExitCode::FAILURE;
+                };
+                let parts: Vec<&str> = vals.split(',').collect();
+                if parts.len() != 3 {
+                    eprintln!("invalid --bone `{spec}` (expected 3 comma-separated degrees)");
+                    return ExitCode::FAILURE;
+                }
+                let Ok(rx) = parts[0].trim().parse::<f32>() else {
+                    eprintln!("invalid rx in `{spec}`");
+                    return ExitCode::FAILURE;
+                };
+                let Ok(ry) = parts[1].trim().parse::<f32>() else {
+                    eprintln!("invalid ry in `{spec}`");
+                    return ExitCode::FAILURE;
+                };
+                let Ok(rz) = parts[2].trim().parse::<f32>() else {
+                    eprintln!("invalid rz in `{spec}`");
+                    return ExitCode::FAILURE;
+                };
+                bones.push(PreExprTestBone {
+                    bone_name: name.trim().to_string(),
+                    euler_xyz_deg: [rx, ry, rz],
+                });
+                i += 2;
+            }
+            "--additive" => {
+                additive = true;
+                i += 1;
+            }
+            "--clear" => {
+                clear = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    let req = StudioIpcRequest::SetPreExprTestPose {
+        actor_raw,
+        bones,
+        additive,
+        clear,
+    };
+    send_ipc_action_ack(port, &req, timeout, format, "pre-expr-test")
 }
 
 fn parse_u64_hex_or_dec(raw: &str) -> Result<u64, String> {

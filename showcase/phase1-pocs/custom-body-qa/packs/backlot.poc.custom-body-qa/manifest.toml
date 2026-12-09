@@ -1,5 +1,5 @@
 #:schema ../../schemas/manifest.schema.json
-schema_version = 1
+schema_version = 2
 
 [pack]
 id = "backlot.poc.custom-body-qa"
@@ -20,11 +20,14 @@ include_children = true
 [sockets.tonic_vial_tip]
 parent_bone = "SKEL_R_Hand"
 grasp_archetype = "cylinder_wrap"
-offset_local = [-0.1159, -0.1576, -0.0360]
-rotation_deg = [0.0, 0.0, 165.0]
+align_mode = "align_normal"
+prop_model = "p_bottlemedicine01x"
+prop_dimensions_m = [0.068, 0.066, 0.218]
+prop_pivot_local_m = [0.0, 0.001, 0.109]
+grip_station_fraction = 0.42
 kind = "point"
-entry_radius_m = 0.010
-segment_radii_m = [0.022, 0.014, 0.010]
+entry_radius_m = 0.012
+segment_radii_m = [0.034, 0.034, 0.034, 0.034, 0.034, 0.034, 0.012, 0.012]
 compliance = 0.0
 
 [sockets.mouth_entry]
@@ -209,15 +212,21 @@ max_knee_flex_deg = 60.0
 id = "loop"
 duration_sec = 3.0
 looping = true
-posture_in = "standing"
-posture_out = "standing"
 
-  [scenes.nodes.contact_anchor]
+  [scenes.nodes.postures.initiator]
+  posture = "standing"
+  anchor_slot = "open_ground"
+
+  [scenes.nodes.postures.target]
+  posture = "standing"
+  anchor_slot = "open_ground"
+
+  [[scenes.nodes.contacts]]
   source_role = "initiator"
   target_role = "target"
   kind = "corridor_align"
-  source_bone = "tonic_vial_tip"
-  target_bone = "mouth_entry"
+  source_socket = "tonic_vial_tip"
+  target_socket = "mouth_entry"
   max_cone_deg = 38.0
   min_depth_m = 0.0
   max_depth_m = 0.065
@@ -250,7 +259,7 @@ posture_out = "standing"
   time_sec = 0.0
   kind = "prop_attach"
   role = "initiator"
-  params = { prop = "p_bottlemedicine01x", bone = "SKEL_R_Hand", offset = [-0.0877, -0.0523, -0.0360], rot_deg = [90.0, -15.0, -180.0] }
+  params = { prop = "p_bottlemedicine01x", bone = "SKEL_R_Hand" }
 
 # ---------------------------------------------------------------------------
 # Scene 2: Vaginal Insertion QA (`pelvis_probe` -> `vaginal_entry`)
@@ -298,15 +307,21 @@ max_knee_flex_deg = 70.0
 id = "loop"
 duration_sec = 3.0
 looping = true
-posture_in = "standing"
-posture_out = "standing"
 
-  [scenes.nodes.contact_anchor]
+  [scenes.nodes.postures.initiator]
+  posture = "standing"
+  anchor_slot = "open_ground"
+
+  [scenes.nodes.postures.target]
+  posture = "standing"
+  anchor_slot = "open_ground"
+
+  [[scenes.nodes.contacts]]
   source_role = "initiator"
   target_role = "target"
   kind = "corridor_align"
-  source_bone = "pelvis_probe"
-  target_bone = "vaginal_entry"
+  source_socket = "pelvis_probe"
+  target_socket = "vaginal_entry"
   max_cone_deg = 42.0
   min_depth_m = 0.0
   max_depth_m = 0.115
@@ -381,15 +396,21 @@ max_knee_flex_deg = 90.0
 id = "loop"
 duration_sec = 4.8
 looping = false
-posture_in = "standing"
-posture_out = "standing"
 
-  [scenes.nodes.contact_anchor]
+  [scenes.nodes.postures.initiator]
+  posture = "standing"
+  anchor_slot = "open_ground"
+
+  [scenes.nodes.postures.target]
+  posture = "standing"
+  anchor_slot = "open_ground"
+
+  [[scenes.nodes.contacts]]
   source_role = "initiator"
   target_role = "target"
   kind = "corridor_align"
-  source_bone = "pelvis_probe_anal"
-  target_bone = "anal_entry"
+  source_socket = "pelvis_probe_anal"
+  target_socket = "anal_entry"
   max_cone_deg = 32.0
   min_depth_m = 0.0
   max_depth_m = 0.090

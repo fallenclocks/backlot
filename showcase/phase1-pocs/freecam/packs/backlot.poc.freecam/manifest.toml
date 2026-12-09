@@ -1,4 +1,4 @@
-schema_version = 1
+schema_version = 2
 
 [pack]
 id = "backlot.poc.freecam"
@@ -44,8 +44,10 @@ camera_hint = "free_orbit"
   id = "orbit_loop"
   duration_sec = 10.0
   looping = true
-  posture_in = "standing"
-  posture_out = "standing"
+
+    [scenes.nodes.postures.camera_subject]
+    posture = "standing"
+    anchor_slot = "open_ground"
 
     [[scenes.nodes.clips]]
     role = "camera_subject"

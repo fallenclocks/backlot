@@ -54,6 +54,21 @@ pub enum SceneCommand {
         actor: EntityHandle,
         locked: bool,
     },
+    /// Engage or release Epic #34 Layer-1 native kinematic scene authority (`Candidate B1`):
+    /// freezes entity position while keeping world collision **ON** (preserving live combat,
+    /// damage, and passerby avoidance with zero floor-fall risk) and toggles native ped IK.
+    SetKinematicSceneShell {
+        actor: EntityHandle,
+        enabled: bool,
+        disable_native_ik: bool,
+    },
+    /// Atomically break a ped out of an active world scenario / prop attachment
+    /// (`CLEAR_PED_TASKS_IMMEDIATELY`) and optionally step it out clear of seat geometry.
+    ExtractFromScenario {
+        actor: EntityHandle,
+        step_out_pos: Option<[f32; 3]>,
+        heading_rad: f32,
+    },
     ReserveAnchor {
         anchor_id: u64,
         scene: Option<SceneInstanceId>,
@@ -327,6 +342,8 @@ impl SceneCommand {
             | Self::RestoreActorAppearance { .. }
             | Self::SetPairwiseNoCollision { .. }
             | Self::SetAmbientAiLock { .. }
+            | Self::SetKinematicSceneShell { .. }
+            | Self::ExtractFromScenario { .. }
             | Self::ReserveAnchor { .. }
             | Self::NavigateToAnchor { .. }
             | Self::CancelNavigation { .. }

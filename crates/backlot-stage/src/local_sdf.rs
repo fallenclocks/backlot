@@ -84,6 +84,14 @@ pub struct LocalSdfSample {
     pub normal_local: Vec3,
 }
 
+/// Centerline station extracted directly from a `.bsdf` cavity grid via SDF ridge tracking.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BsdfCorridorSample {
+    pub depth_m: f32,
+    pub center_local: Vec3,
+    pub lumen_radius_m: f32,
+}
+
 /// Quantized 3D signed-distance grid in parent-bone local space (`.bsdf` v1).
 #[derive(Debug, Clone, PartialEq)]
 pub struct LocalSdfGrid {
@@ -414,6 +422,91 @@ impl LocalSdfGrid {
             Vec3::Z
         };
         Some((dist_world, normal_world))
+    }
+
+    /// Extract centerline stations & positive lumen radii directly from a cavity `.bsdf` grid
+    /// (convention: positive inside open lumen, zero on cavity wall, negative in solid tissue).
+    ///
+    /// Starting at `entry_local` and marching along unit `inward_local` up to `max_depth_m`,
+    /// performs damped perpendicular gradient-ascent centering at each station so curved canals
+    /// automatically derive accurate centerline waypoints and cross-section radii without manual
+    /// `[[depth_waypoints]]` boilerplate in scene manifests.
+    pub fn extract_corridor_profile(
+        &self,
+        entry_local: Vec3,
+        inward_local: Vec3,
+        max_depth_m: f32,
+        steps: usize,
+    ) -> Vec<BsdfCorridorSample> {
+        if !entry_local.is_finite()
+            || !inward_local.is_finite()
+            || !max_depth_m.is_finite()
+            || max_depth_m <= 1e-4
+        {
+            return Vec::new();
+        }
+        let Some(axis) = inward_local.try_normalize() else {
+            return Vec::new();
+        };
+        let n = steps.clamp(3, 16);
+        let voxel_m = (self.header.voxel_size_mm * 0.001).clamp(0.0005, 0.05);
+        let mut out = Vec::with_capacity(n);
+        let mut cur_center = entry_local;
+        let step_len = max_depth_m / ((n - 1) as f32);
+
+        for i in 0..n {
+            let depth_m = (i as f32) * step_len;
+            if i > 0 {
+                cur_center += axis * step_len;
+            }
+            // Refine transverse center onto the local positive SDF ridge (up to 4 micro-steps).
+            let mut best_p = cur_center;
+            let Some(mut best_s) = self.sample_local(best_p) else {
+                if out.is_empty() {
+                    continue;
+                }
+                break;
+            };
+            if i > 0 && best_s.signed_distance_m <= 0.0015 {
+                // Reached closed terminal tissue wall of the `.bsdf` cavity.
+                break;
+            }
+            for _ in 0..4 {
+                let g_perp = best_s.normal_local - axis * best_s.normal_local.dot(axis);
+                let Some(g_dir) = g_perp.try_normalize() else {
+                    break;
+                };
+                let cand_p = best_p + g_dir * (0.45 * voxel_m);
+                let Some(cand_s) = self.sample_local(cand_p) else {
+                    break;
+                };
+                if cand_s.signed_distance_m > best_s.signed_distance_m + 1e-5 {
+                    best_p = cand_p;
+                    best_s = cand_s;
+                } else {
+                    break;
+                }
+            }
+            cur_center = best_p;
+            // At the `s = 0` entry aperture plane, trilinear interpolation can blend across the
+            // exterior-air boundary (`s < 0`). Sample 1 voxel inward along `axis` to recover the
+            // true interior aperture radius without biasing the entry position.
+            let mut sampled_r = best_s.signed_distance_m;
+            if i == 0 && sampled_r < voxel_m {
+                if let Some(inward_s) = self.sample_local(best_p + axis * voxel_m) {
+                    if inward_s.signed_distance_m > sampled_r {
+                        sampled_r = inward_s.signed_distance_m;
+                    }
+                }
+            }
+            let lumen_r = sampled_r.clamp(0.004, 0.12);
+            out.push(BsdfCorridorSample {
+                depth_m,
+                center_local: best_p,
+                lumen_radius_m: lumen_r,
+            });
+        }
+        out
     }
 
     #[inline]
