@@ -2265,6 +2265,33 @@ pub fn solve_obstacle_free_paired_staging_with_ignore(
     perception: &WorldPerceptionSnapshot,
     ignore_entity: Option<EntityHandle>,
 ) -> StagedPairPlacement {
+    solve_obstacle_free_paired_staging_on_ground(
+        anchor_pos,
+        preferred_yaw_rad,
+        separation_m,
+        actor_radius_m,
+        perception,
+        ignore_entity,
+        None,
+    )
+}
+
+/// Obstacle-free paired staging solver with an explicit staging-site ground normal.
+///
+/// `perception.actor_terrain` holds one entry per *perceived* actor, which includes bystanders
+/// that are not part of the scene being staged. Callers that know which actors they are staging
+/// pass the normal of the ground under those actors as `site_ground_normal`, so a bystander on a
+/// nearby bank or staircase cannot tilt the staging plane or trigger contour alignment. `None`
+/// keeps the legacy behaviour (average over every perceived actor).
+pub fn solve_obstacle_free_paired_staging_on_ground(
+    anchor_pos: Vec3,
+    preferred_yaw_rad: f32,
+    separation_m: f32,
+    actor_radius_m: f32,
+    perception: &WorldPerceptionSnapshot,
+    ignore_entity: Option<EntityHandle>,
+    site_ground_normal: Option<Vec3>,
+) -> StagedPairPlacement {
     let base_anchor = if anchor_pos.is_finite() {
         anchor_pos
     } else {
@@ -2286,16 +2313,21 @@ pub fn solve_obstacle_free_paired_staging_with_ignore(
         0.30
     };
 
-    // Representative terrain normal from perceived actors.
-    let mut n_sum = Vec3::ZERO;
-    for t in &perception.actor_terrain {
-        let n = sanitize_ground_normal(t.avg_normal);
-        n_sum += n;
-    }
-    let ground_n = if n_sum.length_squared() > 1e-8 {
-        n_sum.normalize()
+    // Representative terrain normal: the caller's staging-site normal when given, otherwise the
+    // average over every perceived actor.
+    let ground_n = if let Some(n) = site_ground_normal {
+        sanitize_ground_normal(n.to_array())
     } else {
-        Vec3::Z
+        let mut n_sum = Vec3::ZERO;
+        for t in &perception.actor_terrain {
+            let n = sanitize_ground_normal(t.avg_normal);
+            n_sum += n;
+        }
+        if n_sum.length_squared() > 1e-8 {
+            n_sum.normalize()
+        } else {
+            Vec3::Z
+        }
     };
     let site_slope_deg = slope_deg(ground_n);
 
