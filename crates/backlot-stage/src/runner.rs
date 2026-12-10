@@ -80,8 +80,7 @@ use crate::{
         synthesize_relaxed_hand_overrides, GraspRequest, InsertionGripPlan,
     },
     grip_clearance::{
-        corridor_parent_scale, corridor_probe_length_m, hand_entry_clearance_m,
-        insertion_demand_for_contact, measured_entry_surface_relief_m, probe_grip_fingerprint,
+        corridor_parent_scale, corridor_probe_length_m, insertion_demand_for_contact, measured_entry_surface_relief_m, probe_grip_fingerprint,
         CorridorDepthContext, ProbeGripClearance, ProbeGripKey,
     },
     grounding::{
@@ -11342,13 +11341,13 @@ impl SceneRunner {
                     let hand_rot = (target_rot_world * src_rot.conjugate()).normalize();
                     let hand_pos =
                         target_tip_pos - hand_rot * Vec3::from_array(source_offset_local);
-                    plan.record_clearance(hand_entry_clearance_m(
-                        &plan.hand,
+                    plan.record_clearance(
+                        source_bone_id,
                         hand_pos,
                         hand_rot,
                         corridor_pos,
-                        (corridor_rot * Vec3::Y).normalize_or(Vec3::Y),
-                    ));
+                        corridor_rot * Vec3::Y,
+                    );
                 }
 
                 // Whole-body CoM pelvis balance bias when reaching hands approach extension

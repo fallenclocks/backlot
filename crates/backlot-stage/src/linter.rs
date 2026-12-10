@@ -1649,6 +1649,7 @@ pub fn lint_manifest_with_externals(
     lint_body_profiles_and_anchor_models(manifest, &mut issues);
     lint_vfs_and_world_sections(manifest, &mut issues);
     lint_audio_sections(manifest, &mut issues);
+    issues.extend(lint_held_probe_hand_clearance(manifest));
 
     issues
 }
@@ -3183,6 +3184,110 @@ pub fn lint_pack_set(packs: &[PackManifest]) -> Vec<LintIssue> {
     issues
 }
 
+/// `W0208`: a held probe (a `grasp_archetype` socket whose tip the grasp solver derives from
+/// `prop_dimensions_m`) feeding a corridor contact is too short for the contact's depth range:
+/// with the grip slid as far base-ward as the prop allows, the holding hand would reach the
+/// opening before the authored max depth, so the engine caps the depth at
+/// `free tip length - standoff`. Evaluated on an average-size target with the default hand and
+/// [`crate::grip_clearance::ENTRY_SURFACE_RELIEF_M`] standoff; openings declared only in a body
+/// profile are skipped (their geometry is not in the manifest).
+pub fn lint_held_probe_hand_clearance(manifest: &PackManifest) -> Vec<LintIssue> {
+    use crate::{
+        grasp::{build_prop_geometry_for_socket, plan_grasp_for_insertion, GraspRequest},
+        grip_clearance::{insertion_demand_for_contact, CorridorDepthContext},
+        subtle_contact::HandSide,
+    };
+
+    let mut issues = Vec::new();
+    for (s_idx, scene) in manifest.scenes.iter().enumerate() {
+        for (n_idx, node) in scene.nodes.iter().enumerate() {
+            for anchor in node.all_contact_anchors() {
+                if anchor.kind != ContactAnchorKind::CorridorAlign {
+                    continue;
+                }
+                let Some(probe_name) = anchor.source_bone.as_deref().map(str::trim) else {
+                    continue;
+                };
+                let Some(probe) = manifest.sockets.get(probe_name) else {
+                    continue;
+                };
+                let Some(dims) = probe.prop_dimensions_m else {
+                    continue;
+                };
+                let Some(archetype) = probe.grasp_archetype else {
+                    continue;
+                };
+                let offset_sq: f32 = probe.offset_local.iter().map(|v| v * v).sum();
+                if offset_sq >= 1e-8 {
+                    continue;
+                }
+                let Some(target_name) = anchor.resolved_target_candidates().first().copied()
+                else {
+                    continue;
+                };
+                let Some(opening) = manifest.sockets.get(target_name) else {
+                    continue;
+                };
+                let parent = probe.parent_bone.as_str();
+                let side = if parent.contains("_L_") || parent.ends_with("_L") {
+                    HandSide::Left
+                } else {
+                    HandSide::Right
+                };
+                let req = GraspRequest {
+                    side,
+                    archetype,
+                    prop: build_prop_geometry_for_socket(
+                        Some(probe),
+                        None,
+                        probe.prop_model.as_deref().unwrap_or(""),
+                    ),
+                    hand_scale: 1.0,
+                    grip_pressure: 0.78,
+                    has_four_phalanx_fingers: false,
+                };
+                let ctx = CorridorDepthContext {
+                    anchor: &anchor,
+                    corridor_socket: Some(opening),
+                    runtime_opening_radius_m: None,
+                    parent_scale: 1.0,
+                    probe_radii_base_to_tip_m: &probe.segment_radii_m,
+                    probe_length_m: dims[2].max(dims[1]).clamp(0.05, 0.60),
+                };
+                let (demand, _) = insertion_demand_for_contact(&ctx, None);
+                let plan = plan_grasp_for_insertion(
+                    &req,
+                    None,
+                    &probe.segment_radii_m,
+                    None,
+                    probe.grip_station_fraction,
+                    probe.tip_station_m,
+                    demand,
+                );
+                if plan.depth_clamped {
+                    issues.push(LintIssue {
+                        code: "W0208",
+                        severity: LintSeverity::Warning,
+                        field: format!("scenes[{s_idx}].nodes[{n_idx}].contact_anchor"),
+                        message: format!(
+                            "held prop `{probe_name}` leaves {:.0} mm in front of the hand; contact depth capped from {:.0} mm to {:.0} mm to keep the hand {:.0} mm clear of `{target_name}`",
+                            plan.grasp.hand_extent.free_tip_length_m * 1000.0,
+                            plan.requested_max_depth_m * 1000.0,
+                            plan.effective_max_depth_m * 1000.0,
+                            plan.standoff_m * 1000.0,
+                        ),
+                        hint: Some(
+                            "Use a longer prop, lower the contact's max_depth_m, or accept the shallower insertion."
+                                .into(),
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    issues
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3822,6 +3927,72 @@ inputs = ["not_a_real_channel"]
         assert!(typo_issues.iter().any(|i| i.code == "W0207" && i.field.contains("inputs[0]")));
         assert!(typo_issues.iter().any(|i| i.code == "W0207" && i.field.contains(".source")));
         assert!(typo_issues.iter().any(|i| i.code == "W0207" && i.field.contains(".scale_by")));
+    }
+
+    #[test]
+    fn linter_warns_w0208_when_a_held_probe_is_too_short_to_keep_the_hand_clear() {
+        let manifest_for = |length_m: f32| {
+            crate::manifest::parse_manifest_toml(&format!(
+                r#"
+schema_version = 1
+[pack]
+id = "acme.held-probe"
+name = "Held Probe"
+version = "1.0.0"
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+[sockets.bottle_tip]
+parent_bone = "SKEL_L_Hand"
+grasp_archetype = "cylinder_wrap"
+prop_dimensions_m = [0.068, 0.066, {length_m}]
+segment_radii_m = [0.034, 0.034, 0.034, 0.034, 0.034, 0.034, 0.012, 0.012]
+kind = "point"
+[sockets.mouth_entry]
+parent_bone = "SKEL_Head"
+kind = "corridor"
+entry_radius_m = 0.024
+max_stretch_ratio = 1.15
+min_depth_m = 0.0
+max_depth_m = 0.065
+[[scenes]]
+id = "feed"
+display_name = "Feed"
+entry_node = "engage"
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.roles]]
+slot = "target"
+[[scenes.nodes]]
+id = "engage"
+duration_sec = 2.0
+  [scenes.nodes.contact_anchor]
+  source_role = "initiator"
+  target_role = "target"
+  kind = "corridor_align"
+  source_bone = "bottle_tip"
+  target_bone = "mouth_entry"
+  max_depth_m = 0.065
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "a@b"
+  anim_clip = "c"
+  bone_mask = "full"
+"#
+            ))
+            .expect("parse held-probe manifest")
+        };
+        // The 218 mm medicine bottle reaches the taper shoulder stop (~53 mm) with the hand clear.
+        let long = lint_manifest(&manifest_for(0.218));
+        assert!(!long.iter().any(|i| i.code == "W0208"), "{long:?}");
+        // A 140 mm bottle is mostly covered by the fist: the depth must be capped.
+        let short = lint_manifest(&manifest_for(0.140));
+        let w = short
+            .iter()
+            .find(|i| i.code == "W0208")
+            .expect("W0208 for a 140 mm held probe");
+        assert_eq!(w.severity, LintSeverity::Warning);
+        assert_eq!(w.field, "scenes[0].nodes[0].contact_anchor");
     }
 
     #[test]

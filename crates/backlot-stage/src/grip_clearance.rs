@@ -64,6 +64,11 @@ pub struct ProbeGripClearance {
     pub last_hand_entry_clearance_m: f32,
     /// Smallest [`Self::last_hand_entry_clearance_m`] over the engagement (`+inf` until measured).
     pub min_hand_entry_clearance_m: f32,
+    /// Hand bone the probe hangs off and the opening's entry point / inward axis on the last
+    /// measured tick, so a solved hand pose can be checked against the same plane.
+    pub source_bone_id: u16,
+    pub last_entry_world: [f32; 3],
+    pub last_inward_world: [f32; 3],
     fingerprint: [f32; 8],
 }
 
@@ -82,6 +87,9 @@ impl ProbeGripClearance {
             hand: plan.grasp.hand_extent,
             last_hand_entry_clearance_m: f32::NAN,
             min_hand_entry_clearance_m: f32::INFINITY,
+            source_bone_id: 0,
+            last_entry_world: [0.0; 3],
+            last_inward_world: [0.0, 1.0, 0.0],
             fingerprint,
         }
     }
@@ -94,12 +102,43 @@ impl ProbeGripClearance {
             .all(|(a, b)| (a - b).abs() <= 1e-4 || (a.is_nan() && b.is_nan()))
     }
 
-    /// Record a measured clearance for this tick.
-    pub fn record_clearance(&mut self, clearance_m: f32) {
+    /// Measure and record this tick's clearance for a hand of bone `source_bone_id` posed at
+    /// `hand_pos_world` / `hand_rot_world` against the opening at `entry_world` (inward axis
+    /// `inward_world`).
+    pub fn record_clearance(
+        &mut self,
+        source_bone_id: u16,
+        hand_pos_world: Vec3,
+        hand_rot_world: Quat,
+        entry_world: Vec3,
+        inward_world: Vec3,
+    ) {
+        let inward = inward_world.normalize_or(Vec3::Y);
+        let clearance_m =
+            hand_entry_clearance_m(&self.hand, hand_pos_world, hand_rot_world, entry_world, inward);
+        self.source_bone_id = source_bone_id;
+        self.last_entry_world = entry_world.to_array();
+        self.last_inward_world = inward.to_array();
         self.last_hand_entry_clearance_m = clearance_m;
         if clearance_m.is_finite() {
             self.min_hand_entry_clearance_m = self.min_hand_entry_clearance_m.min(clearance_m);
         }
+    }
+
+    /// Clearance of a hand posed at `hand_pos_world` / `hand_rot_world` against the entry plane
+    /// recorded on the last measured tick (`None` when the probe was not driven that tick).
+    pub fn clearance_for_hand_pose(&self, hand_pos_world: Vec3, hand_rot_world: Quat) -> Option<f32> {
+        if !self.last_hand_entry_clearance_m.is_finite() {
+            return None;
+        }
+        let c = hand_entry_clearance_m(
+            &self.hand,
+            hand_pos_world,
+            hand_rot_world,
+            Vec3::from_array(self.last_entry_world),
+            Vec3::from_array(self.last_inward_world),
+        );
+        c.is_finite().then_some(c)
     }
 }
 
@@ -302,9 +341,16 @@ pub fn insertion_demand_for_contact(
     )
 }
 
+/// Radius (meters) around an opening's axis within which a hand counts as being in front of the
+/// body around it. Matches the head proxy capsule radius (`ActorBodyVolume::head`, 95 mm): a hand
+/// farther than this from the mouth axis is beside or below the head, not against the face.
+pub const ENTRY_LATERAL_EXTENT_M: f32 = 0.095;
+
 /// Signed distance (meters) of the hand's leading edge in front of an entry plane, for a hand
 /// at `hand_pos_world` / `hand_rot_world` and an opening at `entry_pos_world` whose inward axis
-/// is `inward_world`. Positive while every hand-surface sphere is outside the opening.
+/// is `inward_world`. Positive while every hand-surface sphere is outside the opening. Only
+/// spheres within [`ENTRY_LATERAL_EXTENT_M`] of the opening's axis count; `+inf` when none are
+/// (the hand is not in front of the opening), `NaN` without a hand surface.
 pub fn hand_entry_clearance_m(
     hand: &HandAxialExtent,
     hand_pos_world: Vec3,
@@ -316,7 +362,13 @@ pub fn hand_entry_clearance_m(
         return f32::NAN;
     }
     let inward = inward_world.normalize_or(Vec3::Y);
-    let inward_in_hand = hand_rot_world.conjugate() * inward;
-    let reach = (hand_pos_world - entry_pos_world).dot(inward) + hand.max_reach_along(inward_in_hand);
+    let mut reach = f32::NEG_INFINITY;
+    for (p, r, _) in hand.samples() {
+        let rel = hand_pos_world + hand_rot_world * p - entry_pos_world;
+        let along = rel.dot(inward);
+        if (rel - inward * along).length() <= ENTRY_LATERAL_EXTENT_M + r {
+            reach = reach.max(along + r);
+        }
+    }
     -reach
 }
