@@ -537,21 +537,64 @@ fn pillar32_real_bsdf_grids_auto_derive_waypoints_and_refine_corridor_strain_and
         out_thick.base.telemetry.radial_strain
     );
 
-    // Off-axis probe shifted +32 mm laterally into the solid tissue wall (SDF < 0).
-    let mut in_wall = in_center.clone();
-    in_wall.probe_tip_world = tip_center + Vec3::new(0.032, 0.0, 0.0);
-    let out_wall = solve_corridor_contact_extended(&in_wall, &opts, None);
-    assert!(out_wall.sdf_sampled, "off-axis probe must sample .bsdf");
-    assert!(
-        out_wall.sdf_clearance_m.is_some_and(|d| d < 0.0),
-        "probe shifted +32 mm into tissue wall must read negative SDF clearance, got {:?}",
-        out_wall.sdf_clearance_m
-    );
-    assert!(
-        out_wall.base.probe_position_correction_world.x < -0.004,
-        "negative-SDF tissue wall must push probe inward (-X), got {:?}",
-        out_wall.base.probe_position_correction_world
-    );
+    // Off-axis probe shifted 32 mm laterally into the solid tissue wall (SDF < 0), toward
+    // either wall. The authored corridor (24 mm) is wider than the real lumen, so without the
+    // grid the play-limited kinematic target rubs the near wall.
+    let opts_without_grid = CorridorExtendedOptions {
+        parent_scale: 1.0,
+        ..Default::default()
+    };
+    for side in [1.0_f32, -1.0] {
+        let mut in_wall = in_center.clone();
+        in_wall.probe_tip_world = tip_center + Vec3::new(0.032 * side, 0.0, 0.0);
+        let out_wall = solve_corridor_contact_extended(&in_wall, &opts, None);
+        assert!(out_wall.sdf_sampled, "off-axis probe must sample .bsdf");
+        assert!(
+            out_wall.sdf_clearance_m.is_some_and(|d| d < 0.0),
+            "probe shifted {:+.0} mm into tissue wall must read negative SDF clearance, got {:?}",
+            32.0 * side,
+            out_wall.sdf_clearance_m
+        );
+        assert!(
+            out_wall.base.probe_position_correction_world.x * side < -0.004,
+            "radial centering must correct the probe back toward the axis, got {:?}",
+            out_wall.base.probe_position_correction_world
+        );
+
+        // The `.bsdf` wall push acts on the kinematic target (what the effector tracks), so
+        // assert there: measured against the real grid, the target's probe surface must end
+        // inside the lumen and stay on the authored tip's side of the lumen axis instead of
+        // being shoved into the far wall.
+        let target = out_wall.base.kinematics_target.centerline_world;
+        let plain_target = solve_corridor_contact_extended(&in_wall, &opts_without_grid, None)
+            .base
+            .kinematics_target
+            .centerline_world;
+        let (target_wall_dist, _) = vag_grid
+            .sample_world(TransformPod::IDENTITY, target)
+            .expect("kinematic target inside grid");
+        let (plain_wall_dist, _) = vag_grid
+            .sample_world(TransformPod::IDENTITY, plain_target)
+            .expect("play-limited target inside grid");
+        // This baked grid is wide (the 6 mm play-limited target already clears a 12 mm probe by
+        // 2 mm), so the push has nothing to correct here; it must simply never make the target
+        // worse. The push itself is pinned by the synthetic narrow-lumen unit test in
+        // `corridor.rs` (`bsdf_wall_push_keeps_probe_surface_inside_lumen_...`).
+        assert!(
+            target_wall_dist >= plain_wall_dist - 1e-4,
+            "wall push must never move the target toward the wall ({plain_wall_dist:.4} m -> {target_wall_dist:.4} m)"
+        );
+        assert!(
+            target_wall_dist >= in_wall.probe_radius_m - 0.0015,
+            "target probe surface must stay inside the lumen: wall distance {target_wall_dist:.4} m < probe radius {} m",
+            in_wall.probe_radius_m
+        );
+        assert!(
+            (target - tip_center).x * side > -0.0005,
+            "wall push must not carry the target across the lumen axis, got offset {:?}",
+            target - tip_center
+        );
+    }
 
     // 3. End-to-end SceneRunner with `schema_version = 2` socket omitting `[[depth_waypoints]]`
     //    and binding ONLY `sdf_path = "sdfs/vaginal_corridor.bsdf"`.

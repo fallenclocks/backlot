@@ -5180,7 +5180,7 @@ impl SceneRunner {
                         let actor_profile = actor_profiles.get(&actor).map(Arc::as_ref);
                         let matched_socket = node
                             .into_iter()
-                            .flat_map(|n| n.contact_anchors.iter())
+                            .flat_map(|n| n.all_contact_anchors())
                             .filter(|a| a.source_role == kf.role)
                             .filter_map(|a| {
                                 let name = a.source_bone.as_deref()?;
@@ -5191,7 +5191,7 @@ impl SceneRunner {
                                     || s.prop_dimensions_m.is_some()
                             })
                             .or_else(|| {
-                                let pack_prefix = format!("{pack_id}::");
+                                let pack_prefix = format!("{pack_id}:");
                                 snapshot
                                     .sockets
                                     .iter()
