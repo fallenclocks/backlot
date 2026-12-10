@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use backlot_bridge::{
     hash_canonical_str,
     mock::MockObstacle,
-    perception::{ActorTerrainPerception, ObstacleKind},
+    perception::{ActorTerrainPerception, ObstacleKind, WorldObstacle},
     EntityHandle, GameBridge, InternedId, MockBridge, SceneCommand, SkeletonMetrics,
     StampedCommand, TickId, TransformPod, WorldSnapshot,
 };
@@ -19,7 +19,7 @@ use backlot_stage::{
     compute_pair_torso_separation_delta_m, parse_manifest_toml, ActorContextView, CoreMeter,
     ManifestManager, RelMetric, ScenePhase, SceneRunner, WillingnessResult,
 };
-use glam::{Quat, Vec3};
+use glam::{Quat, Vec2, Vec3};
 
 const DT: f32 = 1.0 / 60.0;
 
@@ -424,7 +424,8 @@ fn obstructed_stage_placement_is_replanned_instead_of_blended_into() {
     let toml = facing_pair_pack(pack_id, "", &["initiator", "target"]);
     let skel = SkeletonMetrics::preset_average();
     let mut bridge = MockBridge::new(DT);
-    let h_init = bridge.spawn_actor(1, TransformPod::IDENTITY, skel, true);
+    // Not the player: a Stage-2 re-plan never tasks the player to walk (729b764 had none).
+    let h_init = bridge.spawn_actor(1, TransformPod::IDENTITY, skel, false);
     let targ_start = Vec3::new(0.0, -3.0, 0.0);
     let h_targ = bridge.spawn_actor(2, facing(targ_start, std::f32::consts::PI), skel, false);
     let mut h = Harness::start(
@@ -662,28 +663,12 @@ fn long_detour_approach_is_not_aborted_by_the_fixed_timeout() {
 }
 
 /// Defect 5 (abort path): an open-island relocate tasks both actors; when it times out every
-/// tasked actor's navigation is cancelled, not only the mover's.
+/// tasked actor's navigation is cancelled, not only the mover's. The island is 1.5 m away: a
+/// long relocate nobody walks must still time out (see the short-relocate test below).
 #[test]
 fn relocate_timeout_cancels_navigation_for_every_tasked_actor() {
-    let pack_id = "acme.stage1-relocate-abort";
-    let toml = facing_pair_pack(pack_id, "", &["initiator", "target"]);
-    let skel = SkeletonMetrics::preset_average();
-    let mut bridge = MockBridge::new(DT);
-    // A wall right beside the pair: their midpoint lacks the 0.80 m open-island clearance.
-    bridge.set_mock_obstacles(vec![MockObstacle::new(
-        ObstacleKind::Wall,
-        [0.5, -0.32, 1.0],
-        [0.15, 0.60, 1.0],
-    )]);
-    let h_init = bridge.spawn_actor(1, TransformPod::IDENTITY, skel, true);
-    let targ_start = Vec3::new(0.0, -stage_sep(), 0.0);
-    let h_targ = bridge.spawn_actor(2, facing(targ_start, std::f32::consts::PI), skel, false);
-    let mut h = Harness::start(
-        pack_id,
-        &toml,
-        bridge,
-        &[("initiator", h_init), ("target", h_targ)],
-    );
+    // Neither actor is the player: the player is never relocated after the approach starts.
+    let (mut h, h_init, h_targ) = boxed_in_pair("acme.stage1-relocate-abort");
 
     let mut tasked = (false, false);
     let mut abort_cmds = None;
@@ -714,6 +699,81 @@ fn relocate_timeout_cancels_navigation_for_every_tasked_actor() {
             "abort must cancel navigation for {actor:?}"
         );
     }
+}
+
+/// A short relocate (an island shift 729b764 never walked) that neither ped starts must not cost
+/// the scene: it hands off after the no-start wait and the pair is staged where it stands, with
+/// the partner untouched and both walk tasks cancelled.
+#[test]
+fn short_relocate_nobody_walks_starts_where_the_pair_stands() {
+    let pack_id = "acme.stage1-relocate-refused";
+    let toml = facing_pair_pack(pack_id, "", &["initiator", "target"]);
+    let skel = SkeletonMetrics::preset_average();
+    let mut bridge = MockBridge::new(DT);
+    // A wall right beside the pair: their midpoint lacks the 0.80 m open-island clearance, and
+    // the nearest open island is well under 1.20 m away.
+    bridge.set_mock_obstacles(vec![MockObstacle::new(
+        ObstacleKind::Wall,
+        [0.5, -0.32, 1.0],
+        [0.15, 0.60, 1.0],
+    )]);
+    let h_init = bridge.spawn_actor(1, TransformPod::IDENTITY, skel, false);
+    let targ_start = Vec3::new(0.0, -stage_sep(), 0.0);
+    let h_targ = bridge.spawn_actor(2, facing(targ_start, std::f32::consts::PI), skel, false);
+    let mut h = Harness::start(
+        pack_id,
+        &toml,
+        bridge,
+        &[("initiator", h_init), ("target", h_targ)],
+    );
+
+    let mut tasked = (false, false);
+    let mut island_shift_m = 0.0f32;
+    let mid = Vec2::new(0.0, -0.5 * stage_sep());
+    let mut entry = None;
+    let mut entry_sec = 0.0;
+    for tick in 0..(15.0 / DT) as u32 {
+        // Neither ped ever takes the walk.
+        let cmds = h.step(|_| {}, |c| !matches!(c, SceneCommand::NavigateToAnchor { .. }));
+        tasked.0 |= navs_to(&cmds, h_init).next().is_some();
+        tasked.1 |= navs_to(&cmds, h_targ).next().is_some();
+        if let (Some(a), Some(b)) = (navs_to(&cmds, h_init).last(), navs_to(&cmds, h_targ).last()) {
+            island_shift_m = island_shift_m.max((0.5 * (xy(a) + xy(b))).distance(mid));
+        }
+        if h.playing() {
+            entry = Some(cmds);
+            entry_sec = tick as f32 * DT;
+            break;
+        }
+        assert!(
+            h.runner.scene_phase(h.sid).is_some(),
+            "a short relocate nobody walked must not abort the scene"
+        );
+    }
+    assert!(tasked.0 && tasked.1, "the relocate must task both actors");
+    assert!(
+        island_shift_m > 0.30 && island_shift_m < 1.20,
+        "the test needs a short relocate, got a {island_shift_m:.2} m shift"
+    );
+    let entry = entry.expect("the pair must be staged where it stands");
+    // Two partner re-tasks on the 0.45 s throttle, then the 0.75 s no-start wait (1.65 s). A wait
+    // per re-plan would take three times as long.
+    assert!(
+        entry_sec <= 2.0,
+        "one no-start wait, not one per re-plan: entered after {entry_sec:.2} s"
+    );
+    assert!(h.runner.drain_approach_failures().is_empty());
+    for actor in [h_init, h_targ] {
+        assert!(
+            entry.iter().any(|c| matches!(
+                c,
+                SceneCommand::CancelNavigation { actor: a } if *a == actor
+            )),
+            "entering Playing must cancel the refused walk of {actor:?}"
+        );
+    }
+    let t = trace_align(&mut h, h_init, h_targ, &entry, 90, &no_edit);
+    assert_align(&t, "refused short relocate");
 }
 
 /// Defect 6 (no perception): the partner's destination height was forced to the initiator's
@@ -827,5 +887,587 @@ fn bystander_terrain_does_not_reorient_the_staged_pair() {
     assert!(
         positions.iter().all(|p| p.z.abs() <= 0.01),
         "flat-ground pair must stay on flat ground: {positions:?}"
+    );
+}
+
+// ------------------------------------------------------------------------------------------------
+// Review follow-ups. Every scenario below runs with NON-EMPTY perception (actor terrain from the
+// mock bridge plus the obstacles each test adds), which is what the live game always reports.
+
+/// Walk speed (m/s) of the default `move_speed = "walk"` approach.
+const WALK_MPS: f32 = 1.45;
+
+fn xy(v: Vec3) -> Vec2 {
+    Vec2::new(v.x, v.y)
+}
+
+fn no_edit(_: &mut WorldSnapshot) {}
+
+fn keep_all(_: &SceneCommand) -> bool {
+    true
+}
+
+/// What the runner commanded from the Stage-2 entry tick through the end of the align blend.
+struct AlignTrace {
+    partner_ref: Vec3,
+    mover_ref: Vec3,
+    /// Largest horizontal distance of any commanded partner root from where it stood at entry.
+    partner_max_xy_m: f32,
+    /// Last commanded mover root (the entry snapshot when none was commanded).
+    mover_final: Vec3,
+    /// Fastest horizontal glide (m/s) between consecutive commanded mover roots.
+    mover_max_speed_mps: f32,
+}
+
+impl AlignTrace {
+    /// Where the mover must end up: the stage separation from the partner along the axis the
+    /// pair stood on when Stage 2 was entered.
+    fn predicted_mover_xy(&self) -> Vec2 {
+        let axis = (xy(self.partner_ref) - xy(self.mover_ref)).normalize_or(Vec2::NEG_Y);
+        xy(self.partner_ref) - axis * stage_sep()
+    }
+}
+
+/// Record every root command from the entry tick (`entry_cmds`) and `ticks` further ticks.
+fn trace_align(
+    h: &mut Harness,
+    mover: EntityHandle,
+    partner: EntityHandle,
+    entry_cmds: &[SceneCommand],
+    ticks: u32,
+    edit: &dyn Fn(&mut WorldSnapshot),
+) -> AlignTrace {
+    let partner_ref = h.snap_pos(partner);
+    let mover_ref = h.snap_pos(mover);
+    let mut t = AlignTrace {
+        partner_ref,
+        mover_ref,
+        partner_max_xy_m: 0.0,
+        mover_final: mover_ref,
+        mover_max_speed_mps: 0.0,
+    };
+    let fold = |cmds: &[SceneCommand], t: &mut AlignTrace| {
+        for p in root_cmds_for(cmds, partner) {
+            t.partner_max_xy_m = t.partner_max_xy_m.max(xy(p).distance(xy(partner_ref)));
+        }
+        if let Some(p) = root_cmds_for(cmds, mover).last() {
+            let speed = xy(p).distance(xy(t.mover_final)) / DT;
+            t.mover_max_speed_mps = t.mover_max_speed_mps.max(speed);
+            t.mover_final = p;
+        }
+    };
+    fold(entry_cmds, &mut t);
+    for _ in 0..ticks {
+        let cmds = h.step(edit, keep_all);
+        fold(&cmds, &mut t);
+    }
+    t
+}
+
+/// The partner never leaves where it stood (5 mm), and the mover is blended exactly as far as
+/// the geometry predicts: onto the stage separation along the pair's own axis.
+fn assert_align(t: &AlignTrace, what: &str) {
+    assert!(
+        t.partner_max_xy_m <= 0.005,
+        "{what}: the locked partner was moved {:.4} m",
+        t.partner_max_xy_m
+    );
+    let predicted = t.predicted_mover_xy();
+    let err = xy(t.mover_final).distance(predicted);
+    assert!(
+        err <= 0.005,
+        "{what}: mover ended {err:.4} m from its predicted slot {predicted:?} (final {:?})",
+        t.mover_final
+    );
+    let expected = (xy(t.partner_ref).distance(xy(t.mover_ref)) - stage_sep()).abs();
+    let moved = xy(t.mover_final).distance(xy(t.mover_ref));
+    assert!(
+        (moved - expected).abs() <= 0.005,
+        "{what}: mover blend displacement {moved:.4} m, geometry predicts {expected:.4} m"
+    );
+}
+
+/// Tick until the scene enters `Playing` (returning that tick's commands) or ends.
+fn run_to_playing(
+    h: &mut Harness,
+    max_ticks: u32,
+    edit: &dyn Fn(&mut WorldSnapshot),
+    keep: &dyn Fn(&SceneCommand) -> bool,
+    mut seen: impl FnMut(&[SceneCommand]),
+) -> Option<Vec<SceneCommand>> {
+    for _ in 0..max_ticks {
+        let cmds = h.step(edit, keep);
+        seen(&cmds);
+        if h.playing() {
+            return Some(cmds);
+        }
+        // The scene ended (aborted) before reaching Stage 2.
+        h.runner.scene_phase(h.sid)?;
+    }
+    None
+}
+
+fn navs_to(cmds: &[SceneCommand], who: EntityHandle) -> impl Iterator<Item = Vec3> + '_ {
+    cmds.iter().filter_map(move |c| match c {
+        SceneCommand::NavigateToAnchor {
+            actor,
+            target_world,
+            ..
+        } if *actor == who => Some(Vec3::from_array(*target_world)),
+        _ => None,
+    })
+}
+
+fn wall(center: [f32; 3], half: [f32; 3]) -> WorldObstacle {
+    WorldObstacle {
+        entity: None,
+        kind: ObstacleKind::Wall,
+        center_world: center,
+        half_extents: half,
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        nearest_dist_m: 0.25,
+        normal_toward_actor: [0.0, 1.0, 0.0],
+    }
+}
+
+/// Review defect 1 (slope): actor terrain under both scene actors on an 11 degree slope whose
+/// contour crosses the pair axis at 30 degrees. The align step rotated the pair onto the contour
+/// inside the blend, sliding and swinging the locked partner. The partner must stay where it
+/// stands; contour alignment is done by ending the mover's walk on the partner's contour line.
+#[test]
+fn sloped_ground_keeps_the_partner_and_ends_the_walk_on_its_contour() {
+    let pack_id = "acme.stage1-slope";
+    let toml = facing_pair_pack(pack_id, "", &["initiator", "target"]);
+    let skel = SkeletonMetrics::preset_average();
+    let mut bridge = MockBridge::new(DT);
+    let (slope, uphill) = (11.0f32.to_radians(), 30.0f32.to_radians());
+    bridge.set_terrain_slope_deg_toward(11.0, 30.0);
+    let n = Vec3::new(
+        -slope.sin() * uphill.cos(),
+        -slope.sin() * uphill.sin(),
+        slope.cos(),
+    );
+    let ground = move |x: f32, y: f32| -(n.x * x + n.y * y) / n.z;
+    let h_init = bridge.spawn_actor(1, TransformPod::IDENTITY, skel, false);
+    let targ_start = Vec3::new(0.0, -3.0, ground(0.0, -3.0));
+    let h_targ = bridge.spawn_actor(2, facing(targ_start, std::f32::consts::PI), skel, false);
+    let mut h = Harness::start(
+        pack_id,
+        &toml,
+        bridge,
+        &[("initiator", h_init), ("target", h_targ)],
+    );
+    // Peds walk on the slope: every root stays on the ground beneath it.
+    let edit = move |w: &mut WorldSnapshot| {
+        for a in w.actors.iter_mut() {
+            a.root.position[2] = ground(a.root.position[0], a.root.position[1]);
+        }
+    };
+    let entry = run_to_playing(&mut h, 900, &edit, &keep_all, |_| {})
+        .expect("the sloped scene must reach Playing");
+    assert!(h.runner.drain_approach_failures().is_empty());
+    assert!(!h.world.world_perception.actor_terrain.is_empty());
+
+    let axis = (xy(h.snap_pos(h_targ)) - xy(h.snap_pos(h_init))).normalize();
+    let contour = Vec2::new(-uphill.sin(), uphill.cos());
+    let off_deg = axis.dot(contour).abs().clamp(0.0, 1.0).acos().to_degrees();
+    assert!(
+        off_deg <= 8.0,
+        "the walk must end on the partner's contour line: pair axis {off_deg:.1} deg off it"
+    );
+    let t = trace_align(&mut h, h_init, h_targ, &entry, 90, &edit);
+    assert!(h.playing());
+    assert_align(&t, "slope");
+}
+
+/// Review defects 1 + 3 (static obstacle): a wall 0.25 m behind the partner, wherever it stands.
+/// The solver slid / rotated the locked pair off it, and once the re-plan budget was spent the
+/// scene aborted although 729b764 started it. The partner must never be moved by the align step
+/// and the scene must still start (with the placement anchored on the partner).
+#[test]
+fn wall_behind_the_partner_never_moves_it_and_the_scene_still_starts() {
+    let pack_id = "acme.stage1-wall-behind";
+    let toml = facing_pair_pack(pack_id, "", &["initiator", "target"]);
+    let skel = SkeletonMetrics::preset_average();
+    let mut bridge = MockBridge::new(DT);
+    let h_init = bridge.spawn_actor(1, TransformPod::IDENTITY, skel, false);
+    let targ_start = Vec3::new(0.0, -3.0, 0.0);
+    let h_targ = bridge.spawn_actor(2, facing(targ_start, std::f32::consts::PI), skel, false);
+    let mut h = Harness::start(
+        pack_id,
+        &toml,
+        bridge,
+        &[("initiator", h_init), ("target", h_targ)],
+    );
+    // The partner faces +Y (toward the mover); its back is to -Y.
+    let edit = move |w: &mut WorldSnapshot| {
+        let Some(p) = w
+            .actors
+            .iter()
+            .find(|a| a.handle == h_targ)
+            .map(|a| a.root.position_vec3())
+        else {
+            return;
+        };
+        w.world_perception
+            .obstacles
+            .push(wall([p.x, p.y - 0.25 - 0.10, 1.0], [0.8, 0.10, 1.0]));
+    };
+    let mut islands: Vec<Vec3> = Vec::new();
+    let entry = run_to_playing(&mut h, (40.0 / DT) as u32, &edit, &keep_all, |cmds| {
+        for p in navs_to(cmds, h_targ) {
+            if islands.last().is_none_or(|q| q.distance(p) > 0.30) {
+                islands.push(p);
+            }
+        }
+    })
+    .expect("an obstructed placement with no better island must still start the scene");
+    assert!(h.runner.drain_approach_failures().is_empty());
+    // The Stage-1 relocate plus both Stage-2 re-plans were spent before the scene started anyway.
+    assert_eq!(islands.len(), 3, "relocate targets: {islands:?}");
+    let t = trace_align(&mut h, h_init, h_targ, &entry, 90, &edit);
+    assert!(h.playing());
+    assert_align(&t, "wall behind partner");
+}
+
+/// Review defects 1 + 3 (bystander): a perceived ped 0.20 m beside the pair axis (centre 0.45 m
+/// off it). It made the align solver offset / rotate the locked pair and the Stage-1 planner walk
+/// both actors to an island. A ped walking past must neither relocate the pair nor move the
+/// partner.
+#[test]
+fn bystander_ped_beside_the_pair_neither_relocates_nor_moves_the_partner() {
+    let pack_id = "acme.stage1-ped";
+    let toml = facing_pair_pack(pack_id, "", &["initiator", "target"]);
+    let skel = SkeletonMetrics::preset_average();
+    let mut bridge = MockBridge::new(DT);
+    let h_init = bridge.spawn_actor(1, TransformPod::IDENTITY, skel, false);
+    let targ_start = Vec3::new(0.0, -3.0, 0.0);
+    let h_targ = bridge.spawn_actor(2, facing(targ_start, std::f32::consts::PI), skel, false);
+    let mut h = Harness::start(
+        pack_id,
+        &toml,
+        bridge,
+        &[("initiator", h_init), ("target", h_targ)],
+    );
+    let edit = |w: &mut WorldSnapshot| {
+        w.world_perception.obstacles.push(WorldObstacle {
+            entity: Some(EntityHandle::new(77, 1)),
+            kind: ObstacleKind::Ped,
+            center_world: [0.45, -2.65, 0.9],
+            half_extents: [0.25, 0.25, 0.9],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            nearest_dist_m: 0.2,
+            normal_toward_actor: [-1.0, 0.0, 0.0],
+        });
+    };
+    let mut partner_tasked = false;
+    let entry = run_to_playing(&mut h, 900, &edit, &keep_all, |cmds| {
+        partner_tasked |= navs_to(cmds, h_targ).next().is_some();
+    })
+    .expect("the scene must reach Playing");
+    assert!(h.runner.drain_approach_failures().is_empty());
+    assert!(!partner_tasked, "a bystander ped must not relocate the pair");
+    let t = trace_align(&mut h, h_init, h_targ, &entry, 90, &edit);
+    assert!(h.playing());
+    assert_align(&t, "bystander ped");
+}
+
+/// Pair inside a block whose nearest open island lies 1.5 m along `+X`: returns the harness and
+/// the two handles (neither is the player).
+fn boxed_in_pair(pack_id: &str) -> (Harness, EntityHandle, EntityHandle) {
+    let toml = facing_pair_pack(pack_id, "", &["initiator", "target"]);
+    let skel = SkeletonMetrics::preset_average();
+    let mut bridge = MockBridge::new(DT);
+    let targ_start = Vec3::new(0.0, -(stage_sep() + 0.05), 0.0);
+    let mid_y = targ_start.y + 0.5 * stage_sep();
+    bridge.set_mock_obstacles(vec![MockObstacle::new(
+        ObstacleKind::StaticWorld,
+        [0.0, mid_y, 0.5],
+        [0.5, 0.5, 0.5],
+    )]);
+    let h_init = bridge.spawn_actor(1, TransformPod::IDENTITY, skel, false);
+    let h_targ = bridge.spawn_actor(2, facing(targ_start, std::f32::consts::PI), skel, false);
+    let h = Harness::start(
+        pack_id,
+        &toml,
+        bridge,
+        &[("initiator", h_init), ("target", h_targ)],
+    );
+    (h, h_init, h_targ)
+}
+
+/// Review defect 2: after an island relocate a pair that stalls up to 0.75 m short was treated as
+/// arrived and its midpoint was snapped onto the island centre, dragging both locked actors.
+/// Here both stop 0.6 m short: the stall hands off, the placement where they stand is clear, and
+/// nobody is dragged toward the island.
+#[test]
+fn relocate_stalled_short_of_the_island_is_not_snapped_onto_it() {
+    let (mut h, h_init, h_targ) = boxed_in_pair("acme.stage1-relocate-stall");
+    let mut island_x = None;
+    let mut stalled = false;
+    let mut entry = None;
+    for _ in 0..(20.0 / DT) as u32 {
+        let block_nav = stalled;
+        let cmds = h.step(no_edit, |c| {
+            !(block_nav && matches!(c, SceneCommand::NavigateToAnchor { .. }))
+        });
+        if let Some(p) = navs_to(&cmds, h_targ).last() {
+            island_x.get_or_insert(p.x);
+        }
+        if h.playing() {
+            entry = Some(cmds);
+            break;
+        }
+        assert!(h.runner.scene_phase(h.sid).is_some(), "the scene aborted");
+        if !stalled && h.snap_pos(h_init).x >= 0.9 {
+            stalled = true;
+            h.execute(&[
+                SceneCommand::CancelNavigation { actor: h_init },
+                SceneCommand::CancelNavigation { actor: h_targ },
+            ]);
+        }
+    }
+    let island_x = island_x.expect("the boxed-in pair must be relocated");
+    assert!((island_x - 1.5).abs() <= 0.05, "island at x = {island_x}");
+    assert!(stalled, "the pair must have stalled");
+    let entry = entry.expect("a stalled relocate must hand off to Stage 2");
+    assert!(h.runner.drain_approach_failures().is_empty());
+    let mid_x = 0.5 * (h.snap_pos(h_init).x + h.snap_pos(h_targ).x);
+    assert!(
+        island_x - mid_x >= 0.5,
+        "the pair must have entered Stage 2 short of the island (mid x {mid_x})"
+    );
+    let t = trace_align(&mut h, h_init, h_targ, &entry, 90, &no_edit);
+    assert_align(&t, "stalled relocate");
+}
+
+/// Review defect 4: a solo scene relocated to an open island enters `Playing` within 0.65 m of
+/// the centre, while its actor is still walking; navigation was cancelled only for 2+ roles.
+#[test]
+fn solo_relocate_cancels_navigation_when_entering_playing() {
+    let pack_id = "acme.stage1-solo";
+    let toml = facing_pair_pack(pack_id, "", &["solo"]);
+    let skel = SkeletonMetrics::preset_average();
+    let mut bridge = MockBridge::new(DT);
+    bridge.set_mock_obstacles(vec![MockObstacle::new(
+        ObstacleKind::Wall,
+        [0.45, 0.0, 1.0],
+        [0.15, 0.6, 1.0],
+    )]);
+    let h_solo = bridge.spawn_actor(1, TransformPod::IDENTITY, skel, false);
+    let mut h = Harness::start(pack_id, &toml, bridge, &[("solo", h_solo)]);
+    let mut walked = false;
+    let entry = run_to_playing(&mut h, 600, &no_edit, &keep_all, |cmds| {
+        walked |= navs_to(cmds, h_solo).next().is_some();
+    })
+    .expect("the solo scene must reach Playing");
+    assert!(walked, "the solo actor must be relocated");
+    assert!(
+        entry.iter().any(
+            |c| matches!(c, SceneCommand::CancelNavigation { actor } if *actor == h_solo)
+        ),
+        "entering Playing must cancel the solo actor's walk"
+    );
+}
+
+/// Review defects 5 + 3: the partner is the player. A wall beside the pair (0.25 m from both
+/// actors) made Stage 1 task the PLAYER to walk to an island, which 729b764 never did for this
+/// geometry (its relocate threshold was 1.20 m). The player must never be tasked here; the
+/// mover is staged beside the player where they stand and the scene starts.
+#[test]
+fn player_partner_is_never_tasked_to_walk_and_is_staged_where_they_stand() {
+    let pack_id = "acme.stage1-player-partner";
+    let toml = facing_pair_pack(pack_id, "", &["initiator", "target"]);
+    let skel = SkeletonMetrics::preset_average();
+    let mut bridge = MockBridge::new(DT);
+    bridge.set_mock_obstacles(vec![MockObstacle::new(
+        ObstacleKind::Wall,
+        [0.40, -0.32, 1.0],
+        [0.15, 0.60, 1.0],
+    )]);
+    let h_init = bridge.spawn_actor(1, TransformPod::IDENTITY, skel, false);
+    let targ_start = Vec3::new(0.0, -(stage_sep() + 0.05), 0.0);
+    let h_player = bridge.spawn_actor(2, facing(targ_start, std::f32::consts::PI), skel, true);
+    let mut h = Harness::start(
+        pack_id,
+        &toml,
+        bridge,
+        &[("initiator", h_init), ("target", h_player)],
+    );
+    let mut player_tasked = false;
+    let entry = run_to_playing(&mut h, 900, &no_edit, &keep_all, |cmds| {
+        player_tasked |= navs_to(cmds, h_player).next().is_some();
+    })
+    .expect("the scene must reach Playing");
+    assert!(!player_tasked, "the player must never be tasked to walk");
+    assert!(h.runner.drain_approach_failures().is_empty());
+    let t = trace_align(&mut h, h_init, h_player, &entry, 90, &no_edit);
+    assert_align(&t, "player partner");
+}
+
+/// Review defect 6: with a third role a relocate walked only the pair, so the align blend slid
+/// the third actor by the whole relocate distance. Scenes with more than two roles are not
+/// relocated (729b764 would not have for this 0.75 m island shift either).
+#[test]
+fn three_role_scene_is_not_relocated() {
+    let pack_id = "acme.stage1-three-relocate";
+    let toml = facing_pair_pack(pack_id, "", &["initiator", "target", "third"]);
+    let skel = SkeletonMetrics::preset_average();
+    let mut bridge = MockBridge::new(DT);
+    bridge.set_mock_obstacles(vec![MockObstacle::new(
+        ObstacleKind::Wall,
+        [0.40, -0.32, 1.0],
+        [0.15, 0.60, 1.0],
+    )]);
+    let h_init = bridge.spawn_actor(1, TransformPod::IDENTITY, skel, false);
+    let targ_start = Vec3::new(0.0, -(stage_sep() + 0.05), 0.0);
+    let h_targ = bridge.spawn_actor(2, facing(targ_start, std::f32::consts::PI), skel, false);
+    let h_third = bridge.spawn_actor(3, facing(Vec3::new(-1.2, -0.4, 0.0), 0.0), skel, false);
+    let mut h = Harness::start(
+        pack_id,
+        &toml,
+        bridge,
+        &[("initiator", h_init), ("target", h_targ), ("third", h_third)],
+    );
+    let mut tasked = false;
+    let entry = run_to_playing(&mut h, 900, &no_edit, &keep_all, |cmds| {
+        tasked |= cmds
+            .iter()
+            .any(|c| matches!(c, SceneCommand::NavigateToAnchor { .. }));
+    })
+    .expect("the three-role scene must reach Playing");
+    assert!(!tasked, "a three-role scene must not be relocated");
+    assert!(h.runner.drain_approach_failures().is_empty());
+    let t = trace_align(&mut h, h_init, h_targ, &entry, 90, &no_edit);
+    assert_align(&t, "three roles");
+}
+
+/// Review defect 7: the relocate partner got a single `NavigateToAnchor`; when that task ended
+/// early nothing re-issued it. It must be re-tasked to its slot on the repath throttle.
+#[test]
+fn relocate_partner_whose_task_ends_early_is_retasked() {
+    let (mut h, h_init, h_targ) = boxed_in_pair("acme.stage1-relocate-retask");
+    let mut partner_navs = 0usize;
+    let mut dropped = false;
+    let mut start_x = None;
+    let mut entry = None;
+    for _ in 0..(20.0 / DT) as u32 {
+        let cmds = h.step(no_edit, keep_all);
+        partner_navs += navs_to(&cmds, h_targ).count();
+        if h.playing() {
+            entry = Some(cmds);
+            break;
+        }
+        assert!(h.runner.scene_phase(h.sid).is_some(), "the scene aborted");
+        let px = h.snap_pos(h_targ).x;
+        let sx = *start_x.get_or_insert(px);
+        if !dropped && partner_navs > 0 && px - sx >= 0.10 {
+            dropped = true;
+            // The partner's walk task ends early (the game cleared it).
+            h.execute(&[SceneCommand::CancelNavigation { actor: h_targ }]);
+        }
+    }
+    assert!(dropped, "the partner must have started its relocate walk");
+    let entry = entry.expect("the relocate must reach Stage 2");
+    assert!(
+        partner_navs >= 2,
+        "the stopped partner must be re-tasked to its slot ({partner_navs} task(s))"
+    );
+    assert!(h.runner.drain_approach_failures().is_empty());
+    assert!(
+        h.snap_pos(h_targ).x >= 1.2,
+        "the re-tasked partner must reach its slot: {:?}",
+        h.snap_pos(h_targ)
+    );
+    let t = trace_align(&mut h, h_init, h_targ, &entry, 90, &no_edit);
+    assert_align(&t, "re-tasked partner");
+}
+
+/// Pair 1.10 m apart (inside the 1.25 m capture radius, 0.375 m beyond the stage separation):
+/// the mover is tasked a short walk it never takes.
+fn refusing_mover(pack_id: &str, dist: f32) -> (Harness, EntityHandle, EntityHandle) {
+    let toml = facing_pair_pack(pack_id, "", &["initiator", "target"]);
+    let skel = SkeletonMetrics::preset_average();
+    let mut bridge = MockBridge::new(DT);
+    // Far away: only keeps the perception path populated.
+    bridge.set_mock_obstacles(vec![MockObstacle::new(
+        ObstacleKind::StaticWorld,
+        [9.0, 9.0, 0.5],
+        [0.2, 0.2, 0.5],
+    )]);
+    let h_init = bridge.spawn_actor(1, TransformPod::IDENTITY, skel, false);
+    let h_targ = bridge.spawn_actor(
+        2,
+        facing(Vec3::new(0.0, -dist, 0.0), std::f32::consts::PI),
+        skel,
+        false,
+    );
+    let h = Harness::start(
+        pack_id,
+        &toml,
+        bridge,
+        &[("initiator", h_init), ("target", h_targ)],
+    );
+    (h, h_init, h_targ)
+}
+
+/// Review defect 8: `has_moved` came from the change in pair distance, so a partner drifting
+/// 0.10 m armed the short (0.35 s) stall hand-off for a mover that never started walking. The
+/// mover's own displacement decides: it gets the full no-start wait (0.75 s).
+#[test]
+fn drifting_partner_does_not_arm_the_stall_handoff_of_a_mover_that_never_started() {
+    let (mut h, h_init, h_targ) = refusing_mover("acme.stage1-drift", 1.10);
+    let drift = std::cell::Cell::new(0.0f32);
+    let edit = |w: &mut WorldSnapshot| {
+        if let Some(a) = w.actors.iter_mut().find(|a| a.handle == h_targ) {
+            a.root.position[1] -= drift.get();
+        }
+    };
+    let refuse = |c: &SceneCommand| {
+        !matches!(c, SceneCommand::NavigateToAnchor { actor, .. } if *actor == h_init)
+    };
+    let mut entry = None;
+    for i in 0..120u32 {
+        // The partner shuffles 0.10 m back over ticks 4..=6 (pair distance 1.10 -> 1.20 m).
+        drift.set((i.saturating_sub(3) as f32 * 0.0334).min(0.10));
+        let cmds = h.step(edit, refuse);
+        if h.playing() {
+            entry = Some((i, cmds));
+            break;
+        }
+    }
+    let (i, entry) = entry.expect("the no-start hand-off must still reach Stage 2");
+    let t_enter = (i + 1) as f32 * DT;
+    assert!(
+        t_enter >= 0.70,
+        "a mover that never moved must get the 0.75 s no-start wait, entered after {t_enter:.2} s"
+    );
+    assert!(h.runner.drain_approach_failures().is_empty());
+    let t = trace_align(&mut h, h_init, h_targ, &entry, 90, &edit);
+    assert_align(&t, "drifting partner");
+}
+
+/// Review defect 9: a no-start / stall hand-off leaves the mover up to ~0.6 m from its slot and
+/// the align blend covered it in the configured 0.5 s (peak glide ~2 m/s). The blend must last
+/// long enough that the glide never exceeds the approach walk speed.
+#[test]
+fn handoff_residual_is_blended_no_faster_than_walking() {
+    let (mut h, h_init, h_targ) = refusing_mover("acme.stage1-glide", 1.25);
+    let refuse = |c: &SceneCommand| {
+        !matches!(c, SceneCommand::NavigateToAnchor { actor, .. } if *actor == h_init)
+    };
+    let entry = run_to_playing(&mut h, 300, &no_edit, &refuse, |_| {})
+        .expect("the no-start hand-off must reach Stage 2");
+    assert!(h.runner.drain_approach_failures().is_empty());
+    let t = trace_align(&mut h, h_init, h_targ, &entry, 120, &no_edit);
+    assert_align(&t, "hand-off residual");
+    assert!(
+        xy(t.mover_final).distance(xy(t.mover_ref)) >= 0.45,
+        "the hand-off must leave a large residual for this test to mean anything"
+    );
+    assert!(
+        t.mover_max_speed_mps <= WALK_MPS * 1.03,
+        "the align glide peaked at {:.2} m/s, faster than the {WALK_MPS} m/s approach walk",
+        t.mover_max_speed_mps
     );
 }
