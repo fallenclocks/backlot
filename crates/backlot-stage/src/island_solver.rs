@@ -100,10 +100,11 @@ pub struct IslandTemporalCache {
     /// multi-tick overreach assist preserves the exact open-loop `Spine1 -> Spine2 -> Spine3` frame
     /// across Frame 2..N without snapping or feedback drift.
     pub prev_spine_locals: BTreeMap<EntityHandle, (Quat, Quat, Vec3, Vec3)>,
-    /// Cached intermediate spine-to-clavicle bridge `(bridge_rot, clav_off_in_sp3, sh_off_in_clav)`
-    /// per `(actor, is_left)`. On multi-spine rigs (e.g. RDR2 `SKEL_Spine4 -> Spine5 -> Spine6`
-    /// between `SKEL_Spine3` and `SKEL_*_Clavicle`), this preserves the exact live intermediate
-    /// spine chain open-loop even when upstream reach assist touches `Spine2`/`Spine3`.
+    /// Last intermediate spine-to-clavicle bridge `(bridge_rot, clav_off_in_sp3, sh_off_in_clav)`
+    /// per `(actor, is_left)` (RDR2 `SKEL_Spine4 -> Spine5 -> Spine6` between `SKEL_Spine3` and
+    /// `SKEL_*_Clavicle`). It is re-measured every tick from the live bones relative to live
+    /// `Spine3` (invariant to the assist's own lean); this cached copy is only the fallback when
+    /// those live bones are missing while the reach assist is engaged.
     pub prev_clav_bridges: BTreeMap<(EntityHandle, bool), (Quat, Vec3, Vec3)>,
 }
 
@@ -382,6 +383,11 @@ struct SolvedRig {
     /// attached props track `SKEL_*_Hand` to `0.000°` instead of drifting with native idle socket roll.
     zero_prop_hand_socket: [f32; 2],
     torso: TorsoEllipsoid,
+    /// Clean open-loop `(sp2_loc, sp3_loc, sp2_off, sp3_off)` to persist into
+    /// [`IslandTemporalCache::prev_spine_locals`] for the next tick: the live measurement while
+    /// the reach assist is idle, the unchanged cached value while it stays engaged (so base-clip
+    /// tracks blended over it this tick never compound into the cache).
+    spine_cache_entry: (Quat, Quat, Vec3, Vec3),
 }
 
 impl SolvedRig {
@@ -545,6 +551,7 @@ impl SolvedRig {
                     / 1000.0)
                     .clamp(0.08, 0.13),
             },
+            spine_cache_entry: (Quat::IDENTITY, Quat::IDENTITY, Vec3::ZERO, Vec3::ZERO),
         };
 
         // Anchor pelvis & forward-propagate open-loop base rotations.
@@ -562,6 +569,7 @@ impl SolvedRig {
             c.was_bone_solved(input.actor.handle, SKEL_SPINE2)
                 || c.was_bone_solved(input.actor.handle, SKEL_SPINE3)
         });
+        let mut spine_cache_keep: Option<(Quat, Quat, Vec3, Vec3)> = None;
         if let Some((sp1_p, sp1_q)) = lookup_live(SKEL_SPINE1) {
             let sp1_i = RigBone::Spine1 as usize;
             let sp2_i = RigBone::Spine2 as usize;
@@ -607,13 +615,17 @@ impl SolvedRig {
             } else {
                 // Overreach continuation: reconstruct the exact clean open-loop `Spine1 -> Spine2
                 // -> Spine3` frame without reading back `PRE_EXPR_IK`'s previous-tick spine lean!
-                if let Some(&(loc2, loc3, off2, off3)) =
-                    cache.and_then(|c| c.prev_spine_locals.get(&input.actor.handle))
+                // When the base clip drives `Spine2`/`Spine3` its tracks keep animating under the
+                // assist, so they are composited over the last clean live locals exactly as the
+                // engine would; without a clip track the last clean live local is the only
+                // uncontaminated estimate (the live readback carries this solver's own lean).
+                if let Some(&entry) = cache.and_then(|c| c.prev_spine_locals.get(&input.actor.handle))
                 {
-                    rig.base_local_rot[sp2_i] = loc2;
-                    rig.base_local_rot[sp3_i] = loc3;
-                    rig.parent_local_offset[sp2_i] = off2;
+                    let (loc2, loc3, off2, off3) = entry;
+                    rig.base_local_rot[sp2_i] = lookup_base_ov(SKEL_SPINE2, Some(loc2)).unwrap_or(loc2);
+                    rig.base_local_rot[sp3_i] = lookup_base_ov(SKEL_SPINE3, Some(loc3)).unwrap_or(loc3);                    rig.parent_local_offset[sp2_i] = off2;
                     rig.parent_local_offset[sp3_i] = off3;
+                    spine_cache_keep = Some(entry);
                 }
                 for (bi, pi) in [(sp2_i, sp1_i), (sp3_i, sp2_i)] {
                     rig.pos[bi] = rig.pos[pi] + rig.rot[pi] * rig.parent_local_offset[bi];
@@ -683,14 +695,44 @@ impl SolvedRig {
                     rig.rot[ci] = (rig.rot[sp3_i] * base_local[ci]).normalize();
                 }
             } else {
-                // Overreach continuation: preserve the last clean open-loop multi-spine bridge
-                // (`Spine4..6`) without reading back `PRE_EXPR_IK`'s own previous-tick write!
-                if let Some(&(bridge, off_sp3, off_sh)) =
-                    cache.and_then(|c| c.prev_clav_bridges.get(&(input.actor.handle, is_left)))
+                // Overreach continuation: live `Spine2`/`Spine3` carry `PRE_EXPR_IK`'s own
+                // previous-tick lean, but `Spine4..6` and the clavicles are never written by this
+                // solver, so their pose RELATIVE TO LIVE `Spine3` (`live_sp3^-1 * live_clav`, and
+                // the clavicle / shoulder offsets) is clean live animation, independent of that
+                // lean. Re-measure it every tick so breathing / idle sway on `Spine4..6` and the
+                // clavicles is tracked instead of frozen into hand error (and released as a pop
+                // when the assist disengages). The last cached bridge is only a fallback for
+                // missing live bones.
+                let mut measured = false;
+                if let (Some((sp3_p, sp3_q)), Some((cl_p, cl_q))) =
+                    (lookup_live(SKEL_SPINE3), lookup_live(clav.canonical_id()))
                 {
-                    rig.clav_spine_bridge_rot[side_idx] = bridge;
-                    rig.parent_local_offset[ci] = off_sp3;
-                    rig.parent_local_offset[ui] = off_sh;
+                    let off_in_sp3 = sp3_q.conjugate() * (cl_p - sp3_p);
+                    let bridge = (sp3_q.conjugate() * cl_q * base_local[ci].conjugate()).normalize();
+                    if off_in_sp3.is_finite()
+                        && off_in_sp3.length() < 0.70
+                        && bridge.is_finite()
+                        && bridge.length_squared() > 1e-6
+                    {
+                        rig.parent_local_offset[ci] = off_in_sp3;
+                        rig.clav_spine_bridge_rot[side_idx] = bridge;
+                        if let Some((sh_p, _)) = lookup_live(upper.canonical_id()) {
+                            let sh_off = cl_q.conjugate() * (sh_p - cl_p);
+                            if sh_off.is_finite() && (0.04..=0.40).contains(&sh_off.length()) {
+                                rig.parent_local_offset[ui] = sh_off;
+                            }
+                        }
+                        measured = true;
+                    }
+                }
+                if !measured {
+                    if let Some(&(bridge, off_sp3, off_sh)) =
+                        cache.and_then(|c| c.prev_clav_bridges.get(&(input.actor.handle, is_left)))
+                    {
+                        rig.clav_spine_bridge_rot[side_idx] = bridge;
+                        rig.parent_local_offset[ci] = off_sp3;
+                        rig.parent_local_offset[ui] = off_sh;
+                    }
                 }
                 rig.pos[ci] = rig.pos[sp3_i] + rig.rot[sp3_i] * rig.parent_local_offset[ci];
                 rig.rot[ci] = (rig.rot[sp3_i] * rig.clav_spine_bridge_rot[side_idx] * base_local[ci])
@@ -705,6 +747,13 @@ impl SolvedRig {
             }
         }
 
+        let (sp2_i, sp3_i) = (RigBone::Spine2 as usize, RigBone::Spine3 as usize);
+        rig.spine_cache_entry = spine_cache_keep.unwrap_or((
+            rig.base_local_rot[sp2_i],
+            rig.base_local_rot[sp3_i],
+            rig.parent_local_offset[sp2_i],
+            rig.parent_local_offset[sp3_i],
+        ));
         rig.refresh_torso_volume();
         rig
     }
@@ -1661,15 +1710,7 @@ pub fn solve_scene_island_pre_expression(
     // Persist the measured open-loop spine locals & multi-spine clavicle bridge for every actor so
     // overreach ticks remain 100% open-loop even when upstream reach assist touches `Spine2`/`Spine3`.
     for rig in &rigs {
-        cache.prev_spine_locals.insert(
-            rig.actor,
-            (
-                rig.base_local_rot[RigBone::Spine2 as usize],
-                rig.base_local_rot[RigBone::Spine3 as usize],
-                rig.parent_local_offset[RigBone::Spine2 as usize],
-                rig.parent_local_offset[RigBone::Spine3 as usize],
-            ),
-        );
+        cache.prev_spine_locals.insert(rig.actor, rig.spine_cache_entry);
         cache.prev_clav_bridges.insert(
             (rig.actor, true),
             (
@@ -2484,6 +2525,184 @@ mod tests {
                     "is_left={is_left}: settled elbow differs across frame rates"
                 );
             }
+        }
+    }
+
+    /// Live `Spine4..6` breathing / idle sway as seen from `Spine3` at time `t`, for the right
+    /// side (mirror for the left): a rotation of the whole upper-chest block about `Spine3`.
+    fn chest_sway(t: f32) -> Quat {
+        let tau = std::f32::consts::TAU;
+        (Quat::from_rotation_x(3.0f32.to_radians() * (tau * 0.40 * t).sin())
+            * Quat::from_rotation_z(2.0f32.to_radians() * (tau * 0.27 * t + 0.6).sin()))
+        .normalize()
+    }
+
+    /// Live clavicle shrug on top of the chest sway (right side; mirror for the left).
+    fn clavicle_shrug(t: f32) -> Quat {
+        Quat::from_rotation_y(3.0f32.to_radians() * (std::f32::consts::TAU * 0.33 * t + 1.1).sin())
+    }
+
+    #[test]
+    fn reach_assist_tracks_live_upper_chest_and_clavicle_motion_and_releases_without_a_pop() {
+        // While the reach assist stays engaged, the live `Spine2`/`Spine3` readback carries the
+        // solver's own lean, so the solver must not trust it, but `Spine4..6` and the clavicles
+        // (never written by the solver) keep animating relative to `Spine3`. The unfixed
+        // continuation froze that relationship at the engagement tick: chest breathing and a
+        // clavicle shrug turned into ~1 cm of hand error per degree-ish at the hand, released as
+        // a pop when the assist let go. Everything here is measured through the mock engine
+        // composite + FK of the emitted locals with the live chest pose of that same tick.
+        const TICKS_HOLD: usize = 150;
+        const TICKS_RELEASE: usize = 60;
+        for is_left in [false, true] {
+            let side = usize::from(!is_left);
+            let mirror = |q: Quat| if is_left { mirror_q(q) } else { q };
+            let rest_body = MockUpperBody::standing();
+            let mut body = rest_body.clone();
+            let actor = make_actor(11, [0.0, 0.0, 0.0], 0.0, SkeletonMetrics::preset_average());
+            let rest = rest_body.pose(&[]);
+            let sh0 = rest.arms[side].sh_pos;
+            let arm_len = body.upper_len + body.fore_len;
+            let reach_dir = Vec3::new(if is_left { 0.25 } else { -0.25 }, -0.95, -0.10).normalize();
+            let far = sh0 + reach_dir * (arm_len * 0.97);
+            let near = sh0 + reach_dir * (arm_len * 0.80);
+
+            let mut cache = IslandTemporalCache::default();
+            let mut ovs: Vec<BonePoseOverride> = Vec::new();
+            let mut prev: Option<(MockPose, Vec3)> = None;
+            let mut max_hold_err_mm = 0.0f32;
+            let mut max_lean_deg = 0.0f32;
+            let (mut max_sh_step_mm, mut max_wrist_excess_mm) = (0.0f32, 0.0f32);
+            let mut released = false;
+            for tick in 0..(TICKS_HOLD + TICKS_RELEASE + 30) {
+                let t = tick as f32 * REF_DT;
+                let sway = mirror(chest_sway(t));
+                for s in 0..2 {
+                    let sw = if s == side { sway } else { mirror_q(sway) };
+                    body.clav_off[s] = sw * rest_body.clav_off[s];
+                    let shrug = if s == side { mirror(clavicle_shrug(t)) } else { Quat::IDENTITY };
+                    body.bridge[s] = (sw * rest_body.bridge[s] * shrug).normalize();
+                }
+                let u = (tick.saturating_sub(TICKS_HOLD) as f32 / TICKS_RELEASE as f32).min(1.0);
+                let target = far.lerp(near, u);
+                let live = body.live_bones(&body.pose(&ovs));
+                let inputs = [IslandActorInput {
+                    actor: &actor,
+                    base_local_overrides: &[],
+                    base_weight: 1.0,
+                    live_bones: &live,
+                }];
+                let goals = [IslandLimbGoal::ArmPin {
+                    actor: actor.handle,
+                    is_left,
+                    target_world: target,
+                    pole_hint_world: None,
+                    weight: 1.0,
+                }];
+                let sols = solve_scene_island_pre_expression(&inputs, &goals, &[], &mut cache, REF_DT);
+                ovs = sols.first().map(|s| s.overrides.clone()).unwrap_or_default();
+                let leaning = ovs.iter().any(|o| o.bone_id == SKEL_SPINE2 || o.bone_id == SKEL_SPINE3);
+                let pose = body.pose(&ovs);
+                let wrist_err_mm = (pose.arms[side].wrist_pos - target).length() * 1000.0;
+                if tick < TICKS_HOLD {
+                    assert!(leaning, "is_left={is_left} tick {tick}: assist must stay engaged while holding");
+                    max_lean_deg = max_lean_deg.max(quat_angle_deg(pose.sp3_rot, rest.sp3_rot));
+                    max_hold_err_mm = max_hold_err_mm.max(wrist_err_mm);
+                } else if !leaning {
+                    released = true;
+                }
+                if let Some((p, prev_target)) = prev {
+                    max_sh_step_mm = max_sh_step_mm
+                        .max((pose.arms[side].sh_pos - p.arms[side].sh_pos).length() * 1000.0);
+                    let wrist_step = (pose.arms[side].wrist_pos - p.arms[side].wrist_pos).length();
+                    let target_step = (target - prev_target).length();
+                    max_wrist_excess_mm = max_wrist_excess_mm.max((wrist_step - target_step) * 1000.0);
+                }
+                prev = Some((pose, target));
+            }
+            assert!(max_lean_deg > 2.0, "is_left={is_left}: scenario must lean the spine, got {max_lean_deg:.2} deg");
+            assert!(released, "is_left={is_left}: pulling the target back in must release the assist");
+            assert!(
+                max_hold_err_mm < 2.0,
+                "is_left={is_left}: wrist drifted {max_hold_err_mm:.2} mm off the pin under live chest/clavicle motion"
+            );
+            // Chest sway alone moves the shoulder well under 1 mm per tick; the target ramp
+            // moves ~2.7 mm per tick.
+            assert!(
+                max_sh_step_mm < 3.0,
+                "is_left={is_left}: shoulder jumped {max_sh_step_mm:.2} mm in one tick (engage / hold / release)"
+            );
+            assert!(
+                max_wrist_excess_mm < 1.0,
+                "is_left={is_left}: wrist moved {max_wrist_excess_mm:.2} mm more than the target in one tick"
+            );
+        }
+    }
+
+    #[test]
+    fn reach_assist_lean_follows_base_clip_spine_tracks_while_engaged() {
+        // When the base clip drives `Spine2`/`Spine3`, the assist must lean relative to the
+        // clip's CURRENT spine pose; the unfixed continuation leaned from the pose cached at the
+        // engagement tick, so the emitted spine ignored the clip's own spine animation for as
+        // long as the assist stayed engaged (here a 2 x 15 deg back arch that never appeared).
+        for is_left in [false, true] {
+            let side = usize::from(!is_left);
+            let mut body = MockUpperBody::standing();
+            let rest_sp2 = body.sp2_anim;
+            let rest_sp3 = body.sp3_anim;
+            let actor = make_actor(12, [0.0, 0.0, 0.0], 0.0, SkeletonMetrics::preset_average());
+            let rest = body.pose(&[]);
+            let sh0 = rest.arms[side].sh_pos;
+            let arm_len = body.upper_len + body.fore_len;
+            let reach_dir = Vec3::new(if is_left { 0.25 } else { -0.25 }, -0.95, -0.10).normalize();
+            let target = sh0 + reach_dir * (arm_len * 0.97);
+            let mut cache = IslandTemporalCache::default();
+            let mut ovs: Vec<BonePoseOverride> = Vec::new();
+            let mut max_dev_deg = 0.0f32;
+            for tick in 0..120usize {
+                // Clip arches the torso back (away from the forward reach) by 15 deg per spine
+                // bone over two seconds; the same for both arms.
+                let bend = 15.0f32.to_radians() * (tick as f32 / 119.0);
+                let clip_sp2 = (rest_sp2 * Quat::from_rotation_x(-bend)).normalize();
+                let clip_sp3 = (rest_sp3 * Quat::from_rotation_x(-bend)).normalize();
+                body.sp2_anim = clip_sp2;
+                body.sp3_anim = clip_sp3;
+                let clip_ovs = [rot_override(SKEL_SPINE2, clip_sp2), rot_override(SKEL_SPINE3, clip_sp3)];
+                let live = body.live_bones(&body.pose(&ovs));
+                let inputs = [IslandActorInput {
+                    actor: &actor,
+                    base_local_overrides: &clip_ovs,
+                    base_weight: 1.0,
+                    live_bones: &live,
+                }];
+                let goals = [IslandLimbGoal::ArmPin {
+                    actor: actor.handle,
+                    is_left,
+                    target_world: target,
+                    pole_hint_world: None,
+                    weight: 1.0,
+                }];
+                let sols = solve_scene_island_pre_expression(&inputs, &goals, &[], &mut cache, REF_DT);
+                ovs = sols.first().map(|s| s.overrides.clone()).unwrap_or_default();
+                let emitted = |id: u16, clip: Quat| {
+                    ovs.iter()
+                        .find(|o| o.bone_id == id)
+                        .and_then(|o| o.local_rotation)
+                        .map_or(clip, |r| Quat::from_array(r).normalize())
+                };
+                assert!(
+                    ovs.iter().any(|o| o.bone_id == SKEL_SPINE2 || o.bone_id == SKEL_SPINE3),
+                    "is_left={is_left} tick {tick}: assist must stay engaged"
+                );
+                // Each spine bone may lean at most `MAX_SPINE_REACH_RAD` away from the pose the
+                // base clip gives it on this tick.
+                max_dev_deg = max_dev_deg
+                    .max(quat_angle_deg(emitted(SKEL_SPINE2, clip_sp2), clip_sp2))
+                    .max(quat_angle_deg(emitted(SKEL_SPINE3, clip_sp3), clip_sp3));
+            }
+            assert!(
+                max_dev_deg <= MAX_SPINE_REACH_RAD.to_degrees() + 0.05,
+                "is_left={is_left}: emitted spine strayed {max_dev_deg:.2} deg from the base clip's current spine pose"
+            );
         }
     }
 
