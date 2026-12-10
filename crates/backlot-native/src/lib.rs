@@ -746,6 +746,10 @@ pub trait Rage9NativeOps: Send + std::fmt::Debug + 'static {
         _disable_native_ik: bool,
     ) {
     }
+    /// `actor` no longer exists in the game: drop every per-actor scene record the backend
+    /// keeps for it (holds, kinematic shell, skeleton layers, IK pins, effectors) without
+    /// issuing a native call.
+    fn forget_vanished_actor(&mut self, _actor: EntityHandle) {}
     fn extract_from_scenario(
         &mut self,
         _actor: EntityHandle,
@@ -4933,6 +4937,83 @@ impl Win32Rage9Ops {
         self.scene_holds.iter_mut().find(|h| h.ped == ped)
     }
 
+    /// `ped` is currently a scene actor: held, in a kinematic shell, or posed by Backlot.
+    fn is_scene_ped(&self, ped: i32) -> bool {
+        self.kinematic_shell_peds.contains(&ped)
+            || self.scene_holds.iter().any(|h| h.ped == ped)
+            || self
+                .active_skeleton_actors
+                .keys()
+                .any(|a| Self::resolve_entity_id(*a) == ped)
+    }
+
+    /// Drops every per-ped scene record kept for `ped` (hold, kinematic shell, skeleton layers,
+    /// IK pins, effectors, pelvis offset) without a native call. For a ped that no longer
+    /// exists, so nothing keeps writing to its freed skeleton or waiting to release it.
+    fn forget_scene_ped(&mut self, ped: i32) {
+        if ped == 0 {
+            return;
+        }
+        self.scene_holds.retain(|h| h.ped != ped);
+        self.kinematic_shell_peds.remove(&ped);
+        let before = self.active_skeleton_actors.len();
+        self.active_skeleton_actors
+            .retain(|actor, _| Self::resolve_entity_id(*actor) != ped);
+        if self.active_skeleton_actors.len() != before {
+            self.skeleton_state_dirty = true;
+            if !self.in_command_batch {
+                let tick = self.skeleton_tick.saturating_add(1);
+                self.publish_active_skeleton_actors(tick);
+            }
+        }
+    }
+
+    /// Forgets every tracked scene ped that `DOES_ENTITY_EXIST` says is gone. One existence
+    /// query per tracked ped (a handful during a scene, none otherwise); allocates nothing.
+    fn prune_vanished_scene_peds(&mut self) {
+        use crate::rdr2_natives;
+        use crate::scripthook_rdr2::arg_i32;
+
+        const MAX_PER_TICK: usize = 16;
+        let mut checked = [0i32; MAX_PER_TICK * 2];
+        let mut n_checked = 0usize;
+        let mut vanished = [0i32; MAX_PER_TICK];
+        let mut n_vanished = 0usize;
+        let tracked = self
+            .scene_holds
+            .iter()
+            .map(|h| h.ped)
+            .chain(self.kinematic_shell_peds.iter().copied())
+            .chain(
+                self.active_skeleton_actors
+                    .keys()
+                    .map(|a| Self::resolve_entity_id(*a)),
+            );
+        for ped in tracked {
+            if ped == 0 || checked[..n_checked].contains(&ped) {
+                continue;
+            }
+            if n_checked == checked.len() || n_vanished == vanished.len() {
+                // The rest are checked on a later tick.
+                break;
+            }
+            checked[n_checked] = ped;
+            n_checked += 1;
+            // `None` means the query could not be made (gate closed, offline): not proof of absence.
+            let gone = self
+                .call_native_readonly(rdr2_natives::DOES_ENTITY_EXIST, &[arg_i32(ped)])
+                .is_some_and(|r| (r[0] & 1) == 0);
+            if gone {
+                vanished[n_vanished] = ped;
+                n_vanished += 1;
+            }
+        }
+        for &ped in &vanished[..n_vanished] {
+            self.forget_scene_ped(ped);
+            self.record_native_trace("SCENE_PED_VANISHED", format!("ped={ped}"), true);
+        }
+    }
+
     /// The scene is moving `ped` itself; wait for it to settle before holding it again.
     fn scene_hold_note_scene_moved(&mut self, ped: i32) {
         if let Some(hold) = self.scene_hold_mut(ped) {
@@ -5766,11 +5847,20 @@ impl Win32Rage9Ops {
                 let mut pub_ik_pins = state.live_ik_pins;
                 let mut pub_six_dof = state.live_six_dof_effectors;
                 let mut sc = state.self_collision;
+                let mut skip_arms_mask = 0u8;
                 if has_pre_expr_ik {
                     // Epic #34 Phase 2: suppress redundant post-expression Stage-2 IK & arm-vs-torso
                     // pushout on any limb already solved pre-expression in Stage-1 `crFrame` so RAGE
                     // `.yed` forearm/wrist expressions evaluate cleanly with zero post-hoc fighting.
-                    sc.enabled = false;
+                    // Only the arms that layer wrote are skipped; the other arm keeps its pushout.
+                    let arm_written =
+                        |idx: [u16; 3]| idx.iter().any(|i| pre_expr_ik_indices.contains(i));
+                    if arm_written([sc.l_upper_arm_idx, sc.l_forearm_idx, sc.l_hand_idx]) {
+                        skip_arms_mask |= 1;
+                    }
+                    if arm_written([sc.r_upper_arm_idx, sc.r_forearm_idx, sc.r_hand_idx]) {
+                        skip_arms_mask |= 2;
+                    }
                     for slot in 0..4 {
                         if let Some(ref eff) = pub_six_dof[slot] {
                             if pre_expr_ik_indices.contains(&eff.end_idx) {
@@ -5784,7 +5874,6 @@ impl Win32Rage9Ops {
                         }
                     }
                 }
-                let mut skip_arms_mask = 0u8;
                 if pub_six_dof[LimbSlot::LeftHand as usize].is_some()
                     || pub_ik_pins[LimbSlot::LeftHand as usize].is_some()
                 {
@@ -7556,12 +7645,26 @@ impl Rage9NativeOps for Win32Rage9Ops {
             self.last_player_ped_id = player_ped;
             out.player_handle = EntityHandle::new(player_ped as u32, 1);
         }
+        // Deleted scene peds are forgotten first, so neither the hold pass (which skips
+        // kinematic-shell and navigating peds) nor the skeleton writer keeps a stale entry.
+        self.prune_vanished_scene_peds();
         // Before the peds are read, so the snapshot sees held actors where they belong.
         self.enforce_scene_holds();
 
-        let (peds, vehicles, focused_ped) = self.query_live_peds_and_vehicles(player_ped);
+        let (mut peds, vehicles, focused_ped) = self.query_live_peds_and_vehicles(player_ped);
         if focused_ped != 0 {
             out.lock_on_target = Some(EntityHandle::new(focused_ped as u32, 1));
+        }
+        // The snapshot keeps at most 64 peds. Move the player, the focused ped and every
+        // current scene actor to the front first (stable, in place, no allocation) so pool
+        // order alone can never drop a scene actor from the snapshot and abort its scene.
+        let mut front = 0usize;
+        for i in 0..peds.len() {
+            let ped = peds[i];
+            if ped != 0 && (ped == player_ped || ped == focused_ped || self.is_scene_ped(ped)) {
+                peds[front..=i].rotate_right(1);
+                front += 1;
+            }
         }
         let default_skel = SkeletonMetrics::preset_average();
         let mut ground_normal_probes = 0usize;
@@ -7662,9 +7765,12 @@ impl Rage9NativeOps for Win32Rage9Ops {
             // Resolve cached live skeleton BEFORE deriving ground root so fallback capsule-to-sole
             // offset and grounded footwear heel calibration use measured skeleton/physics geometry
             // with zero hardcoded `0.9 m` / `25 mm` magic numbers.
+            // Scene actors are always sampled: IK solved against default bones would aim at the
+            // wrong shoulders/hips and jump when the ped crosses the 12-actor boundary.
             let mut cached_skel = if (ped_id == player_ped
                 || ped_id == focused_ped
-                || out.actors.len() < 12)
+                || out.actors.len() < 12
+                || self.is_scene_ped(ped_id))
                 && self.handle_to_entity_va != 0
             {
                 self.resolve_or_refresh_cached_skeleton(ped_id)
@@ -8141,14 +8247,6 @@ impl Rage9NativeOps for Win32Rage9Ops {
                         rdr2_natives::SET_PED_KEEP_TASK,
                         &[arg_i32(ped), arg_bool(false)],
                     );
-                    let _ = self.call_native_readonly(
-                        rdr2_natives::CLEAR_PED_SECONDARY_TASK,
-                        &[arg_i32(ped)],
-                    );
-                    let _ = self.call_native_readonly(
-                        rdr2_natives::CLEAR_PED_TASKS,
-                        &[arg_i32(ped), arg_bool(true), arg_bool(true)],
-                    );
 
                     let dead = self
                         .call_native_readonly(rdr2_natives::IS_ENTITY_DEAD, &[arg_i32(ped)])
@@ -8171,6 +8269,19 @@ impl Rage9NativeOps for Win32Rage9Ops {
                             &[arg_i32(ped)],
                         )
                         .is_some_and(|r| (r[0] & 1) != 0);
+
+                    // Queried before clearing: a dead, ragdolling or fighting ped keeps the task
+                    // the game gave it (that is usually why the scene was aborted).
+                    if !(dead || ragdoll || in_combat) {
+                        let _ = self.call_native_readonly(
+                            rdr2_natives::CLEAR_PED_SECONDARY_TASK,
+                            &[arg_i32(ped)],
+                        );
+                        let _ = self.call_native_readonly(
+                            rdr2_natives::CLEAR_PED_TASKS,
+                            &[arg_i32(ped), arg_bool(true), arg_bool(true)],
+                        );
+                    }
 
                     let resume_mode = if dead || ragdoll || in_combat || in_vehicle {
                         "clear_only"
@@ -8265,6 +8376,10 @@ impl Rage9NativeOps for Win32Rage9Ops {
             format!("ped={ped} enabled={enabled} ik_allow={ik_allow}"),
             true,
         );
+    }
+
+    fn forget_vanished_actor(&mut self, actor: EntityHandle) {
+        self.forget_scene_ped(Self::resolve_entity_id(actor));
     }
 
     fn extract_from_scenario(
@@ -12164,6 +12279,48 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
             && self.ops.is_entity_valid(handle)
     }
 
+    /// Gate for a command that only releases or clears scene state on `actor` (zero-weight
+    /// pose/IK/effector/pelvis, IK re-enabled, shell off, AI unlocked, clip stopped). Unlike
+    /// [`Self::is_valid_entity`] it does not need the actor in the last snapshot: the runner
+    /// sends exactly these when an actor drops out of it. An actor that still exists is
+    /// released in the game; one that is gone has the backend's records for it dropped.
+    /// Returns whether the ops call should go ahead; counts a drop otherwise.
+    fn admit_release(&mut self, actor: EntityHandle, dropped: &mut u32) -> bool {
+        if self.is_valid_entity(actor) {
+            return true;
+        }
+        // A slot the snapshot shows holding another generation belongs to someone else now.
+        let slot_reused = self
+            .known_generations
+            .get(&actor.raw)
+            .is_some_and(|&gen| gen != actor.gen);
+        if actor.is_valid() && !slot_reused {
+            if self.ops.is_entity_valid(actor) {
+                return true;
+            }
+            self.ops.forget_vanished_actor(actor);
+        }
+        *dropped += 1;
+        false
+    }
+
+    /// [`Self::admit_release`] when `release`, else the snapshot gate.
+    fn admit_actor(&mut self, actor: EntityHandle, release: bool, dropped: &mut u32) -> bool {
+        if release {
+            return self.admit_release(actor, dropped);
+        }
+        if self.is_valid_entity(actor) {
+            return true;
+        }
+        *dropped += 1;
+        false
+    }
+
+    /// The pose/IK clear threshold the ops use: a non-finite or ~zero weight clears.
+    fn is_clearing_weight(weight: f32) -> bool {
+        !(weight.is_finite() && weight > 1e-4)
+    }
+
     fn slope_deg_from_normal(normal: [f32; 3]) -> f32 {
         let len = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
         if len <= 1e-5 {
@@ -12222,8 +12379,7 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
                 bone_mask,
                 blend_out_sec,
             } => {
-                if !self.is_valid_entity(*actor) {
-                    *dropped += 1;
+                if !self.admit_release(*actor, dropped) {
                     return;
                 }
                 self.ops.stop_layered_clip(*actor, *bone_mask, *blend_out_sec);
@@ -12235,8 +12391,7 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
                 pole_world,
                 weight,
             } => {
-                if !self.is_valid_entity(*actor) {
-                    *dropped += 1;
+                if !self.admit_actor(*actor, Self::is_clearing_weight(*weight), dropped) {
                     return;
                 }
                 let outcome = self
@@ -12255,8 +12410,9 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
                 orientation_weight,
                 align_mode,
             } => {
-                if !self.is_valid_entity(*actor) {
-                    *dropped += 1;
+                let release = Self::is_clearing_weight(*position_weight)
+                    && Self::is_clearing_weight(*orientation_weight);
+                if !self.admit_actor(*actor, release, dropped) {
                     return;
                 }
                 let outcome = self.ops.set_six_dof_effector(SixDofEffectorParams {
@@ -12277,8 +12433,7 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
                 delta_world,
                 weight,
             } => {
-                if !self.is_valid_entity(*actor) {
-                    *dropped += 1;
+                if !self.admit_actor(*actor, Self::is_clearing_weight(*weight), dropped) {
                     return;
                 }
                 let outcome = self.ops.set_pelvis_offset(*actor, *delta_world, *weight);
@@ -12339,8 +12494,8 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
                 weight,
                 overrides,
             } => {
-                if !self.is_valid_entity(*actor) {
-                    *dropped += 1;
+                let release = overrides.is_empty() || !weight.is_finite() || *weight <= 0.0;
+                if !self.admit_actor(*actor, release, dropped) {
                     return;
                 }
                 let outcome = self.ops.apply_bone_pose_overrides(
@@ -12371,8 +12526,8 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
                 disable_torso_ik,
                 disable_head_ik,
             } => {
-                if !self.is_valid_entity(*actor) {
-                    *dropped += 1;
+                let release = !*disable_leg_ik && !*disable_torso_ik && !*disable_head_ik;
+                if !self.admit_actor(*actor, release, dropped) {
                     return;
                 }
                 self.ops.set_ped_ik_control(
@@ -12465,8 +12620,7 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
                 self.ops.set_pairwise_no_collision(*a, *b, *suppress);
             }
             SceneCommand::SetAmbientAiLock { actor, locked } => {
-                if !self.is_valid_entity(*actor) {
-                    *dropped += 1;
+                if !self.admit_actor(*actor, !*locked, dropped) {
                     return;
                 }
                 self.ops.set_ambient_ai_lock(*actor, *locked);
@@ -12476,8 +12630,7 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
                 enabled,
                 disable_native_ik,
             } => {
-                if !self.is_valid_entity(*actor) {
-                    *dropped += 1;
+                if !self.admit_actor(*actor, !*enabled, dropped) {
                     return;
                 }
                 self.ops
@@ -19925,8 +20078,439 @@ mod tests {
             "Stage-2 live_six_dof_effectors[RightHand] must be suppressed when PRE_EXPR_IK solved SKEL_R_Hand"
         );
         assert!(
-            !ov.self_collision.enabled,
-            "Stage-2 arm-vs-torso self_collision pushout must be disabled when PRE_EXPR_IK is active"
+            ov.self_collision.enabled,
+            "arm-vs-torso self_collision stays on for the actor; only solved arms are skipped"
+        );
+        assert_eq!(
+            ov.self_collision.skip_arms_mask, 2,
+            "PRE_EXPR_IK solved only the right arm: skip it (bit 1), keep the left arm's pushout"
+        );
+    }
+
+    /// A scripted ScriptHookRDR2 for the scene-actor lifecycle tests: `PEDS` is what the ped
+    /// pool enumerates (player `77` included), `GONE` peds fail `DOES_ENTITY_EXIST`, and
+    /// `COMBAT` / `RAGDOLL` peds report that state. Every native call is logged.
+    macro_rules! scene_ped_mock {
+        () => {
+            use core::sync::atomic::{AtomicU64, Ordering};
+            use std::sync::Mutex;
+
+            static LAST_HASH: AtomicU64 = AtomicU64::new(0);
+            static ARGS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+            static CALL_LOG: Mutex<Vec<(u64, Vec<u64>)>> = Mutex::new(Vec::new());
+            static PEDS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+            static GONE: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+            static COMBAT: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+            static RAGDOLL: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+            static RET: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+            unsafe extern "C" fn sh_reg(
+                _h: *mut core::ffi::c_void,
+                _f: crate::scripthook_rdr2::ScriptMainFn,
+            ) {
+            }
+            unsafe extern "C" fn sh_unreg(_h: *mut core::ffi::c_void) {}
+            unsafe extern "C" fn sh_wait(_ms: u32) {}
+            unsafe extern "C" fn sh_init(hash: u64) {
+                LAST_HASH.store(hash, Ordering::SeqCst);
+                ARGS.lock().unwrap().clear();
+            }
+            unsafe extern "C" fn sh_push(arg: u64) {
+                ARGS.lock().unwrap().push(arg);
+            }
+            unsafe extern "C" fn sh_call() -> *mut u64 {
+                let h = LAST_HASH.load(Ordering::SeqCst);
+                let args = ARGS.lock().unwrap().clone();
+                let ped = args.first().map_or(0, |a| *a as i32);
+                CALL_LOG.lock().unwrap().push((h, args));
+                let listed = |list: &Mutex<Vec<i32>>| u64::from(list.lock().unwrap().contains(&ped));
+                for slot in &RET {
+                    slot.store(0, Ordering::SeqCst);
+                }
+                match h {
+                    crate::rdr2_natives::PLAYER_PED_ID => RET[0].store(77, Ordering::SeqCst),
+                    crate::rdr2_natives::DOES_ENTITY_EXIST => {
+                        RET[0].store(1 - listed(&GONE), Ordering::SeqCst);
+                    }
+                    crate::rdr2_natives::IS_PED_IN_COMBAT => {
+                        RET[0].store(listed(&COMBAT), Ordering::SeqCst);
+                    }
+                    crate::rdr2_natives::IS_PED_RAGDOLL => {
+                        RET[0].store(listed(&RAGDOLL), Ordering::SeqCst);
+                    }
+                    crate::rdr2_natives::GET_FRAME_TIME => {
+                        RET[0].store(u64::from((1.0f32 / 60.0).to_bits()), Ordering::SeqCst);
+                    }
+                    _ => {}
+                }
+                RET.as_ptr() as *mut u64
+            }
+            unsafe extern "C" fn get_all_peds(buf: *mut i32, cap: i32) -> i32 {
+                let peds = PEDS.lock().unwrap();
+                let n = peds.len().min(cap.max(0) as usize);
+                for (i, &p) in peds.iter().take(n).enumerate() {
+                    unsafe { *buf.add(i) = p };
+                }
+                n as i32
+            }
+            fn make_ops() -> Win32Rage9Ops {
+                CALL_LOG.lock().unwrap().clear();
+                let mut sh = crate::scripthook_rdr2::ScriptHookRdr2Exports::from_test_fns(
+                    sh_reg, sh_unreg, sh_wait, sh_init, sh_push, sh_call,
+                );
+                sh.world_get_all_peds = Some(get_all_peds);
+                Win32Rage9Ops::from_scripthook(sh)
+            }
+            #[allow(dead_code)]
+            fn calls_for(hash: u64, ped: i32) -> Vec<Vec<u64>> {
+                CALL_LOG
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(h, a)| {
+                        *h == hash && a.first() == Some(&crate::scripthook_rdr2::arg_i32(ped))
+                    })
+                    .map(|(_, a)| a.clone())
+                    .collect()
+            }
+        };
+    }
+
+    fn cached_test_skeleton(ops: &Win32Rage9Ops, ped: i32, tick: TickId) -> CachedLiveSkeleton {
+        let snap = build_rdr2_a_pose_full_62_plus_facial_snapshot(ped, true);
+        build_cached_live_skeleton_from_snapshot(
+            &snap,
+            &ops.bone_map,
+            &ops.retarget_profile,
+            tick,
+            &[],
+            0,
+            0,
+        )
+    }
+
+    /// Put `actor` into the state a running scene leaves it in: shell on, AI locked and held,
+    /// right hand pinned by IK.
+    fn engage_scene_actor(ops: &mut Win32Rage9Ops, actor: EntityHandle) {
+        let ped = Win32Rage9Ops::resolve_entity_id(actor);
+        let cached = cached_test_skeleton(ops, ped, 0);
+        ops.live_skeleton_cache.insert(ped, cached);
+        ops.set_kinematic_scene_shell(actor, true, true);
+        ops.set_ambient_ai_lock(actor, true);
+        let _ = ops.set_two_bone_ik_pin(
+            actor,
+            LimbSlot::RightHand,
+            [0.0, 0.3, 1.2],
+            [0.0, 0.5, 1.0],
+            1.0,
+        );
+        assert!(ops.kinematic_shell_peds.contains(&ped));
+        assert!(ops.scene_holds.iter().any(|h| h.ped == ped));
+        assert!(ops.active_skeleton_actors.contains_key(&actor));
+    }
+
+    #[test]
+    fn native_bridge_forwards_release_commands_for_an_actor_missing_from_the_snapshot() {
+        let mut ops = StubNativeOps::default();
+        let actor = ops.spawn_actor(
+            10,
+            TransformPod::IDENTITY,
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+        // No snapshot has listed the actor (as when it falls out of the snapshot's ped cap),
+        // but it still exists in the game.
+        let mut bridge = Rage9Bridge::new(ops);
+        let mask = backlot_bridge::hash_canonical_str("upper");
+        let releases = [
+            stamp(SceneCommand::StopLayeredClip {
+                actor,
+                bone_mask: mask,
+                blend_out_sec: 0.3,
+            }),
+            stamp(SceneCommand::SetTwoBoneIkPin {
+                actor,
+                limb: LimbSlot::RightHand,
+                target_world: [0.0; 3],
+                pole_world: [0.0; 3],
+                weight: 0.0,
+            }),
+            stamp(SceneCommand::SetSixDofEffector {
+                actor,
+                source_bone_id: backlot_bridge::bones::SKEL_R_HAND,
+                source_offset_local: [0.0; 3],
+                source_rot_local: [0.0, 0.0, 0.0, 1.0],
+                target_world: [0.0; 3],
+                target_rot: None,
+                position_weight: 0.0,
+                orientation_weight: 0.0,
+                align_mode: 0,
+            }),
+            stamp(SceneCommand::SetPelvisOffset {
+                actor,
+                delta_world: [0.0; 3],
+                weight: 0.0,
+            }),
+            stamp(SceneCommand::ApplyBonePoseOverrides {
+                actor,
+                clip_hash: 7,
+                bone_mask: mask,
+                additive: false,
+                weight: 0.0,
+                overrides: Vec::new(),
+            }),
+            stamp(SceneCommand::SetPedIkControl {
+                actor,
+                disable_leg_ik: false,
+                disable_torso_ik: false,
+                disable_head_ik: false,
+            }),
+            stamp(SceneCommand::SetKinematicSceneShell {
+                actor,
+                enabled: false,
+                disable_native_ik: false,
+            }),
+            stamp(SceneCommand::SetAmbientAiLock {
+                actor,
+                locked: false,
+            }),
+        ];
+        assert_eq!(bridge.execute_commands(1, &releases), 0);
+        assert_eq!(bridge.ops().recorded_calls().len(), releases.len());
+
+        // Commands that engage something still need the actor in the snapshot.
+        let engages = [
+            stamp(SceneCommand::SetKinematicSceneShell {
+                actor,
+                enabled: true,
+                disable_native_ik: true,
+            }),
+            stamp(SceneCommand::SetAmbientAiLock {
+                actor,
+                locked: true,
+            }),
+            stamp(SceneCommand::SetPedIkControl {
+                actor,
+                disable_leg_ik: true,
+                disable_torso_ik: false,
+                disable_head_ik: false,
+            }),
+        ];
+        assert_eq!(bridge.execute_commands(2, &engages), 3);
+        assert_eq!(bridge.ops().recorded_calls().len(), releases.len());
+
+        // An actor that no longer exists is not released in the game.
+        let gone = EntityHandle::new(99, 1);
+        let dropped = bridge.execute_commands(
+            3,
+            &[stamp(SceneCommand::SetAmbientAiLock {
+                actor: gone,
+                locked: false,
+            })],
+        );
+        assert_eq!(dropped, 1);
+        assert_eq!(bridge.ops().recorded_calls().len(), releases.len());
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn win32_rage9_ops_releases_scene_peds_that_left_the_snapshot_or_the_game() {
+        scene_ped_mock!();
+        let deleted = EntityHandle::new(3000, 1);
+        let unlisted = EntityHandle::new(4000, 1);
+        *PEDS.lock().unwrap() = vec![77];
+
+        let mut bridge = Rage9Bridge::new(make_ops());
+        bridge.capture_snapshot(1, &mut WorldSnapshot::default());
+        engage_scene_actor(bridge.ops_mut(), deleted);
+        engage_scene_actor(bridge.ops_mut(), unlisted);
+
+        // Ped 3000 is deleted by the game; ped 4000 still exists but the pool walk does not
+        // list it, so it is absent from the snapshot.
+        GONE.lock().unwrap().push(3000);
+        CALL_LOG.lock().unwrap().clear();
+        let mut snap = WorldSnapshot::default();
+        bridge.capture_snapshot(2, &mut snap);
+        assert!(snap.actors.iter().all(|a| a.handle != unlisted && a.handle != deleted));
+        let ops = bridge.ops();
+        assert!(!ops.kinematic_shell_peds.contains(&3000));
+        assert!(!ops.scene_holds.iter().any(|h| h.ped == 3000));
+        assert!(!ops.active_skeleton_actors.contains_key(&deleted));
+        assert!(calls_for(crate::rdr2_natives::FREEZE_ENTITY_POSITION, 3000).is_empty());
+        assert!(ops.kinematic_shell_peds.contains(&4000), "an existing ped is not pruned");
+
+        // The runner aborts 4000's scene because it left the snapshot: the release reaches
+        // the game instead of being dropped, leaving the ped unfrozen, untasked and unposed.
+        let releases = [
+            stamp(SceneCommand::SetTwoBoneIkPin {
+                actor: unlisted,
+                limb: LimbSlot::RightHand,
+                target_world: [0.0; 3],
+                pole_world: [0.0; 3],
+                weight: 0.0,
+            }),
+            stamp(SceneCommand::SetKinematicSceneShell {
+                actor: unlisted,
+                enabled: false,
+                disable_native_ik: false,
+            }),
+            stamp(SceneCommand::SetAmbientAiLock {
+                actor: unlisted,
+                locked: false,
+            }),
+        ];
+        assert_eq!(bridge.execute_commands(3, &releases), 0);
+        let ops = bridge.ops();
+        assert!(!ops.kinematic_shell_peds.contains(&4000));
+        assert!(!ops.scene_holds.iter().any(|h| h.ped == 4000));
+        assert!(!ops.active_skeleton_actors.contains_key(&unlisted));
+        let unfreeze = calls_for(crate::rdr2_natives::FREEZE_ENTITY_POSITION, 4000);
+        assert_eq!(unfreeze.last().map(|a| a[1]), Some(0), "ped 4000 unfrozen");
+
+        // A release for the deleted ped touches no native and counts as dropped.
+        CALL_LOG.lock().unwrap().clear();
+        let dropped = bridge.execute_commands(
+            4,
+            &[stamp(SceneCommand::SetKinematicSceneShell {
+                actor: deleted,
+                enabled: false,
+                disable_native_ik: false,
+            })],
+        );
+        assert_eq!(dropped, 1);
+        assert!(calls_for(crate::rdr2_natives::FREEZE_ENTITY_POSITION, 3000).is_empty());
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn win32_rage9_ops_forgets_a_deleted_kinematic_shell_ped_without_a_release() {
+        scene_ped_mock!();
+        *PEDS.lock().unwrap() = vec![77];
+        let mut ops = make_ops();
+        let actor = EntityHandle::new(3100, 1);
+        ops.capture_snapshot(1, &mut WorldSnapshot::default());
+        engage_scene_actor(&mut ops, actor);
+        // The hold pass skips kinematic-shell peds; the deleted ped must be dropped anyway.
+        GONE.lock().unwrap().push(3100);
+        ops.capture_snapshot(2, &mut WorldSnapshot::default());
+        assert!(ops.scene_holds.is_empty());
+        assert!(ops.kinematic_shell_peds.is_empty());
+        assert!(ops.active_skeleton_actors.is_empty());
+        assert!(!ops.skeleton_queue.has_active_overrides());
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn win32_rage9_ops_ai_release_keeps_the_task_of_a_fighting_or_ragdolling_ped() {
+        scene_ped_mock!();
+        *PEDS.lock().unwrap() = vec![77];
+        let mut ops = make_ops();
+        ops.capture_snapshot(1, &mut WorldSnapshot::default());
+        let calm = EntityHandle::new(6000, 1);
+        let fighting = EntityHandle::new(6001, 1);
+        let falling = EntityHandle::new(6002, 1);
+        for actor in [calm, fighting, falling] {
+            ops.set_ambient_ai_lock(actor, true);
+        }
+        COMBAT.lock().unwrap().push(6001);
+        RAGDOLL.lock().unwrap().push(6002);
+        CALL_LOG.lock().unwrap().clear();
+        for actor in [calm, fighting, falling] {
+            ops.set_ambient_ai_lock(actor, false);
+        }
+        assert_eq!(calls_for(crate::rdr2_natives::CLEAR_PED_TASKS, 6000).len(), 1);
+        assert_eq!(calls_for(crate::rdr2_natives::CLEAR_PED_SECONDARY_TASK, 6000).len(), 1);
+        for ped in [6001, 6002] {
+            assert!(
+                calls_for(crate::rdr2_natives::CLEAR_PED_TASKS, ped).is_empty()
+                    && calls_for(crate::rdr2_natives::CLEAR_PED_SECONDARY_TASK, ped).is_empty(),
+                "ped {ped}: the combat / ragdoll task the game gave it must survive the release"
+            );
+            assert!(calls_for(crate::rdr2_natives::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, ped)
+                .iter()
+                .any(|a| a[1] == 0));
+        }
+        assert!(ops.scene_holds.is_empty());
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn win32_rage9_ops_keeps_scene_actors_inside_the_snapshot_ped_cap() {
+        scene_ped_mock!();
+        // 100 ambient peds come first in pool order; the scene ped is listed last.
+        let mut pool: Vec<i32> = (1000..1100).collect();
+        pool.push(5000);
+        *PEDS.lock().unwrap() = pool;
+        let mut ops = make_ops();
+        let scene_ped = EntityHandle::new(5000, 1);
+        ops.kinematic_shell_peds.insert(5000);
+
+        let mut snap = WorldSnapshot::default();
+        ops.capture_snapshot(1, &mut snap);
+        assert_eq!(snap.actors.len(), 64);
+        assert_eq!(snap.actors[0].handle, EntityHandle::new(77, 1), "player first");
+        assert!(
+            snap.actors.iter().any(|a| a.handle == scene_ped),
+            "a scene actor must never fall out of the snapshot because of pool order"
+        );
+        // Everyone else keeps pool order.
+        let ambient: Vec<u32> = snap
+            .actors
+            .iter()
+            .map(|a| a.handle.raw)
+            .filter(|&r| (1000..1100).contains(&r))
+            .collect();
+        assert!(ambient.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(ambient.first(), Some(&1000));
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn win32_rage9_ops_samples_the_live_skeleton_of_every_scene_actor() {
+        scene_ped_mock!();
+        unsafe extern "C" fn no_entity(_id: i32) -> *mut core::ffi::c_void {
+            core::ptr::null_mut()
+        }
+        // The player and 12 held scene peds fill the first 12 snapshot slots; ped 5000, also a
+        // scene actor, comes after them.
+        let held: Vec<i32> = (2000..2012).collect();
+        let mut pool = vec![77];
+        pool.extend(&held);
+        pool.extend(1000..1010);
+        pool.push(5000);
+        *PEDS.lock().unwrap() = pool;
+        let mut ops = make_ops();
+        ops.handle_to_entity_va = no_entity as *const () as usize as u64;
+        for &ped in &held {
+            ops.scene_holds.push(SceneHold {
+                ped,
+                navigating: true,
+                quiet_ticks: 0,
+                anchor: None,
+                native_anim_task: false,
+                standing: false,
+                repins: 0,
+            });
+        }
+        ops.kinematic_shell_peds.insert(5000);
+        let mut cached = cached_test_skeleton(&ops, 5000, 1);
+        cached.rest_metrics.pelvis_height_mm = 1234;
+        cached.rest_metrics.recompute_hash();
+        let measured = cached.rest_metrics;
+        ops.live_skeleton_cache.insert(5000, cached);
+
+        let mut snap = WorldSnapshot::default();
+        ops.capture_snapshot(1, &mut snap);
+        let index = snap
+            .actors
+            .iter()
+            .position(|a| a.handle.raw == 5000)
+            .expect("scene ped in snapshot");
+        assert!(index >= 12, "the test needs ped 5000 past the 12-actor sampling budget");
+        assert_ne!(measured, SkeletonMetrics::preset_average());
+        assert_eq!(
+            snap.actors[index].skeleton, measured,
+            "a scene actor's measured skeleton is used, not the default preset"
         );
     }
 }
