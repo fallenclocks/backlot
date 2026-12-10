@@ -6282,6 +6282,7 @@ duration_sec = 2.0
             skel,
             posture: PostureState::Standing,
             base_layers: &base_layers,
+            pre_expr_ik_layer: None,
             additive_layers: &additive_layers,
             pelvis_offset_m: [0.0; 3],
             ik_pins: &[],

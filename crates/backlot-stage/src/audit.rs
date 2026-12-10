@@ -33,7 +33,11 @@ use crate::{
         ActionWindowKind, ContactAnchorKind, IkLimb, IkTargetKind, KeyframeKind, NodeSpec,
         PackManifest, PostureState, SceneSpec,
     },
-    pose_eval::{evaluate_actor_rig_pose_with_effectors, ActorRigPose, PoseOverrideLayer},
+    pose_eval::{
+        evaluate_pose_layer_stack_into, retarget_pre_expr_ik_overrides_to_default_biped,
+        ActorRigPose, EvaluatedIkPin, FacialArbitrationState, PoseEvalScratch,
+        PoseLayerStackInput, PoseOverrideLayer,
+    },
     runner::{ActiveWindow, ScenePhase, SceneRunner},
     snapshot::{ManifestManager, ManifestSnapshot},
     subtle_contact::HandSide,
@@ -280,6 +284,9 @@ pub struct AuditSceneResult {
     /// Smallest [`AuditPairResult::min_hand_to_entry_clearance_mm`] across pairs.
     #[serde(default)]
     pub min_hand_to_entry_clearance_mm: Option<f32>,
+    /// Evaluated with [`AuditConfig::stage1_ik_layer`] on.
+    #[serde(default)]
+    pub stage1_ik_layer: bool,
 }
 
 /// Top-level biomechanical & collision audit report across a pack set.
@@ -293,6 +300,9 @@ pub struct AuditReport {
     pub passed_pairs: usize,
     pub failed_pairs: usize,
     pub scenes: Vec<AuditSceneResult>,
+    /// Evaluated with [`AuditConfig::stage1_ik_layer`] on.
+    #[serde(default)]
+    pub stage1_ik_layer: bool,
 }
 
 /// Configuration for [`audit_scene`] and [`audit_pack_set`].
@@ -308,6 +318,18 @@ pub struct AuditConfig {
     pub capture_keyframes: bool,
     pub sample_stride_ticks: u64,
     pub pack_base_dirs: BTreeMap<String, PathBuf>,
+    /// Opt-in Stage-1 mode: evaluate the `PRE_EXPR_IK` island-solver layer the way the live game
+    /// composes it (base/partial layers, then the layer, then additive layers), suppress the
+    /// audit's own pin/effector solve for limbs the layer wrote, measure those pins on the
+    /// layer-driven pose (tracking error judged only at pin weight >= 0.999), and use the
+    /// grip-point hand-entry clearance gate. Off (default) drops the layer and solves pins and
+    /// effectors offline as before.
+    ///
+    /// Known limitation: offline, an arm with no full-weight clip track gets its base hand
+    /// orientation in the mock bridge's rest basis rather than the live canonical basis, so hand
+    /// orientation and angular velocity during blend-in are unreliable in this mode; positions at
+    /// full weight are not affected.
+    pub stage1_ik_layer: bool,
 }
 
 impl Default for AuditConfig {
@@ -322,6 +344,7 @@ impl Default for AuditConfig {
             capture_keyframes: true,
             sample_stride_ticks: 20,
             pack_base_dirs: BTreeMap::new(),
+            stage1_ik_layer: false,
         }
     }
 }
@@ -700,6 +723,37 @@ fn bone_pos(bones: &[(u16, TransformPod)], id: u16) -> Option<Vec3> {
         .find_map(|&(bid, tf)| (bid == id).then_some(tf.position_vec3()))
 }
 
+/// Pin weight at which a Stage-1 (`PRE_EXPR_IK`) layer-driven pin's tracking error is judged
+/// ([`AuditConfig::stage1_ik_layer`] only; such pins never exist in default mode).
+const STAGE1_PIN_FULL_WEIGHT: f32 = 0.999;
+/// Pin weight at which an offline-solved pin's tracking error is judged.
+const SOLVED_PIN_CONTACT_WEIGHT: f32 = 0.85;
+
+/// Whether `pin`'s tracking error counts toward the IK budget on this tick. An offline-solved pin
+/// is judged once its weight curve reaches contact. A pin the Stage-1 layer drove is measured on
+/// the blended pose: below full weight the layer is deliberately part-way between the animation
+/// and the island solve, so its distance to the target is blend shortfall, not solver error, and
+/// it is judged only at full weight. (The peak-contact statistic keeps the 0.85 gate for both.)
+fn pin_tracking_error_judged(pin: &EvaluatedIkPin) -> bool {
+    let gate = if pin.pre_expr_ik {
+        STAGE1_PIN_FULL_WEIGHT
+    } else {
+        SOLVED_PIN_CONTACT_WEIGHT
+    };
+    pin.weight >= gate
+}
+
+/// Unit normal of `limb`'s bend plane (`upper -> mid` x `mid -> end`), or `None` while the limb is
+/// too straight (< ~11.5 deg) for the bend side to be meaningful.
+fn layer_limb_bend_normal(bones: &[(u16, TransformPod)], limb: LimbSlot) -> Option<Vec3> {
+    let (upper, mid, end) = backlot_bridge::limb_chain_bone_ids(limb);
+    let (p_u, p_m, p_e) = (bone_pos(bones, upper)?, bone_pos(bones, mid)?, bone_pos(bones, end)?);
+    let (a, b) = (p_m - p_u, p_e - p_m);
+    let n = a.cross(b);
+    let scale = a.length() * b.length();
+    (scale > 1e-8 && n.length() > 0.2 * scale).then(|| n.normalize())
+}
+
 fn bone_rot(bones: &[(u16, TransformPod)], id: u16) -> Option<Quat> {
     bones
         .iter()
@@ -1034,6 +1088,12 @@ fn audit_single_pair(
     let mut active_effectors: BTreeMap<EntityHandle, BTreeMap<u16, EffectorTarget>> =
         BTreeMap::new();
     let mut active_layers: BTreeMap<EntityHandle, BTreeMap<u64, PoseOverrideLayer>> = BTreeMap::new();
+    // Stage-1 island-solver `PRE_EXPR_IK` layer per actor, already retargeted onto the evaluator's
+    // rest basis. Kept apart from `active_layers` so it composes in the live order.
+    let mut active_pre_expr_ik: BTreeMap<EntityHandle, PoseOverrideLayer> = BTreeMap::new();
+    // Last bend-plane normal (root-local) per `(actor, limb)` for layer-driven pins.
+    let mut prev_pre_expr_bend: BTreeMap<(EntityHandle, u32), Vec3> = BTreeMap::new();
+    let mut pose_scratch = PoseEvalScratch::default();
 
     let (mut max_loop_seam_deg, mut max_loop_seam_mm) =
         check_static_bclip_loop_seams(pack_id, scene, clips);
@@ -1182,11 +1242,37 @@ fn audit_single_pair(
                     overrides,
                     ..
                 } => {
-                    // Offline audit evaluates `SetPelvisOffset`, `SetTwoBoneIkPin`, and
-                    // `SetSixDofEffector` directly via `evaluate_actor_rig_pose_with_effectors`
-                    // (populating `pose.ik_pins_applied`), while `MockBridge` still executes the
-                    // live `PRE_EXPR_IK_CLIP_HASH` layer cleanly with open-loop `pre_ik_bones`.
+                    // The island solver's Stage-1 layer is what places limbs in the live game:
+                    // keep it (on its own, composed after the base layers) so the audit measures
+                    // that solver rather than re-solving the limbs itself. Its locals are solved
+                    // in the canonical T-pose limb basis, so they are mapped onto the evaluator's
+                    // rest basis first (arms as `MockBridge` does, legs too). The command itself
+                    // goes to the bridge unchanged.
+                    // Default mode drops the layer and solves pins / effectors offline instead.
                     if backlot_bridge::is_pre_expr_ik_clip_hash(*clip_hash) {
+                        if config.stage1_ik_layer
+                            && !*additive
+                            && *weight > 1e-4
+                            && weight.is_finite()
+                            && !overrides.is_empty()
+                        {
+                            let skel = role_skels
+                                .get(actor)
+                                .copied()
+                                .unwrap_or_else(SkeletonMetrics::preset_average);
+                            let mut stored = overrides.clone();
+                            retarget_pre_expr_ik_overrides_to_default_biped(skel, &mut stored);
+                            active_pre_expr_ik.insert(
+                                *actor,
+                                PoseOverrideLayer {
+                                    additive: false,
+                                    weight: *weight,
+                                    overrides: stored,
+                                },
+                            );
+                        } else {
+                            active_pre_expr_ik.remove(actor);
+                        }
                         continue;
                     }
                     if !*additive && tpose_clip_hashes.contains(clip_hash) && !overrides.is_empty() {
@@ -1215,6 +1301,7 @@ fn audit_single_pair(
                     active_ik.remove(actor);
                     active_effectors.remove(actor);
                     active_layers.remove(actor);
+                    active_pre_expr_ik.remove(actor);
                 }
                 _ => {}
             }
@@ -1289,10 +1376,23 @@ fn audit_single_pair(
             } else {
                 PostureState::Standing
             };
-            let layers: Vec<PoseOverrideLayer> = active_layers
-                .get(&actor_h)
-                .map(|m| m.values().cloned().collect())
-                .unwrap_or_default();
+            // Stage-1 mode uses the live order: non-additive base / partial layers, then
+            // `PRE_EXPR_IK`, then additive layers (`backlot-native` priorities 10 / 15, 18, 20).
+            // Default mode keeps the historical clip-hash order with no `PRE_EXPR_IK` layer.
+            let (base_layers, additive_layers): (Vec<PoseOverrideLayer>, Vec<PoseOverrideLayer>) =
+                if config.stage1_ik_layer {
+                    active_layers
+                        .get(&actor_h)
+                        .map(|m| m.values().cloned().partition(|l| !l.additive))
+                        .unwrap_or_default()
+                } else {
+                    let all = active_layers
+                        .get(&actor_h)
+                        .map(|m| m.values().cloned().collect())
+                        .unwrap_or_default();
+                    (all, Vec::new())
+                };
+            let pre_expr_layer = active_pre_expr_ik.get(&actor_h);
             let pelvis_off = active_pelvis.get(&actor_h).copied().unwrap_or([0.0; 3]);
             let pins: Vec<(LimbSlot, [f32; 3], [f32; 3], f32)> = active_ik
                 .get(&actor_h)
@@ -1303,17 +1403,56 @@ fn audit_single_pair(
                 .map(|m| m.values().copied().collect())
                 .unwrap_or_default();
 
-            let pose = evaluate_actor_rig_pose_with_effectors(
-                role_name,
-                actor_h,
-                actor_snap.root,
-                skel,
-                posture,
-                &layers,
-                pelvis_off,
-                &pins,
-                &effectors,
+            let mut pose = evaluate_pose_layer_stack_into(
+                &mut pose_scratch,
+                &PoseLayerStackInput {
+                    role: role_name,
+                    actor: actor_h,
+                    root: actor_snap.root,
+                    skel,
+                    posture,
+                    base_layers: &base_layers,
+                    pre_expr_ik_layer: pre_expr_layer,
+                    additive_layers: &additive_layers,
+                    pelvis_offset_m: pelvis_off,
+                    ik_pins: &pins,
+                    effectors: &effectors,
+                    reactive_layers: &[],
+                    facial_state: FacialArbitrationState::default(),
+                    facial_layers: &[],
+                },
             );
+            // Pole flips on limbs the island solver drove: the elbow / knee bend plane reversing
+            // between consecutive poses (same node and posture, both clearly bent).
+            let continuous = prev_poses.get(&actor_h).is_some_and(|(nid, p, _, _)| {
+                *nid == node_id && *p == posture
+            });
+            let root_rot_inv = actor_snap.root.rotation_quat().normalize().conjugate();
+            for pin in &mut pose.ik_pins_applied {
+                if !pin.pre_expr_ik {
+                    continue;
+                }
+                let key = (actor_h, pin.limb as u32);
+                let normal = layer_limb_bend_normal(&pose.bones, pin.limb).map(|n| root_rot_inv * n);
+                if let (Some(n), Some(prev)) = (normal, prev_pre_expr_bend.get(&key)) {
+                    pin.pole_flip_detected = continuous && n.dot(*prev) < 0.0;
+                }
+                match normal {
+                    Some(n) => {
+                        prev_pre_expr_bend.insert(key, n);
+                    }
+                    None => {
+                        prev_pre_expr_bend.remove(&key);
+                    }
+                }
+            }
+            prev_pre_expr_bend.retain(|&(a, limb), _| {
+                a != actor_h
+                    || pose
+                        .ik_pins_applied
+                        .iter()
+                        .any(|p| p.pre_expr_ik && p.limb as u32 == limb)
+            });
             let vol = ActorBodyVolume::from_rig_pose(&pose, skel);
 
             // Hand holding a corridor probe vs the opening's entry plane, on the solved pose.
@@ -1330,18 +1469,28 @@ fn audit_single_pair(
                 // Like IK tracking error, only judged once the probe effector has blended in and
                 // the solved hand tracks its commanded pose within the IK budget: otherwise the
                 // animation or an out-of-reach arm, not the grasp, places the hand (that miss is
-                // the IK check's to report).
+                // the IK check's to report). Only `Full6DoF` commands a whole hand pose; the
+                // other modes leave the roll about the aligned axis free (the island solver uses
+                // that freedom), so for them the commanded quantity is the grip point itself.
                 let tracks = active_effectors
                     .get(&actor_h)
                     .and_then(|m| m.get(&grip.source_bone_id))
                     .is_some_and(|e| {
-                        let rot = (e.target_rot.unwrap_or(glam::Quat::IDENTITY)
-                            * e.source_rot_local.conjugate())
-                        .normalize();
-                        let commanded_hand = e.target_world - rot * e.source_offset_local;
+                        let hand_p = hand_tf.position_vec3();
+                        // Default mode keeps the historical commanded-hand gate for every mode.
+                        let miss_m = if !config.stage1_ik_layer
+                            || e.align_mode == EffectorAlignMode::Full6DoF
+                        {
+                            let rot = (e.target_rot.unwrap_or(glam::Quat::IDENTITY)
+                                * e.source_rot_local.conjugate())
+                            .normalize();
+                            (e.target_world - rot * e.source_offset_local).distance(hand_p)
+                        } else {
+                            (hand_p + hand_tf.rotation_quat() * e.source_offset_local)
+                                .distance(e.target_world)
+                        };
                         e.position_weight >= 0.85
-                            && commanded_hand.distance(hand_tf.position_vec3()) * 1000.0
-                                <= config.budgets.max_ik_error_mm
+                            && miss_m * 1000.0 <= config.budgets.max_ik_error_mm
                     });
                 if !tracks {
                     continue;
@@ -1365,7 +1514,7 @@ fn audit_single_pair(
                 for pin in &pose.ik_pins_applied {
                     // Only enforce strict pin tracking error once the weight curve reaches contact
                     // (ramp-in/ramp-out ticks intentionally blend away from the target).
-                    if pin.weight >= 0.85 {
+                    if pin_tracking_error_judged(pin) {
                         tick_max_ik_err = tick_max_ik_err.max(pin.error_mm);
                         max_ik_err_mm = max_ik_err_mm.max(pin.error_mm);
                     }
@@ -1853,6 +2002,7 @@ pub fn audit_scene(
             .filter_map(|p| p.min_hand_to_entry_clearance_mm)
             .reduce(f32::min),
         pairs,
+        stage1_ik_layer: config.stage1_ik_layer,
     }
 }
 
@@ -2218,6 +2368,7 @@ pub fn audit_pack_set(
         passed_pairs,
         failed_pairs,
         scenes,
+        stage1_ik_layer: config.stage1_ik_layer,
     }
 }
 
@@ -2229,6 +2380,7 @@ mod tests {
     use crate::{
         bclip::{fnv1a_64, Bclip, BclipHeader, BclipTrack, BCLIP_VERSION},
         manifest::parse_manifest_toml,
+        pose_eval::evaluate_actor_rig_pose_with_effectors,
     };
     use backlot_bridge::bones::SKEL_SPINE3 as BONE_SPINE3;
 
@@ -2678,6 +2830,137 @@ contact_rules = [
         assert!(res.worst_hovering_pin_gap_mm <= 65.0);
     }
 
+    /// Single-pair hand-goal scene (right hand pinned to the partner's chest socket).
+    fn hand_goal_pack() -> PackManifest {
+        parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "test.stage1-hand-goal"
+name = "Stage-1 Hand Goal"
+version = "1.0.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+
+[sockets.chest_target]
+parent_bone = "SKEL_Spine3"
+offset_local = [0.0, -0.14, 0.0]
+proxy_part = "chest"
+
+[[scenes]]
+id = "hand_on_chest"
+display_name = "Hand On Chest"
+entry_node = "hold"
+[scenes.approach]
+capture_radius_m = 0.25
+
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.roles]]
+slot = "target"
+
+[[scenes.nodes]]
+id = "hold"
+duration_sec = 1.0
+contact_rules = [
+  { part_a = "*", part_b = "*", mode = "allow_overlap" },
+]
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "t@stage1"
+  anim_clip = "hold_a"
+  bone_mask = "full"
+  blend_in_sec = 0.25
+  blend_out_sec = 0.0
+  [[scenes.nodes.ik_pins]]
+  source_role = "initiator"
+  limb = "right_hand"
+  target_kind = "role_bone"
+  target_role = "target"
+  target_bone = "chest_target"
+  offset_local = [0.0, 0.0, 0.0]
+  weight_curve = [[0.0, 0.0], [0.25, 1.0], [1.0, 1.0]]
+"#,
+        )
+        .unwrap()
+    }
+
+    fn keyframe_pins(res: &AuditSceneResult) -> Vec<EvaluatedIkPin> {
+        res.pairs
+            .iter()
+            .flat_map(|p| &p.keyframes)
+            .flat_map(|k| &k.poses)
+            .flat_map(|pose| pose.ik_pins_applied.iter().cloned())
+            .filter(|pin| pin.limb == LimbSlot::RightHand)
+            .collect()
+    }
+
+    #[test]
+    fn stage1_ik_mode_evaluates_hand_goal_from_the_island_layer_and_default_does_not() {
+        let pack = hand_goal_pack();
+        let run = |stage1_ik_layer: bool| {
+            let cfg = AuditConfig {
+                mode: AuditMatrixMode::Fast,
+                initial_separation_m: 0.35,
+                sample_stride_ticks: 2,
+                stage1_ik_layer,
+                ..Default::default()
+            };
+            audit_scene(std::slice::from_ref(&pack), "test.stage1-hand-goal", &pack.scenes[0], None, &cfg)
+        };
+
+        let off = run(false);
+        let off_again = run(false);
+        assert!(!off.stage1_ik_layer);
+        assert_eq!(off, off_again, "default mode must stay deterministic");
+        let off_pins = keyframe_pins(&off);
+        assert!(!off_pins.is_empty(), "the hand pin must be evaluated");
+        assert!(
+            off_pins.iter().all(|p| !p.pre_expr_ik),
+            "default mode drops the Stage-1 layer and solves the pin offline"
+        );
+
+        let on = run(true);
+        assert!(on.stage1_ik_layer);
+        let on_pins = keyframe_pins(&on);
+        assert!(
+            on_pins.iter().any(|p| p.pre_expr_ik),
+            "stage-1 mode must measure the hand pin on the island solver's layer"
+        );
+        assert_ne!(
+            off.pairs.iter().map(|p| &p.keyframes).collect::<Vec<_>>(),
+            on.pairs.iter().map(|p| &p.keyframes).collect::<Vec<_>>(),
+            "the layer-driven poses must differ from the offline solve"
+        );
+    }
+
+    #[test]
+    fn stage1_layer_pin_error_is_judged_only_at_full_weight() {
+        let pin = |weight: f32, pre_expr_ik: bool| EvaluatedIkPin {
+            limb: LimbSlot::RightHand,
+            target_world: [0.0; 3],
+            pole_world: [0.0; 3],
+            weight,
+            error_mm: 100.0,
+            bend_angle_deg: 30.0,
+            hyperextension_clamped: false,
+            pole_flip_detected: false,
+            pre_expr_ik,
+        };
+        // Layer-driven pins: blend shortfall below full weight is not solver error.
+        assert!(!pin_tracking_error_judged(&pin(0.87, true)));
+        assert!(!pin_tracking_error_judged(&pin(0.998, true)));
+        assert!(pin_tracking_error_judged(&pin(0.999, true)));
+        assert!(pin_tracking_error_judged(&pin(1.0, true)));
+        // Offline-solved pins keep the contact gate.
+        assert!(!pin_tracking_error_judged(&pin(0.84, false)));
+        assert!(pin_tracking_error_judged(&pin(0.85, false)));
+        assert!(pin_tracking_error_judged(&pin(0.87, false)));
+    }
+
     #[test]
     fn five_build_6dof_effector_stress_matrix_under_5mm_with_zero_violations() {
         use crate::ik::{
@@ -3071,6 +3354,7 @@ contact_rules = [
                     skel,
                     posture: PostureState::Standing,
                     base_layers: &[],
+                    pre_expr_ik_layer: None,
                     additive_layers: &[],
                     pelvis_offset_m: [0.0; 3],
                     ik_pins: &[],
@@ -3089,6 +3373,7 @@ contact_rules = [
                     skel,
                     posture: PostureState::Standing,
                     base_layers: std::slice::from_ref(&crouch_delta),
+                    pre_expr_ik_layer: None,
                     additive_layers: &[],
                     pelvis_offset_m: [0.0; 3],
                     ik_pins: &[],

@@ -25,6 +25,8 @@ pub struct AuditCliOptions {
     pub profile: AuditSceneProfile,
     pub out_report: Option<PathBuf>,
     pub render_sheet: Option<PathBuf>,
+    /// `--stage1-ik`: opt into [`AuditConfig::stage1_ik_layer`].
+    pub stage1_ik_layer: bool,
 }
 
 /// Result of running a pack audit programmatically (packs loaded, audit report, and diagnostics).
@@ -36,7 +38,7 @@ pub struct AuditExecution {
     pub exported_sheets: Vec<PathBuf>,
 }
 
-const AUDIT_USAGE: &str = "usage: backlot-cli audit <pack_or_dir> [--scene <id>] [--matrix fast|full] [--profile auto|standoff|strike|grapple|hug|seated|prone] [--out-report <file.json>] [--render-sheet <dir>] [--format human|json]";
+const AUDIT_USAGE: &str = "usage: backlot-cli audit <pack_or_dir> [--scene <id>] [--matrix fast|full] [--profile auto|standoff|strike|grapple|hug|seated|prone] [--out-report <file.json>] [--render-sheet <dir>] [--stage1-ik] [--format human|json]";
 
 fn parse_matrix_mode(raw: &str) -> Option<AuditMatrixMode> {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -66,6 +68,7 @@ fn parse_audit_args(args: &[String]) -> Result<AuditCliOptions, Box<Diagnostic>>
     let mut profile = AuditSceneProfile::Auto;
     let mut out_report: Option<PathBuf> = None;
     let mut render_sheet: Option<PathBuf> = None;
+    let mut stage1_ik_layer = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -84,6 +87,11 @@ fn parse_audit_args(args: &[String]) -> Result<AuditCliOptions, Box<Diagnostic>>
             // Consumed by `cmd_audit` (the top-level clap flag cannot see it after the subcommand
             // because `audit` captures its trailing arguments verbatim).
             "--no-color" => i += 1,
+            // Opt-in: evaluate the Stage-1 `PRE_EXPR_IK` island-solver layer as the live game does.
+            "--stage1-ik" => {
+                stage1_ik_layer = true;
+                i += 1;
+            }
             "--scene" | "--matrix" | "--profile" | "--out-report" | "--render-sheet"
             | "--format" => {
                 let Some(val) = args.get(i + 1) else {
@@ -186,6 +194,7 @@ fn parse_audit_args(args: &[String]) -> Result<AuditCliOptions, Box<Diagnostic>>
         profile,
         out_report,
         render_sheet,
+        stage1_ik_layer,
     })
 }
 
@@ -665,6 +674,7 @@ pub fn execute_audit(options: &AuditCliOptions) -> AuditExecution {
         passed_pairs: 0,
         failed_pairs: 0,
         scenes: Vec::new(),
+        stage1_ik_layer: options.stage1_ik_layer,
     };
 
     let qset = match load_packs_quarantined(&options.target) {
@@ -728,6 +738,7 @@ pub fn execute_audit(options: &AuditCliOptions) -> AuditExecution {
     let mut config = AuditConfig {
         mode: options.matrix,
         profile: options.profile,
+        stage1_ik_layer: options.stage1_ik_layer,
         ..AuditConfig::default()
     };
 
@@ -998,8 +1009,13 @@ pub fn execute_audit(options: &AuditCliOptions) -> AuditExecution {
         path: Some(options.target.display().to_string()),
         field: Some("summary".into()),
         message: format!(
-            "audit summary ({:?} matrix, {} bclip(s)): scenes={}, pairs={}/{} passed, peak_pen={:.1}mm, max_ik_err={:.1}mm, rom_violations={}, worst_ang_vel={:.1}deg/s, passed={}",
+            "audit summary ({:?} matrix{}, {} bclip(s)): scenes={}, pairs={}/{} passed, peak_pen={:.1}mm, max_ik_err={:.1}mm, rom_violations={}, worst_ang_vel={:.1}deg/s, passed={}",
             audit_report.mode,
+            if audit_report.stage1_ik_layer {
+                ", stage-1 IK layer"
+            } else {
+                ""
+            },
             clips.len(),
             audit_report.total_scenes,
             audit_report.passed_pairs,
@@ -2198,6 +2214,19 @@ mod tests {
     }
 
     #[test]
+    fn audit_args_stage1_ik_flag_is_opt_in() {
+        let to_args = |v: &[&str]| v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let opts = parse_audit_args(&to_args(&["some/pack"])).expect("plain audit args");
+        assert!(!opts.stage1_ik_layer, "stage-1 IK mode must be off by default");
+        let opts = parse_audit_args(&to_args(&["--stage1-ik", "some/pack", "--matrix", "full"]))
+            .expect("--stage1-ik must be accepted");
+        assert!(opts.stage1_ik_layer);
+        assert_eq!(opts.target, PathBuf::from("some/pack"));
+        assert!(matches!(opts.matrix, AuditMatrixMode::Full));
+        assert!(AUDIT_USAGE.contains("--stage1-ik"));
+    }
+
+    #[test]
     fn audit_sample_anim_pack_fast_produces_valid_report_and_contact_sheets() {
         let pack_dir = workspace_root().join("templates/sample-anim-pack");
         let tmp_dir =
@@ -2213,6 +2242,7 @@ mod tests {
             profile: AuditSceneProfile::Auto,
             out_report: Some(report_path.clone()),
             render_sheet: Some(sheets_dir.clone()),
+            stage1_ik_layer: false,
         };
 
         let exec = execute_audit(&opts);
@@ -2359,6 +2389,7 @@ duration_sec = 0.6
             profile: AuditSceneProfile::Auto,
             out_report: None,
             render_sheet: None,
+            stage1_ik_layer: false,
         });
         assert!(
             clean_exec.audit_report.passed,
@@ -2442,6 +2473,7 @@ contact_anchor = { source_role = "initiator", target_role = "target", kind = "pe
             profile: AuditSceneProfile::Auto,
             out_report: None,
             render_sheet: None,
+            stage1_ik_layer: false,
         });
         assert!(!bad_exec.audit_report.passed);
         assert_eq!(bad_exec.audit_report.total_scenes, 1);
@@ -2487,6 +2519,7 @@ contact_anchor = { source_role = "initiator", target_role = "target", kind = "pe
             total_rom_violations: 1,
             pairs: vec![],
             min_hand_to_entry_clearance_mm: None,
+            stage1_ik_layer: false,
         };
         let pair = AuditPairResult {
             initiator_build: "5'0\" Skinny".into(),
@@ -2595,6 +2628,7 @@ duration_sec = 0.5
             profile: AuditSceneProfile::Auto,
             out_report: None,
             render_sheet: None,
+            stage1_ik_layer: false,
         });
         assert!(!exec.diagnostics.ok);
         assert!(!exec.audit_report.passed);
