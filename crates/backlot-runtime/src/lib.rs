@@ -21874,7 +21874,17 @@ target_bone = "pelvis_corridor"
             SkeletonMetrics::preset_average(),
             false,
         );
-        let mut session = LiveBootstrapSession::start(bridge, tmp.clone(), "RDR2.exe", 0, None);
+        // A private data root: with `None` this test boots against the developer's real
+        // `%LOCALAPPDATA%\Backlot`, where every run counts as an unclean boot and eventually
+        // auto-triggers Safe Mode for the installed game.
+        let data_root = tmp.join("data");
+        let mut session = LiveBootstrapSession::start(
+            bridge,
+            tmp.clone(),
+            "RDR2.exe",
+            0,
+            Some(data_root.clone()),
+        );
         session.step_once();
         assert!(session.gate.get().is_confirmed());
 
@@ -21906,7 +21916,8 @@ target_bone = "pelvis_corridor"
             SkeletonMetrics::preset_average(),
             false,
         );
-        let mut session2 = LiveBootstrapSession::start(bridge2, tmp.clone(), "RDR2.exe", 0, None);
+        let mut session2 =
+            LiveBootstrapSession::start(bridge2, tmp.clone(), "RDR2.exe", 0, Some(data_root));
         session2.step_once();
         let mut roles2 = BTreeMap::new();
         roles2.insert("initiator".into(), a2);
