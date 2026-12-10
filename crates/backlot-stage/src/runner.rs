@@ -6542,11 +6542,23 @@ impl SceneRunner {
                 });
             }
 
+            // Real frame time (not the scene playback-scaled delta): the pole slew limit and
+            // temporal damping bound how fast the elbow visibly moves on screen. Clamped to
+            // `[1/240, 1/15] s` (paused / hitching frames) inside the solver as well.
+            let island_dt_sec = if world.delta_sec.is_finite() {
+                world.delta_sec.clamp(
+                    crate::island_solver::ISLAND_MIN_DT_SEC,
+                    crate::island_solver::ISLAND_MAX_DT_SEC,
+                )
+            } else {
+                1.0 / 60.0
+            };
             let solutions = solve_scene_island_pre_expression(
                 &actor_inputs,
                 &goals,
                 &world.world_perception.obstacles,
                 island_cache,
+                island_dt_sec,
             );
             for sol in solutions {
                 if sol.overrides.is_empty() {

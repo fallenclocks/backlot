@@ -56,6 +56,28 @@ const MAX_SPINE_REACH_RAD: f32 = 0.174_532_92;
 /// once engaged (it previously engaged at `0.94` but pulled back to `0.94 * 0.96`, stepping the
 /// shoulder by ~4% of arm length on the tick the target crossed the gate).
 const ARM_REACH_ASSIST_GATE: f32 = 0.94 * 0.96;
+/// Tick rate the solver's per-tick temporal tuning (pole trust region, temporal cost weights) was
+/// authored and live-verified at. At exactly this rate every dt-scaled term reduces to its
+/// original per-tick constant.
+const ISLAND_REFERENCE_TICK_HZ: f32 = 60.0;
+/// Solver time-step bounds: a paused (`0`), hitching, or uncapped frame is clamped into
+/// `[1/240 s, 1/15 s]` so rate-scaled terms stay finite and bounded.
+pub const ISLAND_MIN_DT_SEC: f32 = 1.0 / 240.0;
+pub const ISLAND_MAX_DT_SEC: f32 = 1.0 / 15.0;
+/// Elbow pole trust region per reference tick: `8.5 deg` at 60 Hz, i.e. a `510 deg/s` slew rate
+/// at every frame rate once scaled by [`island_tick_scale`].
+const MAX_POLE_SLEW_RAD_PER_REF_TICK: f32 = 8.5 * (std::f32::consts::PI / 180.0);
+
+/// Length of this tick in reference (60 Hz) ticks: exactly `1.0` at `dt = 1/60 s`, `2.0` at
+/// 30 fps, `~0.417` at 144 fps. Non-finite input falls back to the reference rate.
+#[inline]
+fn island_tick_scale(dt_sec: f32) -> f32 {
+    if dt_sec.is_finite() {
+        dt_sec.clamp(ISLAND_MIN_DT_SEC, ISLAND_MAX_DT_SEC) * ISLAND_REFERENCE_TICK_HZ
+    } else {
+        1.0
+    }
+}
 
 /// Limb-coverage bit flags returned on [`IslandActorSolution::solved_limbs_mask`].
 pub const SOLVED_LIMB_L_HAND: u8 = 1 << 0;
@@ -1069,6 +1091,7 @@ fn solve_arm_pre_expression(
     all_torsos: &[TorsoEllipsoid],
     obstacles: &[WorldObstacle],
     cache: &mut IslandTemporalCache,
+    tick_scale: f32,
 ) -> (f32, f32) {
     let pos_w = pos_weight.clamp(0.0, 1.0);
     let ori_w = ori_weight.clamp(0.0, 1.0);
@@ -1126,6 +1149,12 @@ fn solve_arm_pre_expression(
     let prev_pole = cache.prev_arm_poles.get(&(rig.actor, is_left)).copied();
     let prev_hand_rot = cache.prev_arm_hand_rots.get(&(rig.actor, is_left)).copied();
     let base_ax_world = (base_h_world * loc_ax_y).normalize_or(Vec3::Y);
+    // Temporal (previous-tick) penalties are implicit-Euler damping terms: a weight `k` on the
+    // per-tick change is a damping coefficient of `k * dt_ref`, so it scales with `1 / tick_scale`
+    // to give the same relaxation time at every frame rate (identical to the tuned constants at
+    // the 60 Hz reference, where `tick_scale == 1`).
+    let hand_temp_w = 1.8 / tick_scale;
+    let pole_temp_w = 18.0 / tick_scale;
 
     // Compute optimal hand orientation given a forearm orientation `f_rot`.
     // For `AlignNormal`, rotation `phi` around `target_ax` (the bottle/probe cylinder axis) is a
@@ -1158,7 +1187,7 @@ fn solve_arm_pre_expression(
                 let base_diff = h_final.angle_between(base_h_world);
                 let hand_temp_cost = prev_hand_rot.map_or(0.0, |ph| {
                     let d = h_final.angle_between(ph);
-                    1.8 * d * d
+                    hand_temp_w * d * d
                 });
                 let cost = 22.0 * axis_err * axis_err
                     + 2.5 * excess_rad * excess_rad
@@ -1250,7 +1279,12 @@ fn solve_arm_pre_expression(
     // bounded within `[-0.14 m, +0.02 m]` relative to shoulder) so pouring/feeding lifts the elbow
     // naturally outward to mid-chest level without ever flipping overhead into a chicken-wing branch.
     let max_elbow_z = (tgt_dz_world - 0.02).clamp(-0.14, 0.02);
-    const MAX_POLE_SLEW_RAD: f32 = 8.5 * (std::f32::consts::PI / 180.0);
+    // Elbow pole trust region for this tick: a fixed `510 deg/s` slew rate (`8.5 deg` per 60 Hz
+    // tick), not a fixed per-tick step that would let the elbow swing 2.4x faster at 144 fps.
+    let max_pole_slew_rad = MAX_POLE_SLEW_RAD_PER_REF_TICK * tick_scale;
+    // The coarse trust-region probes scale with the window; the continuation polish steps only
+    // widen above the reference tick (they are already fine enough below it).
+    let polish_scale = tick_scale.max(1.0);
 
     let solve_at_wrist =
         |wrist_tgt: Vec3| -> (Quat, Vec3, Quat, Vec3, Quat, Vec3) {
@@ -1360,16 +1394,16 @@ fn solve_arm_pre_expression(
                     + 70.0 * axis_excess * axis_excess
                     + 2.5 * clamp_excess * clamp_excess;
                 let comfort_cost = 0.85 * psi_rad * psi_rad;
-                let temp_cost =
-                    prev_pole.map_or(0.0, |pp| 18.0 * (1.0 - pole.dot(pp).clamp(-1.0, 1.0)));
+                let temp_cost = prev_pole
+                    .map_or(0.0, |pp| pole_temp_w * (1.0 - pole.dot(pp).clamp(-1.0, 1.0)));
 
                 let total_cost = col_cost + anatomy_cost + wrist_cost + comfort_cost + temp_cost;
                 (total_cost, u_rot, e_pos, f_rot, w_pos, h_rot, pole)
             };
 
-            // Continuous physiological trust-region search when `prev_pole` exists (`<= 8.5°/tick`
-            // = `510°/s` at 60 Hz), mathematically preventing single-frame branch teleports while
-            // staying responsive; fresh engagements initialize strictly in the ergonomic downward
+            // Continuous physiological trust-region search when `prev_pole` exists (`<= 510°/s`,
+            // i.e. `8.5°` per 60 Hz tick, at any frame rate), mathematically preventing
+            // single-frame branch teleports while staying responsive; fresh engagements initialize strictly in the ergonomic downward
             // basin (`[-35° .. +50°]`) so they never seed overhead.
             let prev_psi = prev_pole
                 .and_then(|pp| (pp - dir * pp.dot(dir)).try_normalize())
@@ -1382,12 +1416,12 @@ fn solve_arm_pre_expression(
                 });
 
             let (mut best, mut best_psi, psi_lo, psi_hi) = if let Some(p0) = prev_psi {
-                let lo = (p0 - MAX_POLE_SLEW_RAD).max(-1.35);
-                let hi = (p0 + MAX_POLE_SLEW_RAD).min(1.35);
+                let lo = (p0 - max_pole_slew_rad).max(-1.35);
+                let hi = (p0 + max_pole_slew_rad).min(1.35);
                 let mut b = eval_psi(p0);
                 let mut b_psi = p0;
                 for delta_deg in [-8.5f32, -5.5, -3.0, -1.2, 1.2, 3.0, 5.5, 8.5] {
-                    let p_try = (p0 + delta_deg.to_radians()).clamp(lo, hi);
+                    let p_try = (p0 + (delta_deg * tick_scale).to_radians()).clamp(lo, hi);
                     let cand = eval_psi(p_try);
                     if cand.0 < b.0 {
                         b = cand;
@@ -1416,7 +1450,11 @@ fn solve_arm_pre_expression(
                 &[5.0, 1.5, 0.4]
             };
             for &step_deg in polish_steps {
-                let s = step_deg.to_radians();
+                let s = if prev_psi.is_some() {
+                    (step_deg * polish_scale).to_radians()
+                } else {
+                    step_deg.to_radians()
+                };
                 for delta in [-s, s] {
                     let p_try = (best_psi + delta).clamp(psi_lo, psi_hi);
                     let cand = eval_psi(p_try);
@@ -1576,12 +1614,18 @@ fn solve_leg_pre_expression(
 
 /// Solve all coupled pre-expression IK goals for an active N-actor scene island and emit clean
 /// canonical `BonePoseOverride` layers routed strictly into Stage-1 `crFrame` (BEFORE `.yed`).
+///
+/// `dt_sec` is this tick's frame time. The temporal terms (elbow pole slew limit, pole / hand
+/// continuity penalties) are rates, so the solved motion is the same at any frame rate; it is
+/// clamped to `[ISLAND_MIN_DT_SEC, ISLAND_MAX_DT_SEC]` and a non-finite value is treated as 60 Hz.
 pub fn solve_scene_island_pre_expression(
     actor_inputs: &[IslandActorInput<'_>],
     goals: &[IslandLimbGoal],
     obstacles: &[WorldObstacle],
     cache: &mut IslandTemporalCache,
+    dt_sec: f32,
 ) -> Vec<IslandActorSolution> {
+    let tick_scale = island_tick_scale(dt_sec);
     if actor_inputs.is_empty() || goals.is_empty() {
         cache.clear();
         return Vec::new();
@@ -1699,6 +1743,7 @@ pub fn solve_scene_island_pre_expression(
                         &all_torsos,
                         obstacles,
                         cache,
+                        tick_scale,
                     );
                     solved_masks[idx] |= if is_left {
                         SOLVED_LIMB_L_HAND
@@ -1735,6 +1780,7 @@ pub fn solve_scene_island_pre_expression(
                         &all_torsos,
                         obstacles,
                         cache,
+                        tick_scale,
                     );
                     solved_masks[idx] |= if is_left {
                         SOLVED_LIMB_L_HAND
@@ -1919,6 +1965,9 @@ pub fn eval_open_loop_bone_world_cached(
 mod tests {
     use super::*;
     use backlot_bridge::{ActorStateFlags, AnatomyIdentityKey, WearableFlags};
+
+    /// The 60 Hz reference tick every pre-existing scenario was tuned and verified at.
+    const REF_DT: f32 = 1.0 / 60.0;
 
     fn make_actor(raw: u32, pos: [f32; 3], yaw_rad: f32, skel: SkeletonMetrics) -> ActorSnapshot {
         let q = Quat::from_rotation_z(yaw_rad).normalize();
@@ -2155,7 +2204,7 @@ mod tests {
                     pole_hint_world: None,
                     weight: 1.0,
                 }];
-                let sols = solve_scene_island_pre_expression(&inputs, &goals, &[], &mut cache);
+                let sols = solve_scene_island_pre_expression(&inputs, &goals, &[], &mut cache, REF_DT);
                 ovs = sols.first().map(|s| s.overrides.clone()).unwrap_or_default();
                 let pose = body.pose(&ovs);
                 max_lean_deg = max_lean_deg.max(quat_angle_deg(pose.sp3_rot, rest.sp3_rot));
@@ -2282,7 +2331,7 @@ mod tests {
                 weight: 1.0,
             }];
             let mut cache = IslandTemporalCache::default();
-            let sols = solve_scene_island_pre_expression(&inputs, &goals, &[], &mut cache);
+            let sols = solve_scene_island_pre_expression(&inputs, &goals, &[], &mut cache, REF_DT);
             assert_eq!(sols.len(), 1);
             let solved = body.pose(&sols[0].overrides).arms[side];
             assert!(
@@ -2312,6 +2361,130 @@ mod tests {
             eval_open_loop_bone_world(&actor, &thigh_ovs, 0.5, &live, SKEL_L_THIGH).expect("thigh");
         let expected_thigh = (body.pelvis_rot * Quat::IDENTITY.slerp(thigh_clip, 0.5)).normalize();
         assert!(quat_angle_deg(thigh_world, expected_thigh) < 0.1);
+    }
+
+    /// One arm holds a fixed wrist pin; at `t = 0.2 s` an obstacle box appears on the elbow
+    /// (offset slightly to one side), forcing the elbow to swivel out of it. Returns, per tick,
+    /// `(t, unit elbow direction perpendicular to the shoulder->wrist axis)` reconstructed by
+    /// forward kinematics from the emitted upper-arm local (not from the solver's pole cache).
+    fn elbow_swivel_track_under_obstacle(dt: f32, is_left: bool) -> Vec<(f32, Vec3)> {
+        let actor = make_actor(3, [0.0, 0.0, 0.0], 0.0, SkeletonMetrics::preset_average());
+        let inputs = [IslandActorInput {
+            actor: &actor,
+            base_local_overrides: &[],
+            base_weight: 1.0,
+            live_bones: &[],
+        }];
+        let rig = SolvedRig::from_input(&inputs[0], Vec3::ZERO, None);
+        let (clav, upper, fore) = if is_left {
+            (RigBone::LClavicle, RigBone::LUpperArm, RigBone::LForearm)
+        } else {
+            (RigBone::RClavicle, RigBone::RUpperArm, RigBone::RForearm)
+        };
+        let sh = rig.pos[upper as usize];
+        let sx = if is_left { -1.0f32 } else { 1.0 };
+        let target = sh + Vec3::new(-0.05 * sx, -0.38, -0.12);
+        let axis = (target - sh).normalize();
+        let goals = [IslandLimbGoal::ArmPin {
+            actor: actor.handle,
+            is_left,
+            target_world: target,
+            pole_hint_world: None,
+            weight: 1.0,
+        }];
+        let mut cache = IslandTemporalCache::default();
+        let mut elbow0: Option<Vec3> = None;
+        let mut out = Vec::new();
+        let n = (0.8 / dt).round() as usize;
+        for tick in 0..=n {
+            let t = tick as f32 * dt;
+            let obs: Vec<WorldObstacle> = match elbow0 {
+                Some(e0) if t >= 0.2 - 1e-4 => {
+                    let tangent = axis.cross(e0 - sh).normalize();
+                    vec![WorldObstacle {
+                        center_world: (e0 - tangent * (0.03 * sx)).to_array(),
+                        half_extents: [0.08; 3],
+                        rotation: [0.0, 0.0, 0.0, 1.0],
+                        ..Default::default()
+                    }]
+                }
+                _ => Vec::new(),
+            };
+            let sols = solve_scene_island_pre_expression(&inputs, &goals, &obs, &mut cache, dt);
+            let upper_local = sols[0]
+                .overrides
+                .iter()
+                .find(|o| o.bone_id == upper.canonical_id())
+                .and_then(|o| o.local_rotation)
+                .map(Quat::from_array)
+                .expect("upper arm override");
+            // The clavicle is untouched (target well inside reach), so its open-loop world
+            // rotation is the upper arm's parent frame.
+            let u_world = (rig.rot[clav as usize] * upper_local).normalize();
+            let elbow = sh + u_world * rig.parent_local_offset[fore as usize];
+            elbow0.get_or_insert(elbow);
+            let e = elbow - sh;
+            out.push((t, (e - axis * e.dot(axis)).normalize()));
+        }
+        out
+    }
+
+    #[test]
+    fn elbow_pole_slew_is_a_rate_not_a_per_tick_step() {
+        // The pole trust region was `8.5 deg` per tick whatever the frame rate: 255 deg/s at
+        // 30 fps but 1,224 deg/s at 144 fps (a 40 deg swing in ~30 ms reads as a snap). It is now
+        // `510 deg/s` (the old 60 Hz value) at every rate, with the temporal penalties scaled
+        // to match. The same obstacle-induced swing must therefore peak at the same angular speed
+        // and finish at the same wall-clock time at 30, 60 and 144 fps, for both arms.
+        assert_eq!(island_tick_scale(REF_DT), 1.0, "60 Hz must reproduce the tuned constants exactly");
+        assert_eq!(island_tick_scale(0.0), ISLAND_MIN_DT_SEC * 60.0);
+        assert_eq!(island_tick_scale(1.0), ISLAND_MAX_DT_SEC * 60.0);
+        assert_eq!(island_tick_scale(f32::NAN), 1.0);
+        for is_left in [false, true] {
+            let mut peaks = Vec::new();
+            let mut t90s = Vec::new();
+            let mut finals = Vec::new();
+            for dt in [1.0f32 / 30.0, 1.0 / 60.0, 1.0 / 144.0] {
+                let track = elbow_swivel_track_under_obstacle(dt, is_left);
+                let start = track[0].1;
+                let end = track.last().unwrap().1;
+                let total_deg = start.angle_between(end).to_degrees();
+                assert!(
+                    total_deg > 30.0,
+                    "is_left={is_left} dt={dt:.4}: obstacle must force a real swing, got {total_deg:.1} deg"
+                );
+                let peak = track
+                    .windows(2)
+                    .map(|w| w[1].1.angle_between(w[0].1).to_degrees() / dt)
+                    .fold(0.0f32, f32::max);
+                let t90 = track
+                    .iter()
+                    .find(|(_, p)| p.angle_between(start).to_degrees() >= 0.9 * total_deg)
+                    .map(|x| x.0)
+                    .unwrap();
+                peaks.push(peak);
+                t90s.push(t90);
+                finals.push(end);
+            }
+            for &peak in &peaks {
+                assert!(
+                    (480.0..=530.0).contains(&peak),
+                    "is_left={is_left}: peak elbow swivel speed must be ~510 deg/s at every frame rate, got {peaks:?} (30/60/144 fps)"
+                );
+            }
+            let t_spread = t90s.iter().copied().fold(f32::MIN, f32::max)
+                - t90s.iter().copied().fold(f32::MAX, f32::min);
+            assert!(
+                t_spread <= 1.0 / 30.0 + 1e-4,
+                "is_left={is_left}: swing reaches 90% at {t90s:?} s (30/60/144 fps), spread {t_spread:.3} s"
+            );
+            for f in &finals[1..] {
+                assert!(
+                    f.angle_between(finals[0]).to_degrees() < 1.0,
+                    "is_left={is_left}: settled elbow differs across frame rates"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2414,7 +2587,7 @@ mod tests {
             },
         ];
         let mut cache = IslandTemporalCache::default();
-        let sols = solve_scene_island_pre_expression(&inputs, &goals, &[], &mut cache);
+        let sols = solve_scene_island_pre_expression(&inputs, &goals, &[], &mut cache, REF_DT);
         assert_eq!(sols.len(), 1);
         let sol = &sols[0];
         assert_eq!(sol.solved_limbs_mask, SOLVED_LIMB_R_HAND);
@@ -2518,7 +2691,7 @@ mod tests {
                 position_weight: w,
                 orientation_weight: w,
             }];
-            let sols = solve_scene_island_pre_expression(&inputs, &goals, &[], &mut cache);
+            let sols = solve_scene_island_pre_expression(&inputs, &goals, &[], &mut cache, REF_DT);
             assert_eq!(sols.len(), 1);
             assert!(
                 sols[0].max_forearm_twist_deg < 0.01,
@@ -2597,7 +2770,7 @@ mod tests {
             live_bones: &[],
         }];
         let mut cache = IslandTemporalCache::default();
-        let sols = solve_scene_island_pre_expression(&inputs, &goals, &[], &mut cache);
+        let sols = solve_scene_island_pre_expression(&inputs, &goals, &[], &mut cache, REF_DT);
         assert_eq!(sols.len(), 1);
         assert_eq!(sols[0].solved_limbs_mask, SOLVED_LIMB_L_FOOT | SOLVED_LIMB_R_FOOT);
         assert!(
@@ -2672,7 +2845,7 @@ mod tests {
             orientation_weight: 1.0,
         }];
         let mut cache = IslandTemporalCache::default();
-        let sols = solve_scene_island_pre_expression(&inputs, &goals, &[], &mut cache);
+        let sols = solve_scene_island_pre_expression(&inputs, &goals, &[], &mut cache, REF_DT);
         assert_eq!(sols.len(), 1);
 
         // Reconstruct RAGE's ACTUAL world pose by multiplying the emitted `PRE_EXPR_IK` local
@@ -2798,7 +2971,7 @@ mod tests {
                 position_weight: 1.0,
                 orientation_weight: 1.0,
             }];
-            let sols = solve_scene_island_pre_expression(&inputs, &goals, &[], &mut cache);
+            let sols = solve_scene_island_pre_expression(&inputs, &goals, &[], &mut cache, REF_DT);
             assert_eq!(sols.len(), 1);
             let ov_for = |id: u16| {
                 sols[0]
