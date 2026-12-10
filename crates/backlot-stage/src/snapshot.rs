@@ -82,10 +82,14 @@ pub struct ManifestSnapshot {
     pub body_profiles: Vec<BodyProfileSpec>,
     /// Semantic prop/furniture anchor model catalog aggregated in topological pack order.
     pub anchor_models: AnchorModelCatalog,
-    /// `<dependency_pack_id>:<name>` -> bare socket redeclared by a later pack that depends on
+    /// `dependency_pack_id -> name ->` bare socket redeclared by a later pack that depends on
     /// `dependency_pack_id` (body-mod override of a framework socket). Consulted by
     /// [`Self::resolve_socket`] ahead of the scene pack's own socket.
-    socket_dependent_overrides: BTreeMap<String, SocketSpec>,
+    socket_dependent_overrides: BTreeMap<String, BTreeMap<String, SocketSpec>>,
+    /// `pack_id -> name -> spec` view of every `<pack_id>:<name>` key in [`Self::sockets`], so
+    /// [`Self::resolve_socket`] (called many times per tick) looks up by `&str` without building
+    /// a scoped key string.
+    sockets_by_pack: BTreeMap<String, BTreeMap<String, SocketSpec>>,
 }
 
 impl ManifestSnapshot {
@@ -96,7 +100,8 @@ impl ManifestSnapshot {
         let mut overrides: BTreeMap<InternedId, Vec<PartialOverrideSpec>> = BTreeMap::new();
         let mut bone_masks = BTreeMap::new();
         let mut sockets = BTreeMap::new();
-        let mut socket_dependent_overrides = BTreeMap::new();
+        let mut socket_dependent_overrides: BTreeMap<String, BTreeMap<String, SocketSpec>> =
+            BTreeMap::new();
         let mut contact_profiles = BTreeMap::new();
         let mut required_dicts = BTreeSet::new();
         let mut distributions = Vec::new();
@@ -125,7 +130,9 @@ impl ManifestSnapshot {
                 if !socket_name.contains(':') {
                     for dep_id in pack.dependencies.keys() {
                         socket_dependent_overrides
-                            .insert(format!("{dep_id}:{socket_name}"), socket_spec.clone());
+                            .entry(dep_id.clone())
+                            .or_default()
+                            .insert(socket_name.clone(), socket_spec.clone());
                     }
                 }
             }
@@ -202,6 +209,19 @@ impl ManifestSnapshot {
             }
         }
 
+        // Mirror every scoped `<pack_id>:<name>` key (a pack's own sockets and explicitly
+        // qualified overrides alike, last writer already resolved by `sockets`) into the
+        // two-level table used by the allocation-free lookup.
+        let mut sockets_by_pack: BTreeMap<String, BTreeMap<String, SocketSpec>> = BTreeMap::new();
+        for (key, spec) in &sockets {
+            if let Some((scope, bare)) = key.split_once(':') {
+                sockets_by_pack
+                    .entry(scope.to_owned())
+                    .or_default()
+                    .insert(bare.to_owned(), spec.clone());
+            }
+        }
+
         for list in overrides.values_mut() {
             list.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.id.cmp(&b.id)));
         }
@@ -230,6 +250,7 @@ impl ManifestSnapshot {
             body_profiles,
             anchor_models,
             socket_dependent_overrides,
+            sockets_by_pack,
         })
     }
 
@@ -322,11 +343,18 @@ impl ManifestSnapshot {
     /// name therefore never clobber each other's scenes.
     pub fn resolve_socket(&self, pack_id: &str, name: &str) -> Option<&SocketSpec> {
         if !name.contains(':') && !pack_id.is_empty() {
-            let scoped = format!("{pack_id}:{name}");
-            if let Some(spec) = self.socket_dependent_overrides.get(&scoped) {
+            if let Some(spec) = self
+                .socket_dependent_overrides
+                .get(pack_id)
+                .and_then(|by_name| by_name.get(name))
+            {
                 return Some(spec);
             }
-            if let Some(spec) = self.sockets.get(&scoped) {
+            if let Some(spec) = self
+                .sockets_by_pack
+                .get(pack_id)
+                .and_then(|by_name| by_name.get(name))
+            {
                 return Some(spec);
             }
         }
