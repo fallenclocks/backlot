@@ -458,7 +458,8 @@ const APPROACH_PROGRESS_GRACE_SEC: f32 = 1.5;
 /// to; every stored island centre is therefore also a relocate target.
 const OPEN_ISLAND_RELOCATE_MIN_SHIFT_M: f32 = 0.30;
 /// Island shift (m), measured from the bound actors' current midpoint, beyond which 729b764
-/// relocated a scene. The player is never tasked to relocate below it.
+/// relocated a scene. The player is never tasked to relocate below it, and a relocate below it
+/// that no ped starts walking is staged where the pair stands instead of timing out.
 const PLAYER_RELOCATE_MIN_SHIFT_M: f32 = 1.20;
 /// Pair-midpoint distance (m) from the island centre at which a relocate that is still walking
 /// counts as arrived. A relocate that stalls short hands off through the stall path instead, and
@@ -4203,13 +4204,19 @@ impl SceneRunner {
                                     .clamp(0.35, 0.70);
                                 let handoff_radius_m =
                                     cap_r.max(arrive_band_m[1]) + torso_clearance_m;
-                                // A relocate hands off only once somebody actually walked
-                                // (729b764 also required it): a relocate nobody walked keeps
-                                // waiting and times out instead of starting where the pair was
-                                // judged obstructed. Wherever a stalled relocate stopped, the
-                                // Stage-2 obstruction verdict decides what happens next.
+                                // A long relocate hands off only once somebody actually walked
+                                // (729b764 also required it): one nobody walked keeps waiting
+                                // and times out. A short relocate (a shift 729b764 did not walk
+                                // at all) that no ped starts hands off after the no-start wait
+                                // and is staged where the pair stands, so a ped that ignores the
+                                // walk never costs a scene that used to start. Wherever a
+                                // stalled relocate stopped, the Stage-2 obstruction verdict
+                                // decides what happens next.
+                                let unwalked_short_relocate = relocating
+                                    && !walk_started
+                                    && island_off_m <= PLAYER_RELOCATE_MIN_SHIFT_M;
                                 let may_settle = if relocating {
-                                    walk_started
+                                    walk_started || unwalked_short_relocate
                                 } else {
                                     *has_moved || dist <= cap_r + 0.02
                                 };
@@ -4230,6 +4237,11 @@ impl SceneRunner {
                                 };
                                 if *settled_sec >= settle_needed_sec {
                                     arrived = true;
+                                    if unwalked_short_relocate {
+                                        // These peds do not take the walk: asking again would
+                                        // only repeat the wait.
+                                        scene.stage_replans = MAX_STAGE_REPLANS;
+                                    }
                                 } else if *repath_timer_sec >= 0.45 && dist > 1e-4 {
                                     let (ux, uy) = if has_walk_axis {
                                         (walk_axis[0], walk_axis[1])

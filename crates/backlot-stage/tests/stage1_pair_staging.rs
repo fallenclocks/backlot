@@ -663,29 +663,12 @@ fn long_detour_approach_is_not_aborted_by_the_fixed_timeout() {
 }
 
 /// Defect 5 (abort path): an open-island relocate tasks both actors; when it times out every
-/// tasked actor's navigation is cancelled, not only the mover's.
+/// tasked actor's navigation is cancelled, not only the mover's. The island is 1.5 m away: a
+/// long relocate nobody walks must still time out (see the short-relocate test below).
 #[test]
 fn relocate_timeout_cancels_navigation_for_every_tasked_actor() {
-    let pack_id = "acme.stage1-relocate-abort";
-    let toml = facing_pair_pack(pack_id, "", &["initiator", "target"]);
-    let skel = SkeletonMetrics::preset_average();
-    let mut bridge = MockBridge::new(DT);
-    // A wall right beside the pair: their midpoint lacks the 0.80 m open-island clearance.
-    bridge.set_mock_obstacles(vec![MockObstacle::new(
-        ObstacleKind::Wall,
-        [0.5, -0.32, 1.0],
-        [0.15, 0.60, 1.0],
-    )]);
-    // Not the player: the player is never relocated for an island shift 729b764 ignored.
-    let h_init = bridge.spawn_actor(1, TransformPod::IDENTITY, skel, false);
-    let targ_start = Vec3::new(0.0, -stage_sep(), 0.0);
-    let h_targ = bridge.spawn_actor(2, facing(targ_start, std::f32::consts::PI), skel, false);
-    let mut h = Harness::start(
-        pack_id,
-        &toml,
-        bridge,
-        &[("initiator", h_init), ("target", h_targ)],
-    );
+    // Neither actor is the player: the player is never relocated after the approach starts.
+    let (mut h, h_init, h_targ) = boxed_in_pair("acme.stage1-relocate-abort");
 
     let mut tasked = (false, false);
     let mut abort_cmds = None;
@@ -716,6 +699,81 @@ fn relocate_timeout_cancels_navigation_for_every_tasked_actor() {
             "abort must cancel navigation for {actor:?}"
         );
     }
+}
+
+/// A short relocate (an island shift 729b764 never walked) that neither ped starts must not cost
+/// the scene: it hands off after the no-start wait and the pair is staged where it stands, with
+/// the partner untouched and both walk tasks cancelled.
+#[test]
+fn short_relocate_nobody_walks_starts_where_the_pair_stands() {
+    let pack_id = "acme.stage1-relocate-refused";
+    let toml = facing_pair_pack(pack_id, "", &["initiator", "target"]);
+    let skel = SkeletonMetrics::preset_average();
+    let mut bridge = MockBridge::new(DT);
+    // A wall right beside the pair: their midpoint lacks the 0.80 m open-island clearance, and
+    // the nearest open island is well under 1.20 m away.
+    bridge.set_mock_obstacles(vec![MockObstacle::new(
+        ObstacleKind::Wall,
+        [0.5, -0.32, 1.0],
+        [0.15, 0.60, 1.0],
+    )]);
+    let h_init = bridge.spawn_actor(1, TransformPod::IDENTITY, skel, false);
+    let targ_start = Vec3::new(0.0, -stage_sep(), 0.0);
+    let h_targ = bridge.spawn_actor(2, facing(targ_start, std::f32::consts::PI), skel, false);
+    let mut h = Harness::start(
+        pack_id,
+        &toml,
+        bridge,
+        &[("initiator", h_init), ("target", h_targ)],
+    );
+
+    let mut tasked = (false, false);
+    let mut island_shift_m = 0.0f32;
+    let mid = Vec2::new(0.0, -0.5 * stage_sep());
+    let mut entry = None;
+    let mut entry_sec = 0.0;
+    for tick in 0..(15.0 / DT) as u32 {
+        // Neither ped ever takes the walk.
+        let cmds = h.step(|_| {}, |c| !matches!(c, SceneCommand::NavigateToAnchor { .. }));
+        tasked.0 |= navs_to(&cmds, h_init).next().is_some();
+        tasked.1 |= navs_to(&cmds, h_targ).next().is_some();
+        if let (Some(a), Some(b)) = (navs_to(&cmds, h_init).last(), navs_to(&cmds, h_targ).last()) {
+            island_shift_m = island_shift_m.max((0.5 * (xy(a) + xy(b))).distance(mid));
+        }
+        if h.playing() {
+            entry = Some(cmds);
+            entry_sec = tick as f32 * DT;
+            break;
+        }
+        assert!(
+            h.runner.scene_phase(h.sid).is_some(),
+            "a short relocate nobody walked must not abort the scene"
+        );
+    }
+    assert!(tasked.0 && tasked.1, "the relocate must task both actors");
+    assert!(
+        island_shift_m > 0.30 && island_shift_m < 1.20,
+        "the test needs a short relocate, got a {island_shift_m:.2} m shift"
+    );
+    let entry = entry.expect("the pair must be staged where it stands");
+    // Two partner re-tasks on the 0.45 s throttle, then the 0.75 s no-start wait (1.65 s). A wait
+    // per re-plan would take three times as long.
+    assert!(
+        entry_sec <= 2.0,
+        "one no-start wait, not one per re-plan: entered after {entry_sec:.2} s"
+    );
+    assert!(h.runner.drain_approach_failures().is_empty());
+    for actor in [h_init, h_targ] {
+        assert!(
+            entry.iter().any(|c| matches!(
+                c,
+                SceneCommand::CancelNavigation { actor: a } if *a == actor
+            )),
+            "entering Playing must cancel the refused walk of {actor:?}"
+        );
+    }
+    let t = trace_align(&mut h, h_init, h_targ, &entry, 90, &no_edit);
+    assert_align(&t, "refused short relocate");
 }
 
 /// Defect 6 (no perception): the partner's destination height was forced to the initiator's
