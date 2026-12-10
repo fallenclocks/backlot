@@ -908,6 +908,9 @@ pub struct ActiveScene {
     active_driver_expressions: BTreeMap<EntityHandle, BTreeSet<InternedId>>,
     last_emitted_bclips: BTreeMap<(EntityHandle, InternedId), EmittedBclipLayer>,
     outgoing_bclip_crossfade: Option<OutgoingBclipCrossfade>,
+    /// Overrides of the last `PRE_EXPR_IK` layer emitted per actor (empty = none live). The
+    /// buffers are reused tick to tick so remembering them never allocates in steady state.
+    last_emitted_ik_overrides: BTreeMap<EntityHandle, Vec<BonePoseOverride>>,
     last_emitted_foot_pins: EmittedFootPinMap,
     last_emitted_pelvis_offsets: BTreeMap<EntityHandle, ([f32; 3], f32)>,
     active_auto_transition: Option<ActiveAutoTransition>,
@@ -2294,10 +2297,19 @@ impl SceneRunner {
         }
         scene.spatial_graph_hand_pins.clear();
 
-        Self::zero_pelvis_offsets(&mut scene.active_pelvis_offsets, out_cmds);
-        Self::zero_effectors(&mut scene.active_effectors, out_cmds);
-
-        for (actor, clip_hash, bone_mask) in scene.active_bclips.drain(..) {
+        // Pelvis offsets, effectors, the pre-expression IK layer and corridor layers are left live:
+        // the re-emission below plus `reconcile_active_effectors` clears only what the target
+        // node drops, so persisting contacts never see a zero-weight write.
+        let active_bclips = std::mem::take(&mut scene.active_bclips);
+        for (actor, clip_hash, bone_mask) in active_bclips {
+            if (clip_hash == PRE_EXPR_IK_CLIP_HASH && bone_mask == PRE_EXPR_IK_MASK_HASH)
+                || scene
+                    .active_corridor_layers
+                    .contains(&(actor, clip_hash, bone_mask))
+            {
+                scene.active_bclips.push((actor, clip_hash, bone_mask));
+                continue;
+            }
             out_cmds.push(SceneCommand::ApplyBonePoseOverrides {
                 actor,
                 clip_hash,
@@ -2408,6 +2420,7 @@ impl SceneRunner {
             world,
             &no_warp_protected,
             &mut scene.active_pelvis_offsets,
+            &mut scene.last_emitted_pelvis_offsets,
             out_cmds,
         );
         Self::emit_node_ik_pins(
@@ -2454,9 +2467,7 @@ impl SceneRunner {
         scene.corridor_pair_telemetry.clear();
         scene.corridor_owners.clear();
         scene.corridor_selected_targets.clear();
-        scene.active_corridor_layers.clear();
-        scene.prev_corridor_depths.clear();
-        scene.corridor_hysteresis.clear();
+        Self::retain_persisting_corridor_state(scene, next_node);
         scene.spatial_graph_state.reset();
         Self::emit_node_corridors(
             spec,
@@ -2926,6 +2937,7 @@ impl SceneRunner {
                 active_driver_expressions: BTreeMap::new(),
                 last_emitted_bclips: BTreeMap::new(),
                 outgoing_bclip_crossfade: None,
+                last_emitted_ik_overrides: BTreeMap::new(),
                 last_emitted_foot_pins: BTreeMap::new(),
                 last_emitted_pelvis_offsets: BTreeMap::new(),
                 active_auto_transition: None,
@@ -3905,6 +3917,7 @@ impl SceneRunner {
                 world,
                 &warp_protected_actors,
                 &mut scene.active_pelvis_offsets,
+                &mut scene.last_emitted_pelvis_offsets,
                 out_cmds,
             );
             // Apply clamped companion `on_pre_ik` pelvis delta (`±40.0 mm` per axis) onto actor_a.
@@ -3981,11 +3994,9 @@ impl SceneRunner {
                             &mut scene.active_pelvis_offsets,
                             Some(&mut scene.last_emitted_pelvis_offsets),
                             actor,
-                            [
-                                delta[0] * warp_decay,
-                                delta[1] * warp_decay,
-                                delta[2] * warp_decay,
-                            ],
+                            // The decay rides in the weight (`delta * weight` is what consumers
+                            // apply), so the raw delta goes in: decaying both would square it.
+                            delta,
                             eff_w,
                             0.85,
                             (-0.85, 0.85),
@@ -4300,6 +4311,7 @@ impl SceneRunner {
                 scene_ik_cmds_start,
                 &mut scene.island_cache,
                 &mut scene.active_bclips,
+                &mut scene.last_emitted_ik_overrides,
                 out_cmds,
             );
 
@@ -4583,12 +4595,18 @@ impl SceneRunner {
         let mut faded_pelvis_actors: BTreeSet<EntityHandle> = BTreeSet::new();
 
         if allow_graceful_fade {
+            let mut ik_fade_durations: Vec<(EntityHandle, f32)> = Vec::new();
             for layer in scene.last_emitted_bclips.values() {
                 let dur = if layer.blend_out_sec.is_finite() {
                     layer.blend_out_sec.max(0.0)
                 } else {
                     0.0
                 };
+                // The IK layer on top of this base layer fades over the same duration, even when
+                // the base layer itself has already blended out by the time the scene ends.
+                if dur > 1e-4 && !ik_fade_durations.iter().any(|&(a, _)| a == layer.actor) {
+                    ik_fade_durations.push((layer.actor, dur));
+                }
                 if dur <= 1e-4 || !layer.weight.is_finite() || layer.weight <= 1e-4 || layer.overrides.is_empty() {
                     continue;
                 }
@@ -4634,6 +4652,35 @@ impl SceneRunner {
                     stop_layered_bone_mask: has_layered_clip.then_some(layer.bone_mask),
                     ik_pins,
                     pelvis_offset,
+                });
+            }
+            // The pre-expression IK layer rides on top of the base pose: fade it over the same
+            // duration instead of letting the zero-out below snap it.
+            for (actor, dur) in ik_fade_durations {
+                let key = (actor, PRE_EXPR_IK_CLIP_HASH, PRE_EXPR_IK_MASK_HASH);
+                let Some(ik_overrides) = scene
+                    .last_emitted_ik_overrides
+                    .get(&actor)
+                    .filter(|o| !o.is_empty())
+                else {
+                    continue;
+                };
+                if !scene.active_bclips.contains(&key) {
+                    continue;
+                }
+                faded_bclips.insert(key);
+                self.fading_releases.push(FadingPoseRelease {
+                    actor,
+                    clip_hash: PRE_EXPR_IK_CLIP_HASH,
+                    bone_mask: PRE_EXPR_IK_MASK_HASH,
+                    additive: false,
+                    start_weight: 1.0,
+                    elapsed_sec: 0.0,
+                    duration_sec: dur,
+                    overrides: ik_overrides.clone(),
+                    stop_layered_bone_mask: None,
+                    ik_pins: Vec::new(),
+                    pelvis_offset: None,
                 });
             }
         }
@@ -6373,6 +6420,7 @@ impl SceneRunner {
     /// [`solve_scene_island_pre_expression`], and emit a single `PRE_EXPR_IK_CLIP_HASH` Stage-1
     /// `ApplyBonePoseOverrides` layer per solved actor (zero forearm axial twist, `.yed`-native
     /// pronation on `SKEL_*_Hand.rx`, ergonomic outward/downward elbow pole with torso/OBB clearance).
+    #[allow(clippy::too_many_arguments)]
     fn emit_pre_expression_island_ik(
         roles: &BTreeMap<String, EntityHandle>,
         last_emitted_bclips: &BTreeMap<(EntityHandle, InternedId), EmittedBclipLayer>,
@@ -6380,6 +6428,7 @@ impl SceneRunner {
         scene_ik_cmds_start: usize,
         island_cache: &mut IslandTemporalCache,
         active_bclips: &mut Vec<(EntityHandle, InternedId, InternedId)>,
+        last_emitted_ik_overrides: &mut BTreeMap<EntityHandle, Vec<BonePoseOverride>>,
         out_cmds: &mut Vec<SceneCommand>,
     ) {
         let mut bound_set: BTreeSet<EntityHandle> = BTreeSet::new();
@@ -6569,6 +6618,9 @@ impl SceneRunner {
                 if !active_bclips.contains(&key) {
                     active_bclips.push(key);
                 }
+                let remembered = last_emitted_ik_overrides.entry(sol.actor).or_default();
+                remembered.clear();
+                remembered.extend_from_slice(&sol.overrides);
                 out_cmds.push(SceneCommand::ApplyBonePoseOverrides {
                     actor: sol.actor,
                     clip_hash: PRE_EXPR_IK_CLIP_HASH,
@@ -6589,6 +6641,9 @@ impl SceneRunner {
                 && bound_set.contains(&actor)
                 && !solved_actors.contains(&actor)
             {
+                if let Some(buf) = last_emitted_ik_overrides.get_mut(&actor) {
+                    buf.clear();
+                }
                 out_cmds.push(SceneCommand::ApplyBonePoseOverrides {
                     actor,
                     clip_hash: PRE_EXPR_IK_CLIP_HASH,
@@ -7613,10 +7668,16 @@ impl SceneRunner {
                         *delta_world = final_val.0;
                         *weight = final_val.1;
                     } else {
-                        delta_world[0] = (delta_world[0] + add_delta[0]).clamp(-clamp_xy, clamp_xy);
-                        delta_world[1] = (delta_world[1] + add_delta[1]).clamp(-clamp_xy, clamp_xy);
-                        delta_world[2] = (delta_world[2] + add_delta[2]).clamp(clamp_z.0, clamp_z.1);
-                        *weight = (*weight).max(final_val.1);
+                        // Consumers apply `delta * weight`: merge the pre-weighted contributions
+                        // and carry the sum at weight 1.0.
+                        let w_old = (*weight).clamp(0.0, 1.0);
+                        delta_world[0] = (delta_world[0] * w_old + add_delta[0] * final_val.1)
+                            .clamp(-clamp_xy, clamp_xy);
+                        delta_world[1] = (delta_world[1] * w_old + add_delta[1] * final_val.1)
+                            .clamp(-clamp_xy, clamp_xy);
+                        delta_world[2] = (delta_world[2] * w_old + add_delta[2] * final_val.1)
+                            .clamp(clamp_z.0, clamp_z.1);
+                        *weight = 1.0;
                     }
                     final_val = (*delta_world, *weight);
                     updated = true;
@@ -7673,6 +7734,7 @@ impl SceneRunner {
         world: &WorldSnapshot,
         warp_protected_actors: &BTreeSet<EntityHandle>,
         active_pelvis_offsets: &mut BTreeSet<EntityHandle>,
+        last_emitted_pelvis_offsets: &mut BTreeMap<EntityHandle, ([f32; 3], f32)>,
         out_cmds: &mut Vec<SceneCommand>,
     ) {
         let mut desired: BTreeMap<EntityHandle, ([f32; 3], f32)> = BTreeMap::new();
@@ -7945,6 +8007,7 @@ impl SceneRunner {
                 delta_world,
                 weight,
             });
+            last_emitted_pelvis_offsets.insert(actor, (delta_world, weight));
         }
         for &prev_actor in active_pelvis_offsets.iter() {
             if !desired.contains_key(&prev_actor) && !warp_protected_actors.contains(&prev_actor) {
@@ -7953,6 +8016,7 @@ impl SceneRunner {
                     delta_world: [0.0; 3],
                     weight: 0.0,
                 });
+                last_emitted_pelvis_offsets.remove(&prev_actor);
             }
         }
         *active_pelvis_offsets = desired.keys().copied().collect();
@@ -12087,6 +12151,28 @@ impl SceneRunner {
         out
     }
 
+    /// Drop per-corridor continuity state (hysteresis, previous depth) for corridors the incoming
+    /// node does not author; corridors it keeps retain their state across the node change.
+    fn retain_persisting_corridor_state(scene: &mut ActiveScene, next_node: &NodeSpec) {
+        let mut persisting: BTreeSet<(EntityHandle, EntityHandle, String)> = BTreeSet::new();
+        for anchor in next_node.all_contact_anchors() {
+            if anchor.kind != ContactAnchorKind::CorridorAlign {
+                continue;
+            }
+            let (Some(&src_h), Some(&dst_h)) = (
+                scene.role_bindings.get(&anchor.source_role),
+                scene.role_bindings.get(&anchor.target_role),
+            ) else {
+                continue;
+            };
+            for name in anchor.resolved_target_candidates() {
+                persisting.insert((src_h, dst_h, name.to_string()));
+            }
+        }
+        scene.corridor_hysteresis.retain(|k, _| persisting.contains(k));
+        scene.prev_corridor_depths.retain(|k, _| persisting.contains(k));
+    }
+
     fn transition_to_edge(
         scene: &mut ActiveScene,
         spec: &SceneSpec,
@@ -12232,8 +12318,9 @@ impl SceneRunner {
             });
         }
         scene.spatial_graph_hand_pins.clear();
-        Self::zero_pelvis_offsets(&mut scene.active_pelvis_offsets, out_cmds);
-        Self::zero_effectors(&mut scene.active_effectors, out_cmds);
+        // Pelvis offsets, effectors, the pre-expression IK layer and corridor layers stay live
+        // across the node change: this tick's valid commands must stand, and the next tick's
+        // emission (plus `reconcile_active_effectors`) clears only what the new node drops.
         let outgoing_layers = std::mem::take(&mut scene.last_emitted_bclips);
         let next_bclip_keys: BTreeSet<(EntityHandle, InternedId)> =
             Self::resolve_effective_clips(next_node, next_ov)
@@ -12251,7 +12338,16 @@ impl SceneRunner {
         } else {
             0.0
         };
-        for (actor, clip_hash, bone_mask) in scene.active_bclips.drain(..) {
+        let active_bclips = std::mem::take(&mut scene.active_bclips);
+        for (actor, clip_hash, bone_mask) in active_bclips {
+            let persists = (clip_hash == PRE_EXPR_IK_CLIP_HASH && bone_mask == PRE_EXPR_IK_MASK_HASH)
+                || scene
+                    .active_corridor_layers
+                    .contains(&(actor, clip_hash, bone_mask));
+            if persists {
+                scene.active_bclips.push((actor, clip_hash, bone_mask));
+                continue;
+            }
             let handed_off = outgoing_layers.contains_key(&(actor, bone_mask))
                 && (next_bclip_keys.contains(&(actor, bone_mask)) || edge_crossfade_sec > 1e-4);
             if !handed_off {
@@ -12276,14 +12372,11 @@ impl SceneRunner {
         };
         scene.prev_bclip_times.clear();
         scene.last_emitted_foot_pins.clear();
-        scene.last_emitted_pelvis_offsets.clear();
         scene.corridor_telemetry.clear();
         scene.corridor_pair_telemetry.clear();
         scene.corridor_owners.clear();
         scene.corridor_selected_targets.clear();
-        scene.active_corridor_layers.clear();
-        scene.prev_corridor_depths.clear();
-        scene.corridor_hysteresis.clear();
+        Self::retain_persisting_corridor_state(scene, next_node);
         scene.spatial_graph_state.reset();
         scene.current_node_id = edge.to.clone();
         scene.node_elapsed_sec = start_elapsed;
@@ -13134,7 +13227,9 @@ posture_out = "standing"
         cmds.clear();
         assert!(runner.stop_scene_graceful(&mut manager, sid, Some(&snap), &mut cmds));
         assert_eq!(runner.active_count(), 0);
-        assert_eq!(runner.active_fading_release_count(), 1);
+        // Base pose + the pre-expression IK layer riding on it (previously the IK layer was
+        // hard-zeroed here, so only one release was detached).
+        assert_eq!(runner.active_fading_release_count(), 2);
         assert!(cmds.iter().any(|c| matches!(
             c,
             SceneCommand::SetAmbientAiLock { actor: a, locked: false } if *a == actor
@@ -13217,7 +13312,7 @@ posture_out = "standing"
         }
         cmds.clear();
         assert!(runner.stop_scene_graceful(&mut manager, sid2, Some(&snap), &mut cmds));
-        assert_eq!(runner.active_fading_release_count(), 1);
+        assert_eq!(runner.active_fading_release_count(), 2);
 
         // Mark actor RAGDOLL in snapshot -> next tick cuts immediately to 0.0!
         bridge.capture_snapshot(29, &mut snap);
@@ -13229,6 +13324,1247 @@ posture_out = "standing"
             c,
             SceneCommand::ApplyBonePoseOverrides { weight, .. } if *weight == 0.0
         )));
+    }
+
+    /// Constant single-track `.bclip` (static `SKEL_Spine2` yaw) for runner lifecycle tests.
+    fn make_static_spine_bclip(name: &str, yaw_rad: f32) -> Bclip {
+        let rot = Quat::from_rotation_z(yaw_rad).to_array();
+        Bclip {
+            header: crate::bclip::BclipHeader {
+                version: crate::bclip::BCLIP_VERSION,
+                flags: BclipFlags::empty(),
+                fps: 30,
+                bone_count: 1,
+                frame_count: 19,
+                marker_count: 0,
+                reserved: 0,
+                duration_ms: 600,
+                clip_id_hash: hash_canonical_str(name),
+            },
+            tracks: vec![crate::bclip::BclipTrack {
+                bone_id: SKEL_SPINE2,
+                translations: None,
+                rotations: Some(vec![rot; 19]),
+            }],
+            root_motion: None,
+            markers: Vec::new(),
+        }
+    }
+
+    /// `(weight, override_count)` of every `PRE_EXPR_IK` apply emitted for `actor`, in order.
+    fn pre_expr_ik_applies(cmds: &[SceneCommand], actor: EntityHandle) -> Vec<(f32, usize)> {
+        cmds.iter()
+            .filter_map(|c| match c {
+                SceneCommand::ApplyBonePoseOverrides {
+                    actor: a,
+                    clip_hash,
+                    bone_mask,
+                    weight,
+                    overrides,
+                    ..
+                } if *a == actor
+                    && *clip_hash == PRE_EXPR_IK_CLIP_HASH
+                    && *bone_mask == PRE_EXPR_IK_MASK_HASH =>
+                {
+                    Some((*weight, overrides.len()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `(delta_world, weight)` of every `SetPelvisOffset` emitted for `actor`, in order.
+    fn pelvis_offset_cmds(cmds: &[SceneCommand], actor: EntityHandle) -> Vec<([f32; 3], f32)> {
+        cmds.iter()
+            .filter_map(|c| match c {
+                SceneCommand::SetPelvisOffset {
+                    actor: a,
+                    delta_world,
+                    weight,
+                } if *a == actor => Some((*delta_world, *weight)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Single-actor scene: a static full-body `.bclip` (`blend_out_sec = 0.30`) plus a constant
+    /// right-hand 6-DoF effector, so every `Playing` tick emits one `PRE_EXPR_IK` layer.
+    fn ik_reach_pack(looping: bool, duration_sec: f32) -> crate::manifest::PackManifest {
+        parse_manifest_toml(&format!(
+            r#"
+schema_version = 1
+[pack]
+id = "acme.ik-reach"
+name = "IK Reach"
+version = "1.0.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+
+[[scenes]]
+id = "reach"
+display_name = "Reach"
+entry_node = "hold"
+allowed_anchors = ["open_ground"]
+[[scenes.roles]]
+slot = "initiator"
+
+[[scenes.nodes]]
+id = "hold"
+duration_sec = {duration_sec:.3}
+looping = {looping}
+posture_in = "standing"
+posture_out = "standing"
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  bclip_path = "clips/hold.bclip"
+  bone_mask = "full"
+  blend_in_sec = 0.0
+  blend_out_sec = 0.30
+  [[scenes.nodes.effectors]]
+  source_role = "initiator"
+  source_bone = "SKEL_R_Hand"
+  target_kind = "world_ground"
+  offset_local = [-0.25, -0.35, 1.20]
+  position_weight_curve = [[0.0, 1.0], [10.0, 1.0]]
+"#
+        ))
+        .expect("parse ik-reach manifest")
+    }
+
+    #[test]
+    fn graceful_stop_fades_pre_expr_ik_layer_alongside_base_pose() {
+        use backlot_bridge::{GameBridge, MockBridge};
+
+        let base_clip_hash = hash_canonical_str("clips/hold.bclip");
+        let base_weight = |cmds: &[SceneCommand], actor: EntityHandle| {
+            cmds.iter().find_map(|c| match c {
+                SceneCommand::ApplyBonePoseOverrides {
+                    actor: a,
+                    clip_hash,
+                    weight,
+                    ..
+                } if *a == actor && *clip_hash == base_clip_hash => Some(*weight),
+                _ => None,
+            })
+        };
+        let mut clip_lib = BclipLibrary::new();
+        clip_lib.insert(
+            "clips/hold.bclip",
+            Arc::new(make_static_spine_bclip("clips/hold.bclip", 0.3)),
+        );
+
+        // 1) Explicit graceful stop in the middle of a looping node.
+        let mut cmds = Vec::new();
+        let mut manager = ManifestManager::new(&[ik_reach_pack(true, 2.0)], &mut cmds);
+        let mut runner = SceneRunner::new(4);
+        let mut bridge = MockBridge::new(0.05);
+        let actor =
+            bridge.spawn_actor(1, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".to_string(), actor);
+        cmds.clear();
+        let sid = runner
+            .start_scene(
+                &mut manager,
+                hash_canonical_str("acme.ik-reach:reach"),
+                roles.clone(),
+                None,
+                &mut cmds,
+            )
+            .expect("scene starts");
+        let mut world = WorldSnapshot::with_capacity(2, 64, 1, 1);
+        for t in 1..=12u64 {
+            bridge.capture_snapshot(t, &mut world);
+            cmds.clear();
+            runner.tick_with_clips(
+                &world,
+                &mut manager,
+                &Stage2DummyCtx,
+                None,
+                Some(&clip_lib),
+                &mut cmds,
+            );
+        }
+        let live = pre_expr_ik_applies(&cmds, actor);
+        assert!(
+            matches!(live.as_slice(), [(w, n)] if *w > 0.99 && *n > 0),
+            "expected exactly one live PRE_EXPR_IK apply per Playing tick, got {live:?}"
+        );
+        assert!(base_weight(&cmds, actor).is_some_and(|w| (w - 1.0).abs() < 1e-5));
+
+        cmds.clear();
+        assert!(runner.stop_scene_graceful(&mut manager, sid, Some(&world), &mut cmds));
+        let stop_ik = pre_expr_ik_applies(&cmds, actor);
+        assert!(
+            stop_ik.iter().all(|(w, _)| *w > 1e-4),
+            "graceful stop must not hard-zero the PRE_EXPR_IK layer while the base pose fades: {stop_ik:?}"
+        );
+        assert_eq!(
+            runner.active_fading_release_count(),
+            2,
+            "base pose and PRE_EXPR_IK layer must both be handed to the detached fade"
+        );
+
+        let mut ik_fade = Vec::new();
+        let mut base_fade = Vec::new();
+        for t in 13..=22u64 {
+            bridge.capture_snapshot(t, &mut world);
+            cmds.clear();
+            runner.tick_with_clips(
+                &world,
+                &mut manager,
+                &Stage2DummyCtx,
+                None,
+                Some(&clip_lib),
+                &mut cmds,
+            );
+            let ik = pre_expr_ik_applies(&cmds, actor);
+            assert!(ik.len() <= 1, "one PRE_EXPR_IK apply per fade tick at most: {ik:?}");
+            if let Some(&(w, n)) = ik.first() {
+                assert!(
+                    w <= 1e-4 || n > 0,
+                    "a fading PRE_EXPR_IK apply must replay the last solved overrides"
+                );
+                ik_fade.push(w);
+            }
+            if let Some(w) = base_weight(&cmds, actor) {
+                base_fade.push(w);
+            }
+        }
+        assert_eq!(runner.active_fading_release_count(), 0);
+        assert!(
+            ik_fade.len() >= 5
+                && ik_fade[0] < 1.0
+                && ik_fade[0] > 0.5
+                && *ik_fade.last().unwrap() == 0.0,
+            "PRE_EXPR_IK layer must fade over several ticks and end at 0.0, got {ik_fade:?}"
+        );
+        for pair in ik_fade.windows(2) {
+            assert!(
+                pair[1] < pair[0],
+                "PRE_EXPR_IK fade weights must strictly decrease: {ik_fade:?}"
+            );
+        }
+        assert_eq!(
+            ik_fade.len(),
+            base_fade.len(),
+            "PRE_EXPR_IK layer must fade over the base layer's duration: ik={ik_fade:?} base={base_fade:?}"
+        );
+        for (ik_w, base_w) in ik_fade.iter().zip(&base_fade) {
+            assert!(
+                (ik_w - base_w).abs() < 1e-5,
+                "PRE_EXPR_IK fade must track the base pose fade: ik={ik_fade:?} base={base_fade:?}"
+            );
+        }
+
+        // 2) A non-looping node that runs out ends the scene gracefully from inside the tick:
+        // that tick's own valid PRE_EXPR_IK apply must not be overridden by a zero-weight one.
+        let mut cmds = Vec::new();
+        let mut manager = ManifestManager::new(&[ik_reach_pack(false, 0.5)], &mut cmds);
+        let mut runner = SceneRunner::new(4);
+        cmds.clear();
+        runner
+            .start_scene(
+                &mut manager,
+                hash_canonical_str("acme.ik-reach:reach"),
+                roles,
+                None,
+                &mut cmds,
+            )
+            .expect("scene starts");
+        let mut finish_cmds = None;
+        let mut tick = 100u64;
+        while finish_cmds.is_none() && tick < 140 {
+            tick += 1;
+            bridge.capture_snapshot(tick, &mut world);
+            cmds.clear();
+            runner.tick_with_clips(
+                &world,
+                &mut manager,
+                &Stage2DummyCtx,
+                None,
+                Some(&clip_lib),
+                &mut cmds,
+            );
+            if runner.active_count() == 0 {
+                finish_cmds = Some(cmds.clone());
+            }
+        }
+        let finish_cmds = finish_cmds.expect("non-looping scene must finish");
+        let finish_ik = pre_expr_ik_applies(&finish_cmds, actor);
+        assert!(
+            !finish_ik.is_empty() && finish_ik.iter().all(|(w, _)| *w > 1e-4),
+            "the finishing tick must not zero the PRE_EXPR_IK layer it just emitted: {finish_ik:?}"
+        );
+        let mut tail_fade = Vec::new();
+        for _ in 0..10 {
+            tick += 1;
+            bridge.capture_snapshot(tick, &mut world);
+            cmds.clear();
+            runner.tick_with_clips(
+                &world,
+                &mut manager,
+                &Stage2DummyCtx,
+                None,
+                Some(&clip_lib),
+                &mut cmds,
+            );
+            if let Some(&(w, _)) = pre_expr_ik_applies(&cmds, actor).first() {
+                tail_fade.push(w);
+            }
+        }
+        assert!(
+            tail_fade.len() >= 5 && *tail_fade.last().unwrap() == 0.0,
+            "PRE_EXPR_IK layer must fade out after a natural scene end, got {tail_fade:?}"
+        );
+        for pair in tail_fade.windows(2) {
+            assert!(
+                pair[1] < pair[0],
+                "PRE_EXPR_IK fade weights must strictly decrease: {tail_fade:?}"
+            );
+        }
+        assert_eq!(runner.active_fading_release_count(), 0);
+    }
+
+    #[test]
+    fn graceful_stop_pelvis_fade_follows_what_the_last_tick_emitted() {
+        use std::cell::Cell;
+
+        use backlot_bridge::{GameBridge, MockBridge, StampedCommand};
+
+        let mut clip_lib = BclipLibrary::new();
+        clip_lib.insert(
+            "clips/hold.bclip",
+            Arc::new(make_static_spine_bclip("clips/hold.bclip", 0.3)),
+        );
+
+        // (a) The only pelvis offset is node-authored (height-delta compensation pushed directly
+        // by `emit_node_pelvis_offsets`): a graceful stop must fade it with the pose, not snap it.
+        let pack = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "acme.pelvis-fade"
+name = "Pelvis Fade"
+version = "1.0.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+
+[[scenes]]
+id = "tall_reach"
+display_name = "Tall Reach"
+entry_node = "hold"
+[scenes.approach]
+capture_radius_m = 2.0
+warp_duration_sec = 0.0
+[[scenes.roles]]
+slot = "initiator"
+allow_pelvis_compensation = true
+max_knee_flex_deg = 48.0
+[[scenes.roles]]
+slot = "target"
+
+[[scenes.nodes]]
+id = "hold"
+duration_sec = 2.0
+looping = true
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  bclip_path = "clips/hold.bclip"
+  bone_mask = "full"
+  blend_in_sec = 0.0
+  blend_out_sec = 0.30
+  [[scenes.nodes.ik_pins]]
+  source_role = "initiator"
+  limb = "right_hand"
+  target_kind = "role_bone"
+  target_role = "target"
+  target_bone = "SKEL_Head"
+  weight_curve = [[0.0, 1.0], [10.0, 1.0]]
+"#,
+        )
+        .expect("parse pelvis-fade manifest");
+        let mut cmds = Vec::new();
+        let mut manager = ManifestManager::new(&[pack], &mut cmds);
+        let mut runner = SceneRunner::new(4);
+        let mut bridge = MockBridge::new(0.05);
+        let init =
+            bridge.spawn_actor(1, TransformPod::IDENTITY, SkeletonMetrics::preset_6ft5(), false);
+        let targ = bridge.spawn_actor(
+            2,
+            TransformPod::from_glam(
+                Vec3::new(0.0, -0.60, 0.0),
+                Quat::from_rotation_z(std::f32::consts::PI),
+            ),
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".to_string(), init);
+        roles.insert("target".to_string(), targ);
+        let sid = runner
+            .start_scene(
+                &mut manager,
+                hash_canonical_str("acme.pelvis-fade:tall_reach"),
+                roles,
+                None,
+                &mut cmds,
+            )
+            .expect("scene starts");
+        let st0: Vec<_> = cmds
+            .drain(..)
+            .map(|command| StampedCommand {
+                issued_tick: 0,
+                command,
+            })
+            .collect();
+        bridge.execute_commands(0, &st0);
+
+        let mut world = WorldSnapshot::with_capacity(2, 64, 1, 1);
+        for t in 1..=12u64 {
+            bridge.capture_snapshot(t, &mut world);
+            cmds.clear();
+            runner.tick_with_clips(
+                &world,
+                &mut manager,
+                &Stage2DummyCtx,
+                None,
+                Some(&clip_lib),
+                &mut cmds,
+            );
+        }
+        let live = pelvis_offset_cmds(&cmds, init);
+        assert!(
+            matches!(live.as_slice(), [(d, w)] if *w > 0.5 && d[2] < -1e-3),
+            "expected one node-authored pelvis drop per Playing tick, got {live:?}"
+        );
+        let (live_delta, live_w) = live[0];
+
+        cmds.clear();
+        assert!(runner.stop_scene_graceful(&mut manager, sid, Some(&world), &mut cmds));
+        let stop_pelvis = pelvis_offset_cmds(&cmds, init);
+        assert!(
+            stop_pelvis.iter().all(|(_, w)| *w > 1e-4),
+            "graceful stop must not snap a node-authored pelvis offset to zero: {stop_pelvis:?}"
+        );
+        let mut pelvis_fade = Vec::new();
+        for t in 13..=22u64 {
+            bridge.capture_snapshot(t, &mut world);
+            cmds.clear();
+            runner.tick_with_clips(
+                &world,
+                &mut manager,
+                &Stage2DummyCtx,
+                None,
+                Some(&clip_lib),
+                &mut cmds,
+            );
+            for (d, w) in pelvis_offset_cmds(&cmds, init) {
+                if w > 1e-4 {
+                    assert_eq!(d, live_delta, "pelvis fade must replay the last emitted delta");
+                }
+                pelvis_fade.push(w);
+            }
+        }
+        assert!(
+            pelvis_fade.len() >= 5
+                && pelvis_fade[0] < live_w
+                && pelvis_fade[0] > 0.5 * live_w
+                && *pelvis_fade.last().unwrap() == 0.0,
+            "node-authored pelvis offset must fade over the base blend-out, got {pelvis_fade:?}"
+        );
+        for pair in pelvis_fade.windows(2) {
+            assert!(
+                pair[1] < pair[0],
+                "pelvis fade weights must strictly decrease: {pelvis_fade:?}"
+            );
+        }
+
+        // (b) A merged pelvis offset that already went quiet before the stop must not be
+        // re-applied and faded (stale `last_emitted_pelvis_offsets` entry => visible dip).
+        struct PelvisHook {
+            on: Cell<bool>,
+        }
+        impl MicroSolveHooks for PelvisHook {
+            fn on_scene_intent(&self, _: &MicroSolveIntent) {}
+            fn on_pre_ik(&self, _: &MicroSolveIntent) -> MicroSolvePreIkHint {
+                MicroSolvePreIkHint {
+                    has_pelvis_delta: self.on.get(),
+                    pelvis_delta_mm: [0.0, 0.0, -30.0],
+                    ..MicroSolvePreIkHint::default()
+                }
+            }
+            fn on_post_ik(&self, _: &MicroSolveIntent) {}
+        }
+        let hook = PelvisHook { on: Cell::new(true) };
+        let mut cmds = Vec::new();
+        let mut manager = ManifestManager::new(&[ik_reach_pack(true, 2.0)], &mut cmds);
+        let mut runner = SceneRunner::new(4);
+        let mut bridge = MockBridge::new(0.05);
+        let actor =
+            bridge.spawn_actor(1, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".to_string(), actor);
+        cmds.clear();
+        let sid = runner
+            .start_scene(
+                &mut manager,
+                hash_canonical_str("acme.ik-reach:reach"),
+                roles,
+                None,
+                &mut cmds,
+            )
+            .expect("scene starts");
+        let mut world = WorldSnapshot::with_capacity(2, 64, 1, 1);
+        let mut saw_hook_offset = false;
+        for t in 1..=12u64 {
+            hook.on.set(t <= 6);
+            bridge.capture_snapshot(t, &mut world);
+            cmds.clear();
+            runner.tick_with_ground_probes_and_micro_hooks(
+                &world,
+                &mut manager,
+                &Stage2DummyCtx,
+                None,
+                Some(&clip_lib),
+                None,
+                Some(&hook),
+                &mut cmds,
+            );
+            let pelvis = pelvis_offset_cmds(&cmds, actor);
+            if t == 6 {
+                saw_hook_offset = matches!(
+                    pelvis.as_slice(),
+                    [(d, w)] if *w > 0.99 && (d[2] + 0.030).abs() < 1e-5
+                );
+            }
+            if t >= 8 {
+                assert!(
+                    pelvis.is_empty(),
+                    "tick {t}: quiet pelvis source must emit nothing, got {pelvis:?}"
+                );
+            }
+        }
+        assert!(saw_hook_offset, "companion pelvis delta must be emitted while the hook is on");
+
+        cmds.clear();
+        assert!(runner.stop_scene_graceful(&mut manager, sid, Some(&world), &mut cmds));
+        let mut after_stop = pelvis_offset_cmds(&cmds, actor);
+        for t in 13..=22u64 {
+            bridge.capture_snapshot(t, &mut world);
+            cmds.clear();
+            runner.tick_with_clips(
+                &world,
+                &mut manager,
+                &Stage2DummyCtx,
+                None,
+                Some(&clip_lib),
+                &mut cmds,
+            );
+            after_stop.extend(pelvis_offset_cmds(&cmds, actor));
+        }
+        assert!(
+            after_stop.iter().all(|(_, w)| *w <= 1e-4),
+            "a pelvis offset that ended before the stop must not be re-applied by the fade: {after_stop:?}"
+        );
+    }
+
+    #[test]
+    fn merged_pelvis_offset_applies_the_weighted_sum_of_its_sources() {
+        let h = EntityHandle::new(601, 1);
+        let only = |cmds: &[SceneCommand]| -> ([f32; 3], f32) {
+            let all = pelvis_offset_cmds(cmds, h);
+            assert_eq!(all.len(), 1, "exactly one SetPelvisOffset per actor per tick: {all:?}");
+            all[0]
+        };
+        let applied = |(d, w): ([f32; 3], f32)| [d[0] * w, d[1] * w, d[2] * w];
+        let approx = |a: [f32; 3], b: [f32; 3]| a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-6);
+
+        // A single un-merged source is emitted exactly as given: raw delta and its own weight.
+        let mut cmds = Vec::new();
+        let mut active = BTreeSet::new();
+        SceneRunner::merge_pelvis_offset_cmd(
+            &mut cmds,
+            0,
+            &mut active,
+            None,
+            h,
+            [0.0, 0.10, -0.20],
+            0.07,
+            0.35,
+            (-0.35, 0.85),
+        );
+        let (d, w) = only(&cmds);
+        assert!(approx(d, [0.0, 0.10, -0.20]) && (w - 0.07).abs() < 1e-6, "got {d:?} @ {w}");
+
+        // A ramping source (weight 0.07) meeting a weight-1.0 source must contribute only
+        // `0.07 x` its delta: consumers apply `delta * weight`, so the merged command carries the
+        // pre-weighted sum at weight 1.0 (not the raw sum at the larger weight).
+        SceneRunner::merge_pelvis_offset_cmd(
+            &mut cmds,
+            0,
+            &mut active,
+            None,
+            h,
+            [0.01, 0.0, 0.03],
+            1.0,
+            0.35,
+            (-0.35, 0.85),
+        );
+        let merged = only(&cmds);
+        assert!(
+            approx(applied(merged), [0.01, 0.007, -0.014 + 0.03]),
+            "merged pelvis offset must apply the weighted sum of both sources, got {merged:?}"
+        );
+        assert!((merged.1 - 1.0).abs() < 1e-6);
+
+        // A third source accumulates onto the already pre-weighted result.
+        SceneRunner::merge_pelvis_offset_cmd(
+            &mut cmds,
+            0,
+            &mut active,
+            None,
+            h,
+            [0.0, 0.0, -0.05],
+            0.5,
+            0.35,
+            (-0.35, 0.85),
+        );
+        let merged = only(&cmds);
+        assert!(
+            approx(applied(merged), [0.01, 0.007, 0.016 - 0.025]),
+            "third source must add `delta * weight`, got {merged:?}"
+        );
+        assert!((merged.1 - 1.0).abs() < 1e-6);
+
+        // A mid-tick zero-clear is replaced in place by the raw single source.
+        let mut cmds = vec![SceneCommand::SetPelvisOffset {
+            actor: h,
+            delta_world: [0.0; 3],
+            weight: 0.0,
+        }];
+        SceneRunner::merge_pelvis_offset_cmd(
+            &mut cmds,
+            0,
+            &mut active,
+            None,
+            h,
+            [0.0, 0.0, 0.04],
+            0.6,
+            0.35,
+            (-0.35, 0.85),
+        );
+        let (d, w) = only(&cmds);
+        assert!(approx(d, [0.0, 0.0, 0.04]) && (w - 0.6).abs() < 1e-6, "got {d:?} @ {w}");
+
+        // The clamp still bounds the merged (pre-weighted) delta.
+        let mut cmds = vec![SceneCommand::SetPelvisOffset {
+            actor: h,
+            delta_world: [0.0, 0.0, 0.80],
+            weight: 1.0,
+        }];
+        SceneRunner::merge_pelvis_offset_cmd(
+            &mut cmds,
+            0,
+            &mut active,
+            None,
+            h,
+            [0.50, 0.0, 0.50],
+            1.0,
+            0.35,
+            (-0.35, 0.85),
+        );
+        let (d, w) = only(&cmds);
+        assert!(approx(d, [0.35, 0.0, 0.85]) && (w - 1.0).abs() < 1e-6, "got {d:?} @ {w}");
+        assert!(active.contains(&h));
+    }
+
+    #[test]
+    fn stage2_warp_pelvis_offset_applies_the_decay_once_not_squared() {
+        use backlot_bridge::{GameBridge, MockBridge, StampedCommand};
+
+        let pack = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "acme.warp-decay"
+name = "Warp Decay"
+version = "1.0.0"
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+[[scenes]]
+id = "warp_scene"
+display_name = "Warp Scene"
+entry_node = "hold"
+[scenes.approach]
+capture_radius_m = 1.2
+warp_duration_sec = 0.25
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.roles]]
+slot = "target"
+[[scenes.nodes]]
+id = "hold"
+duration_sec = 2.0
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "a@b"
+  anim_clip = "c"
+  bone_mask = "full"
+"#,
+        )
+        .expect("parse warp-decay manifest");
+        let mut cmds = Vec::new();
+        let mut manager = ManifestManager::new(&[pack], &mut cmds);
+        let mut runner = SceneRunner::default();
+        let mut bridge = MockBridge::new(0.05);
+        let mover = bridge.spawn_actor(
+            10,
+            TransformPod::from_glam(Vec3::new(0.0, 0.80, 0.0), Quat::IDENTITY),
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+        let other =
+            bridge.spawn_actor(11, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), false);
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".to_string(), mover);
+        roles.insert("target".to_string(), other);
+        runner
+            .start_scene(
+                &mut manager,
+                hash_canonical_str("acme.warp-decay:warp_scene"),
+                roles,
+                None,
+                &mut cmds,
+            )
+            .expect("scene starts");
+        let st0: Vec<_> = cmds
+            .drain(..)
+            .map(|command| StampedCommand {
+                issued_tick: 0,
+                command,
+            })
+            .collect();
+        bridge.execute_commands(0, &st0);
+
+        // Applied pelvis shift (`delta * weight`, what every consumer evaluates) per warp tick.
+        let mut world = WorldSnapshot::default();
+        let mut applied: Vec<Vec3> = Vec::new();
+        let mut first_weight = None;
+        for tick in 1..=10u64 {
+            bridge.capture_snapshot(tick, &mut world);
+            world.delta_sec = 0.05;
+            cmds.clear();
+            runner.tick(&mut manager, &world, &Stage2DummyCtx, &mut cmds);
+            if let Some(&(d, w)) = pelvis_offset_cmds(&cmds, mover).last() {
+                if w > 1e-4 {
+                    first_weight.get_or_insert(w);
+                    applied.push(Vec3::from_array(d) * w);
+                }
+            }
+        }
+        assert_eq!(first_weight, Some(1.0), "warp must start at full weight (decay = 1.0)");
+        assert_eq!(applied.len(), 5, "0.25 s warp at 50 ms ticks emits 5 offsets: {applied:?}");
+        let initial = applied[0];
+        assert!(initial.length() > 0.05, "expected a real warp delta, got {initial:?}");
+        for (k, got) in applied.iter().enumerate() {
+            let u = (k as f32 * 0.05 / 0.25).clamp(0.0, 1.0);
+            let decay = 1.0 - u * u * (3.0 - 2.0 * u);
+            let want = initial * decay;
+            assert!(
+                got.distance(want) < 1e-4,
+                "warp tick {k}: applied pelvis shift must be `initial * decay` ({want:?}), got {got:?}"
+            );
+        }
+    }
+
+    /// Two-node corridor scene (`hold_a` -> `hold_b` on completion). Both corridor contacts of
+    /// `hold_a` persist into `hold_b` when `second_node_contacts` is set, otherwise `hold_b` has
+    /// none. `hold_a` also plays a `.bclip` under a mask `hold_b` never uses (not handed off).
+    fn corridor_two_node_pack(second_node_contacts: bool) -> crate::manifest::PackManifest {
+        let contacts = r#"
+  [[scenes.nodes.contact_anchors]]
+  source_role = "initiator"
+  target_role = "target"
+  kind = "corridor_align"
+  source_bone = "hand_probe"
+  target_bone = "mouth_corridor"
+  max_cone_deg = 35.0
+  min_depth_m = 0.0
+  max_depth_m = 0.12
+  [[scenes.nodes.contact_anchors]]
+  source_role = "initiator"
+  target_role = "target"
+  kind = "corridor_align"
+  source_bone = "pelvis_probe"
+  target_bone = "pelvic_corridor"
+  max_cone_deg = 35.0
+  min_depth_m = 0.0
+  max_depth_m = 0.12
+  [[scenes.nodes.contact_anchors]]
+  source_role = "initiator"
+  target_role = "target"
+  kind = "pelvis_to_pelvis"
+  offset_local = [0.0, 0.30, 0.0]
+  [[scenes.nodes.effectors]]
+  source_role = "initiator"
+  source_bone = "SKEL_R_Hand"
+  target_kind = "world_ground"
+  offset_local = [-0.25, -0.35, 1.20]
+  position_weight_curve = [[0.0, 1.0], [10.0, 1.0]]
+"#;
+        let second = if second_node_contacts { contacts } else { "" };
+        parse_manifest_toml(&format!(
+            r#"
+schema_version = 1
+[pack]
+id = "acme.node-change"
+name = "Node Change Contacts"
+version = "1.0.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+
+[bone_masks.aux]
+mode = "override"
+bones = ["SKEL_Spine2"]
+
+[sockets.hand_probe]
+parent_bone = "SKEL_R_Hand"
+offset_local = [0.0, 0.14, 0.0]
+kind = "point"
+entry_radius_m = 0.014
+compliance = 0.0
+
+[sockets.pelvis_probe]
+parent_bone = "SKEL_Pelvis"
+offset_local = [0.0, -0.10, 0.0]
+kind = "chain"
+chain_bones = ["AUX_genital_01", "AUX_genital_02"]
+entry_radius_m = 0.020
+segment_radii_m = [0.020, 0.018]
+segment_lengths_m = [0.05, 0.05]
+compliance = 0.5
+
+[sockets.mouth_corridor]
+parent_bone = "SKEL_Head"
+anchor_landmark = "face.mouth_center"
+kind = "corridor"
+entry_radius_m = 0.024
+min_depth_m = 0.0
+max_depth_m = 0.12
+compliance = 0.0
+
+[sockets.pelvic_corridor]
+parent_bone = "SKEL_Pelvis"
+anchor_landmark = "pelvis.corridor_entry"
+kind = "corridor"
+entry_radius_m = 0.020
+min_depth_m = 0.0
+max_depth_m = 0.12
+compliance = 0.5
+
+[[scenes]]
+id = "two_holds"
+display_name = "Two Holds"
+entry_node = "hold_a"
+[scenes.approach]
+capture_radius_m = 2.0
+warp_duration_sec = 0.0
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.roles]]
+slot = "target"
+
+[[scenes.nodes]]
+id = "hold_a"
+duration_sec = 0.25
+looping = false
+{contacts}
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "a@b"
+  anim_clip = "c"
+  bone_mask = "full"
+  blend_in_sec = 0.0
+  blend_out_sec = 0.0
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  bclip_path = "clips/aux.bclip"
+  bone_mask = "aux"
+  blend_in_sec = 0.0
+  blend_out_sec = 0.0
+
+[[scenes.nodes]]
+id = "hold_b"
+duration_sec = 4.0
+looping = true
+{second}
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "a@b"
+  anim_clip = "d"
+  bone_mask = "full"
+  blend_in_sec = 0.0
+  blend_out_sec = 0.0
+
+[[scenes.edges]]
+from = "hold_a"
+to = "hold_b"
+trigger = "on_complete"
+crossfade_sec = 0.0
+"#
+        ))
+        .expect("parse node-change manifest")
+    }
+
+    #[test]
+    fn node_change_keeps_persisting_contacts_live_and_clears_dropped_ones_within_one_tick() {
+        use backlot_bridge::{GameBridge, MockBridge, StampedCommand};
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        enum LiveKey {
+            Pelvis(EntityHandle),
+            Effector(EntityHandle, u16),
+            Layer(EntityHandle, InternedId, InternedId),
+        }
+        // Every weight written this tick per pelvis offset / 6-DoF effector / pose layer, in order.
+        fn weight_writes(cmds: &[SceneCommand]) -> BTreeMap<LiveKey, Vec<f32>> {
+            let mut out: BTreeMap<LiveKey, Vec<f32>> = BTreeMap::new();
+            for c in cmds {
+                match c {
+                    SceneCommand::SetPelvisOffset { actor, weight, .. } => {
+                        out.entry(LiveKey::Pelvis(*actor)).or_default().push(*weight);
+                    }
+                    SceneCommand::SetSixDofEffector {
+                        actor,
+                        source_bone_id,
+                        position_weight,
+                        orientation_weight,
+                        ..
+                    } => {
+                        out.entry(LiveKey::Effector(*actor, *source_bone_id))
+                            .or_default()
+                            .push(position_weight.max(*orientation_weight));
+                    }
+                    SceneCommand::ApplyBonePoseOverrides {
+                        actor,
+                        clip_hash,
+                        bone_mask,
+                        weight,
+                        ..
+                    } => {
+                        out.entry(LiveKey::Layer(*actor, *clip_hash, *bone_mask))
+                            .or_default()
+                            .push(*weight);
+                    }
+                    _ => {}
+                }
+            }
+            out
+        }
+
+        let skel = SkeletonMetrics::preset_average();
+        let init_root =
+            TransformPod::from_glam(Vec3::ZERO, Quat::from_rotation_z(std::f32::consts::PI));
+        let targ_root = TransformPod::from_glam(Vec3::new(0.0, 0.36, 0.0), Quat::IDENTITY);
+        let targ_bones = default_biped_bones(targ_root, skel);
+        let head_tf = targ_bones
+            .iter()
+            .find_map(|&(id, tf)| (id == SKEL_HEAD).then_some(tf))
+            .unwrap();
+        let mouth_world =
+            head_tf.position_vec3() + head_tf.rotation_quat() * Vec3::new(0.0, -0.09, -0.02);
+        let mut init_bones = default_biped_bones(init_root, skel);
+        for (id, tf) in &mut init_bones {
+            if *id == SKEL_R_HAND {
+                *tf = TransformPod::from_glam(
+                    mouth_world + Vec3::new(0.02, -0.10, 0.01),
+                    Quat::from_rotation_z(15.0_f32.to_radians()),
+                );
+            }
+        }
+        let mut clip_lib = BclipLibrary::new();
+        clip_lib.insert(
+            "clips/aux.bclip",
+            Arc::new(make_static_spine_bclip("clips/aux.bclip", 0.2)),
+        );
+        let aux_layer = |actor: EntityHandle| {
+            LiveKey::Layer(
+                actor,
+                hash_canonical_str("clips/aux.bclip"),
+                hash_canonical_str("aux"),
+            )
+        };
+
+        for second_node_contacts in [true, false] {
+            let mut init_cmds = Vec::new();
+            let mut manager = ManifestManager::new(
+                &[corridor_two_node_pack(second_node_contacts)],
+                &mut init_cmds,
+            );
+            let mut runner = SceneRunner::new(4);
+            let mut bridge = MockBridge::new(1.0 / 60.0);
+            let h_init = bridge.spawn_actor(1, init_root, skel, false);
+            let h_targ = bridge.spawn_actor(2, targ_root, skel, false);
+            bridge.set_actor_bones(h_init, init_bones.clone());
+            bridge.set_actor_bones(h_targ, targ_bones.clone());
+            let mut roles = BTreeMap::new();
+            roles.insert("initiator".to_string(), h_init);
+            roles.insert("target".to_string(), h_targ);
+            let sid = runner
+                .start_scene(
+                    &mut manager,
+                    hash_canonical_str("acme.node-change:two_holds"),
+                    roles,
+                    None,
+                    &mut init_cmds,
+                )
+                .expect("scene starts");
+            let stamped: Vec<_> = init_cmds
+                .into_iter()
+                .map(|command| StampedCommand {
+                    issued_tick: 0,
+                    command,
+                })
+                .collect();
+            bridge.execute_commands(0, &stamped);
+
+            let mut world = WorldSnapshot::with_capacity(2, 64, 1, 1);
+            let capture = |bridge: &mut MockBridge, world: &mut WorldSnapshot, tick: u64| {
+                bridge.capture_snapshot(tick, world);
+                world.delta_sec = 1.0 / 60.0;
+                let i_start = world.pre_ik_bones.len() as u32;
+                world.pre_ik_bones.extend_from_slice(&init_bones);
+                let t_start = world.pre_ik_bones.len() as u32;
+                world.pre_ik_bones.extend_from_slice(&targ_bones);
+                for actor in &mut world.actors {
+                    actor
+                        .flags
+                        .insert(backlot_bridge::ActorStateFlags::BONES_LIVE_WORLD_SPACE);
+                    if actor.handle == h_init {
+                        actor.pre_ik_bone_slice = (i_start, init_bones.len() as u16);
+                    } else if actor.handle == h_targ {
+                        actor.pre_ik_bone_slice = (t_start, targ_bones.len() as u16);
+                    }
+                }
+            };
+            let ik_layer = LiveKey::Layer(h_init, PRE_EXPR_IK_CLIP_HASH, PRE_EXPR_IK_MASK_HASH);
+            let hand_effector = LiveKey::Effector(h_init, SKEL_R_HAND);
+            let mouth_key = (h_init, h_targ, "mouth_corridor".to_string());
+            // Contact state the scene owns after a tick: every pelvis offset, 6-DoF effector, the
+            // island IK layer and all corridor-owned layers whose final write was non-zero.
+            let live_contact_keys = |runner: &SceneRunner, writes: &BTreeMap<LiveKey, Vec<f32>>| {
+                let scene = runner.active.get(&sid).expect("scene active");
+                writes
+                    .iter()
+                    .filter(|(key, ws)| {
+                        ws.last().is_some_and(|w| *w > 1e-4)
+                            && match key {
+                                LiveKey::Pelvis(_) | LiveKey::Effector(..) => true,
+                                LiveKey::Layer(a, c, m) => {
+                                    **key == ik_layer
+                                        || scene.active_corridor_layers.contains(&(*a, *c, *m))
+                                }
+                            }
+                    })
+                    .map(|(key, _)| *key)
+                    .collect::<BTreeSet<LiveKey>>()
+            };
+
+            // Run `hold_a` until the tick that fires the edge into `hold_b`.
+            let mut tick = 0u64;
+            let mut live = BTreeSet::new();
+            let mut edge_writes = None;
+            while edge_writes.is_none() && tick < 60 {
+                tick += 1;
+                capture(&mut bridge, &mut world, tick);
+                let mut cmds = Vec::new();
+                runner.tick_with_clips(
+                    &world,
+                    &mut manager,
+                    &Stage2DummyCtx,
+                    None,
+                    Some(&clip_lib),
+                    &mut cmds,
+                );
+                let writes = weight_writes(&cmds);
+                if runner.current_node_id(sid) == Some("hold_b") {
+                    edge_writes = Some(writes);
+                } else {
+                    live = live_contact_keys(&runner, &writes);
+                }
+            }
+            let edge_writes = edge_writes.expect("hold_a must transition into hold_b");
+            assert!(
+                live.contains(&ik_layer)
+                    && live.contains(&hand_effector)
+                    && live.contains(&LiveKey::Pelvis(h_init))
+                    && live.iter().any(|k| matches!(k, LiveKey::Layer(..)) && *k != ik_layer),
+                "hold_a must own an IK layer, a hand effector, a pelvis offset and a corridor layer: {live:?}"
+            );
+
+            // Transition tick: this tick's valid contact commands must stand (the native side is
+            // last-write-wins per tick), so no zero-weight write may follow or precede them.
+            for key in &live {
+                let ws = edge_writes.get(key).map(Vec::as_slice).unwrap_or(&[]);
+                assert!(
+                    !ws.is_empty() && ws.iter().all(|w| *w > 1e-4),
+                    "transition tick (contacts persist = {second_node_contacts}) must not zero live {key:?}: {ws:?}"
+                );
+            }
+            // A base `.bclip` layer the next node does not take over is still released right away.
+            assert_eq!(
+                edge_writes
+                    .get(&aux_layer(h_init))
+                    .and_then(|ws| ws.last())
+                    .copied(),
+                Some(0.0),
+                "a base clip layer that is not handed off must still be zeroed on the transition tick"
+            );
+            {
+                let scene = runner.active.get(&sid).unwrap();
+                assert_eq!(
+                    scene.corridor_hysteresis.contains_key(&mouth_key),
+                    second_node_contacts,
+                    "corridor hysteresis must survive the node change exactly for contacts the next node keeps"
+                );
+            }
+
+            // First tick of `hold_b`.
+            tick += 1;
+            capture(&mut bridge, &mut world, tick);
+            let mut cmds = Vec::new();
+            runner.tick_with_clips(
+                &world,
+                &mut manager,
+                &Stage2DummyCtx,
+                None,
+                Some(&clip_lib),
+                &mut cmds,
+            );
+            let first_b = weight_writes(&cmds);
+            if second_node_contacts {
+                for key in &live {
+                    let ws = first_b.get(key).map(Vec::as_slice).unwrap_or(&[]);
+                    assert!(
+                        !ws.is_empty() && ws.iter().all(|w| *w > 1e-4),
+                        "persisting {key:?} must stay live on the first tick of hold_b: {ws:?}"
+                    );
+                }
+            } else {
+                for key in &live {
+                    let ws = first_b.get(key).map(Vec::as_slice).unwrap_or(&[]);
+                    assert_eq!(
+                        ws,
+                        &[0.0],
+                        "dropped {key:?} must be cleared exactly once on the first tick of hold_b"
+                    );
+                }
+                let scene = runner.active.get(&sid).unwrap();
+                assert!(scene.active_effectors.is_empty(), "{:?}", scene.active_effectors);
+                assert!(scene.active_pelvis_offsets.is_empty());
+                assert!(scene.active_corridor_layers.is_empty());
+                assert!(scene.corridor_hysteresis.is_empty());
+                assert!(!scene.active_bclips.iter().any(|&(a, c, m)| {
+                    live.contains(&LiveKey::Layer(a, c, m))
+                }));
+
+                // Nothing is zeroed a second time afterwards.
+                tick += 1;
+                capture(&mut bridge, &mut world, tick);
+                let mut cmds = Vec::new();
+                runner.tick_with_clips(
+                    &world,
+                    &mut manager,
+                    &Stage2DummyCtx,
+                    None,
+                    Some(&clip_lib),
+                    &mut cmds,
+                );
+                let second_b = weight_writes(&cmds);
+                for key in &live {
+                    assert!(
+                        !second_b.contains_key(key),
+                        "dropped {key:?} must not be written again: {:?}",
+                        second_b.get(key)
+                    );
+                }
+                continue;
+            }
+
+            // Imperative `jump_to_node` while the contacts persist: same guarantees.
+            let mut live_b = BTreeSet::new();
+            for _ in 0..5 {
+                tick += 1;
+                capture(&mut bridge, &mut world, tick);
+                let mut cmds = Vec::new();
+                runner.tick_with_clips(
+                    &world,
+                    &mut manager,
+                    &Stage2DummyCtx,
+                    None,
+                    Some(&clip_lib),
+                    &mut cmds,
+                );
+                live_b = live_contact_keys(&runner, &weight_writes(&cmds));
+            }
+            assert!(live_b.contains(&ik_layer) && live_b.contains(&hand_effector));
+            let mut jump_cmds = Vec::new();
+            assert!(runner.jump_to_node(
+                sid,
+                "hold_b",
+                &world,
+                &Stage2DummyCtx,
+                None,
+                Some(&clip_lib),
+                &mut jump_cmds,
+            ));
+            let jump_writes = weight_writes(&jump_cmds);
+            for key in &live_b {
+                let ws = jump_writes.get(key).map(Vec::as_slice).unwrap_or(&[]);
+                assert!(
+                    ws.iter().all(|w| *w > 1e-4),
+                    "jump_to_node must not zero persisting {key:?}: {ws:?}"
+                );
+            }
+            {
+                let scene = runner.active.get(&sid).unwrap();
+                assert!(scene.corridor_hysteresis.contains_key(&mouth_key));
+                assert!(scene.active_bclips.contains(&(
+                    h_init,
+                    PRE_EXPR_IK_CLIP_HASH,
+                    PRE_EXPR_IK_MASK_HASH
+                )));
+            }
+            tick += 1;
+            capture(&mut bridge, &mut world, tick);
+            let mut cmds = Vec::new();
+            runner.tick_with_clips(
+                &world,
+                &mut manager,
+                &Stage2DummyCtx,
+                None,
+                Some(&clip_lib),
+                &mut cmds,
+            );
+            let after_jump = weight_writes(&cmds);
+            for key in &live_b {
+                let ws = after_jump.get(key).map(Vec::as_slice).unwrap_or(&[]);
+                assert!(
+                    !ws.is_empty() && ws.iter().all(|w| *w > 1e-4),
+                    "persisting {key:?} must stay live on the tick after jump_to_node: {ws:?}"
+                );
+            }
+        }
     }
 
     #[test]
