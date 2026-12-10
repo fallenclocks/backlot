@@ -971,6 +971,25 @@ pub fn execute_audit(options: &AuditCliOptions) -> AuditExecution {
             ),
             hint: None,
         });
+        if let Some(clearance_mm) = scene.min_hand_to_entry_clearance_mm {
+            let clamped = scene
+                .pairs
+                .iter()
+                .filter(|p| p.hand_clearance_depth_clamped)
+                .count();
+            report.push(Diagnostic {
+                code: "I1003".into(),
+                severity: Severity::Info,
+                path: None,
+                field: Some(format!("{}:{}", scene.pack_id, scene.scene_id)),
+                message: format!(
+                    "scene `{}`: min_hand_to_entry_clearance={clearance_mm:.1}mm, \
+                     probe_depth_capped_for_hand_clearance={clamped}/{} pairs",
+                    scene.scene_id, scene.total_pairs
+                ),
+                hint: None,
+            });
+        }
     }
 
     report.push(Diagnostic {
@@ -2467,6 +2486,7 @@ contact_anchor = { source_role = "initiator", target_role = "target", kind = "pe
             total_pole_flips: 2,
             total_rom_violations: 1,
             pairs: vec![],
+            min_hand_to_entry_clearance_mm: None,
         };
         let pair = AuditPairResult {
             initiator_build: "5'0\" Skinny".into(),
@@ -2495,6 +2515,8 @@ contact_anchor = { source_role = "initiator", target_role = "target", kind = "pe
             flagged_ticks: vec![],
             keyframes: vec![],
             issues: vec![],
+            min_hand_to_entry_clearance_mm: None,
+            hand_clearance_depth_clamped: false,
         };
 
         let mut report = DiagnosticReport::new("audit");

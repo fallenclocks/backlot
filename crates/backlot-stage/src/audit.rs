@@ -246,6 +246,15 @@ pub struct AuditPairResult {
     pub flagged_ticks: Vec<FlaggedTick>,
     pub keyframes: Vec<AuditKeyFrame>,
     pub issues: Vec<String>,
+    /// Smallest distance (mm) the hand holding a corridor probe kept in front of the opening's
+    /// entry plane on the solved pose (`None` when no held probe engaged). Negative means the
+    /// hand entered the opening.
+    #[serde(default)]
+    pub min_hand_to_entry_clearance_mm: Option<f32>,
+    /// A held probe was too short for its contact's depth range, so its max depth was capped to
+    /// keep the hand clear.
+    #[serde(default)]
+    pub hand_clearance_depth_clamped: bool,
 }
 
 /// Aggregated audit summary across all tested `(initiator, target)` build pairs for one scene.
@@ -268,6 +277,9 @@ pub struct AuditSceneResult {
     pub total_pole_flips: u32,
     pub total_rom_violations: usize,
     pub pairs: Vec<AuditPairResult>,
+    /// Smallest [`AuditPairResult::min_hand_to_entry_clearance_mm`] across pairs.
+    #[serde(default)]
+    pub min_hand_to_entry_clearance_mm: Option<f32>,
 }
 
 /// Top-level biomechanical & collision audit report across a pack set.
@@ -915,6 +927,8 @@ fn build_missing_scene_pair_result(
         flagged_ticks: Vec::new(),
         keyframes: Vec::new(),
         issues: vec![msg],
+        min_hand_to_entry_clearance_mm: None,
+        hand_clearance_depth_clamped: false,
     }
 }
 
@@ -1034,6 +1048,8 @@ fn audit_single_pair(
     let mut max_foot_skate_mm_s = 0.0f32;
     let mut rom_violations = Vec::new();
     let mut rom_violation_count = 0usize;
+    let mut min_hand_entry_clearance_mm: Option<f32> = None;
+    let mut hand_clearance_depth_clamped = false;
 
     let mut worst_pen_frame: Option<(FlaggedTick, AuditKeyFrame)> = None;
     let mut worst_ik_frame: Option<(FlaggedTick, AuditKeyFrame)> = None;
@@ -1237,6 +1253,11 @@ fn audit_single_pair(
             None
         };
         let active_windows = runner.active_windows(scene_id).to_vec();
+        let probe_grips = if is_playing {
+            runner.probe_grip_clearances(scene_id)
+        } else {
+            Vec::new()
+        };
 
         let mut poses = Vec::with_capacity(role_order.len());
         let mut volumes = Vec::with_capacity(role_order.len());
@@ -1294,6 +1315,45 @@ fn audit_single_pair(
                 &effectors,
             );
             let vol = ActorBodyVolume::from_rig_pose(&pose, skel);
+
+            // Hand holding a corridor probe vs the opening's entry plane, on the solved pose.
+            for ((src_h, ..), grip) in &probe_grips {
+                hand_clearance_depth_clamped |= *src_h == actor_h && grip.depth_clamped;
+                if *src_h != actor_h {
+                    continue;
+                }
+                let Some(&(_, hand_tf)) =
+                    pose.bones.iter().find(|(id, _)| *id == grip.source_bone_id)
+                else {
+                    continue;
+                };
+                // Like IK tracking error, only judged once the probe effector has blended in and
+                // the solved hand tracks its commanded pose within the IK budget: otherwise the
+                // animation or an out-of-reach arm, not the grasp, places the hand (that miss is
+                // the IK check's to report).
+                let tracks = active_effectors
+                    .get(&actor_h)
+                    .and_then(|m| m.get(&grip.source_bone_id))
+                    .is_some_and(|e| {
+                        let rot = (e.target_rot.unwrap_or(glam::Quat::IDENTITY)
+                            * e.source_rot_local.conjugate())
+                        .normalize();
+                        let commanded_hand = e.target_world - rot * e.source_offset_local;
+                        e.position_weight >= 0.85
+                            && commanded_hand.distance(hand_tf.position_vec3()) * 1000.0
+                                <= config.budgets.max_ik_error_mm
+                    });
+                if !tracks {
+                    continue;
+                }
+                if let Some(c) =
+                    grip.clearance_for_hand_pose(hand_tf.position_vec3(), hand_tf.rotation_quat())
+                {
+                    let c_mm = c * 1000.0;
+                    min_hand_entry_clearance_mm =
+                        Some(min_hand_entry_clearance_mm.map_or(c_mm, |m: f32| m.min(c_mm)));
+                }
+            }
 
             let gp = ground_penetration_mm(&vol, 0.0);
             if gp > max_ground_pen_mm {
@@ -1668,6 +1728,12 @@ fn audit_single_pair(
     if rom_violation_count > 0 {
         issues.push(format!("{rom_violation_count} joint ROM violation(s)"));
     }
+    if let Some(c) = min_hand_entry_clearance_mm.filter(|c| *c < 0.0) {
+        issues.push(format!(
+            "hand holding the probe reaches {:.1} mm past the opening's entry plane",
+            -c
+        ));
+    }
 
     let mut flagged_ticks = Vec::new();
     let mut keyframes = sampled_frames;
@@ -1710,6 +1776,8 @@ fn audit_single_pair(
         flagged_ticks,
         keyframes,
         issues,
+        min_hand_to_entry_clearance_mm: min_hand_entry_clearance_mm,
+        hand_clearance_depth_clamped,
     }
 }
 
@@ -1780,6 +1848,10 @@ pub fn audit_scene(
         worst_foot_skate_mm_s: worst(|p| p.max_foot_skate_mm_s),
         total_pole_flips: pairs.iter().map(|p| p.pole_flips).sum(),
         total_rom_violations: pairs.iter().map(|p| p.rom_violation_count).sum(),
+        min_hand_to_entry_clearance_mm: pairs
+            .iter()
+            .filter_map(|p| p.min_hand_to_entry_clearance_mm)
+            .reduce(f32::min),
         pairs,
     }
 }
@@ -3124,6 +3196,14 @@ contact_rules = [
                         pair.max_angular_velocity_deg_s,
                         pair.max_foot_skate_mm_s,
                     );
+                }
+                // tonic-care's medicine bottle is a held probe: the hand holding it must stay in
+                // front of the mouth on every build (solved pose, not just the commanded one).
+                if name == "tonic-care" {
+                    let c = scene
+                        .min_hand_to_entry_clearance_mm
+                        .expect("tonic-care: held bottle clearance measured");
+                    assert!(c >= 0.0, "{name}: hand {:.1} mm past the mouth entry", -c);
                 }
             }
         }

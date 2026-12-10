@@ -122,7 +122,9 @@ Symptoms seen while authoring packs and verifying scenes in RDR2 Story Mode (`D1
 | `E1006` | Audit Error | `backlot-cli audit`: Planted foot skate violation. |
 | `E1007` | Audit Error | `backlot-cli audit`: Angular velocity spike or looping clip seam discontinuity. |
 | `I1000`–`I1002` | Audit Info | `backlot-cli audit`: Summary metrics, JSON report output, and 4-panel SVG contact sheet export status. |
+| `I1003` | Audit Info | `backlot-cli audit`: Minimum clearance (mm) the hand holding a corridor probe keeps in front of the opening's entry plane on the solved pose, and how many pairs had the probe depth capped for hand clearance. A negative clearance fails the pair ("hand holding the probe reaches … past the opening's entry plane"). |
 | `W0201` | Warning | Orphaned graph node unreachable from `entry_node` via `[[scenes.edges]]`. |
 | `W0202` | Warning | Non-standard `[blender]` convention (recommended: `coordinate_space = "z_up_rh"`, `forward_axis = "-Y"`). |
 | `W0205` | Warning | Override entry has an empty payload (no `clip_replacements`, `audio_cues`, `facial_expression`, or `camera_hint`). |
 | `W0206` | Warning | Bare `bone_mask` name collision across multiple loaded packs; qualify with `<pack.id>:<mask_name>`. |
+| `W0208` | Warning | A held prop (`grasp_archetype` socket with `prop_dimensions_m`) feeding a `corridor_align` contact is too short: even gripped as far toward its base as the prop allows, the hand would reach the opening before the contact's max depth, so the engine caps the depth at the free tip length minus a 15 mm standoff. Use a longer prop or a lower `max_depth_m`. |

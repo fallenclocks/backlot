@@ -90,6 +90,143 @@ pub struct SynthesizedGrasp {
     /// prop out of the palm. Zero when the pose was already clear or no explicit pose was given.
     /// Callers that attach the prop themselves add this to the pose they were given.
     pub palm_seat_shift_in_hand_m: [f32; 3],
+    /// How far the solved hand reaches along the prop axis, measured by forward kinematics of the
+    /// emitted digit pose, and how much of the prop is left free beyond it.
+    pub hand_extent: HandAxialExtent,
+}
+
+/// Capacity of [`HandAxialExtent::surface_points_in_hand_m`]: 5 digits x up to 5 joint spheres
+/// plus the palm pad samples.
+pub const HAND_SURFACE_SAMPLE_CAP: usize = 32;
+
+/// [`HandAxialExtent`] part tag for palm samples (digits are tagged `0` thumb .. `4` pinky).
+pub const HAND_PART_PALM: u8 = 5;
+
+/// Axial extent of a solved hand along the prop it holds.
+///
+/// Every hand surface sample is a sphere (joint centre plus the soft-tissue radius of the phalanx
+/// that ends there, or a palm skin point) in `SKEL_{L,R}_Hand` space, taken from the same digit
+/// forward kinematics the grasp solver uses, so it follows calibration and the solved curl.
+/// Distances along the prop are measured from the prop's base (`0`) toward its tip
+/// (`prop_length_m`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HandAxialExtent {
+    pub prop_length_m: f32,
+    /// Furthest any hand surface reaches toward the tip, from the base (m).
+    pub tipward_reach_from_base_m: f32,
+    /// Furthest any hand surface reaches toward the base, from the base (m). Negative when the
+    /// hand overhangs the base.
+    pub baseward_reach_from_base_m: f32,
+    /// Prop length left free beyond the hand's leading edge: `prop_length_m - tipward_reach`.
+    pub free_tip_length_m: f32,
+    /// Axial span `[min, max]` (from base) of the four fingers' joint centres, where they wrap.
+    pub finger_span_from_base_m: [f32; 2],
+    /// Part whose surface leads toward the tip (`0` thumb .. `4` pinky, [`HAND_PART_PALM`]).
+    pub leading_part: u8,
+    /// Grip station (from base) the palm was seated at, when the solver placed the prop.
+    pub grip_station_from_base_m: Option<f32>,
+    /// `[x, y, z, radius]` hand-surface spheres in `SKEL_{L,R}_Hand` space.
+    pub surface_points_in_hand_m: [[f32; 4]; HAND_SURFACE_SAMPLE_CAP],
+    pub surface_parts: [u8; HAND_SURFACE_SAMPLE_CAP],
+    pub surface_point_count: usize,
+}
+
+impl Default for HandAxialExtent {
+    fn default() -> Self {
+        Self {
+            prop_length_m: 0.0,
+            tipward_reach_from_base_m: 0.0,
+            baseward_reach_from_base_m: 0.0,
+            free_tip_length_m: 0.0,
+            finger_span_from_base_m: [0.0; 2],
+            leading_part: HAND_PART_PALM,
+            grip_station_from_base_m: None,
+            surface_points_in_hand_m: [[0.0; 4]; HAND_SURFACE_SAMPLE_CAP],
+            surface_parts: [HAND_PART_PALM; HAND_SURFACE_SAMPLE_CAP],
+            surface_point_count: 0,
+        }
+    }
+}
+
+impl HandAxialExtent {
+    fn push_sample(&mut self, p: Vec3, radius_m: f32, part: u8) {
+        if self.surface_point_count < HAND_SURFACE_SAMPLE_CAP && p.is_finite() {
+            let i = self.surface_point_count;
+            self.surface_points_in_hand_m[i] = [p.x, p.y, p.z, radius_m.max(0.0)];
+            self.surface_parts[i] = part;
+            self.surface_point_count += 1;
+        }
+    }
+
+    /// Hand-surface spheres `(centre_in_hand, radius_m, part)`.
+    pub fn samples(&self) -> impl Iterator<Item = (Vec3, f32, u8)> + '_ {
+        self.surface_points_in_hand_m[..self.surface_point_count]
+            .iter()
+            .zip(self.surface_parts.iter())
+            .map(|(s, &part)| (Vec3::new(s[0], s[1], s[2]), s[3], part))
+    }
+
+    /// Largest `(p . dir) + radius` over the hand surface, for a unit `dir_in_hand` in
+    /// `SKEL_{L,R}_Hand` space (how far the hand reaches along `dir`). `-inf` when empty.
+    pub fn max_reach_along(&self, dir_in_hand: Vec3) -> f32 {
+        self.samples()
+            .map(|(p, r, _)| p.dot(dir_in_hand) + r)
+            .fold(f32::NEG_INFINITY, f32::max)
+    }
+
+    /// Measure the hand's samples against a prop whose base sits at `base_in_hand` with unit
+    /// `axis_in_hand` pointing to the tip.
+    fn measure_along_prop(&mut self, base_in_hand: Vec3, axis_in_hand: Vec3, length_m: f32) {
+        let mut tipward = f32::NEG_INFINITY;
+        let mut baseward = f32::INFINITY;
+        let mut finger_lo = f32::INFINITY;
+        let mut finger_hi = f32::NEG_INFINITY;
+        let mut leading = HAND_PART_PALM;
+        for (p, r, part) in self.samples() {
+            let s = (p - base_in_hand).dot(axis_in_hand);
+            if s + r > tipward {
+                tipward = s + r;
+                leading = part;
+            }
+            baseward = baseward.min(s - r);
+            if (1..=4).contains(&part) {
+                finger_lo = finger_lo.min(s);
+                finger_hi = finger_hi.max(s);
+            }
+        }
+        if !tipward.is_finite() {
+            tipward = 0.0;
+            baseward = 0.0;
+        }
+        if !finger_lo.is_finite() {
+            finger_lo = tipward;
+            finger_hi = tipward;
+        }
+        self.prop_length_m = length_m;
+        self.tipward_reach_from_base_m = tipward;
+        self.baseward_reach_from_base_m = baseward;
+        self.free_tip_length_m = length_m - tipward;
+        self.finger_span_from_base_m = [finger_lo, finger_hi];
+        self.leading_part = leading;
+    }
+}
+
+/// Joint-centre spheres of one digit collected during forward kinematics.
+#[derive(Debug, Clone, Copy, Default)]
+struct DigitSurfaceSamples {
+    points: [Vec3; 5],
+    radii: [f32; 5],
+    count: usize,
+}
+
+impl DigitSurfaceSamples {
+    fn push(&mut self, p: Vec3, radius_m: f32) {
+        if self.count < self.points.len() {
+            self.points[self.count] = p;
+            self.radii[self.count] = radius_m;
+            self.count += 1;
+        }
+    }
 }
 
 pub use backlot_bridge::{CalibratedDigitRest, CalibratedHandGeometry};
@@ -690,6 +827,7 @@ fn eval_digit_fk_angles(
     joint_angles: &[f32; 4],
     sdf: &HandLocalPropSdf,
     skip_proximal_mid: bool,
+    mut surface_out: Option<&mut DigitSurfaceSamples>,
 ) -> (f32, [Quat; 4], [f32; 4]) {
     let mut local_quats = [Quat::IDENTITY; 4];
     let mut seg_clearances = [f32::INFINITY; 4];
@@ -699,6 +837,10 @@ fn eval_digit_fk_angles(
         spec.base_pos_l.y,
         spec.base_pos_l.z,
     ) * scale;
+    if let Some(out) = surface_out.as_deref_mut() {
+        // Thumb CMC / finger MCP knuckle carries the proximal phalanx's soft tissue.
+        out.push(pos, spec.phalanx_radii_m[0] * scale);
+    }
 
     let mut min_clearance = f32::INFINITY;
     // Check base clearance only for the movable thumb CMC (`digit_idx == 0`), not for fixed
@@ -768,6 +910,9 @@ fn eval_digit_fk_angles(
         };
         seg_clearances[k] = seg_clearances[k].min(seg_c);
         min_clearance = min_clearance.min(seg_c);
+        if let Some(out) = surface_out.as_deref_mut() {
+            out.push(next_pos, phalanx_r);
+        }
         pos = next_pos;
     }
 
@@ -802,6 +947,7 @@ fn eval_digit_fk_clearance(
         &joint_angles,
         sdf,
         skip_proximal_mid,
+        None,
     );
     (min_c, quats)
 }
@@ -859,6 +1005,7 @@ fn refine_digit_distal_wrap(
                 &probe,
                 sdf,
                 skip_proximal_mid,
+                None,
             );
             segs[j..num_bones]
                 .iter()
@@ -1444,6 +1591,7 @@ pub fn synthesize_grasp_with_station(
     // Tiny surface contact tolerance: stops phalanx skin cleanly on the prop surface
     // (`SDF - phalanx_r >= -0.0004 m`, strictly guaranteeing `SDF >= -0.001 m`!).
     let target_clearance_m = 0.0002 * scale;
+    let mut hand_extent = HandAxialExtent::default();
 
     for (digit_idx, out_curl_deg) in finger_curls_deg.iter_mut().enumerate() {
         let spec = resolve_digit_spec(digit_idx, calibrated_hand);
@@ -1537,6 +1685,7 @@ pub fn synthesize_grasp_with_station(
             );
         }
 
+        let mut digit_surface = DigitSurfaceSamples::default();
         let (final_clearance_m, local_quats, _) = eval_digit_fk_angles(
             digit_idx,
             &spec,
@@ -1547,7 +1696,15 @@ pub fn synthesize_grasp_with_station(
             &joint_angles,
             &sdf,
             explicit_pose.is_some(),
+            Some(&mut digit_surface),
         );
+        for i in 0..digit_surface.count {
+            hand_extent.push_sample(
+                digit_surface.points[i],
+                digit_surface.radii[i],
+                digit_idx as u8,
+            );
+        }
         let pen_m = (-final_clearance_m).max(0.0);
         if pen_m > max_penetration_m {
             max_penetration_m = pen_m;
@@ -1577,6 +1734,26 @@ pub fn synthesize_grasp_with_station(
         }
     }
 
+    // 4. Palm skin pad (the same samples the palm seat clears) closes the hand surface between
+    //    the knuckles and the wrist crease.
+    let palm_z = PALM_VENTRAL_SKIN_Z_M * scale;
+    for x in PALM_SEAT_SAMPLE_X_M {
+        for y in PALM_SEAT_SAMPLE_Y_M {
+            hand_extent.push_sample(
+                Vec3::new(x * side_sign * scale, y * scale, palm_z),
+                0.0,
+                HAND_PART_PALM,
+            );
+        }
+    }
+    let prop_axis_in_hand =
+        (prop_rot_in_hand * params.principal_axis_local).normalize_or(Vec3::NEG_Y);
+    let prop_base_in_hand = prop_centroid_in_hand - prop_axis_in_hand * (0.5 * params.length_m);
+    hand_extent.measure_along_prop(prop_base_in_hand, prop_axis_in_hand, params.length_m);
+    hand_extent.grip_station_from_base_m = explicit_pose
+        .is_none()
+        .then_some(axial_shift_m + 0.5 * params.length_m);
+
     let prop_centroid_in_socket = inv_ph_rot * (prop_centroid_in_hand - ph_pos_in_hand);
     SynthesizedGrasp {
         prop_offset_in_socket_m: prop_origin_in_socket.to_array(),
@@ -1591,6 +1768,211 @@ pub fn synthesize_grasp_with_station(
         max_finger_penetration_mm: max_penetration_m * 1000.0,
         finger_curls_deg,
         palm_seat_shift_in_hand_m: palm_seat_shift_in_hand.to_array(),
+        hand_extent,
+    }
+}
+
+/// What an insertion contact demands of the hand holding its probe.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InsertionClearanceDemand {
+    /// Contact minimum insertion depth (m).
+    pub min_depth_m: f32,
+    /// Contact maximum insertion depth after the engine's own limits (authored depth, parent
+    /// scale, radius shoulder stop), in meters.
+    pub max_depth_m: f32,
+    /// Clearance the hand's leading edge must keep in front of the entry plane (m).
+    pub standoff_m: f32,
+}
+
+/// Grasp chosen for a held probe so the hand stays clear of the opening it feeds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InsertionGripPlan {
+    pub grasp: SynthesizedGrasp,
+    /// Authored (or archetype default) grip station, as a fraction of prop length from the base.
+    pub preferred_station_fraction: Option<f32>,
+    /// Station the plan seats the prop at (`None` for an explicitly authored prop pose).
+    pub station_fraction: Option<f32>,
+    pub min_depth_m: f32,
+    /// Depth the contact asked for (after the engine's own limits).
+    pub requested_max_depth_m: f32,
+    /// Depth the contact may reach with this grasp (`<= requested_max_depth_m`).
+    pub effective_max_depth_m: f32,
+    pub standoff_m: f32,
+    pub station_moved: bool,
+    /// `true` when the prop is too short to keep the hand clear at the requested depth, so the
+    /// depth was reduced to `free tip length - standoff`.
+    pub depth_clamped: bool,
+}
+
+impl InsertionGripPlan {
+    /// Signed distance from the hand's leading edge to the entry plane along the prop axis when
+    /// the tip sits at `effective_max_depth_m` (positive = in front of the opening).
+    pub fn hand_to_entry_clearance_at_max_depth_m(&self) -> f32 {
+        self.grasp.hand_extent.free_tip_length_m - self.effective_max_depth_m
+    }
+}
+
+/// Whether the fingers can wrap the prop at the grasp's station: across the four fingers' wrap
+/// span the radius profile may not step by more than a fingertip's soft-tissue radius from the
+/// radius at the station, or one finger rides on a shoulder/step instead of closing on the barrel.
+fn grip_wrap_is_valid(grasp: &SynthesizedGrasp, radii_base_to_tip: &[f32], scale: f32) -> bool {
+    let ext = &grasp.hand_extent;
+    let len = ext.prop_length_m.max(1e-4);
+    if radii_base_to_tip.len() < 2 {
+        return true;
+    }
+    let Some(station) = ext.grip_station_from_base_m else {
+        return true;
+    };
+    let fallback = radii_base_to_tip.iter().copied().fold(0.0_f32, f32::max);
+    let r_station = sample_tapered_radius_base_to_tip(radii_base_to_tip, station / len, fallback);
+    let tol = DIGIT_SPECS
+        .iter()
+        .flat_map(|d| d.phalanx_radii_m.iter().copied())
+        .filter(|r| *r > 0.0)
+        .fold(f32::INFINITY, f32::min)
+        * scale;
+    let [lo, hi] = ext.finger_span_from_base_m;
+    (0..=8).all(|i| {
+        let s = lo + (hi - lo) * (i as f32 / 8.0);
+        let r = sample_tapered_radius_base_to_tip(radii_base_to_tip, s / len, fallback);
+        (r - r_station).abs() <= tol + 1e-5
+    })
+}
+
+/// Plan the grasp of a prop that is the probe of an insertion contact.
+///
+/// The hand's leading edge (see [`HandAxialExtent`]) must stay `demand.standoff_m` in front of
+/// the entry plane when the tip is at `demand.max_depth_m`, i.e.
+/// `free tip length >= max depth + standoff`. In order:
+///
+/// 1. The authored `grip_station_fraction` (or the archetype default) is a preference: when it
+///    leaves too little prop free, the station slides toward the base, as far as the hand stays
+///    fully on the prop and the fingers' wrap span stays on a uniform section of the radius
+///    profile.
+/// 2. If even the base-most valid station leaves too little free (or the pose is explicitly
+///    authored and cannot slide), the contact's effective max depth is clamped to
+///    `free tip length - standoff`, never below `demand.min_depth_m`.
+///
+/// Deterministic in its inputs, so a caller can decide it once per contact engagement.
+pub fn plan_grasp_for_insertion(
+    req: &GraspRequest,
+    explicit_prop_pose_in_hand: Option<([f32; 3], Quat)>,
+    segment_radii_base_to_tip_m: &[f32],
+    calibrated_hand: Option<&CalibratedHandGeometry>,
+    grip_station_fraction: Option<f32>,
+    tip_station_m: Option<f32>,
+    demand: InsertionClearanceDemand,
+) -> InsertionGripPlan {
+    const EPS_M: f32 = 1e-4;
+    let params = sanitize_grasp_params(req);
+    let len = params.length_m;
+    let synth = |fraction: f32| {
+        synthesize_grasp_with_station(
+            req,
+            explicit_prop_pose_in_hand,
+            segment_radii_base_to_tip_m,
+            calibrated_hand,
+            Some(fraction),
+            tip_station_m,
+        )
+    };
+
+    let min_depth_m = if demand.min_depth_m.is_finite() {
+        demand.min_depth_m.max(0.0)
+    } else {
+        0.0
+    };
+    let requested_max_depth_m = if demand.max_depth_m.is_finite() {
+        demand.max_depth_m.max(min_depth_m)
+    } else {
+        min_depth_m
+    };
+    let standoff_m = if demand.standoff_m.is_finite() {
+        demand.standoff_m.max(0.0)
+    } else {
+        0.0
+    };
+    let need_free_m = requested_max_depth_m + standoff_m;
+
+    let explicit = explicit_prop_pose_in_hand.is_some();
+    let preferred_fraction = grip_station_fraction
+        .filter(|v| v.is_finite())
+        .map(|f| f.clamp(0.0, 1.0))
+        .unwrap_or_else(|| {
+            let (_, shift) = archetype_axis_and_shift(req.archetype, params.side_sign, len);
+            (0.5 + shift / len.max(1e-4)).clamp(0.0, 1.0)
+        });
+    let mut grasp = if explicit {
+        synthesize_grasp_with_station(
+            req,
+            explicit_prop_pose_in_hand,
+            segment_radii_base_to_tip_m,
+            calibrated_hand,
+            grip_station_fraction,
+            tip_station_m,
+        )
+    } else {
+        synth(preferred_fraction)
+    };
+    let mut station_m = preferred_fraction * len;
+    let mut station_moved = false;
+
+    if !explicit {
+        // Sliding the station by `d` slides the whole hand by `d` along a uniform section, so
+        // step by the deficit (bounded by the hand's room to the base) and re-solve the fingers.
+        for _ in 0..8 {
+            let ext = grasp.hand_extent;
+            let deficit = need_free_m - ext.free_tip_length_m;
+            let room = ext.baseward_reach_from_base_m;
+            if deficit <= EPS_M || room <= EPS_M {
+                break;
+            }
+            let mut step = deficit.min(room);
+            let mut accepted = None;
+            for _ in 0..5 {
+                let candidate_m = station_m - step;
+                if candidate_m < 0.0 {
+                    step *= 0.5;
+                    continue;
+                }
+                let candidate = synth(candidate_m / len);
+                let on_prop = candidate.hand_extent.baseward_reach_from_base_m >= -EPS_M;
+                if on_prop
+                    && grip_wrap_is_valid(&candidate, segment_radii_base_to_tip_m, params.scale)
+                {
+                    accepted = Some((candidate_m, candidate));
+                    break;
+                }
+                step *= 0.5;
+            }
+            let Some((candidate_m, candidate)) = accepted else {
+                break;
+            };
+            station_m = candidate_m;
+            grasp = candidate;
+            station_moved = true;
+        }
+    }
+
+    let free_m = grasp.hand_extent.free_tip_length_m;
+    let mut effective_max_depth_m = requested_max_depth_m;
+    let mut depth_clamped = false;
+    if free_m - standoff_m < requested_max_depth_m - EPS_M {
+        effective_max_depth_m = (free_m - standoff_m).max(min_depth_m);
+        depth_clamped = true;
+    }
+
+    InsertionGripPlan {
+        grasp,
+        preferred_station_fraction: (!explicit).then_some(preferred_fraction),
+        station_fraction: (!explicit).then_some(station_m / len.max(1e-4)),
+        min_depth_m,
+        requested_max_depth_m,
+        effective_max_depth_m,
+        standoff_m,
+        station_moved,
+        depth_clamped,
     }
 }
 
@@ -1925,6 +2307,411 @@ mod tests {
             [-0.036, -0.036, -0.042],
             [0.036, 0.036, 0.042],
         )
+    }
+
+    /// Independent forward kinematics of the EMITTED finger pose: rebuild every digit chain from
+    /// the `finger_overrides` quaternions and the digit rest geometry, returning hand-surface
+    /// spheres `(centre_in_hand, radius)` (knuckles, every phalanx end, palm pad).
+    fn fk_emitted_hand_surface(
+        out: &SynthesizedGrasp,
+        side: HandSide,
+        four_phalanx: bool,
+        calibrated: Option<&CalibratedHandGeometry>,
+    ) -> Vec<(Vec3, f32)> {
+        let side_sign = if side == HandSide::Left { 1.0 } else { -1.0 };
+        let mirror = |v: Vec3| Vec3::new(v.x * side_sign, v.y, v.z);
+        let mut spheres = Vec::new();
+        for digit in 0..5 {
+            let spec = resolve_digit_spec(digit, calibrated);
+            let n = if digit == 0 || !four_phalanx { 3 } else { 4 };
+            let ids = if side == HandSide::Left { spec.bone_ids_l } else { spec.bone_ids_r };
+            let mut pos = mirror(spec.base_pos_l);
+            spheres.push((pos, spec.phalanx_radii_m[0]));
+            let mut accum = Quat::IDENTITY;
+            for (k, &bone) in ids.iter().enumerate().take(n) {
+                let q = out
+                    .finger_overrides
+                    .iter()
+                    .find(|o| o.bone_id == bone)
+                    .and_then(|o| o.local_rotation)
+                    .map_or(Quat::IDENTITY, Quat::from_array);
+                accum = (accum * q).normalize();
+                let (seg, r) = match (digit, n, k) {
+                    (1..=4, 4, 0) => continue,
+                    (1..=4, 4, 1) => (spec.seg_vecs_l[0], spec.phalanx_radii_m[0]),
+                    (1..=4, 4, 2) => (spec.seg_vecs_l[1], spec.phalanx_radii_m[1]),
+                    (1..=4, _, 2) | (1..=4, 4, 3) => {
+                        (spec.seg_vecs_l[2] + spec.seg_vecs_l[3], spec.phalanx_radii_m[2])
+                    }
+                    _ => (spec.seg_vecs_l[k], spec.phalanx_radii_m[k]),
+                };
+                pos += accum * mirror(seg);
+                spheres.push((pos, r));
+            }
+        }
+        for x in PALM_SEAT_SAMPLE_X_M {
+            for y in PALM_SEAT_SAMPLE_Y_M {
+                spheres.push((Vec3::new(x * side_sign, y, PALM_VENTRAL_SKIN_Z_M), 0.0));
+            }
+        }
+        spheres
+    }
+
+    /// `(base_in_hand, unit axis toward tip, length)` of the held prop.
+    fn prop_axis_in_hand(out: &SynthesizedGrasp, prop: &PropGeometry) -> (Vec3, Vec3, f32) {
+        let axis = (out.prop_rot_in_hand * Vec3::from_array(prop.principal_axis_local)).normalize();
+        let len = prop.length_m;
+        (Vec3::from_array(out.prop_centroid_in_hand_m) - axis * (0.5 * len), axis, len)
+    }
+
+    /// Leading edge (from the prop base) of the emitted hand pose, measured independently.
+    fn emitted_leading_edge_m(
+        out: &SynthesizedGrasp,
+        req: &GraspRequest,
+        calibrated: Option<&CalibratedHandGeometry>,
+    ) -> f32 {
+        let (base, axis, _) = prop_axis_in_hand(out, &req.prop);
+        fk_emitted_hand_surface(out, req.side, req.has_four_phalanx_fingers, calibrated)
+            .into_iter()
+            .map(|(p, r)| (p - base).dot(axis) + r)
+            .fold(f32::NEG_INFINITY, f32::max)
+    }
+
+    /// Short thick (mug), long thin (rod) and tapered (bottle: barrel -> shoulder -> neck) props.
+    fn extent_test_props() -> [(&'static str, PropGeometry, Vec<f32>); 3] {
+        [
+            ("short_thick", sample_wide_cylinder_prop(), Vec::new()),
+            (
+                "long_thin",
+                PropGeometry::from_min_max("rod", 1, [-0.012, -0.012, -0.15], [0.012, 0.012, 0.15]),
+                Vec::new(),
+            ),
+            (
+                "tapered",
+                PropGeometry::from_min_max("bottle", 2, [-0.034, -0.033, 0.0], [0.034, 0.033, 0.218]),
+                vec![0.034, 0.034, 0.034, 0.034, 0.034, 0.034, 0.012, 0.012],
+            ),
+        ]
+    }
+
+    #[test]
+    fn hand_extent_matches_emitted_finger_fk_for_both_hands_and_three_prop_shapes() {
+        for (name, prop, radii) in extent_test_props() {
+            let mut per_side = Vec::new();
+            for side in [HandSide::Left, HandSide::Right] {
+                let req = GraspRequest {
+                    side,
+                    archetype: GraspArchetype::CylinderWrap,
+                    prop: prop.clone(),
+                    hand_scale: 1.0,
+                    grip_pressure: 0.78,
+                    has_four_phalanx_fingers: true,
+                };
+                let out = synthesize_grasp_with_station(&req, None, &radii, None, Some(0.42), None);
+                let ext = out.hand_extent;
+                let len = prop.length_m;
+
+                // 1. The measurement is the forward kinematics of the pose actually emitted.
+                let fk_lead = emitted_leading_edge_m(&out, &req, None);
+                assert!(
+                    (ext.tipward_reach_from_base_m - fk_lead).abs() < 5e-4,
+                    "{name} {side:?}: measured leading edge {:.1} mm != emitted-pose FK {:.1} mm",
+                    ext.tipward_reach_from_base_m * 1000.0,
+                    fk_lead * 1000.0
+                );
+                assert!((ext.free_tip_length_m - (len - fk_lead)).abs() < 5e-4);
+                assert!((ext.prop_length_m - len).abs() < 1e-6);
+
+                // 2. Hand-computed floor: the index MCP knuckle does not move with curl. The
+                //    cylinder axis runs along hand `-Y` through the grasp centre at `y = -6 mm`, so
+                //    the knuckle (`y = -26 mm`, 8.5 mm soft tissue) sits 28.5 mm tip-ward of the
+                //    station, and nothing of the hand can lead by less.
+                let station = ext.grip_station_from_base_m.expect("procedural seat has a station");
+                assert!((station - 0.42 * len).abs() < 1e-5, "{name}: station {station}");
+                assert!(
+                    ext.tipward_reach_from_base_m >= station + 0.0285 - 5e-4,
+                    "{name} {side:?}: leading edge {:.1} mm is behind the index knuckle {:.1} mm",
+                    ext.tipward_reach_from_base_m * 1000.0,
+                    (station + 0.0285) * 1000.0
+                );
+                // ...and the pinky side of the palm reaches base-ward of the station.
+                assert!(ext.baseward_reach_from_base_m < station - 0.030);
+                assert!(ext.finger_span_from_base_m[0] < ext.finger_span_from_base_m[1]);
+                per_side.push(ext);
+            }
+            // 3. Left and right hands mirror exactly along the prop.
+            let (l, r) = (per_side[0], per_side[1]);
+            assert!((l.tipward_reach_from_base_m - r.tipward_reach_from_base_m).abs() < 5e-4);
+            assert!((l.baseward_reach_from_base_m - r.baseward_reach_from_base_m).abs() < 5e-4);
+            assert_eq!(l.leading_part, r.leading_part);
+        }
+    }
+
+    #[test]
+    fn hand_extent_on_the_medicine_bottle_is_led_by_the_thumb_and_leaves_56mm_free() {
+        // 218 mm bottle gripped at 0.42 (91.6 mm from the base): the thumb lying along the barrel
+        // leads (~162 mm from the base); the index finger edge is ~124 mm.
+        let prop =
+            PropGeometry::from_min_max("bottle", 2, [-0.034, -0.033, 0.0], [0.034, 0.033, 0.218]);
+        let radii = [0.034, 0.034, 0.034, 0.034, 0.034, 0.034, 0.012, 0.012];
+        for side in [HandSide::Left, HandSide::Right] {
+            let req = GraspRequest {
+                side,
+                archetype: GraspArchetype::CylinderWrap,
+                prop: prop.clone(),
+                hand_scale: 1.0,
+                grip_pressure: 0.78,
+                has_four_phalanx_fingers: true,
+            };
+            let out = synthesize_grasp_with_station(&req, None, &radii, None, Some(0.42), None);
+            let ext = out.hand_extent;
+            assert_eq!(ext.leading_part, 0, "{side:?}: thumb must lead");
+            assert!((ext.tipward_reach_from_base_m - 0.162).abs() < 0.004, "{ext:?}");
+            assert!((ext.free_tip_length_m - 0.056).abs() < 0.004, "{ext:?}");
+            let (base, axis, _) = prop_axis_in_hand(&out, &prop);
+            let index_lead = ext
+                .samples()
+                .filter(|&(_, _, part)| part == 1)
+                .map(|(p, r, _)| (p - base).dot(axis) + r)
+                .fold(f32::NEG_INFINITY, f32::max);
+            assert!((index_lead - 0.124).abs() < 0.004, "index edge {index_lead}");
+        }
+    }
+
+    fn bottle_prop(len: f32) -> (PropGeometry, Vec<f32>) {
+        // Barrel 34 mm -> neck 12 mm over the last ~2/7 of the length.
+        (
+            PropGeometry::from_min_max("bottle", 2, [-0.034, -0.033, 0.0], [0.034, 0.033, len]),
+            vec![0.034, 0.034, 0.034, 0.034, 0.034, 0.034, 0.012, 0.012],
+        )
+    }
+
+    /// Assert, from independent FK of the emitted finger pose, that the hand's leading edge stays
+    /// `standoff` in front of the entry plane when the tip is at the plan's effective max depth.
+    fn assert_hand_clears_entry(
+        plan: &InsertionGripPlan,
+        req: &GraspRequest,
+        label: &str,
+    ) -> f32 {
+        let lead = emitted_leading_edge_m(&plan.grasp, req, None);
+        let len = req.prop.length_m;
+        let entry_plane = len - plan.effective_max_depth_m;
+        assert!(
+            lead + plan.standoff_m <= entry_plane + 5e-4,
+            "{label}: leading edge {:.1} mm + standoff {:.1} mm passes the entry plane {:.1} mm \
+             (depth {:.1} mm)",
+            lead * 1000.0,
+            plan.standoff_m * 1000.0,
+            entry_plane * 1000.0,
+            plan.effective_max_depth_m * 1000.0
+        );
+        entry_plane - lead
+    }
+
+    #[test]
+    fn insertion_plan_keeps_the_hand_clear_of_the_entry_plane_for_any_prop_hand_and_depth() {
+        let standoff = 0.015;
+        // (label, prop length, expect depth clamp at 65 mm)
+        let cases = [("bottle_218", 0.218, false), ("rod_300", 0.300, false), ("vial_150", 0.150, true)];
+        for (label, len, clamps_deep) in cases {
+            let (prop, radii) = if label.starts_with("rod") {
+                (
+                    PropGeometry::from_min_max("rod", 1, [-0.012, -0.012, 0.0], [0.012, 0.012, len]),
+                    Vec::new(),
+                )
+            } else {
+                bottle_prop(len)
+            };
+            for side in [HandSide::Left, HandSide::Right] {
+                let req = GraspRequest {
+                    side,
+                    archetype: GraspArchetype::CylinderWrap,
+                    prop: prop.clone(),
+                    hand_scale: 1.0,
+                    grip_pressure: 0.78,
+                    has_four_phalanx_fingers: true,
+                };
+                for depth in [0.035_f32, 0.065] {
+                    let demand = InsertionClearanceDemand {
+                        min_depth_m: 0.0,
+                        max_depth_m: depth,
+                        standoff_m: standoff,
+                    };
+                    let plan =
+                        plan_grasp_for_insertion(&req, None, &radii, None, Some(0.42), None, demand);
+                    let tag = format!("{label} {side:?} depth {depth}");
+                    let clearance = assert_hand_clears_entry(&plan, &req, &tag);
+                    assert!(plan.effective_max_depth_m <= depth + 1e-6, "{tag}");
+                    assert!(plan.effective_max_depth_m >= plan.min_depth_m, "{tag}");
+                    // The hand never leaves the prop.
+                    assert!(plan.grasp.hand_extent.baseward_reach_from_base_m >= -1e-3, "{tag}");
+                    // The station only ever slides base-ward from the authored preference.
+                    let station = plan.station_fraction.unwrap();
+                    assert!(station <= 0.42 + 1e-5, "{tag}: station {station}");
+                    if plan.depth_clamped {
+                        assert!(
+                            (clearance - plan.standoff_m).abs() < 1e-3,
+                            "{tag}: a clamped plan stops exactly at the standoff, got {clearance}"
+                        );
+                    } else {
+                        assert!((plan.effective_max_depth_m - depth).abs() < 1e-6, "{tag}");
+                    }
+                    if depth > 0.06 {
+                        assert_eq!(plan.depth_clamped, clamps_deep, "{tag}: {plan:?}");
+                    }
+                }
+            }
+        }
+
+        // A prop the hand covers almost entirely cannot be kept clear at any depth: the depth
+        // falls to the contact minimum and the plan says so.
+        let (prop, radii) = bottle_prop(0.120);
+        let req = GraspRequest {
+            side: HandSide::Right,
+            archetype: GraspArchetype::CylinderWrap,
+            prop,
+            hand_scale: 1.0,
+            grip_pressure: 0.78,
+            has_four_phalanx_fingers: true,
+        };
+        let demand = InsertionClearanceDemand {
+            min_depth_m: 0.005,
+            max_depth_m: 0.065,
+            standoff_m: standoff,
+        };
+        let plan = plan_grasp_for_insertion(&req, None, &radii, None, Some(0.42), None, demand);
+        assert!(plan.depth_clamped);
+        assert!((plan.effective_max_depth_m - 0.005).abs() < 1e-6, "{plan:?}");
+        assert!(plan.hand_to_entry_clearance_at_max_depth_m() < plan.standoff_m);
+    }
+
+    #[test]
+    fn insertion_plan_slides_the_medicine_bottle_grip_base_ward_instead_of_the_hand_at_the_lips() {
+        let (prop, radii) = bottle_prop(0.218);
+        let demand = InsertionClearanceDemand {
+            min_depth_m: 0.0,
+            max_depth_m: 0.053,
+            standoff_m: 0.015,
+        };
+        for side in [HandSide::Left, HandSide::Right] {
+            let req = GraspRequest {
+                side,
+                archetype: GraspArchetype::CylinderWrap,
+                prop: prop.clone(),
+                hand_scale: 1.0,
+                grip_pressure: 0.78,
+                has_four_phalanx_fingers: true,
+            };
+            // The authored station alone puts the thumb 3 mm from the lips at the shoulder stop.
+            let authored = synthesize_grasp_with_station(&req, None, &radii, None, Some(0.42), None);
+            let authored_clear = 0.218 - 0.053 - emitted_leading_edge_m(&authored, &req, None);
+            assert!(authored_clear < 0.015, "authored grip already clear: {authored_clear}");
+
+            let plan = plan_grasp_for_insertion(&req, None, &radii, None, Some(0.42), None, demand);
+            assert!(plan.station_moved && !plan.depth_clamped, "{plan:?}");
+            assert!((plan.effective_max_depth_m - 0.053).abs() < 1e-6);
+            let clearance = assert_hand_clears_entry(&plan, &req, &format!("{side:?}"));
+            assert!(clearance <= 0.015 + 0.002, "slides no further than needed: {clearance}");
+            // The fingers stay on the 34 mm barrel.
+            assert!(grip_wrap_is_valid(&plan.grasp, &radii, 1.0));
+            assert!(plan.grasp.max_finger_penetration_mm <= 1.0);
+        }
+    }
+
+    #[test]
+    fn insertion_plan_does_not_grip_across_a_taper_step() {
+        // Flask with a 12 mm stem at its base (0..43 mm), a flare to the 34 mm barrel at 87 mm and
+        // the barrel up to the 260 mm tip. Sliding far enough base-ward to clear 65 mm would put
+        // the fingers across the flare, so the station stops at the barrel and depth is clamped.
+        let prop =
+            PropGeometry::from_min_max("flask", 3, [-0.034, -0.033, 0.0], [0.034, 0.033, 0.26]);
+        let radii = [0.012, 0.012, 0.034, 0.034, 0.034, 0.034, 0.034];
+        let req = GraspRequest {
+            side: HandSide::Right,
+            archetype: GraspArchetype::CylinderWrap,
+            prop,
+            hand_scale: 1.0,
+            grip_pressure: 0.78,
+            has_four_phalanx_fingers: true,
+        };
+        let demand = InsertionClearanceDemand {
+            min_depth_m: 0.01,
+            max_depth_m: 0.065,
+            standoff_m: 0.015,
+        };
+        let plan = plan_grasp_for_insertion(&req, None, &radii, None, Some(0.6), None, demand);
+        assert!(grip_wrap_is_valid(&plan.grasp, &radii, 1.0), "{plan:?}");
+        assert!(plan.station_moved && plan.depth_clamped, "{plan:?}");
+        // The fingers stop short of the flare (>= 80 mm from the base, where r >= 32 mm).
+        assert!(plan.grasp.hand_extent.finger_span_from_base_m[0] > 0.075, "{plan:?}");
+        assert_hand_clears_entry(&plan, &req, "flask");
+    }
+
+    #[test]
+    fn insertion_plan_never_moves_an_authored_prop_pose_and_clamps_depth_instead() {
+        let (prop, radii) = bottle_prop(0.218);
+        let req = GraspRequest {
+            side: HandSide::Right,
+            archetype: GraspArchetype::CylinderWrap,
+            prop,
+            hand_scale: 1.0,
+            grip_pressure: 0.78,
+            has_four_phalanx_fingers: true,
+        };
+        let seated = synthesize_grasp_with_station(&req, None, &radii, None, Some(0.42), None);
+        let pose = (seated.prop_centroid_in_hand_m, seated.prop_rot_in_hand);
+        let demand = InsertionClearanceDemand {
+            min_depth_m: 0.0,
+            max_depth_m: 0.065,
+            standoff_m: 0.015,
+        };
+        let plan =
+            plan_grasp_for_insertion(&req, Some(pose), &radii, None, Some(0.42), None, demand);
+        assert!(!plan.station_moved && plan.station_fraction.is_none());
+        assert_eq!(plan.grasp.prop_centroid_in_hand_m, seated.prop_centroid_in_hand_m);
+        assert!(plan.depth_clamped);
+        assert_hand_clears_entry(&plan, &req, "explicit pose");
+    }
+
+    #[test]
+    fn hand_extent_follows_calibrated_hand_geometry() {
+        // A calibrated hand with a 20% longer thumb reaches further along the prop.
+        let prop =
+            PropGeometry::from_min_max("bottle", 2, [-0.034, -0.033, 0.0], [0.034, 0.033, 0.218]);
+        let radii = [0.034, 0.034, 0.034, 0.034, 0.034, 0.034, 0.012, 0.012];
+        let req = GraspRequest {
+            side: HandSide::Right,
+            archetype: GraspArchetype::CylinderWrap,
+            prop,
+            hand_scale: 1.0,
+            grip_pressure: 0.78,
+            has_four_phalanx_fingers: true,
+        };
+        let digit = |d: usize| {
+            let spec = DIGIT_SPECS[d];
+            let grow = if d == 0 { 1.2 } else { 1.0 };
+            CalibratedDigitRest {
+                base_pos_l: spec.base_pos_l.to_array(),
+                seg_vecs_l: spec.seg_vecs_l.map(|s| (s * grow).to_array()),
+                rest_splay_deg: spec.rest_splay_deg,
+            }
+        };
+        let cal = CalibratedHandGeometry {
+            digits: [digit(0), digit(1), digit(2), digit(3), digit(4)],
+            ph_socket_local_m: None,
+            ph_socket_rot_in_hand: None,
+        };
+        let plain = synthesize_grasp_with_station(&req, None, &radii, None, Some(0.42), None);
+        let longer = synthesize_grasp_with_station(&req, None, &radii, Some(&cal), Some(0.42), None);
+        let fk = emitted_leading_edge_m(&longer, &req, Some(&cal));
+        assert!((longer.hand_extent.tipward_reach_from_base_m - fk).abs() < 5e-4);
+        assert!(
+            longer.hand_extent.tipward_reach_from_base_m
+                > plain.hand_extent.tipward_reach_from_base_m + 0.005,
+            "calibrated longer thumb must lead further: {} vs {}",
+            longer.hand_extent.tipward_reach_from_base_m,
+            plain.hand_extent.tipward_reach_from_base_m
+        );
     }
 
     #[test]

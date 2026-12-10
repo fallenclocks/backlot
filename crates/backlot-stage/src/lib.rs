@@ -23,6 +23,7 @@ pub mod facial;
 pub mod first_person;
 pub mod garment;
 pub mod grasp;
+pub mod grip_clearance;
 pub mod grounding;
 pub mod ik;
 pub mod inertialize;
