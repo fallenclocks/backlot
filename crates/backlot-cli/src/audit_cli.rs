@@ -14,7 +14,7 @@ use backlot_stage::{
     OrientedEllipsoid, PackManifest, PenetrationSample, RomViolation,
 };
 
-use crate::diagnostics::{Diagnostic, DiagnosticReport, OutputFormat, Severity};
+use crate::diagnostics::{set_no_color, Diagnostic, DiagnosticReport, OutputFormat, Severity};
 
 /// Parsed configuration options for `backlot-cli audit`.
 #[derive(Debug, Clone)]
@@ -81,6 +81,9 @@ fn parse_audit_args(args: &[String]) -> Result<AuditCliOptions, Box<Diagnostic>>
                     hint: Some("Try `backlot-cli audit templates/sample-anim-pack --matrix fast`.".into()),
                 }));
             }
+            // Consumed by `cmd_audit` (the top-level clap flag cannot see it after the subcommand
+            // because `audit` captures its trailing arguments verbatim).
+            "--no-color" => i += 1,
             "--scene" | "--matrix" | "--profile" | "--out-report" | "--render-sheet"
             | "--format" => {
                 let Some(val) = args.get(i + 1) else {
@@ -1000,6 +1003,9 @@ pub fn execute_audit(options: &AuditCliOptions) -> AuditExecution {
 
 /// CLI entrypoint for `backlot-cli audit`.
 pub fn cmd_audit(args: &[String], format: OutputFormat) -> ExitCode {
+    if args.iter().any(|a| a == "--no-color") {
+        set_no_color(true);
+    }
     let options = match parse_audit_args(args) {
         Ok(opts) => opts,
         Err(diag) => {
@@ -2146,6 +2152,30 @@ mod tests {
             .join("../..")
             .canonicalize()
             .unwrap()
+    }
+
+    #[test]
+    fn audit_args_accept_no_color_flag_like_lint() {
+        let args: Vec<String> = ["some/pack", "--matrix", "fast", "--no-color"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let opts = parse_audit_args(&args).expect("--no-color must be accepted by audit");
+        assert_eq!(opts.target, PathBuf::from("some/pack"));
+        assert!(matches!(opts.matrix, AuditMatrixMode::Fast));
+
+        let before: Vec<String> = ["--no-color", "some/pack"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let opts = parse_audit_args(&before).expect("leading --no-color must be accepted");
+        assert_eq!(opts.target, PathBuf::from("some/pack"));
+
+        let bogus: Vec<String> = ["some/pack", "--no-colour"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert!(parse_audit_args(&bogus).is_err(), "unknown flags must still be rejected");
     }
 
     #[test]
