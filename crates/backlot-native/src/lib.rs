@@ -13430,6 +13430,10 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
         self.op_report.take()
     }
 
+    fn fiber_violations(&self) -> u64 {
+        self.fiber_violations
+    }
+
     fn capture_snapshot(&mut self, tick: TickId, out: &mut WorldSnapshot) {
         if !self.enforce_fiber_affinity() {
             out.clear_in_place();
