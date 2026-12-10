@@ -76,8 +76,13 @@ use crate::{
     },
     grasp::{
         build_prop_geometry_for_socket, clamp_authored_fingers_to_prop_sdf, finger_bone_hand_side,
-        has_authored_finger_tracks, synthesize_grasp_with_station,
-        synthesize_relaxed_hand_overrides, GraspRequest,
+        has_authored_finger_tracks, plan_grasp_for_insertion, synthesize_grasp_with_station,
+        synthesize_relaxed_hand_overrides, GraspRequest, InsertionGripPlan,
+    },
+    grip_clearance::{
+        corridor_parent_scale, corridor_probe_length_m, hand_entry_clearance_m,
+        insertion_demand_for_contact, measured_entry_surface_relief_m, probe_grip_fingerprint,
+        CorridorDepthContext, ProbeGripClearance, ProbeGripKey,
     },
     grounding::{
         compute_obstacle_avoidance_pole_bias, compute_posture_surface_support,
@@ -897,6 +902,9 @@ pub struct ActiveScene {
     /// Hand-space attach offset last sent for each held prop `(actor, prop_model_hash)` after the
     /// grasp solver seated it against the palm, so the correction is sent once, not every tick.
     seated_prop_offsets: BTreeMap<(EntityHandle, InternedId), [f32; 3]>,
+    /// Held-probe grasp plan per corridor engagement, decided once so the prop never slides in
+    /// the hand from tick to tick (see [`crate::grip_clearance`]).
+    probe_grip_plans: BTreeMap<ProbeGripKey, ProbeGripClearance>,
     leases: EntityLeaseRegistry,
     prev_bclip_times: BTreeMap<(EntityHandle, InternedId), f32>,
     grounding_states: BTreeMap<EntityHandle, ActorGroundingState>,
@@ -2221,6 +2229,18 @@ impl SceneRunner {
             .and_then(|s| s.corridor_selected_targets.get(&anchor_idx).cloned())
     }
 
+    /// Held-probe grasp plans (and their measured hand-to-entry clearance) for every corridor
+    /// contact engaged on `scene_id` so far.
+    pub fn probe_grip_clearances(
+        &self,
+        scene_id: SceneInstanceId,
+    ) -> Vec<(ProbeGripKey, ProbeGripClearance)> {
+        self.active
+            .get(&scene_id)
+            .map(|s| s.probe_grip_plans.iter().map(|(k, v)| (*k, *v)).collect())
+            .unwrap_or_default()
+    }
+
     pub fn active_scene_info(&self, id: SceneInstanceId) -> Option<ActiveSceneInfo> {
         let s = self.active.get(&id)?;
         Some(ActiveSceneInfo {
@@ -2508,6 +2528,7 @@ impl SceneRunner {
             &mut scene.spatial_graph_state,
             scene.instance_id,
             &mut scene.seated_prop_offsets,
+            &mut scene.probe_grip_plans,
             &scene.last_emitted_bclips,
             &scene.island_cache,
             None,
@@ -2926,6 +2947,7 @@ impl SceneRunner {
                 contact_friction_states: BTreeMap::new(),
                 com_pelvis_bias_xy: BTreeMap::new(),
                 seated_prop_offsets: BTreeMap::new(),
+                probe_grip_plans: BTreeMap::new(),
                 leases: EntityLeaseRegistry::new(),
                 prev_bclip_times: BTreeMap::new(),
                 grounding_states: BTreeMap::new(),
@@ -4096,6 +4118,7 @@ impl SceneRunner {
                 &mut scene.spatial_graph_state,
                 scene.instance_id,
                 &mut scene.seated_prop_offsets,
+                &mut scene.probe_grip_plans,
                 &scene.last_emitted_bclips,
                 &scene.island_cache,
                 Some(&pre_ik_hint),
@@ -5301,14 +5324,64 @@ impl SceneRunner {
                                 grip_pressure: 0.78,
                                 has_four_phalanx_fingers,
                             };
-                            let grasp_out = synthesize_grasp_with_station(
-                                &req,
-                                None,
-                                &grasp_radii,
-                                calibrated_hand,
-                                matched_socket.and_then(|s| s.grip_station_fraction),
-                                matched_socket.and_then(|s| s.tip_station_m),
-                            );
+                            // A prop that is the probe of a corridor contact is seated where its
+                            // holding hand stays clear of the opening (same plan as the corridor).
+                            let grasp_drives_tip = matched_socket.is_some_and(|s| {
+                                s.grasp_archetype.is_some()
+                                    && (measured_prop.is_some() || s.prop_dimensions_m.is_some())
+                                    && Vec3::from_array(s.offset_local).length_squared() < 1e-8
+                            });
+                            let probe_contact = node
+                                .into_iter()
+                                .filter(|_| grasp_drives_tip)
+                                .flat_map(|n| n.all_contact_anchors())
+                                .filter(|a| {
+                                    a.kind == ContactAnchorKind::CorridorAlign
+                                        && a.source_role == kf.role
+                                })
+                                .find(|a| {
+                                    a.source_bone
+                                        .as_deref()
+                                        .and_then(|name| {
+                                            snapshot.resolve_socket_for_actor(
+                                                pack_id,
+                                                name,
+                                                actor_profile,
+                                            )
+                                        })
+                                        .zip(matched_socket)
+                                        .is_some_and(|(s, m)| std::ptr::eq(s, m))
+                                });
+                            let planned = probe_contact.as_ref().and_then(|a| {
+                                let dst_h = *roles.get(&a.target_role)?;
+                                let dst_actor = world.actors.iter().find(|x| x.handle == dst_h)?;
+                                let (plan, _, _) = Self::plan_probe_grip_for_contact(
+                                    a,
+                                    Self::corridor_anchor_target(a, None),
+                                    pack_id,
+                                    snapshot,
+                                    world,
+                                    dst_actor,
+                                    actor_profiles.get(&dst_h).map(Arc::as_ref),
+                                    matched_socket,
+                                    measured_prop,
+                                    &req,
+                                    None,
+                                    &grasp_radii,
+                                    calibrated_hand,
+                                );
+                                Some(plan.grasp)
+                            });
+                            let grasp_out = planned.unwrap_or_else(|| {
+                                synthesize_grasp_with_station(
+                                    &req,
+                                    None,
+                                    &grasp_radii,
+                                    calibrated_hand,
+                                    matched_socket.and_then(|s| s.grip_station_fraction),
+                                    matched_socket.and_then(|s| s.tip_station_m),
+                                )
+                            });
                             let (final_off, final_rot) =
                                 if bone_id == PH_L_HAND || bone_id == PH_R_HAND {
                                     (grasp_out.prop_centroid_in_socket_m, grasp_out.prop_rot_in_socket)
@@ -8811,6 +8884,86 @@ impl SceneRunner {
         radii
     }
 
+    /// Target socket/bone a corridor anchor currently feeds: the arbitrated candidate when one
+    /// was selected, else the anchor's first candidate (allocation-free).
+    fn corridor_anchor_target<'a>(
+        anchor: &'a ContactAnchorSpec,
+        selected: Option<&'a str>,
+    ) -> &'a str {
+        selected
+            .or_else(|| {
+                anchor
+                    .target_bone
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                anchor
+                    .candidate_target_bones
+                    .iter()
+                    .map(|c| c.trim())
+                    .find(|c| !c.is_empty())
+            })
+            .unwrap_or("SKEL_Pelvis")
+    }
+
+    /// Plan the grasp of a held probe for corridor contact `anchor` feeding `target_name`, so the
+    /// hand's leading edge stays clear of the opening at the contact's deepest allowed insertion
+    /// ([`plan_grasp_for_insertion`]). Returns the plan, whether its standoff was measured on the
+    /// target, and the static-input fingerprint the plan stays valid for.
+    #[allow(clippy::too_many_arguments)]
+    fn plan_probe_grip_for_contact(
+        anchor: &ContactAnchorSpec,
+        target_name: &str,
+        pack_id: &str,
+        snapshot: &ManifestSnapshot,
+        world: &WorldSnapshot,
+        dst_actor: &ActorSnapshot,
+        dst_profile: Option<&ResolvedBodyProfile>,
+        probe_socket: Option<&SocketSpec>,
+        measured_prop: Option<&AttachedPropSnapshot>,
+        grasp_req: &GraspRequest,
+        explicit_prop_pose_in_hand: Option<([f32; 3], Quat)>,
+        grasp_radii: &[f32],
+        calibrated_hand: Option<&crate::grasp::CalibratedHandGeometry>,
+    ) -> (InsertionGripPlan, bool, [f32; 8]) {
+        let corridor_socket = snapshot.resolve_socket_for_actor(pack_id, target_name, dst_profile);
+        let ctx = CorridorDepthContext {
+            anchor,
+            corridor_socket,
+            runtime_opening_radius_m: dst_profile
+                .and_then(|p| p.resolve_runtime_socket(target_name))
+                .map(|rs| rs.opening_radius_m),
+            parent_scale: corridor_parent_scale(dst_actor.skeleton),
+            probe_radii_base_to_tip_m: grasp_radii,
+            probe_length_m: corridor_probe_length_m(measured_prop, probe_socket),
+        };
+        let relief = corridor_socket
+            .and_then(|s| s.anchor_landmark.as_deref())
+            .and_then(|lm| measured_entry_surface_relief_m(world, dst_actor, dst_profile, lm));
+        let (demand, standoff_measured) = insertion_demand_for_contact(&ctx, relief);
+        let plan = plan_grasp_for_insertion(
+            grasp_req,
+            explicit_prop_pose_in_hand,
+            grasp_radii,
+            calibrated_hand,
+            probe_socket.and_then(|s| s.grip_station_fraction),
+            probe_socket.and_then(|s| s.tip_station_m),
+            demand,
+        );
+        let fingerprint = probe_grip_fingerprint(
+            grasp_req.prop.length_m,
+            grasp_req.prop.radius_m,
+            grasp_req.side == HandSide::Right,
+            grasp_req.has_four_phalanx_fingers,
+            explicit_prop_pose_in_hand.is_some(),
+            anchor,
+            corridor_socket,
+        );
+        (plan, standoff_measured, fingerprint)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn emit_node_corridors(
         spec: &SceneSpec,
@@ -8860,6 +9013,7 @@ impl SceneRunner {
         spatial_graph_state: &mut SpatialGraphSceneState,
         scene_id: SceneInstanceId,
         seated_prop_offsets: &mut BTreeMap<(EntityHandle, InternedId), [f32; 3]>,
+        probe_grip_plans: &mut BTreeMap<ProbeGripKey, ProbeGripClearance>,
         last_emitted_bclips: &BTreeMap<(EntityHandle, InternedId), EmittedBclipLayer>,
         island_cache: &IslandTemporalCache,
         pre_ik_hint: Option<&MicroSolvePreIkHint>,
@@ -9101,7 +9255,18 @@ impl SceneRunner {
                     if let Some(dims) = s.prop_dimensions_m {
                         if Vec3::from_array(s.offset_local).length() < 1e-4 {
                             let prop_len = dims[0].max(dims[1]).max(dims[2]);
-                            let grip = s.grip_station_fraction.unwrap_or(0.42).clamp(0.0, 1.0);
+                            let planned_grip = probe_grip_plans
+                                .get(&(
+                                    src_h,
+                                    dst_h,
+                                    hash_canonical_str(src_name),
+                                    hash_canonical_str(dst_name),
+                                ))
+                                .and_then(|p| p.station_fraction);
+                            let grip = planned_grip
+                                .or(s.grip_station_fraction)
+                                .unwrap_or(0.42)
+                                .clamp(0.0, 1.0);
                             let raw_to_corr = corr_pos_0 - probe_pos_0;
                             let tip_dir = if raw_to_corr.dot(inward_0) > 0.0 {
                                 raw_to_corr.normalize_or(inward_0)
@@ -9519,14 +9684,78 @@ impl SceneRunner {
                     grip_pressure: 0.78,
                     has_four_phalanx_fingers,
                 };
-                let grasp_out = synthesize_grasp_with_station(
-                    &grasp_req,
-                    explicit_prop_pose_in_hand,
-                    &grasp_radii,
-                    calibrated_hand,
-                    probe_socket.and_then(|s| s.grip_station_fraction),
-                    probe_socket.and_then(|s| s.tip_station_m),
+                // Hand clearance: the grip station is planned once per contact engagement so the
+                // hand's leading edge stays in front of the opening at the deepest insertion the
+                // contact allows; each tick re-solves the fingers at that fixed station.
+                let grip_target = Self::corridor_anchor_target(
+                    &anchor,
+                    corridor_selected_targets.get(&anchor_idx).map(String::as_str),
                 );
+                let grip_key: ProbeGripKey = (
+                    src_h,
+                    dst_h,
+                    hash_canonical_str(src_name),
+                    hash_canonical_str(grip_target),
+                );
+                let grip_fingerprint = probe_grip_fingerprint(
+                    grasp_req.prop.length_m,
+                    grasp_req.prop.radius_m,
+                    side == HandSide::Right,
+                    has_four_phalanx_fingers,
+                    explicit_prop_pose_in_hand.is_some(),
+                    &anchor,
+                    snapshot.resolve_socket_for_actor(pack_id, grip_target, dst_profile),
+                );
+                // Only when the solved prop tip *is* the probe tip (no authored tip offset) does
+                // the grasp decide how much prop is in front of the hand.
+                let grasp_drives_tip = probe_socket.and_then(|s| s.grasp_archetype).is_some()
+                    && (measured_prop.is_some()
+                        || probe_socket.is_some_and(|s| s.prop_dimensions_m.is_some()))
+                    && Vec3::from_array(source_offset_local).length_squared() < 1e-8;
+                let cached_station = probe_grip_plans
+                    .get(&grip_key)
+                    .filter(|p| p.matches(&grip_fingerprint))
+                    .map(|p| p.station_fraction);
+                let grasp_out = if !grasp_drives_tip {
+                    synthesize_grasp_with_station(
+                        &grasp_req,
+                        explicit_prop_pose_in_hand,
+                        &grasp_radii,
+                        calibrated_hand,
+                        probe_socket.and_then(|s| s.grip_station_fraction),
+                        probe_socket.and_then(|s| s.tip_station_m),
+                    )
+                } else if let Some(station) = cached_station {
+                    synthesize_grasp_with_station(
+                        &grasp_req,
+                        explicit_prop_pose_in_hand,
+                        &grasp_radii,
+                        calibrated_hand,
+                        station.or_else(|| probe_socket.and_then(|s| s.grip_station_fraction)),
+                        probe_socket.and_then(|s| s.tip_station_m),
+                    )
+                } else {
+                    let (plan, standoff_measured, fingerprint) = Self::plan_probe_grip_for_contact(
+                        &anchor,
+                        grip_target,
+                        pack_id,
+                        snapshot,
+                        world,
+                        dst_actor,
+                        dst_profile,
+                        probe_socket,
+                        measured_prop,
+                        &grasp_req,
+                        explicit_prop_pose_in_hand,
+                        &grasp_radii,
+                        calibrated_hand,
+                    );
+                    probe_grip_plans.insert(
+                        grip_key,
+                        ProbeGripClearance::from_plan(&plan, standoff_measured, fingerprint),
+                    );
+                    plan.grasp
+                };
                 // Authored-grip-first contract (Epic #34 Pillar 3.4):
                 // If the actor's authored `.bclip` already drives fingers on `side`, preserve
                 // the artist-authored finger pose verbatim whenever clear of the prop SDF, and
@@ -10025,11 +10254,26 @@ impl SceneRunner {
                     }
                 });
 
-            let avg_pelvis_mm = SkeletonMetrics::preset_average().pelvis_height_mm.max(1) as f32;
-            let corridor_parent_scale = if dst_actor.skeleton.pelvis_height_mm > 0 {
-                (dst_actor.skeleton.pelvis_height_mm as f32 / avg_pelvis_mm).clamp(0.75, 1.35)
-            } else {
-                1.0
+            let corridor_parent_scale = corridor_parent_scale(dst_actor.skeleton);
+            // A probe too short to keep its holding hand clear of the opening stops shallower
+            // (`free tip length - standoff`), so the tip stops short instead of the hand arriving.
+            let grip_key: ProbeGripKey = (
+                src_h,
+                dst_h,
+                hash_canonical_str(src_name),
+                hash_canonical_str(dst_name),
+            );
+            let corridor = match probe_grip_plans.get(&grip_key).filter(|p| p.depth_clamped) {
+                Some(plan) => {
+                    let cap = plan.effective_max_depth_m / corridor_parent_scale.clamp(0.25, 4.0);
+                    let max_depth_m = corridor.max_depth_m.min(cap);
+                    CorridorGeometry {
+                        max_depth_m,
+                        min_depth_m: corridor.min_depth_m.min(max_depth_m),
+                        ..corridor
+                    }
+                }
+                None => corridor,
             };
             let stretch_ratio = corridor_socket
                 .and_then(|s| s.max_stretch_ratio)
@@ -10619,20 +10863,7 @@ impl SceneRunner {
             };
             let tip_to_base_radii: Vec<f32> =
                 probe_segment_radii_m.iter().copied().rev().collect();
-            let probe_length_m = measured_prop
-                .map(|p| {
-                    (2.0 * p.bounds_half_extents[2].max(p.bounds_half_extents[1])).clamp(0.05, 0.60)
-                })
-                .or_else(|| {
-                    solve_input.chain.as_ref().map(|c| {
-                        c.segment_lengths_m
-                            .iter()
-                            .copied()
-                            .sum::<f32>()
-                            .clamp(0.05, 0.60)
-                    })
-                })
-                .unwrap_or(0.218);
+            let probe_length_m = corridor_probe_length_m(measured_prop, probe_socket);
             let max_safe_dilation_override = corridor_socket
                 .and_then(|s| s.max_stretch_ratio)
                 .filter(|v| v.is_finite() && *v >= 1.0)
@@ -11063,6 +11294,9 @@ impl SceneRunner {
                 }
             });
 
+            if let Some(plan) = probe_grip_plans.get_mut(&grip_key) {
+                plan.last_hand_entry_clearance_m = f32::NAN;
+            }
             if eff_w > 1e-4 {
                 tick_effectors.insert((src_h, source_bone_id));
                 emitted_corridor_effectors.insert((src_h, source_bone_id));
@@ -11096,6 +11330,26 @@ impl SceneRunner {
                     orientation_weight: eff_w,
                     align_mode: align_mode.as_u8(),
                 });
+
+                // Where the commanded tip pose puts the holding hand relative to the opening.
+                if let Some(plan) = probe_grip_plans.get_mut(&grip_key) {
+                    let src_rot = Quat::from_array(source_rot_local);
+                    let src_rot = if src_rot.is_finite() && src_rot.length_squared() > 1e-6 {
+                        src_rot.normalize()
+                    } else {
+                        Quat::IDENTITY
+                    };
+                    let hand_rot = (target_rot_world * src_rot.conjugate()).normalize();
+                    let hand_pos =
+                        target_tip_pos - hand_rot * Vec3::from_array(source_offset_local);
+                    plan.record_clearance(hand_entry_clearance_m(
+                        &plan.hand,
+                        hand_pos,
+                        hand_rot,
+                        corridor_pos,
+                        (corridor_rot * Vec3::Y).normalize_or(Vec3::Y),
+                    ));
+                }
 
                 // Whole-body CoM pelvis balance bias when reaching hands approach extension
                 // (`Spine2 -> Spine3` reach assist itself is solved coherently inside Stage-1
@@ -14900,6 +15154,253 @@ duration_sec = 2.0
             "without segment_radii_m, AttachedPropSnapshot.radius_m (0.054) must drive probe_radius_m, got {}",
             t_plain.effective_probe_radius_m
         );
+    }
+
+    /// A held prop that is short relative to the contact's depth range must not carry its holding
+    /// hand into the opening: the commanded tip pose, re-expressed as a hand pose and checked
+    /// against the solved hand surface, keeps every finger/palm sphere in front of the entry plane
+    /// even with the hand driven deep past the opening.
+    #[test]
+    fn corridor_held_short_prop_keeps_the_hand_in_front_of_the_entry_plane() {
+        use backlot_bridge::{AttachedPropSnapshot, GameBridge, MockBridge, StampedCommand, TickId};
+        use crate::WillingnessResult;
+
+        struct DummyCtx;
+        impl ActorContextView for DummyCtx {
+            fn tick(&self) -> TickId {
+                1
+            }
+            fn core_meter(&self, _: EntityHandle, _: CoreMeter) -> Option<f32> {
+                Some(0.5)
+            }
+            fn custom_meter(&self, _: EntityHandle, _: InternedId) -> Option<f32> {
+                None
+            }
+            fn has_status_tag(&self, _: EntityHandle, _: InternedId) -> bool {
+                false
+            }
+            fn relationship(&self, _: EntityHandle, _: EntityHandle, _: RelMetric) -> f32 {
+                0.5
+            }
+            fn evaluate_willingness(
+                &self,
+                _: EntityHandle,
+                _: &[EntityHandle],
+                _: &[InternedId],
+            ) -> WillingnessResult {
+                WillingnessResult {
+                    accepted: true,
+                    score: 1.0,
+                    reason_tag: 0,
+                }
+            }
+        }
+
+        let pack = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "acme.short-prop"
+name = "Short Prop"
+version = "1.0.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+
+[sockets.bottle_tip]
+parent_bone = "SKEL_R_Hand"
+grasp_archetype = "cylinder_wrap"
+kind = "point"
+segment_radii_m = [0.030, 0.030, 0.012]
+compliance = 0.0
+
+[sockets.mouth_entry]
+parent_bone = "SKEL_Head"
+offset_local = [0.0, 0.0, 0.0]
+kind = "corridor"
+entry_radius_m = 0.036
+min_depth_m = 0.0
+max_depth_m = 0.10
+compliance = 0.0
+
+[[scenes]]
+id = "feed_short"
+display_name = "Feed Short"
+entry_node = "engage"
+[scenes.approach]
+capture_radius_m = 2.0
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.roles]]
+slot = "target"
+[[scenes.nodes]]
+id = "engage"
+duration_sec = 2.0
+looping = true
+  [scenes.nodes.contact_anchor]
+  source_role = "initiator"
+  target_role = "target"
+  kind = "corridor_align"
+  source_bone = "bottle_tip"
+  target_bone = "mouth_entry"
+  min_depth_m = 0.0
+  max_depth_m = 0.10
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "a@b"
+  anim_clip = "c"
+  bone_mask = "full"
+  blend_in_sec = 0.0
+  blend_out_sec = 0.0
+"#,
+        )
+        .expect("parse short-prop manifest");
+
+        // Tip depth the animated hand pushes the bottle to (the contact allows 100 mm).
+        for push_in_m in [0.04_f32, 0.09] {
+            let mut init_cmds = Vec::new();
+            let mut manager = ManifestManager::new(std::slice::from_ref(&pack), &mut init_cmds);
+            let mut runner = SceneRunner::new(4);
+            let mut bridge = MockBridge::new(1.0 / 60.0);
+            let skel = SkeletonMetrics::preset_average();
+            let h_init = bridge.spawn_actor(1, TransformPod::IDENTITY, skel, false);
+            let h_targ = bridge.spawn_actor(2, TransformPod::IDENTITY, skel, false);
+            let targ_bones = default_biped_bones(TransformPod::IDENTITY, skel);
+            let head_pos = targ_bones
+                .iter()
+                .find_map(|&(id, tf)| (id == SKEL_HEAD).then_some(tf.position_vec3()))
+                .unwrap();
+            // Hand turned so the wrapped bottle (hand -Y) points into the mouth (+Y), placed so
+            // the solved prop tip sits `push_in_m` inside the entry plane.
+            let hand_rot = Quat::from_rotation_z(std::f32::consts::PI);
+            // 160 mm x 60 mm bottle: the fist covers most of it.
+            let bottle = AttachedPropSnapshot::from_half_extents(
+                h_init,
+                hash_canonical_str("prop_short_bottle"),
+                SKEL_R_HAND,
+                [0.030, 0.030, 0.080],
+            );
+            let req = GraspRequest {
+                archetype: GraspArchetype::CylinderWrap,
+                side: HandSide::Right,
+                prop: build_prop_geometry_for_socket(None, Some(&bottle), ""),
+                hand_scale: 1.0,
+                grip_pressure: 0.78,
+                has_four_phalanx_fingers: false,
+            };
+            let probe_radii = [0.030_f32, 0.030, 0.012];
+            let tip_in_hand = Vec3::from_array(
+                synthesize_grasp_with_station(&req, None, &probe_radii, None, None, None)
+                    .prop_tip_offset_in_hand_m,
+            );
+            let hand_pos = head_pos + Vec3::new(0.0, push_in_m, 0.0) - hand_rot * tip_in_hand;
+            let mut init_bones = default_biped_bones(TransformPod::IDENTITY, skel);
+            for (id, tf) in &mut init_bones {
+                if *id == SKEL_R_HAND {
+                    *tf = TransformPod::from_glam(hand_pos, hand_rot);
+                }
+            }
+            bridge.set_actor_bones(h_init, init_bones);
+            bridge.set_actor_bones(h_targ, targ_bones);
+            let mut roles = BTreeMap::new();
+            roles.insert("initiator".into(), h_init);
+            roles.insert("target".into(), h_targ);
+            let sid = runner
+                .start_scene(
+                    &mut manager,
+                    hash_canonical_str("acme.short-prop:feed_short"),
+                    roles,
+                    None,
+                    &mut init_cmds,
+                )
+                .expect("scene starts");
+            let stamped: Vec<_> = init_cmds
+                .iter()
+                .cloned()
+                .map(|command| StampedCommand {
+                    issued_tick: 0,
+                    command,
+                })
+                .collect();
+            bridge.execute_commands(0, &stamped);
+
+            let mut world = WorldSnapshot::with_capacity(2, 48, 1, 1);
+            let mut cmds = Vec::new();
+            for tick in 1..=90 {
+                bridge.capture_snapshot(tick, &mut world);
+                world.delta_sec = 1.0 / 60.0;
+                world.attached_props.clear();
+                world.attached_props.push(bottle.clone());
+                cmds.clear();
+                runner.tick(&mut manager, &world, &DummyCtx, &mut cmds);
+            }
+
+            let plans = runner.probe_grip_clearances(sid);
+            assert_eq!(plans.len(), 1, "one held-probe engagement");
+            let plan = plans[0].1;
+            assert!(
+                plan.depth_clamped && plan.effective_max_depth_m < plan.requested_max_depth_m,
+                "a 160 mm bottle cannot reach 100 mm deep without the fist arriving: {plan:?}"
+            );
+            assert!(
+                plan.effective_max_depth_m + plan.standoff_m
+                    <= plan.hand.free_tip_length_m + 1e-4
+                    || plan.effective_max_depth_m <= plan.min_depth_m + 1e-6,
+                "{plan:?}"
+            );
+
+            let (offset, rot, target, target_rot) = cmds
+                .iter()
+                .rev()
+                .find_map(|c| match c {
+                    SceneCommand::SetSixDofEffector {
+                        actor,
+                        source_offset_local,
+                        source_rot_local,
+                        target_world,
+                        target_rot: Some(target_rot),
+                        position_weight,
+                        ..
+                    } if *actor == h_init && *position_weight > 1e-4 => Some((
+                        Vec3::from_array(*source_offset_local),
+                        Quat::from_array(*source_rot_local),
+                        Vec3::from_array(*target_world),
+                        Quat::from_array(*target_rot),
+                    )),
+                    _ => None,
+                })
+                .expect("probe effector emitted");
+            // Hand pose the IK is asked for, from the emitted command alone.
+            let hand_rot = (target_rot * rot.normalize().conjugate()).normalize();
+            let hand_pos = target - hand_rot * offset;
+            // The mouth entry is the identity-rotated head origin; its inward axis is +Y.
+            let inward = Vec3::Y;
+            let tip_depth = (target - head_pos).dot(inward);
+            assert!(
+                tip_depth <= plan.effective_max_depth_m + 2e-3,
+                "push {push_in_m}: tip commanded to {tip_depth} past the {} cap",
+                plan.effective_max_depth_m
+            );
+            let leading = plan
+                .hand
+                .samples()
+                .map(|(p, r, _)| (hand_pos + hand_rot * p - head_pos).dot(inward) + r)
+                .fold(f32::NEG_INFINITY, f32::max);
+            assert!(
+                leading + plan.standoff_m <= 1e-3,
+                "push {push_in_m}: hand leading edge only {:.1} mm in front of the entry plane \
+                 (standoff {:.1} mm)",
+                -leading * 1000.0,
+                plan.standoff_m * 1000.0
+            );
+            assert!(
+                (plan.last_hand_entry_clearance_m + leading).abs() < 1e-3,
+                "runner-recorded clearance {} must match the emitted pose ({})",
+                plan.last_hand_entry_clearance_m,
+                -leading
+            );
+        }
     }
 
     #[test]

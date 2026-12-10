@@ -1772,6 +1772,210 @@ pub fn synthesize_grasp_with_station(
     }
 }
 
+/// What an insertion contact demands of the hand holding its probe.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InsertionClearanceDemand {
+    /// Contact minimum insertion depth (m).
+    pub min_depth_m: f32,
+    /// Contact maximum insertion depth after the engine's own limits (authored depth, parent
+    /// scale, radius shoulder stop), in meters.
+    pub max_depth_m: f32,
+    /// Clearance the hand's leading edge must keep in front of the entry plane (m).
+    pub standoff_m: f32,
+}
+
+/// Grasp chosen for a held probe so the hand stays clear of the opening it feeds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InsertionGripPlan {
+    pub grasp: SynthesizedGrasp,
+    /// Authored (or archetype default) grip station, as a fraction of prop length from the base.
+    pub preferred_station_fraction: Option<f32>,
+    /// Station the plan seats the prop at (`None` for an explicitly authored prop pose).
+    pub station_fraction: Option<f32>,
+    pub min_depth_m: f32,
+    /// Depth the contact asked for (after the engine's own limits).
+    pub requested_max_depth_m: f32,
+    /// Depth the contact may reach with this grasp (`<= requested_max_depth_m`).
+    pub effective_max_depth_m: f32,
+    pub standoff_m: f32,
+    pub station_moved: bool,
+    /// `true` when the prop is too short to keep the hand clear at the requested depth, so the
+    /// depth was reduced to `free tip length - standoff`.
+    pub depth_clamped: bool,
+}
+
+impl InsertionGripPlan {
+    /// Signed distance from the hand's leading edge to the entry plane along the prop axis when
+    /// the tip sits at `effective_max_depth_m` (positive = in front of the opening).
+    pub fn hand_to_entry_clearance_at_max_depth_m(&self) -> f32 {
+        self.grasp.hand_extent.free_tip_length_m - self.effective_max_depth_m
+    }
+}
+
+/// Whether the fingers can wrap the prop at the grasp's station: across the four fingers' wrap
+/// span the radius profile may not step by more than a fingertip's soft-tissue radius from the
+/// radius at the station, or one finger rides on a shoulder/step instead of closing on the barrel.
+fn grip_wrap_is_valid(grasp: &SynthesizedGrasp, radii_base_to_tip: &[f32], scale: f32) -> bool {
+    let ext = &grasp.hand_extent;
+    let len = ext.prop_length_m.max(1e-4);
+    if radii_base_to_tip.len() < 2 {
+        return true;
+    }
+    let Some(station) = ext.grip_station_from_base_m else {
+        return true;
+    };
+    let fallback = radii_base_to_tip.iter().copied().fold(0.0_f32, f32::max);
+    let r_station = sample_tapered_radius_base_to_tip(radii_base_to_tip, station / len, fallback);
+    let tol = DIGIT_SPECS
+        .iter()
+        .flat_map(|d| d.phalanx_radii_m.iter().copied())
+        .filter(|r| *r > 0.0)
+        .fold(f32::INFINITY, f32::min)
+        * scale;
+    let [lo, hi] = ext.finger_span_from_base_m;
+    (0..=8).all(|i| {
+        let s = lo + (hi - lo) * (i as f32 / 8.0);
+        let r = sample_tapered_radius_base_to_tip(radii_base_to_tip, s / len, fallback);
+        (r - r_station).abs() <= tol + 1e-5
+    })
+}
+
+/// Plan the grasp of a prop that is the probe of an insertion contact.
+///
+/// The hand's leading edge (see [`HandAxialExtent`]) must stay `demand.standoff_m` in front of
+/// the entry plane when the tip is at `demand.max_depth_m`, i.e.
+/// `free tip length >= max depth + standoff`. In order:
+///
+/// 1. The authored `grip_station_fraction` (or the archetype default) is a preference: when it
+///    leaves too little prop free, the station slides toward the base, as far as the hand stays
+///    fully on the prop and the fingers' wrap span stays on a uniform section of the radius
+///    profile.
+/// 2. If even the base-most valid station leaves too little free (or the pose is explicitly
+///    authored and cannot slide), the contact's effective max depth is clamped to
+///    `free tip length - standoff`, never below `demand.min_depth_m`.
+///
+/// Deterministic in its inputs, so a caller can decide it once per contact engagement.
+pub fn plan_grasp_for_insertion(
+    req: &GraspRequest,
+    explicit_prop_pose_in_hand: Option<([f32; 3], Quat)>,
+    segment_radii_base_to_tip_m: &[f32],
+    calibrated_hand: Option<&CalibratedHandGeometry>,
+    grip_station_fraction: Option<f32>,
+    tip_station_m: Option<f32>,
+    demand: InsertionClearanceDemand,
+) -> InsertionGripPlan {
+    const EPS_M: f32 = 1e-4;
+    let params = sanitize_grasp_params(req);
+    let len = params.length_m;
+    let synth = |fraction: f32| {
+        synthesize_grasp_with_station(
+            req,
+            explicit_prop_pose_in_hand,
+            segment_radii_base_to_tip_m,
+            calibrated_hand,
+            Some(fraction),
+            tip_station_m,
+        )
+    };
+
+    let min_depth_m = if demand.min_depth_m.is_finite() {
+        demand.min_depth_m.max(0.0)
+    } else {
+        0.0
+    };
+    let requested_max_depth_m = if demand.max_depth_m.is_finite() {
+        demand.max_depth_m.max(min_depth_m)
+    } else {
+        min_depth_m
+    };
+    let standoff_m = if demand.standoff_m.is_finite() {
+        demand.standoff_m.max(0.0)
+    } else {
+        0.0
+    };
+    let need_free_m = requested_max_depth_m + standoff_m;
+
+    let explicit = explicit_prop_pose_in_hand.is_some();
+    let preferred_fraction = grip_station_fraction
+        .filter(|v| v.is_finite())
+        .map(|f| f.clamp(0.0, 1.0))
+        .unwrap_or_else(|| {
+            let (_, shift) = archetype_axis_and_shift(req.archetype, params.side_sign, len);
+            (0.5 + shift / len.max(1e-4)).clamp(0.0, 1.0)
+        });
+    let mut grasp = if explicit {
+        synthesize_grasp_with_station(
+            req,
+            explicit_prop_pose_in_hand,
+            segment_radii_base_to_tip_m,
+            calibrated_hand,
+            grip_station_fraction,
+            tip_station_m,
+        )
+    } else {
+        synth(preferred_fraction)
+    };
+    let mut station_m = preferred_fraction * len;
+    let mut station_moved = false;
+
+    if !explicit {
+        // Sliding the station by `d` slides the whole hand by `d` along a uniform section, so
+        // step by the deficit (bounded by the hand's room to the base) and re-solve the fingers.
+        for _ in 0..8 {
+            let ext = grasp.hand_extent;
+            let deficit = need_free_m - ext.free_tip_length_m;
+            let room = ext.baseward_reach_from_base_m;
+            if deficit <= EPS_M || room <= EPS_M {
+                break;
+            }
+            let mut step = deficit.min(room);
+            let mut accepted = None;
+            for _ in 0..5 {
+                let candidate_m = station_m - step;
+                if candidate_m < 0.0 {
+                    step *= 0.5;
+                    continue;
+                }
+                let candidate = synth(candidate_m / len);
+                let on_prop = candidate.hand_extent.baseward_reach_from_base_m >= -EPS_M;
+                if on_prop
+                    && grip_wrap_is_valid(&candidate, segment_radii_base_to_tip_m, params.scale)
+                {
+                    accepted = Some((candidate_m, candidate));
+                    break;
+                }
+                step *= 0.5;
+            }
+            let Some((candidate_m, candidate)) = accepted else {
+                break;
+            };
+            station_m = candidate_m;
+            grasp = candidate;
+            station_moved = true;
+        }
+    }
+
+    let free_m = grasp.hand_extent.free_tip_length_m;
+    let mut effective_max_depth_m = requested_max_depth_m;
+    let mut depth_clamped = false;
+    if free_m - standoff_m < requested_max_depth_m - EPS_M {
+        effective_max_depth_m = (free_m - standoff_m).max(min_depth_m);
+        depth_clamped = true;
+    }
+
+    InsertionGripPlan {
+        grasp,
+        preferred_station_fraction: (!explicit).then_some(preferred_fraction),
+        station_fraction: (!explicit).then_some(station_m / len.max(1e-4)),
+        min_depth_m,
+        requested_max_depth_m,
+        effective_max_depth_m,
+        standoff_m,
+        station_moved,
+        depth_clamped,
+    }
+}
+
 /// Synthesize a natural resting human hand posture (gentle ulnar-graded curl + soft thumb
 /// opposition) so scenes without a prop grasp or authored finger tracks never show flat,
 /// splayed T-pose mannequin paddles.
@@ -2272,6 +2476,201 @@ mod tests {
                 .fold(f32::NEG_INFINITY, f32::max);
             assert!((index_lead - 0.124).abs() < 0.004, "index edge {index_lead}");
         }
+    }
+
+    fn bottle_prop(len: f32) -> (PropGeometry, Vec<f32>) {
+        // Barrel 34 mm -> neck 12 mm over the last ~2/7 of the length.
+        (
+            PropGeometry::from_min_max("bottle", 2, [-0.034, -0.033, 0.0], [0.034, 0.033, len]),
+            vec![0.034, 0.034, 0.034, 0.034, 0.034, 0.034, 0.012, 0.012],
+        )
+    }
+
+    /// Assert, from independent FK of the emitted finger pose, that the hand's leading edge stays
+    /// `standoff` in front of the entry plane when the tip is at the plan's effective max depth.
+    fn assert_hand_clears_entry(
+        plan: &InsertionGripPlan,
+        req: &GraspRequest,
+        label: &str,
+    ) -> f32 {
+        let lead = emitted_leading_edge_m(&plan.grasp, req, None);
+        let len = req.prop.length_m;
+        let entry_plane = len - plan.effective_max_depth_m;
+        assert!(
+            lead + plan.standoff_m <= entry_plane + 5e-4,
+            "{label}: leading edge {:.1} mm + standoff {:.1} mm passes the entry plane {:.1} mm \
+             (depth {:.1} mm)",
+            lead * 1000.0,
+            plan.standoff_m * 1000.0,
+            entry_plane * 1000.0,
+            plan.effective_max_depth_m * 1000.0
+        );
+        entry_plane - lead
+    }
+
+    #[test]
+    fn insertion_plan_keeps_the_hand_clear_of_the_entry_plane_for_any_prop_hand_and_depth() {
+        let standoff = 0.015;
+        // (label, prop length, expect depth clamp at 65 mm)
+        let cases = [("bottle_218", 0.218, false), ("rod_300", 0.300, false), ("vial_150", 0.150, true)];
+        for (label, len, clamps_deep) in cases {
+            let (prop, radii) = if label.starts_with("rod") {
+                (
+                    PropGeometry::from_min_max("rod", 1, [-0.012, -0.012, 0.0], [0.012, 0.012, len]),
+                    Vec::new(),
+                )
+            } else {
+                bottle_prop(len)
+            };
+            for side in [HandSide::Left, HandSide::Right] {
+                let req = GraspRequest {
+                    side,
+                    archetype: GraspArchetype::CylinderWrap,
+                    prop: prop.clone(),
+                    hand_scale: 1.0,
+                    grip_pressure: 0.78,
+                    has_four_phalanx_fingers: true,
+                };
+                for depth in [0.035_f32, 0.065] {
+                    let demand = InsertionClearanceDemand {
+                        min_depth_m: 0.0,
+                        max_depth_m: depth,
+                        standoff_m: standoff,
+                    };
+                    let plan =
+                        plan_grasp_for_insertion(&req, None, &radii, None, Some(0.42), None, demand);
+                    let tag = format!("{label} {side:?} depth {depth}");
+                    let clearance = assert_hand_clears_entry(&plan, &req, &tag);
+                    assert!(plan.effective_max_depth_m <= depth + 1e-6, "{tag}");
+                    assert!(plan.effective_max_depth_m >= plan.min_depth_m, "{tag}");
+                    // The hand never leaves the prop.
+                    assert!(plan.grasp.hand_extent.baseward_reach_from_base_m >= -1e-3, "{tag}");
+                    // The station only ever slides base-ward from the authored preference.
+                    let station = plan.station_fraction.unwrap();
+                    assert!(station <= 0.42 + 1e-5, "{tag}: station {station}");
+                    if plan.depth_clamped {
+                        assert!(
+                            (clearance - plan.standoff_m).abs() < 1e-3,
+                            "{tag}: a clamped plan stops exactly at the standoff, got {clearance}"
+                        );
+                    } else {
+                        assert!((plan.effective_max_depth_m - depth).abs() < 1e-6, "{tag}");
+                    }
+                    if depth > 0.06 {
+                        assert_eq!(plan.depth_clamped, clamps_deep, "{tag}: {plan:?}");
+                    }
+                }
+            }
+        }
+
+        // A prop the hand covers almost entirely cannot be kept clear at any depth: the depth
+        // falls to the contact minimum and the plan says so.
+        let (prop, radii) = bottle_prop(0.120);
+        let req = GraspRequest {
+            side: HandSide::Right,
+            archetype: GraspArchetype::CylinderWrap,
+            prop,
+            hand_scale: 1.0,
+            grip_pressure: 0.78,
+            has_four_phalanx_fingers: true,
+        };
+        let demand = InsertionClearanceDemand {
+            min_depth_m: 0.005,
+            max_depth_m: 0.065,
+            standoff_m: standoff,
+        };
+        let plan = plan_grasp_for_insertion(&req, None, &radii, None, Some(0.42), None, demand);
+        assert!(plan.depth_clamped);
+        assert!((plan.effective_max_depth_m - 0.005).abs() < 1e-6, "{plan:?}");
+        assert!(plan.hand_to_entry_clearance_at_max_depth_m() < plan.standoff_m);
+    }
+
+    #[test]
+    fn insertion_plan_slides_the_medicine_bottle_grip_base_ward_instead_of_the_hand_at_the_lips() {
+        let (prop, radii) = bottle_prop(0.218);
+        let demand = InsertionClearanceDemand {
+            min_depth_m: 0.0,
+            max_depth_m: 0.053,
+            standoff_m: 0.015,
+        };
+        for side in [HandSide::Left, HandSide::Right] {
+            let req = GraspRequest {
+                side,
+                archetype: GraspArchetype::CylinderWrap,
+                prop: prop.clone(),
+                hand_scale: 1.0,
+                grip_pressure: 0.78,
+                has_four_phalanx_fingers: true,
+            };
+            // The authored station alone puts the thumb 3 mm from the lips at the shoulder stop.
+            let authored = synthesize_grasp_with_station(&req, None, &radii, None, Some(0.42), None);
+            let authored_clear = 0.218 - 0.053 - emitted_leading_edge_m(&authored, &req, None);
+            assert!(authored_clear < 0.015, "authored grip already clear: {authored_clear}");
+
+            let plan = plan_grasp_for_insertion(&req, None, &radii, None, Some(0.42), None, demand);
+            assert!(plan.station_moved && !plan.depth_clamped, "{plan:?}");
+            assert!((plan.effective_max_depth_m - 0.053).abs() < 1e-6);
+            let clearance = assert_hand_clears_entry(&plan, &req, &format!("{side:?}"));
+            assert!(clearance <= 0.015 + 0.002, "slides no further than needed: {clearance}");
+            // The fingers stay on the 34 mm barrel.
+            assert!(grip_wrap_is_valid(&plan.grasp, &radii, 1.0));
+            assert!(plan.grasp.max_finger_penetration_mm <= 1.0);
+        }
+    }
+
+    #[test]
+    fn insertion_plan_does_not_grip_across_a_taper_step() {
+        // Flask with a 12 mm stem at its base (0..43 mm), a flare to the 34 mm barrel at 87 mm and
+        // the barrel up to the 260 mm tip. Sliding far enough base-ward to clear 65 mm would put
+        // the fingers across the flare, so the station stops at the barrel and depth is clamped.
+        let prop =
+            PropGeometry::from_min_max("flask", 3, [-0.034, -0.033, 0.0], [0.034, 0.033, 0.26]);
+        let radii = [0.012, 0.012, 0.034, 0.034, 0.034, 0.034, 0.034];
+        let req = GraspRequest {
+            side: HandSide::Right,
+            archetype: GraspArchetype::CylinderWrap,
+            prop,
+            hand_scale: 1.0,
+            grip_pressure: 0.78,
+            has_four_phalanx_fingers: true,
+        };
+        let demand = InsertionClearanceDemand {
+            min_depth_m: 0.01,
+            max_depth_m: 0.065,
+            standoff_m: 0.015,
+        };
+        let plan = plan_grasp_for_insertion(&req, None, &radii, None, Some(0.6), None, demand);
+        assert!(grip_wrap_is_valid(&plan.grasp, &radii, 1.0), "{plan:?}");
+        assert!(plan.station_moved && plan.depth_clamped, "{plan:?}");
+        // The fingers stop short of the flare (>= 80 mm from the base, where r >= 32 mm).
+        assert!(plan.grasp.hand_extent.finger_span_from_base_m[0] > 0.075, "{plan:?}");
+        assert_hand_clears_entry(&plan, &req, "flask");
+    }
+
+    #[test]
+    fn insertion_plan_never_moves_an_authored_prop_pose_and_clamps_depth_instead() {
+        let (prop, radii) = bottle_prop(0.218);
+        let req = GraspRequest {
+            side: HandSide::Right,
+            archetype: GraspArchetype::CylinderWrap,
+            prop,
+            hand_scale: 1.0,
+            grip_pressure: 0.78,
+            has_four_phalanx_fingers: true,
+        };
+        let seated = synthesize_grasp_with_station(&req, None, &radii, None, Some(0.42), None);
+        let pose = (seated.prop_centroid_in_hand_m, seated.prop_rot_in_hand);
+        let demand = InsertionClearanceDemand {
+            min_depth_m: 0.0,
+            max_depth_m: 0.065,
+            standoff_m: 0.015,
+        };
+        let plan =
+            plan_grasp_for_insertion(&req, Some(pose), &radii, None, Some(0.42), None, demand);
+        assert!(!plan.station_moved && plan.station_fraction.is_none());
+        assert_eq!(plan.grasp.prop_centroid_in_hand_m, seated.prop_centroid_in_hand_m);
+        assert!(plan.depth_clamped);
+        assert_hand_clears_entry(&plan, &req, "explicit pose");
     }
 
     #[test]
