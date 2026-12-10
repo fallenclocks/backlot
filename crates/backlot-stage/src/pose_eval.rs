@@ -29,6 +29,11 @@ pub struct EvaluatedIkPin {
     pub bend_angle_deg: f32,
     pub hyperextension_clamped: bool,
     pub pole_flip_detected: bool,
+    /// `true` when the Stage-1 `PRE_EXPR_IK` layer wrote this limb's end bone, so the pin was
+    /// not re-solved here (the live Stage-2 pin is dropped for that limb) and `error_mm` is the
+    /// measured distance from the evaluated end bone to `target_world`.
+    #[serde(default)]
+    pub pre_expr_ik: bool,
 }
 
 /// Complete 3D evaluated rig pose for a single actor at a simulation tick.
@@ -109,8 +114,15 @@ pub struct PoseLayerStackInput<'a> {
     pub root: TransformPod,
     pub skel: SkeletonMetrics,
     pub posture: PostureState,
-    /// Stage 1: base `.bclip` + inertializer layers.
+    /// Stage 1: base `.bclip` + inertializer layers (non-additive).
     pub base_layers: &'a [PoseOverrideLayer],
+    /// Stage 1: the island solver's `PRE_EXPR_IK` layer, composited after every base layer and
+    /// before the additive layers (live priority `18`, between partial masks `15` and additive
+    /// `20`). Six-DoF effectors and Two-Bone IK pins whose end bone it writes are not re-solved
+    /// in Stage 3, and standing grounding leaves its legs alone, exactly as the live Stage-2 pass
+    /// drops them. Overrides must already be in the evaluator's rest basis (see
+    /// `retarget_tpose_overrides_to_default_biped`).
+    pub pre_expr_ik_layer: Option<&'a PoseOverrideLayer>,
     /// Stage 2: additive clip/corridor layers.
     pub additive_layers: &'a [PoseOverrideLayer],
     /// Stage 3: pelvis compensation offset in meters.
@@ -486,6 +498,121 @@ fn apply_two_bone_ik_to_bones(
         bend_angle_deg: sol.result.bend_angle_deg,
         hyperextension_clamped: sol.result.hyperextension_clamped,
         pole_flip_detected: sol.result.pole_flip_detected,
+        pre_expr_ik: false,
+    })
+}
+
+/// Map an island-solver `PRE_EXPR_IK` layer (parent-local rotations in the canonical T-pose limb
+/// basis: arms along `±X`, legs along `-Z`) onto [`backlot_bridge::bones::default_biped_local_bones`],
+/// the rest basis [`evaluate_pose_layer_stack_into`] composes in. The live engine does the same
+/// mapping when it resolves the layer onto the native skeleton.
+///
+/// Arms use [`backlot_bridge::retarget_tpose_overrides_to_default_biped`] (as `MockBridge` does).
+/// Legs use the same telescoping rest-basis transform `q_rest = R_parent * q_canon * R_self^-1`,
+/// with `R_self` rotating `-Z` onto the rest direction of the segment's child: the default biped's
+/// knee sits ahead of the hip-ankle line, so composing canonical leg locals unmapped would land the
+/// foot about a centimetre away from where the solver put it. Feet keep `R_self = IDENTITY` so the
+/// solved world foot orientation is preserved.
+pub fn retarget_pre_expr_ik_overrides_to_default_biped(
+    skel: SkeletonMetrics,
+    overrides: &mut [BonePoseOverride],
+) {
+    backlot_bridge::retarget_tpose_overrides_to_default_biped(skel, overrides);
+    if !overrides.iter().any(|o| {
+        matches!(
+            o.bone_id,
+            SKEL_L_THIGH | SKEL_L_CALF | SKEL_L_FOOT | SKEL_R_THIGH | SKEL_R_CALF | SKEL_R_FOOT
+        )
+    }) {
+        return;
+    }
+    let local_rest = backlot_bridge::bones::default_biped_local_bones(skel);
+    let rest_dir = |bone_id: u16| -> Vec3 {
+        local_rest
+            .iter()
+            .find_map(|&(id, tf)| (id == bone_id).then(|| tf.position_vec3().normalize_or(Vec3::NEG_Z)))
+            .unwrap_or(Vec3::NEG_Z)
+    };
+    let r_l_thigh = Quat::from_rotation_arc(Vec3::NEG_Z, rest_dir(SKEL_L_CALF));
+    let r_l_calf = Quat::from_rotation_arc(Vec3::NEG_Z, rest_dir(SKEL_L_FOOT));
+    let r_r_thigh = Quat::from_rotation_arc(Vec3::NEG_Z, rest_dir(SKEL_R_CALF));
+    let r_r_calf = Quat::from_rotation_arc(Vec3::NEG_Z, rest_dir(SKEL_R_FOOT));
+    for ov in overrides.iter_mut() {
+        let (r_parent, r_self) = match ov.bone_id {
+            SKEL_L_THIGH => (Quat::IDENTITY, r_l_thigh),
+            SKEL_L_CALF => (r_l_thigh, r_l_calf),
+            SKEL_L_FOOT => (r_l_calf, Quat::IDENTITY),
+            SKEL_R_THIGH => (Quat::IDENTITY, r_r_thigh),
+            SKEL_R_CALF => (r_r_thigh, r_r_calf),
+            SKEL_R_FOOT => (r_r_calf, Quat::IDENTITY),
+            _ => continue,
+        };
+        let Some(q) = ov
+            .local_rotation
+            .map(Quat::from_array)
+            .filter(|q| q.is_finite() && q.length_squared() > 1e-12)
+        else {
+            continue;
+        };
+        ov.local_rotation = Some((r_parent * q.normalize() * r_self.inverse()).normalize().to_array());
+    }
+}
+
+const PRE_EXPR_LIMBS: [LimbSlot; 4] = [
+    LimbSlot::LeftHand,
+    LimbSlot::RightHand,
+    LimbSlot::LeftFoot,
+    LimbSlot::RightFoot,
+];
+
+/// Limbs whose end bone the `PRE_EXPR_IK` layer writes, indexed by `LimbSlot as usize`. Mirrors
+/// the live Stage-2 suppression test (`pre_expr_ik_indices.contains(&end_idx)`).
+fn pre_expr_ik_written_limbs(layer: Option<&PoseOverrideLayer>) -> [bool; 4] {
+    let mut out = [false; 4];
+    let Some(layer) = layer else {
+        return out;
+    };
+    if !layer.weight.is_finite() || layer.weight <= 1e-4 {
+        return out;
+    }
+    for limb in PRE_EXPR_LIMBS {
+        let (_, _, end_id) = limb_chain_bone_ids(limb);
+        out[limb as usize] = layer.overrides.iter().any(|o| o.bone_id == end_id);
+    }
+    out
+}
+
+/// `true` when `bone_id` is the end bone of a limb the `PRE_EXPR_IK` layer wrote.
+fn is_pre_expr_written_end(written: &[bool; 4], bone_id: u16) -> bool {
+    PRE_EXPR_LIMBS
+        .iter()
+        .any(|&limb| written[limb as usize] && limb_chain_bone_ids(limb).2 == bone_id)
+}
+
+/// Measure (without solving) a pin on a limb the `PRE_EXPR_IK` layer drove.
+fn measure_pre_expr_pin(
+    bones: &[(u16, TransformPod)],
+    limb: LimbSlot,
+    target_world: Vec3,
+    pole_world: [f32; 3],
+    weight: f32,
+) -> Option<EvaluatedIkPin> {
+    let (upper_id, mid_id, end_id) = limb_chain_bone_ids(limb);
+    let p_upper = bones[find_bone_idx(bones, upper_id)?].1.position_vec3();
+    let p_mid = bones[find_bone_idx(bones, mid_id)?].1.position_vec3();
+    let p_end = bones[find_bone_idx(bones, end_id)?].1.position_vec3();
+    let err = (p_end - target_world).length() * 1000.0;
+    let bend = (p_mid - p_upper).angle_between(p_end - p_mid).to_degrees();
+    Some(EvaluatedIkPin {
+        limb,
+        target_world: target_world.to_array(),
+        pole_world,
+        weight: weight.clamp(0.0, 1.0),
+        error_mm: if err.is_finite() { err } else { f32::MAX },
+        bend_angle_deg: if bend.is_finite() { bend } else { 0.0 },
+        hyperextension_clamped: false,
+        pole_flip_detected: false,
+        pre_expr_ik: true,
     })
 }
 
@@ -665,7 +792,7 @@ fn apply_single_layer_in_place(
 }
 
 /// Execute the deterministic 5-stage pose layer stack into pre-allocated [`PoseEvalScratch`] buffers:
-/// 1. Base `.bclip` + inertializer layers
+/// 1. Base `.bclip` + inertializer layers, then the optional Stage-1 `PRE_EXPR_IK` layer
 /// 2. Additive clip/corridor layers
 /// 3. Pelvis compensation, stance grounding, Multi-Chain 6-DoF IK, and Two-Bone IK pins
 /// 4. Contact drivers + spring bone reactive layers
@@ -684,9 +811,14 @@ pub fn evaluate_pose_layer_stack_into(
         (SkeletonMetrics::preset_average().pelvis_height_mm as f32 / 1000.0).max(0.001);
     let pelvis_scale = (rest_pelvis_z / avg_pelvis_z).clamp(0.5, 1.8);
     let base_overrides = posture_base_pose_overrides(skel, posture);
+    // Live composition order: base / partial overrides, then `PRE_EXPR_IK`, then additive.
+    let pre_expr_slice: &[PoseOverrideLayer] = input
+        .pre_expr_ik_layer
+        .map_or(&[], std::slice::from_ref);
+    let pre_expr_written = pre_expr_ik_written_limbs(input.pre_expr_ik_layer);
     normalize_layers_into(
         &mut scratch.layers,
-        &[input.base_layers, input.additive_layers],
+        &[input.base_layers, pre_expr_slice, input.additive_layers],
         rest_pelvis_z,
         pelvis_scale,
     );
@@ -754,7 +886,11 @@ pub fn evaluate_pose_layer_stack_into(
             let hip_x = (shoulder_x * 0.48).max(0.08);
             let pel_z = (skel.pelvis_height_mm as f32 / 1000.0).max(0.20);
 
-            if needs_l_ground && !has_l_foot_pin {
+            // A leg the `PRE_EXPR_IK` layer wrote was already solved for the shifted pelvis (the
+            // island rig adds the pelvis offset before solving, and live Stage 2 applies the same
+            // offset afterwards without any foot grounding): grounding it here would drag the
+            // foot back to its pre-offset position.
+            if needs_l_ground && !has_l_foot_pin && !pre_expr_written[LimbSlot::LeftFoot as usize] {
                 if let Some(mut foot_target) = if delta.length_squared() > 1e-10 {
                     planted_l_before
                 } else {
@@ -774,7 +910,8 @@ pub fn evaluate_pose_layer_stack_into(
                     );
                 }
             }
-            if needs_r_ground && !has_r_foot_pin {
+            if needs_r_ground && !has_r_foot_pin && !pre_expr_written[LimbSlot::RightFoot as usize]
+            {
                 if let Some(mut foot_target) = if delta.length_squared() > 1e-10 {
                     planted_r_before
                 } else {
@@ -799,6 +936,10 @@ pub fn evaluate_pose_layer_stack_into(
 
     scratch.effectors.clear();
     scratch.effectors.extend_from_slice(input.effectors);
+    // Live Stage 2 drops six-DoF effectors whose end bone the `PRE_EXPR_IK` layer wrote.
+    scratch
+        .effectors
+        .retain(|e| !is_pre_expr_written_end(&pre_expr_written, e.source_bone_id));
     if !scratch.effectors.is_empty() {
         let ik_res = solve_multi_chain_ik(
             root,
@@ -814,6 +955,11 @@ pub fn evaluate_pose_layer_stack_into(
     let mut ik_pins_applied = Vec::new();
     for &(limb, target_arr, pole_arr, weight) in input.ik_pins {
         if !weight.is_finite() || weight <= 1e-4 {
+            continue;
+        }
+        // Live Stage 2 drops pins whose end bone the `PRE_EXPR_IK` layer wrote; they are
+        // measured on the final pose below instead.
+        if pre_expr_written[limb as usize] {
             continue;
         }
         let target_world = Vec3::from_array(target_arr);
@@ -855,6 +1001,25 @@ pub fn evaluate_pose_layer_stack_into(
         apply_single_layer_in_place(&mut scratch.bones, false, 1.0, &scratch.final_overrides);
     }
 
+    // Pins on limbs the `PRE_EXPR_IK` layer drove: report how far the island solver's limb, as
+    // composed above, ends from the commanded target.
+    if pre_expr_written.iter().any(|&w| w) {
+        for &(limb, target_arr, pole_arr, weight) in input.ik_pins {
+            if !weight.is_finite() || weight <= 1e-4 || !pre_expr_written[limb as usize] {
+                continue;
+            }
+            let target_world = Vec3::from_array(target_arr);
+            if !target_world.is_finite() {
+                continue;
+            }
+            if let Some(diag) =
+                measure_pre_expr_pin(&scratch.bones, limb, target_world, pole_arr, weight)
+            {
+                ik_pins_applied.push(diag);
+            }
+        }
+    }
+
     ActorRigPose {
         role: input.role.to_string(),
         actor: input.actor,
@@ -888,6 +1053,7 @@ pub fn evaluate_actor_rig_pose_with_effectors(
         skel,
         posture,
         base_layers: pose_layers,
+        pre_expr_ik_layer: None,
         additive_layers: &[],
         pelvis_offset_m,
         ik_pins,
@@ -1051,5 +1217,288 @@ mod tests {
         let half_farm_len = (get_pos(&half, SKEL_R_HAND) - get_pos(&half, SKEL_R_FOREARM)).length();
         assert!((half_uarm_len - rest_uarm_len).abs() < 1e-4);
         assert!((half_farm_len - rest_farm_len).abs() < 1e-4);
+    }
+
+    fn get_rot(pose: &ActorRigPose, id: u16) -> Quat {
+        pose.bones
+            .iter()
+            .find(|(bid, _)| *bid == id)
+            .unwrap()
+            .1
+            .rotation_quat()
+    }
+
+    fn quat_close(a: Quat, b: Quat, tol: f32) -> bool {
+        a.dot(b).abs() > 1.0 - tol
+    }
+
+    fn rot_override(bone_id: u16, q: Quat) -> BonePoseOverride {
+        BonePoseOverride::new(bone_id, None, Some(q.normalize().to_array()), 1.0)
+    }
+
+    fn layer(weight: f32, additive: bool, overrides: Vec<BonePoseOverride>) -> PoseOverrideLayer {
+        PoseOverrideLayer {
+            additive,
+            weight,
+            overrides,
+        }
+    }
+
+    /// Stage-1 style right-arm layer (evaluator rest basis) that writes the hand end bone.
+    fn right_arm_layer(weight: f32) -> PoseOverrideLayer {
+        layer(
+            weight,
+            false,
+            vec![
+                rot_override(SKEL_R_UPPER_ARM, Quat::from_rotation_y(0.7) * Quat::from_rotation_z(0.4)),
+                rot_override(SKEL_R_FOREARM, Quat::from_rotation_z(-1.1)),
+                rot_override(SKEL_R_HAND, Quat::IDENTITY),
+            ],
+        )
+    }
+
+    /// Stage-1 style left-leg layer (evaluator rest basis) that writes the foot end bone.
+    fn left_leg_layer() -> PoseOverrideLayer {
+        layer(
+            1.0,
+            false,
+            vec![
+                rot_override(SKEL_L_THIGH, Quat::from_rotation_x(-0.5)),
+                rot_override(SKEL_L_CALF, Quat::from_rotation_x(0.8)),
+                rot_override(SKEL_L_FOOT, Quat::from_rotation_x(-0.3)),
+            ],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_stack(
+        skel: SkeletonMetrics,
+        base: &[PoseOverrideLayer],
+        pre_expr: Option<&PoseOverrideLayer>,
+        additive: &[PoseOverrideLayer],
+        pelvis_offset_m: [f32; 3],
+        pins: &[(LimbSlot, [f32; 3], [f32; 3], f32)],
+        effectors: &[EffectorTarget],
+    ) -> ActorRigPose {
+        let mut scratch = PoseEvalScratch::default();
+        evaluate_pose_layer_stack_into(
+            &mut scratch,
+            &PoseLayerStackInput {
+                role: "initiator",
+                actor: EntityHandle::new(1, 1),
+                root: TransformPod::IDENTITY,
+                skel,
+                posture: PostureState::Standing,
+                base_layers: base,
+                pre_expr_ik_layer: pre_expr,
+                additive_layers: additive,
+                pelvis_offset_m,
+                ik_pins: pins,
+                effectors,
+                reactive_layers: &[],
+                facial_state: FacialArbitrationState::default(),
+                facial_layers: &[],
+            },
+        )
+    }
+
+    fn hand_effector(target: Vec3) -> EffectorTarget {
+        EffectorTarget {
+            source_bone_id: SKEL_R_HAND,
+            source_offset_local: Vec3::ZERO,
+            source_rot_local: Quat::IDENTITY,
+            target_world: target,
+            target_rot: None,
+            position_weight: 1.0,
+            orientation_weight: 0.0,
+            align_mode: crate::ik::EffectorAlignMode::PositionOnly,
+        }
+    }
+
+    #[test]
+    fn pre_expr_ik_layer_is_followed_instead_of_offline_pin_and_effector_solve() {
+        let skel = SkeletonMetrics::preset_average();
+        let arm = right_arm_layer(1.0);
+        let layer_only = eval_stack(skel, &[], Some(&arm), &[], [0.0; 3], &[], &[]);
+        let layer_hand = get_pos(&layer_only, SKEL_R_HAND);
+
+        // The commanded goal sits where the island solver put the hand: measured, not re-solved.
+        let pole = [-0.4, 0.2, 1.2];
+        let on_target = eval_stack(
+            skel,
+            &[],
+            Some(&arm),
+            &[],
+            [0.0; 3],
+            &[(LimbSlot::RightHand, layer_hand.to_array(), pole, 1.0)],
+            &[hand_effector(layer_hand)],
+        );
+        assert!((get_pos(&on_target, SKEL_R_HAND) - layer_hand).length() < 1e-5);
+        assert_eq!(on_target.ik_pins_applied.len(), 1);
+        let pin = &on_target.ik_pins_applied[0];
+        assert!(pin.pre_expr_ik, "layer-driven pin must be flagged");
+        assert!(pin.error_mm < 0.01, "on-target layer error {}", pin.error_mm);
+
+        // A deliberately wrong layer: the goal is 25 cm away. The offline solver would reach it;
+        // the evaluator must keep the layer's hand and report the miss.
+        let goal = layer_hand + Vec3::new(0.0, -0.25, 0.0);
+        let without_layer = eval_stack(
+            skel,
+            &[],
+            None,
+            &[],
+            [0.0; 3],
+            &[(LimbSlot::RightHand, goal.to_array(), pole, 1.0)],
+            &[hand_effector(goal)],
+        );
+        assert!(
+            get_pos(&without_layer, SKEL_R_HAND).distance(layer_hand) > 0.05,
+            "control: without the layer the offline solve moves the hand"
+        );
+        assert!(!without_layer.ik_pins_applied[0].pre_expr_ik);
+
+        let wrong = eval_stack(
+            skel,
+            &[],
+            Some(&arm),
+            &[],
+            [0.0; 3],
+            &[(LimbSlot::RightHand, goal.to_array(), pole, 1.0)],
+            &[hand_effector(goal)],
+        );
+        assert!(
+            (get_pos(&wrong, SKEL_R_HAND) - layer_hand).length() < 1e-5,
+            "neither the effector nor the pin may move a layer-written hand"
+        );
+        let pin = &wrong.ik_pins_applied[0];
+        assert!(pin.pre_expr_ik);
+        assert!((pin.error_mm - 250.0).abs() < 0.5, "measured error {}", pin.error_mm);
+    }
+
+    #[test]
+    fn pre_expr_ik_leg_under_pelvis_offset_is_not_regrounded_or_repinned() {
+        let skel = SkeletonMetrics::preset_average();
+        let leg = left_leg_layer();
+        let delta = Vec3::new(0.0, -0.03, -0.10);
+        let layer_only = eval_stack(skel, &[], Some(&leg), &[], [0.0; 3], &[], &[]);
+        let layer_foot = get_pos(&layer_only, SKEL_L_FOOT);
+        let rest = eval_stack(skel, &[], None, &[], [0.0; 3], &[], &[]);
+        let rest_foot = get_pos(&rest, SKEL_L_FOOT);
+
+        let foot_goal = rest_foot + Vec3::new(0.05, -0.10, 0.0);
+        let pins = [(LimbSlot::LeftFoot, foot_goal.to_array(), [0.0; 3], 1.0)];
+        let posed = eval_stack(skel, &[], Some(&leg), &[], delta.to_array(), &pins, &[]);
+        // The island rig solved the leg for the shifted pelvis; live Stage 2 shifts the whole
+        // limb with the pelvis and neither grounds nor re-pins it.
+        assert!(
+            (get_pos(&posed, SKEL_L_FOOT) - (layer_foot + delta)).length() < 1e-4,
+            "layer foot moved: {:?} vs {:?}",
+            get_pos(&posed, SKEL_L_FOOT),
+            layer_foot + delta
+        );
+        let pin = &posed.ik_pins_applied[0];
+        assert!(pin.pre_expr_ik);
+        assert!(
+            (pin.error_mm - (layer_foot + delta).distance(foot_goal) * 1000.0).abs() < 0.1,
+            "pin error must be the end-bone-to-target distance"
+        );
+
+        // Control: without the layer the same offset is grounded back to the planted foot.
+        let grounded = eval_stack(skel, &[], None, &[], delta.to_array(), &[], &[]);
+        assert!((get_pos(&grounded, SKEL_L_FOOT) - rest_foot).length() < 5e-3);
+        // The other leg (not written by the layer) is still grounded with the layer present.
+        assert!((get_pos(&posed, SKEL_R_FOOT) - get_pos(&rest, SKEL_R_FOOT)).length() < 5e-3);
+    }
+
+    #[test]
+    fn pre_expr_ik_layer_weight_blends_and_zero_or_empty_removes_it() {
+        let skel = SkeletonMetrics::preset_average();
+        let full = right_arm_layer(1.0);
+        let half = right_arm_layer(0.5);
+        let zero = right_arm_layer(0.0);
+        let empty = layer(1.0, false, Vec::new());
+        let q_full = Quat::from_array(full.overrides[0].local_rotation.unwrap());
+        let goal = [-0.3, -0.35, 1.2];
+        let pins = [(LimbSlot::RightHand, goal, [-0.4, 0.2, 1.2], 1.0)];
+
+        let none = eval_stack(skel, &[], None, &[], [0.0; 3], &pins, &[]);
+        let at_half = eval_stack(skel, &[], Some(&half), &[], [0.0; 3], &pins, &[]);
+        // Rest locals are identity, so the upper arm's world rotation is its blended local.
+        assert!(quat_close(
+            get_rot(&at_half, SKEL_R_UPPER_ARM),
+            Quat::IDENTITY.slerp(q_full, 0.5),
+            1e-5
+        ));
+        assert!(at_half.ik_pins_applied[0].pre_expr_ik);
+        assert!((at_half.ik_pins_applied[0].weight - 1.0).abs() < 1e-6);
+
+        for removed in [&zero, &empty] {
+            let pose = eval_stack(skel, &[], Some(removed), &[], [0.0; 3], &pins, &[]);
+            assert_eq!(pose.bones, none.bones, "a zero-weight or empty layer must be inert");
+            assert!(!pose.ik_pins_applied[0].pre_expr_ik, "the pin is solved offline again");
+        }
+    }
+
+    #[test]
+    fn pre_expr_ik_layer_wins_over_base_layers_in_any_order_and_additive_applies_on_top() {
+        let skel = SkeletonMetrics::preset_average();
+        let base_a = layer(1.0, false, vec![rot_override(SKEL_R_UPPER_ARM, Quat::from_rotation_x(0.9))]);
+        let base_b = layer(1.0, false, vec![rot_override(SKEL_R_UPPER_ARM, Quat::from_rotation_z(-0.6))]);
+        let pre = layer(1.0, false, vec![rot_override(SKEL_R_UPPER_ARM, Quat::from_rotation_y(0.5))]);
+        let q_add = Quat::from_rotation_x(0.2);
+        let add = layer(1.0, true, vec![rot_override(SKEL_R_UPPER_ARM, q_add)]);
+
+        let ab = eval_stack(skel, &[base_a.clone(), base_b.clone()], Some(&pre), &[], [0.0; 3], &[], &[]);
+        let ba = eval_stack(skel, &[base_b.clone(), base_a.clone()], Some(&pre), &[], [0.0; 3], &[], &[]);
+        let expected = Quat::from_rotation_y(0.5);
+        assert!(quat_close(get_rot(&ab, SKEL_R_UPPER_ARM), expected, 1e-5));
+        assert!(quat_close(get_rot(&ba, SKEL_R_UPPER_ARM), expected, 1e-5));
+
+        let with_add = eval_stack(skel, &[base_b, base_a], Some(&pre), &[add], [0.0; 3], &[], &[]);
+        assert!(quat_close(get_rot(&with_add, SKEL_R_UPPER_ARM), expected * q_add, 1e-5));
+    }
+
+    #[test]
+    fn pre_expr_ik_leg_retarget_lands_foot_where_canonical_solve_put_it() {
+        for skel in [SkeletonMetrics::preset_5ft0(), SkeletonMetrics::preset_6ft5()] {
+            let rest = eval_stack(skel, &[], None, &[], [0.0; 3], &[], &[]);
+            let hip = get_pos(&rest, SKEL_L_THIGH);
+            let thigh_len = hip.distance(get_pos(&rest, SKEL_L_CALF));
+            let calf_len = get_pos(&rest, SKEL_L_CALF).distance(get_pos(&rest, SKEL_L_FOOT));
+
+            // Canonical T-pose basis: each leg segment points along its local -Z.
+            let q_thigh = Quat::from_rotation_x(-0.6) * Quat::from_rotation_y(0.15);
+            let q_calf = Quat::from_rotation_x(1.0);
+            let q_foot = Quat::from_rotation_x(-0.4);
+            let knee = hip + q_thigh * Vec3::new(0.0, 0.0, -thigh_len);
+            let ankle = knee + (q_thigh * q_calf) * Vec3::new(0.0, 0.0, -calf_len);
+            let foot_rot = q_thigh * q_calf * q_foot;
+
+            let canonical = vec![
+                rot_override(SKEL_L_THIGH, q_thigh),
+                rot_override(SKEL_L_CALF, q_calf),
+                rot_override(SKEL_L_FOOT, q_foot),
+            ];
+            let mut mapped = canonical.clone();
+            retarget_pre_expr_ik_overrides_to_default_biped(skel, &mut mapped);
+
+            let pose = eval_stack(skel, &[], Some(&layer(1.0, false, mapped)), &[], [0.0; 3], &[], &[]);
+            assert!(
+                get_pos(&pose, SKEL_L_CALF).distance(knee) < 1e-3,
+                "knee off by {} m",
+                get_pos(&pose, SKEL_L_CALF).distance(knee)
+            );
+            assert!(
+                get_pos(&pose, SKEL_L_FOOT).distance(ankle) < 1e-3,
+                "foot off by {} m",
+                get_pos(&pose, SKEL_L_FOOT).distance(ankle)
+            );
+            assert!(quat_close(get_rot(&pose, SKEL_L_FOOT), foot_rot, 1e-5));
+
+            // Control: composing the canonical locals unmapped misses the solved foot.
+            let unmapped =
+                eval_stack(skel, &[], Some(&layer(1.0, false, canonical)), &[], [0.0; 3], &[], &[]);
+            assert!(get_pos(&unmapped, SKEL_L_FOOT).distance(ankle) > 3e-3);
+        }
     }
 }

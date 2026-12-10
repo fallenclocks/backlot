@@ -231,6 +231,24 @@ pub fn plan_open_world_staging(
     world: &WorldSnapshot,
     cfg: &OpenWorldStagingConfig,
 ) -> OpenWorldStagingDecision {
+    plan_open_world_staging_at(allowed_anchors, bound_actors, world, cfg, None)
+}
+
+/// [`plan_open_world_staging`] with an explicit open-island search origin.
+///
+/// The midpoint of the bound actors is only where the scene will be staged when nobody has to
+/// walk. When one actor approaches the other from a distance the pair ends up next to the
+/// stationary actor, so the caller passes that predicted staging midpoint as `stage_origin` and
+/// the open-island search (clearance test, ring candidates and the returned `center`) is made
+/// around the place the pair will actually stand. `None` searches around the actors' midpoint.
+/// Contextual furniture matching and scenario extraction are unaffected by `stage_origin`.
+pub fn plan_open_world_staging_at(
+    allowed_anchors: &[String],
+    bound_actors: &[EntityHandle],
+    world: &WorldSnapshot,
+    cfg: &OpenWorldStagingConfig,
+    stage_origin: Option<Vec3>,
+) -> OpenWorldStagingDecision {
     let mut snaps: Vec<&ActorSnapshot> = Vec::with_capacity(bound_actors.len());
     for &h in bound_actors {
         if let Some(a) = world.actors.iter().find(|a| a.handle == h) {
@@ -318,6 +336,9 @@ pub fn plan_open_world_staging(
             ));
         }
     }
+
+    // Open-ground staging is searched around the place the pair will actually stand.
+    let midpoint = stage_origin.filter(|p| p.is_finite()).unwrap_or(midpoint);
 
     // Fast path: when no perception obstacles are populated (minimal unit tests or wide open terrain),
     // stage immediately in-place at midpoint.

@@ -12646,12 +12646,29 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
 
     /// Restores the game state Backlot changed, ahead of an unload. Call it on the script
     /// fiber. It does nothing, and returns `false`, unless the gate is confirmed: a tripped or
-    /// unproved session must not issue natives, not even to clean up.
+    /// unproved session must not issue natives, not even to clean up. It also returns `false`
+    /// (and leaves the restore pending) when the bridge rejected the restore for coming from
+    /// off its script fiber.
     pub fn restore_game_state(&mut self) -> bool {
         if self.halted_by_safety_gate || !self.gate.get().is_confirmed() {
             return false;
         }
+        let violations_before = self.host.bridge.fiber_violations();
         let torn_down = self.host.restore_native_state(self.tick);
+        if self.host.bridge.fiber_violations() != violations_before {
+            // Off the script fiber the bridge rejects every command batch: the scenes ended in
+            // memory only and nothing in the game was released or un-hidden.
+            if let Some(log) = &self.logger {
+                let _ = log.log(
+                    "WARN",
+                    "bootstrap",
+                    &format!(
+                        "game state NOT restored: called off the script fiber, so the bridge rejected the release commands ({torn_down} scenes ended in memory only); frozen or AI-locked actors may remain"
+                    ),
+                );
+            }
+            return false;
+        }
         self.restored_game_state = true;
         if let Some(log) = &self.logger {
             let _ = log.log(
@@ -21857,7 +21874,17 @@ target_bone = "pelvis_corridor"
             SkeletonMetrics::preset_average(),
             false,
         );
-        let mut session = LiveBootstrapSession::start(bridge, tmp.clone(), "RDR2.exe", 0, None);
+        // A private data root: with `None` this test boots against the developer's real
+        // `%LOCALAPPDATA%\Backlot`, where every run counts as an unclean boot and eventually
+        // auto-triggers Safe Mode for the installed game.
+        let data_root = tmp.join("data");
+        let mut session = LiveBootstrapSession::start(
+            bridge,
+            tmp.clone(),
+            "RDR2.exe",
+            0,
+            Some(data_root.clone()),
+        );
         session.step_once();
         assert!(session.gate.get().is_confirmed());
 
@@ -21889,7 +21916,8 @@ target_bone = "pelvis_corridor"
             SkeletonMetrics::preset_average(),
             false,
         );
-        let mut session2 = LiveBootstrapSession::start(bridge2, tmp.clone(), "RDR2.exe", 0, None);
+        let mut session2 =
+            LiveBootstrapSession::start(bridge2, tmp.clone(), "RDR2.exe", 0, Some(data_root));
         session2.step_once();
         let mut roles2 = BTreeMap::new();
         roles2.insert("initiator".into(), a2);
@@ -21907,6 +21935,51 @@ target_bone = "pelvis_corridor"
             cmds_before,
             "tripped safety gate must execute zero native commands during shutdown"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn restore_game_state_off_the_script_fiber_is_not_reported_as_restored() {
+        let tmp = std::env::temp_dir().join(format!(
+            "backlot_restore_off_fiber_test_{}_{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let mut bridge =
+            backlot_native::Rage9Bridge::new_strict(backlot_native::StubNativeOps::default());
+        bridge.bind_current_thread_as_script_fiber();
+        let mut session = LiveBootstrapSession::start_with_audio(
+            bridge,
+            tmp.clone(),
+            "RDR2.exe",
+            0,
+            // A private data root, so the log read below is this session's alone.
+            Some(tmp.join("data")),
+            AudioEngine::new(DEFAULT_OUTPUT_SAMPLE_RATE),
+        );
+        session.step_once();
+        assert!(session.gate.get().is_confirmed());
+
+        // A shutdown / hot-reload path running on another thread: the bridge rejects the batch.
+        let restored = std::thread::scope(|s| {
+            s.spawn(|| session.restore_game_state())
+                .join()
+                .expect("restore thread")
+        });
+        assert!(!restored, "a rejected restore must not report success");
+        assert!(!session.restored_game_state, "the restore stays pending");
+        let log = std::fs::read_to_string(session.paths.logs_dir.join("backlot.log"))
+            .unwrap_or_default();
+        assert!(
+            log.contains("WARN") && log.contains("game state NOT restored"),
+            "the rejection is logged as a warning: {log}"
+        );
+        assert!(!log.contains("restored game state on the script fiber"));
+
+        // On the script fiber the same call restores and records it.
+        assert!(session.restore_game_state());
+        assert!(session.restored_game_state);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

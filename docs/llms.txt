@@ -59,7 +59,7 @@
 ## 2. `backlot-cli` Subcommands (Always pass `--format json` for structured output)
 
 1. `lint <manifest.toml | pack_dir> [--fix] [--format json]`
-2. `audit <pack_or_dir> [--scene <id>] [--matrix fast|full] [--profile auto|standoff|strike|grapple|hug|seated|prone] [--out-report <file.json>] [--render-sheet <dir>] [--format human|json]`
+2. `audit <pack_or_dir> [--scene <id>] [--matrix fast|full] [--profile auto|standoff|strike|grapple|hug|seated|prone] [--out-report <file.json>] [--render-sheet <dir>] [--stage1-ik] [--format human|json]`
 3. `ik-probe --preset <6ft5-to-5ft0|5ft0-to-6ft5|avg-to-avg|skinny-to-heavy|heavy-to-skinny|muscular-to-skinny> [--svg <out.svg>] [--format json]`
 4. `sim [--pack <manifest.toml> | --packs-dir <dir>] [--ticks N] [--seed N] [--out-trace <file>] [--out-save <file>] [--format json]`
 5. `diff <trace_a.jsonl> <trace_b.jsonl> [--format json]`

@@ -11,6 +11,7 @@ use backlot_bridge::{
         SKEL_R_HAND, SKEL_R_THIGH, SKEL_R_UPPER_ARM, SKEL_SPINE0, SKEL_SPINE1, SKEL_SPINE2,
         SKEL_SPINE3,
     },
+    perception::{ObstacleKind, WorldObstacle},
     hash_canonical_str, is_closed_loop_procedural_clip_hash, is_pre_expr_ik_clip_hash, joaat,
     limb_chain_bone_ids, resolve_bone_id, ActorSnapshot, ActorStateFlags, AnatomyIdentityKey,
     AttachedPropSnapshot, BonePoseOverride, EntityHandle, GarmentActionKind, GraspArchetype,
@@ -76,14 +77,20 @@ use crate::{
     },
     grasp::{
         build_prop_geometry_for_socket, clamp_authored_fingers_to_prop_sdf, finger_bone_hand_side,
-        has_authored_finger_tracks, synthesize_grasp_with_station,
-        synthesize_relaxed_hand_overrides, GraspRequest,
+        has_authored_finger_tracks, plan_grasp_for_insertion, synthesize_grasp_with_station,
+        synthesize_relaxed_hand_overrides, GraspRequest, InsertionGripPlan,
+    },
+    grip_clearance::{
+        corridor_parent_scale, corridor_probe_length_m, insertion_demand_for_contact, measured_entry_surface_relief_m, probe_grip_fingerprint,
+        CorridorDepthContext, ProbeGripClearance, ProbeGripKey,
     },
     grounding::{
         compute_obstacle_avoidance_pole_bias, compute_posture_surface_support,
+        horizontal_clearance_filtered_m, paired_placement_max_penetration_m,
         root_snap_needs_cloth_reset, should_disable_native_leg_ik,
-        solve_kneeling_terrain_adaptation, solve_obstacle_free_paired_staging_with_ignore,
+        solve_kneeling_terrain_adaptation, solve_obstacle_free_paired_staging_on_ground,
         solve_paired_slope_placement, ActorGroundingState, FootLockCache,
+        PAIRED_SLOPE_CONTOUR_THRESHOLD_DEG,
     },
     ik::{
         compute_pair_torso_separation_delta_m, compute_pole_pushout_offset_for_pair_m,
@@ -126,8 +133,8 @@ use crate::{
     },
     spring_bones::{ActorSpringBoneRuntime, BreathingPhaseState, SpringBoneSpec},
     staging::{
-        plan_open_world_staging, OpenWorldStagingConfig, OpenWorldStagingDecision,
-        STRAIGHT_LINE_MAX_DIST_M,
+        plan_open_world_staging_at, OpenWorldStagingConfig, OpenWorldStagingDecision,
+        OPEN_ISLAND_MIN_CLEARANCE_M, STRAIGHT_LINE_MAX_DIST_M,
     },
     subtle_contact::{HandSide, LuGreFrictionState, SurfaceWrapTarget},
     ActorContextView, CoreMeter, RelMetric,
@@ -428,6 +435,57 @@ pub fn compute_contact_space_pair_separation_m(
     Some(sep.clamp(0.16, 1.50))
 }
 
+/// Stop radius (m) handed to `NavigateToAnchor` for Stage-1 approach walks.
+const APPROACH_STOP_RADIUS_M: f32 = 0.05;
+/// A Stage-1 walk has arrived once the pair distance is within this of the stage separation (m),
+/// so the walk ends where the scene is staged instead of at the capture radius.
+const APPROACH_ARRIVE_TOLERANCE_M: f32 = 0.08;
+/// A pair already inside the capture radius skips the walk only when it also stands within this
+/// of the stage separation (m); a larger gap is closed by a short walk, never by the align blend.
+const APPROACH_NO_WALK_RESIDUAL_M: f32 = 0.15;
+/// Seconds a mover that has walked must stand still short of the target before the stall hands
+/// off to Stage 2 (peds cannot always close to the stage separation: capsules, steering buffers).
+const APPROACH_STALL_HANDOFF_SEC: f32 = 0.35;
+/// Seconds a mover inside the capture radius may fail to start walking at all before Stage 2
+/// takes over (covers a ped that refuses a short step toward or away from its partner).
+const APPROACH_NO_START_HANDOFF_SEC: f32 = 0.75;
+/// Approach timeout model: `max(spec.timeout_sec, BASE + PATH_FACTOR * path_m / speed_mps)`.
+const APPROACH_TIMEOUT_BASE_SEC: f32 = 2.0;
+const APPROACH_TIMEOUT_PATH_FACTOR: f32 = 1.5;
+/// While the walk is still closing in the timeout is extended up to this multiple of the model.
+const APPROACH_TIMEOUT_CAP_FACTOR: f32 = 3.0;
+/// Remaining-distance gain (m) that counts as progress, and how long (s) each gain keeps the
+/// approach alive past the modelled timeout.
+const APPROACH_PROGRESS_EPS_M: f32 = 0.05;
+const APPROACH_PROGRESS_GRACE_SEC: f32 = 1.5;
+/// An open island further than this (m) from where the pair would otherwise be staged is walked
+/// to; every stored island centre is therefore also a relocate target.
+const OPEN_ISLAND_RELOCATE_MIN_SHIFT_M: f32 = 0.30;
+/// Island shift (m), measured from the bound actors' current midpoint, beyond which 729b764
+/// relocated a scene. The player is never tasked to relocate below it, and a relocate below it
+/// that no ped starts walking is staged where the pair stands instead of timing out.
+const PLAYER_RELOCATE_MIN_SHIFT_M: f32 = 1.20;
+/// Pair-midpoint distance (m) from the island centre at which a relocate that is still walking
+/// counts as arrived. A relocate that stalls short hands off through the stall path instead, and
+/// the island centre is never a place the align step moves anyone to.
+const OPEN_ISLAND_WALK_ARRIVE_M: f32 = 0.15;
+/// Times a relocate partner that stopped short of its slot is re-tasked to walk there.
+const MAX_RELOCATE_PARTNER_REISSUES: u8 = 2;
+/// A walk aimed at the partner's contour line has arrived only within this of its destination
+/// (m); the pair distance alone is reached before the mover gets onto the contour.
+const CONTOUR_WALK_ARRIVE_M: f32 = 0.15;
+/// Peak / mean speed ratio of the `smootherstep` align blend (`15/8`).
+const SMOOTHERSTEP_PEAK_SPEED_RATIO: f32 = 1.875;
+
+/// Horizontal distance (m) between `a` and `b`.
+fn xy_distance_m(a: Vec3, b: Vec3) -> f32 {
+    (b.x - a.x).hypot(b.y - a.y)
+}
+/// Actor cylinder radius (m) the paired staging solver keeps clear of perceived obstacles.
+const STAGED_PAIR_ACTOR_RADIUS_M: f32 = 0.30;
+/// Stage-2 entry re-plans allowed per scene when the staged placement is obstructed.
+const MAX_STAGE_REPLANS: u8 = 2;
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_desired_pair_separation_m(
     spec: &SceneSpec,
@@ -598,9 +656,91 @@ pub enum ScenePhase {
         repath_timer_sec: f32,
         settled_sec: f32,
         has_moved: bool,
+        /// Second actor tasked with `NavigateToAnchor` by an open-island relocate
+        /// (`EntityHandle::INVALID` while only `mover` walks).
+        tasked_partner: EntityHandle,
+        /// Pair separation (m) the walk aims for: where Stage 2 will stage the pair.
+        stage_sep_m: f32,
+        /// Pair distance band `[min, max]` (m) inside which the walk has arrived.
+        arrive_band_m: [f32; 2],
+        /// Ceiling for `timeout_sec` while the walk is still closing in on its destination.
+        timeout_cap_sec: f32,
+        /// Smallest distance (m) from `mover` to `last_nav_dest` seen so far.
+        best_remaining_m: f32,
+        /// Set once the navmesh -> straight-line task switch has been issued.
+        straight_reissued: bool,
+        /// Horizontal position of `mover` when the walk was planned (`has_moved` is measured
+        /// from it, never from the pair distance a drifting partner also changes).
+        mover_start_xy: [f32; 2],
+        /// Fixed unit pair axis (mover -> partner) the walk is aimed along: the partner's contour
+        /// line, or the slot axis of an island relocate. `[0, 0]` follows the live pair axis.
+        walk_axis: [f32; 2],
+        /// Slot `tasked_partner` was sent to (meaningful only while it is valid).
+        partner_slot: [f32; 3],
+        /// Horizontal position of `tasked_partner` when the relocate was planned.
+        partner_start_xy: [f32; 2],
+        /// Times `tasked_partner` has been re-tasked to `partner_slot` after stopping short.
+        partner_reissues: u8,
     },
     /// Stage 2: Synchronized motion-warped scene graph + analytic Two-Bone IK.
     Playing,
+}
+
+impl ScenePhase {
+    /// Enter Stage 1 with an approach timeout sized to the walk actually commanded:
+    /// `max(spec timeout, 2.0 s + 1.5 x path / speed)`, extensible to 3x that while closing in.
+    #[allow(clippy::too_many_arguments)]
+    fn approaching(
+        spec: &SceneSpec,
+        mover: EntityHandle,
+        tasked_partner: EntityHandle,
+        path_len_m: f32,
+        capture_radius_m: f32,
+        initial_dist_m: f32,
+        nav_dest: [f32; 3],
+        stage_sep_m: f32,
+        arrive_band_m: [f32; 2],
+        mover_start_xy: [f32; 2],
+        walk_axis: [f32; 2],
+    ) -> Self {
+        let path_len_m = if path_len_m.is_finite() {
+            path_len_m.max(0.0)
+        } else {
+            0.0
+        };
+        let (timeout_sec, timeout_cap_sec) = if path_len_m > 1e-3 {
+            let speed_mps = spec.approach.move_speed.speed_mps().max(0.1);
+            let modelled = APPROACH_TIMEOUT_BASE_SEC
+                + APPROACH_TIMEOUT_PATH_FACTOR * path_len_m / speed_mps;
+            let timeout_sec = spec.approach.timeout_sec.max(modelled);
+            (timeout_sec, timeout_sec * APPROACH_TIMEOUT_CAP_FACTOR)
+        } else {
+            // Nothing was told to walk (waiting on streaming only): the pack's timeout stands.
+            (spec.approach.timeout_sec, spec.approach.timeout_sec)
+        };
+        Self::Approaching {
+            mover,
+            elapsed_sec: 0.0,
+            timeout_sec,
+            capture_radius_m,
+            initial_dist_m,
+            last_nav_dest: nav_dest,
+            repath_timer_sec: 0.0,
+            settled_sec: 0.0,
+            has_moved: false,
+            tasked_partner,
+            stage_sep_m,
+            arrive_band_m,
+            timeout_cap_sec,
+            best_remaining_m: path_len_m,
+            straight_reissued: false,
+            mover_start_xy,
+            walk_axis,
+            partner_slot: [0.0; 3],
+            partner_start_xy: [0.0; 2],
+            partner_reissues: 0,
+        }
+    }
 }
 
 pub type GarmentStateMap = BTreeMap<GarmentSlot, (GarmentState, i32, i32, f32)>;
@@ -897,6 +1037,9 @@ pub struct ActiveScene {
     /// Hand-space attach offset last sent for each held prop `(actor, prop_model_hash)` after the
     /// grasp solver seated it against the palm, so the correction is sent once, not every tick.
     seated_prop_offsets: BTreeMap<(EntityHandle, InternedId), [f32; 3]>,
+    /// Held-probe grasp plan per corridor engagement, decided once so the prop never slides in
+    /// the hand from tick to tick (see [`crate::grip_clearance`]).
+    probe_grip_plans: BTreeMap<ProbeGripKey, ProbeGripClearance>,
     leases: EntityLeaseRegistry,
     prev_bclip_times: BTreeMap<(EntityHandle, InternedId), f32>,
     grounding_states: BTreeMap<EntityHandle, ActorGroundingState>,
@@ -908,6 +1051,9 @@ pub struct ActiveScene {
     active_driver_expressions: BTreeMap<EntityHandle, BTreeSet<InternedId>>,
     last_emitted_bclips: BTreeMap<(EntityHandle, InternedId), EmittedBclipLayer>,
     outgoing_bclip_crossfade: Option<OutgoingBclipCrossfade>,
+    /// Overrides of the last `PRE_EXPR_IK` layer emitted per actor (empty = none live). The
+    /// buffers are reused tick to tick so remembering them never allocates in steady state.
+    last_emitted_ik_overrides: BTreeMap<EntityHandle, Vec<BonePoseOverride>>,
     last_emitted_foot_pins: EmittedFootPinMap,
     last_emitted_pelvis_offsets: BTreeMap<EntityHandle, ([f32; 3], f32)>,
     active_auto_transition: Option<ActiveAutoTransition>,
@@ -933,6 +1079,12 @@ pub struct ActiveScene {
     staged_open_island_center: Option<[f32; 3]>,
     /// True when Stage 1 actively issued `NavigateToAnchor` to walk actors to `staged_open_island_center`.
     staged_open_island_relocate: bool,
+    /// `(entry node index, blend duration s)` when the Stage-2 align blend was lengthened past
+    /// the pack's `warp_duration_sec` so its glide stays at walking speed; the entry node's
+    /// corridor ramp-in then starts after the longer blend.
+    pair_align_extended: Option<(usize, f32)>,
+    /// Stage-2 entry re-plans spent because the staged pair placement was obstructed.
+    stage_replans: u8,
     /// Epic #34 Phase 2 pre-expression XPBD/PBIK temporal elbow-pole & solved-bone cache.
     island_cache: IslandTemporalCache,
 }
@@ -1064,10 +1216,68 @@ pub struct SceneRunner {
 
 struct ApproachPair {
     mover: EntityHandle,
+    /// Handle bound to the second role: the actor `mover` walks to.
+    target: EntityHandle,
     init_pos: [f32; 3],
     init_skel: SkeletonMetrics,
     targ_pos: [f32; 3],
     targ_skel: SkeletonMetrics,
+}
+
+impl ApproachPair {
+    /// Horizontal unit direction from the mover to its partner and their horizontal distance.
+    /// Coincident actors fall back to `+Y`, matching the walk-destination convention.
+    fn approach_dir(&self) -> (f32, f32, f32) {
+        let dx = self.targ_pos[0] - self.init_pos[0];
+        let dy = self.targ_pos[1] - self.init_pos[1];
+        let dist = dx.hypot(dy);
+        if dist > 1e-4 {
+            (dx / dist, dy / dist, dist)
+        } else {
+            (0.0, 1.0, dist)
+        }
+    }
+
+    /// Midpoint the pair will occupy once the mover stands `stage_sep_m` from its partner:
+    /// half the stage separation back from the stationary actor along the walk axis `(ux, uy)`.
+    fn predicted_stage_midpoint(&self, stage_sep_m: f32, (ux, uy): (f32, f32)) -> Vec3 {
+        Vec3::new(
+            self.targ_pos[0] - ux * (0.5 * stage_sep_m),
+            self.targ_pos[1] - uy * (0.5 * stage_sep_m),
+            self.targ_pos[2],
+        )
+    }
+}
+
+/// Stage-2 pair placement resolved by `SceneRunner::plan_pair_align` before anything is locked.
+struct PairAlignPlan {
+    init_h: EntityHandle,
+    targ_h: EntityHandle,
+    init_start_pos: Vec3,
+    init_start_rot: Quat,
+    targ_start_pos: Vec3,
+    targ_start_rot: Quat,
+    init_dest: Vec3,
+    targ_dest: Vec3,
+    init_rot: Quat,
+    targ_rot: Quat,
+    init_needs: bool,
+    targ_needs: bool,
+    /// Horizontal pair axis used to fan `roles[2..]` out around the staged midpoint.
+    axis: (f32, f32),
+    desired_sep: f32,
+    /// `(parent_entity, surface_height_m)` of the furniture affordance anchoring the pair.
+    affordance: Option<(Option<EntityHandle>, f32)>,
+    /// Open-ground placement that still overlaps a perceived obstacle: must not be blended into.
+    obstructed: bool,
+}
+
+/// Outcome of the Stage-2 entry gate (`SceneRunner::try_enter_playing`).
+enum StageEntry {
+    /// The scene entered `ScenePhase::Playing`.
+    Entered,
+    /// The staged placement was obstructed: the pair is walking to a re-planned open island.
+    Replanned,
 }
 
 impl Default for SceneRunner {
@@ -2218,6 +2428,18 @@ impl SceneRunner {
             .and_then(|s| s.corridor_selected_targets.get(&anchor_idx).cloned())
     }
 
+    /// Held-probe grasp plans (and their measured hand-to-entry clearance) for every corridor
+    /// contact engaged on `scene_id` so far.
+    pub fn probe_grip_clearances(
+        &self,
+        scene_id: SceneInstanceId,
+    ) -> Vec<(ProbeGripKey, ProbeGripClearance)> {
+        self.active
+            .get(&scene_id)
+            .map(|s| s.probe_grip_plans.iter().map(|(k, v)| (*k, *v)).collect())
+            .unwrap_or_default()
+    }
+
     pub fn active_scene_info(&self, id: SceneInstanceId) -> Option<ActiveSceneInfo> {
         let s = self.active.get(&id)?;
         Some(ActiveSceneInfo {
@@ -2294,10 +2516,19 @@ impl SceneRunner {
         }
         scene.spatial_graph_hand_pins.clear();
 
-        Self::zero_pelvis_offsets(&mut scene.active_pelvis_offsets, out_cmds);
-        Self::zero_effectors(&mut scene.active_effectors, out_cmds);
-
-        for (actor, clip_hash, bone_mask) in scene.active_bclips.drain(..) {
+        // Pelvis offsets, effectors, the pre-expression IK layer and corridor layers are left live:
+        // the re-emission below plus `reconcile_active_effectors` clears only what the target
+        // node drops, so persisting contacts never see a zero-weight write.
+        let active_bclips = std::mem::take(&mut scene.active_bclips);
+        for (actor, clip_hash, bone_mask) in active_bclips {
+            if (clip_hash == PRE_EXPR_IK_CLIP_HASH && bone_mask == PRE_EXPR_IK_MASK_HASH)
+                || scene
+                    .active_corridor_layers
+                    .contains(&(actor, clip_hash, bone_mask))
+            {
+                scene.active_bclips.push((actor, clip_hash, bone_mask));
+                continue;
+            }
             out_cmds.push(SceneCommand::ApplyBonePoseOverrides {
                 actor,
                 clip_hash,
@@ -2408,6 +2639,7 @@ impl SceneRunner {
             world,
             &no_warp_protected,
             &mut scene.active_pelvis_offsets,
+            &mut scene.last_emitted_pelvis_offsets,
             out_cmds,
         );
         Self::emit_node_ik_pins(
@@ -2454,9 +2686,7 @@ impl SceneRunner {
         scene.corridor_pair_telemetry.clear();
         scene.corridor_owners.clear();
         scene.corridor_selected_targets.clear();
-        scene.active_corridor_layers.clear();
-        scene.prev_corridor_depths.clear();
-        scene.corridor_hysteresis.clear();
+        Self::retain_persisting_corridor_state(scene, next_node);
         scene.spatial_graph_state.reset();
         Self::emit_node_corridors(
             spec,
@@ -2497,6 +2727,7 @@ impl SceneRunner {
             &mut scene.spatial_graph_state,
             scene.instance_id,
             &mut scene.seated_prop_offsets,
+            &mut scene.probe_grip_plans,
             &scene.last_emitted_bclips,
             &scene.island_cache,
             None,
@@ -2915,6 +3146,7 @@ impl SceneRunner {
                 contact_friction_states: BTreeMap::new(),
                 com_pelvis_bias_xy: BTreeMap::new(),
                 seated_prop_offsets: BTreeMap::new(),
+                probe_grip_plans: BTreeMap::new(),
                 leases: EntityLeaseRegistry::new(),
                 prev_bclip_times: BTreeMap::new(),
                 grounding_states: BTreeMap::new(),
@@ -2926,6 +3158,7 @@ impl SceneRunner {
                 active_driver_expressions: BTreeMap::new(),
                 last_emitted_bclips: BTreeMap::new(),
                 outgoing_bclip_crossfade: None,
+                last_emitted_ik_overrides: BTreeMap::new(),
                 last_emitted_foot_pins: BTreeMap::new(),
                 last_emitted_pelvis_offsets: BTreeMap::new(),
                 active_auto_transition: None,
@@ -2943,6 +3176,8 @@ impl SceneRunner {
                 extracted_scenario_actors: BTreeSet::new(),
                 staged_open_island_center: None,
                 staged_open_island_relocate: false,
+                pair_align_extended: None,
+                stage_replans: 0,
                 island_cache: IslandTemporalCache::default(),
             },
         );
@@ -2963,11 +3198,320 @@ impl SceneRunner {
         let targ_a = world.actors.iter().find(|a| a.handle == targ_h)?;
         Some(ApproachPair {
             mover: init_h,
+            target: targ_h,
             init_pos: init_a.root.position,
             init_skel: init_a.skeleton,
             targ_pos: targ_a.root.position,
             targ_skel: targ_a.skeleton,
         })
+    }
+
+    /// `true` when `h` is the player ped (`WorldSnapshot::player_handle` or `IS_PLAYER`).
+    fn actor_is_player(world: &WorldSnapshot, h: EntityHandle) -> bool {
+        h.is_valid()
+            && (h == world.player_handle
+                || world
+                    .actors
+                    .iter()
+                    .any(|a| a.handle == h && a.flags.contains(ActorStateFlags::IS_PLAYER)))
+    }
+
+    /// Whether an open-island relocate may task this scene's actors to walk.
+    ///
+    /// - More than two bound roles: never. A relocate walks only the pair and the align blend
+    ///   would then slide every other role by the whole relocate distance.
+    /// - The partner (`roles[1]`) is the player: never; the mover is staged beside the player
+    ///   where they stand (729b764 only ever tasked a player partner through a relocate).
+    /// - The walker (`roles[0]`, or the solo actor) is the player: only for a Stage-1 relocate
+    ///   whose island lies beyond 729b764's 1.20 m threshold from the actors' current midpoint
+    ///   (`base_shift_m`); Stage-2 re-plans (`None`) never task the player.
+    fn relocate_permitted(
+        spec: &SceneSpec,
+        roles: &BTreeMap<String, EntityHandle>,
+        world: &WorldSnapshot,
+        base_shift_m: Option<f32>,
+    ) -> bool {
+        if roles.len() > 2 {
+            return false;
+        }
+        let bound = |idx: usize| {
+            spec.roles
+                .get(idx)
+                .and_then(|r| roles.get(&r.slot))
+                .copied()
+                .unwrap_or(EntityHandle::INVALID)
+        };
+        let (walker, partner) = (bound(0), bound(1));
+        if Self::actor_is_player(world, partner) {
+            return false;
+        }
+        if Self::actor_is_player(world, walker) {
+            return base_shift_m.is_some_and(|s| s > PLAYER_RELOCATE_MIN_SHIFT_M);
+        }
+        true
+    }
+
+    /// Unit walk axis (mover -> partner) that ends the approach on the partner's contour line
+    /// when the ground under the partner is steeper than the paired-slope contour threshold.
+    /// Of the two contour directions the one closer to the current approach is used, so the
+    /// mover stays on its own side of the partner. `None` on gentler ground.
+    fn contour_walk_axis(pair: &ApproachPair, world: &WorldSnapshot) -> Option<(f32, f32)> {
+        let normal = world
+            .world_perception
+            .terrain_for(pair.target)
+            .map(|t| t.avg_normal)
+            .or_else(|| {
+                world
+                    .actors
+                    .iter()
+                    .find(|a| a.handle == pair.target)
+                    .map(|a| a.ground_normal)
+            })?;
+        let n = Vec3::from_array(normal);
+        if !n.is_finite() || n.z <= 1e-3 {
+            return None;
+        }
+        if slope_deg_from_normal(normal) <= PAIRED_SLOPE_CONTOUR_THRESHOLD_DEG {
+            return None;
+        }
+        let grad = Vec2::new(-n.x, -n.y).try_normalize()?;
+        let contour = Vec2::new(-grad.y, grad.x);
+        let (ux, uy, _) = pair.approach_dir();
+        let c = if contour.dot(Vec2::new(ux, uy)) >= 0.0 {
+            contour
+        } else {
+            -contour
+        };
+        Some((c.x, c.y))
+    }
+
+    /// Pair separation Stage 2 will actually stage `pair` at: the face-to-face align blend places
+    /// the pair at the pack's own separation, while the plain Stage-2 warp only bridges inside
+    /// the capture radius. Stage 1 walks to this distance, so nothing is left for a frozen actor
+    /// to glide across. Resolve once per approach (it allocates), never per tick.
+    fn resolve_stage_pair_separation_m(
+        scene: &ActiveScene,
+        spec: &SceneSpec,
+        pair: &ApproachPair,
+        capture_radius_m: f32,
+    ) -> f32 {
+        let pack_id = scene
+            .snapshot
+            .scene_packs
+            .get(&scene.scene_hash)
+            .map(String::as_str)
+            .unwrap_or("");
+        resolve_desired_pair_separation_m(
+            spec,
+            &scene.snapshot,
+            pack_id,
+            pair.init_skel,
+            pair.targ_skel,
+            capture_radius_m,
+            APPROACH_STOP_RADIUS_M,
+            !spec.approach.pair_align_facing,
+        )
+    }
+
+    /// Pair distance band `[min, max]` inside which a Stage-1 approach has arrived.
+    ///
+    /// - `contextual`: the pair is staged relative to matched furniture, not at `stage_sep_m`
+    ///   from the partner, so the capture radius remains the arrival test.
+    /// - `walking`: a walk was commanded and ends within [`APPROACH_ARRIVE_TOLERANCE_M`] of the
+    ///   stage separation; otherwise the pair already stood inside the no-walk gate (which, for
+    ///   scenes without the face-to-face align blend, is the capture radius alone).
+    fn approach_arrive_band_m(
+        spec: &SceneSpec,
+        capture_radius_m: f32,
+        stage_sep_m: f32,
+        contextual: bool,
+        walking: bool,
+    ) -> [f32; 2] {
+        let capture_max = capture_radius_m + 0.02;
+        if contextual || (!walking && !spec.approach.pair_align_facing) {
+            return [0.0, capture_max];
+        }
+        let tolerance = if walking {
+            APPROACH_ARRIVE_TOLERANCE_M
+        } else {
+            APPROACH_NO_WALK_RESIDUAL_M
+        };
+        let mut max = stage_sep_m + tolerance;
+        let mut min = (stage_sep_m - tolerance).max(0.0);
+        if !spec.approach.pair_align_facing {
+            // The plain Stage-2 warp bridges anything inside the capture radius with the mover
+            // alone, so only a walk that stops short is not yet arrived.
+            max = max.min(capture_max);
+            min = 0.0;
+        } else if !walking {
+            max = max.min(capture_max);
+        }
+        [min, max]
+    }
+
+    /// Task both actors of `pair` to walk to their slots either side of an open-island centre and
+    /// return the Stage-1 phase tracking that walk. Each actor keeps the side of the island it is
+    /// already on (slots lie along the current approach direction), so the two never cross.
+    fn begin_island_relocate(
+        spec: &SceneSpec,
+        pair: &ApproachPair,
+        capture_radius_m: f32,
+        stage_sep_m: f32,
+        island_c: [f32; 3],
+        island_yaw: f32,
+        out_cmds: &mut Vec<SceneCommand>,
+    ) -> ScenePhase {
+        let dx = pair.targ_pos[0] - pair.init_pos[0];
+        let dy = pair.targ_pos[1] - pair.init_pos[1];
+        let dist = dx.hypot(dy);
+        let (ux, uy) = if dist > 1e-4 {
+            (dx / dist, dy / dist)
+        } else {
+            let fwd = Quat::from_rotation_z(island_yaw) * Vec3::NEG_Y;
+            let l = fwd.x.hypot(fwd.y);
+            if l > 1e-4 {
+                (fwd.x / l, fwd.y / l)
+            } else {
+                (0.0, -1.0)
+            }
+        };
+        let half = 0.5 * stage_sep_m;
+        let init_slot = [island_c[0] - ux * half, island_c[1] - uy * half, island_c[2]];
+        let targ_slot = [island_c[0] + ux * half, island_c[1] + uy * half, island_c[2]];
+        // Canonical `-Y` forward heading: `Quat::from_rotation_z(theta) * (0, -1, 0) = (sin(theta), -cos(theta), 0)`.
+        let heading_rad = ux.atan2(-uy);
+        let speed_mps = spec.approach.move_speed.speed_mps();
+        out_cmds.push(SceneCommand::NavigateToAnchor {
+            actor: pair.mover,
+            target_world: init_slot,
+            heading_rad,
+            stop_radius_m: APPROACH_STOP_RADIUS_M,
+            speed_mps,
+        });
+        let mut path_len_m =
+            (init_slot[0] - pair.init_pos[0]).hypot(init_slot[1] - pair.init_pos[1]);
+        let mut tasked_partner = EntityHandle::INVALID;
+        if pair.target != pair.mover && pair.target.is_valid() {
+            out_cmds.push(SceneCommand::NavigateToAnchor {
+                actor: pair.target,
+                target_world: targ_slot,
+                heading_rad: heading_rad + std::f32::consts::PI,
+                stop_radius_m: APPROACH_STOP_RADIUS_M,
+                speed_mps,
+            });
+            tasked_partner = pair.target;
+            path_len_m = path_len_m
+                .max((targ_slot[0] - pair.targ_pos[0]).hypot(targ_slot[1] - pair.targ_pos[1]));
+        }
+        let mut phase = ScenePhase::approaching(
+            spec,
+            pair.mover,
+            tasked_partner,
+            path_len_m,
+            capture_radius_m,
+            dist,
+            init_slot,
+            stage_sep_m,
+            Self::approach_arrive_band_m(spec, capture_radius_m, stage_sep_m, false, true),
+            [pair.init_pos[0], pair.init_pos[1]],
+            [ux, uy],
+        );
+        if let ScenePhase::Approaching {
+            partner_slot,
+            partner_start_xy,
+            ..
+        } = &mut phase
+        {
+            *partner_slot = targ_slot;
+            *partner_start_xy = [pair.targ_pos[0], pair.targ_pos[1]];
+        }
+        phase
+    }
+
+    /// Stage-2 entry gate. Enters `Playing` unless the placement the align step would blend into
+    /// (partner where it stands, mover at the stage separation) overlaps a perceived non-ped
+    /// obstacle and a re-plan is possible: then nothing is locked or blended and the pair walks
+    /// to an open island around where it currently stands (at most [`MAX_STAGE_REPLANS`] times
+    /// per scene). When no re-plan is possible (budget spent, relocate not permitted, planner
+    /// declined, or no island meaningfully away from here) the scene starts on that placement,
+    /// as 729b764 did; it never fails to start because of the verdict.
+    #[allow(clippy::too_many_arguments)]
+    fn try_enter_playing(
+        scene: &mut ActiveScene,
+        spec: &SceneSpec,
+        entry_node: &NodeSpec,
+        world: &WorldSnapshot,
+        ctx: &dyn ActorContextView,
+        clips: Option<&BclipLibrary>,
+        out_cmds: &mut Vec<SceneCommand>,
+    ) -> StageEntry {
+        let obstructed =
+            Self::plan_pair_align(scene, spec, world).is_some_and(|plan| plan.obstructed);
+        if obstructed && scene.stage_replans < MAX_STAGE_REPLANS {
+            if let Some(phase) = Self::plan_stage_replan(scene, spec, world, out_cmds) {
+                scene.stage_replans += 1;
+                scene.phase = phase;
+                return StageEntry::Replanned;
+            }
+        }
+        Self::on_scene_enter_playing(scene, spec, entry_node, world, ctx, clips, out_cmds);
+        StageEntry::Entered
+    }
+
+    /// Re-plan an obstructed Stage-2 placement onto an open island around the pair's current
+    /// midpoint. Returns the Stage-1 phase walking there, or `None` (nothing emitted) when no
+    /// relocate is possible.
+    fn plan_stage_replan(
+        scene: &mut ActiveScene,
+        spec: &SceneSpec,
+        world: &WorldSnapshot,
+        out_cmds: &mut Vec<SceneCommand>,
+    ) -> Option<ScenePhase> {
+        if !Self::relocate_permitted(spec, &scene.role_bindings, world, None) {
+            return None;
+        }
+        let pair = Self::resolve_approach_pair(spec, &scene.role_bindings, world)?;
+        let capture_radius_m = compute_pair_capture_radius_m(spec, pair.init_skel, pair.targ_skel);
+        let stage_sep_m =
+            Self::resolve_stage_pair_separation_m(scene, spec, &pair, capture_radius_m);
+        let bound_actors: Vec<EntityHandle> = scene.role_bindings.values().copied().collect();
+        // The island must hold both actor cylinders, not just the midpoint.
+        let staging_cfg = OpenWorldStagingConfig {
+            min_clearance_m: OPEN_ISLAND_MIN_CLEARANCE_M
+                .max(0.5 * stage_sep_m + STAGED_PAIR_ACTOR_RADIUS_M + 0.05),
+            max_slope_deg: spec.approach.max_slope_deg,
+            ..OpenWorldStagingConfig::default()
+        };
+        let current_mid = Vec3::new(
+            0.5 * (pair.init_pos[0] + pair.targ_pos[0]),
+            0.5 * (pair.init_pos[1] + pair.targ_pos[1]),
+            0.5 * (pair.init_pos[2] + pair.targ_pos[2]),
+        );
+        // Open ground only: the furniture match already failed to anchor this placement.
+        let decision =
+            plan_open_world_staging_at(&[], &bound_actors, world, &staging_cfg, Some(current_mid));
+        let OpenWorldStagingDecision::OpenIsland {
+            center, yaw_rad, ..
+        } = decision
+        else {
+            return None;
+        };
+        let shift = (center[0] - current_mid.x).hypot(center[1] - current_mid.y);
+        if shift <= OPEN_ISLAND_RELOCATE_MIN_SHIFT_M {
+            // The planner has nowhere better than the spot just judged obstructed.
+            return None;
+        }
+        scene.staged_open_island_center = Some(center);
+        scene.staged_open_island_relocate = true;
+        Some(Self::begin_island_relocate(
+            spec,
+            &pair,
+            capture_radius_m,
+            stage_sep_m,
+            center,
+            yaw_rad,
+            out_cmds,
+        ))
     }
 
     /// Advance all active scenes synchronously on the main tick.
@@ -3179,6 +3723,35 @@ impl SceneRunner {
                     // honor that anchor directly and record its `parent_entity` as `staged_ignore_entity`.
                     let mut island_relocate_target: Option<([f32; 3], f32)> = None;
                     scene.staged_open_island_relocate = false;
+                    // `true` when matched furniture (not the partner's position) defines where
+                    // Stage 2 places the pair.
+                    let mut contextual_staging = false;
+                    // Resolve the approach pair, its capture radius and the separation Stage 2
+                    // will stage it at once, before any walk is planned.
+                    let approach = Self::resolve_approach_pair(spec, &scene.role_bindings, world)
+                        .map(|pair| {
+                            let capture_radius_m =
+                                compute_pair_capture_radius_m(spec, pair.init_skel, pair.targ_skel);
+                            let stage_sep_m = Self::resolve_stage_pair_separation_m(
+                                scene,
+                                spec,
+                                &pair,
+                                capture_radius_m,
+                            );
+                            (pair, capture_radius_m, stage_sep_m)
+                        });
+                    // On a slope the align step no longer rotates the pair onto the contour (it
+                    // never moves the partner), so a planned walk is aimed at the partner's
+                    // contour line instead.
+                    let contour_axis = approach
+                        .as_ref()
+                        .filter(|(pair, cap_r, sep)| {
+                            let dist = pair.approach_dir().2;
+                            spec.approach.pair_align_facing
+                                && (dist > cap_r + 0.02
+                                    || (dist - sep).abs() > APPROACH_NO_WALK_RESIDUAL_M)
+                        })
+                        .and_then(|(pair, _, _)| Self::contour_walk_axis(pair, world));
                     if let Some(aid) = scene.anchor_id {
                         scene.staged_open_island_center = None;
                         scene.staged_ignore_entity = world
@@ -3193,11 +3766,21 @@ impl SceneRunner {
                             max_slope_deg: spec.approach.max_slope_deg,
                             ..OpenWorldStagingConfig::default()
                         };
-                        let decision = plan_open_world_staging(
+                        // Plan around where the pair will stand after the walk (beside the
+                        // stationary actor), not around the pre-approach midpoint.
+                        let stage_origin = approach.as_ref().map(|(pair, _, sep)| {
+                            let axis = contour_axis.unwrap_or_else(|| {
+                                let (ux, uy, _) = pair.approach_dir();
+                                (ux, uy)
+                            });
+                            pair.predicted_stage_midpoint(*sep, axis)
+                        });
+                        let decision = plan_open_world_staging_at(
                             &spec.allowed_anchors,
                             &bound_actors,
                             world,
                             &staging_cfg,
+                            stage_origin,
                         );
                         match decision {
                             OpenWorldStagingDecision::Declined { .. } => {
@@ -3214,6 +3797,7 @@ impl SceneRunner {
                                 scene.staged_ignore_entity = ignore_entity;
                                 scene.staged_surface_height_m = affordance.surface_height_m;
                                 scene.staged_open_island_center = None;
+                                contextual_staging = true;
                                 let mut extracted_now = false;
                                 for ext in extractions {
                                     if scene.extracted_scenario_actors.insert(ext.actor) {
@@ -3254,163 +3838,169 @@ impl SceneRunner {
                                     scene.pending_inputs.clear();
                                     continue;
                                 }
+                                scene.staged_open_island_center = None;
                                 if !world.world_perception.obstacles.is_empty() {
-                                    let mut mid = Vec3::ZERO;
-                                    let mut count = 0usize;
-                                    for &h in &bound_actors {
-                                        if let Some(a) = world.actors.iter().find(|a| a.handle == h) {
-                                            mid += a.root.position_vec3();
-                                            count += 1;
+                                    // Reference point: where the pair would be staged without a
+                                    // relocate (a solo actor is staged where it stands).
+                                    let stage_ref = stage_origin.or_else(|| {
+                                        let mut mid = Vec3::ZERO;
+                                        let mut count = 0usize;
+                                        for &h in &bound_actors {
+                                            if let Some(a) =
+                                                world.actors.iter().find(|a| a.handle == h)
+                                            {
+                                                mid += a.root.position_vec3();
+                                                count += 1;
+                                            }
                                         }
-                                    }
-                                    if count > 0 {
-                                        mid /= count as f32;
+                                        (count > 0).then(|| mid / count as f32)
+                                    });
+                                    if let Some(mid) = stage_ref {
                                         let shift = (center[0] - mid.x).hypot(center[1] - mid.y);
-                                        if shift > 0.15 {
-                                            scene.staged_open_island_center = Some(center);
-                                        } else {
-                                            scene.staged_open_island_center = None;
+                                        // Only non-ped clutter justifies walking the actors
+                                        // somewhere else: a bystander walking past does not.
+                                        let clutter_m = horizontal_clearance_filtered_m(
+                                            mid,
+                                            &world.world_perception.obstacles,
+                                            |o: &WorldObstacle| {
+                                                o.kind != ObstacleKind::Ped
+                                                    && !o.entity.is_some_and(|e| {
+                                                        bound_actors.contains(&e)
+                                                    })
+                                            },
+                                        );
+                                        // 729b764's shift metric (from where the actors stand
+                                        // now) gates any relocate that would task the player.
+                                        let mut now_mid = Vec3::ZERO;
+                                        let mut now_count = 0usize;
+                                        for &h in &bound_actors {
+                                            if let Some(a) =
+                                                world.actors.iter().find(|a| a.handle == h)
+                                            {
+                                                now_mid += a.root.position_vec3();
+                                                now_count += 1;
+                                            }
                                         }
-                                        if shift > 1.20 {
-                                            island_relocate_target = Some((center, yaw_rad));
+                                        let base_shift = (now_count > 0).then(|| {
+                                            let m = now_mid / now_count as f32;
+                                            (center[0] - m.x).hypot(center[1] - m.y)
+                                        });
+                                        // One threshold: an island is only remembered when the
+                                        // actors are also sent to walk there.
+                                        if shift > OPEN_ISLAND_RELOCATE_MIN_SHIFT_M
+                                            && clutter_m < staging_cfg.min_clearance_m
+                                            && Self::relocate_permitted(
+                                                spec,
+                                                &scene.role_bindings,
+                                                world,
+                                                base_shift,
+                                            )
+                                        {
+                                            scene.staged_open_island_center = Some(center);
                                             scene.staged_open_island_relocate = true;
+                                            island_relocate_target = Some((center, yaw_rad));
                                         }
                                     }
-                                } else {
-                                    scene.staged_open_island_center = None;
                                 }
                             }
                         }
                     }
 
-                    if let Some(ApproachPair {
-                        mover,
-                        init_pos,
-                        init_skel,
-                        targ_pos,
-                        targ_skel,
-                    }) = Self::resolve_approach_pair(spec, &scene.role_bindings, world)
-                    {
-                        let capture_radius_m =
-                            compute_pair_capture_radius_m(spec, init_skel, targ_skel);
+                    if let Some((pair, capture_radius_m, stage_sep_m)) = approach {
+                        let mover = pair.mover;
+                        let init_pos = pair.init_pos;
+                        let targ_pos = pair.targ_pos;
                         let dx = targ_pos[0] - init_pos[0];
                         let dy = targ_pos[1] - init_pos[1];
                         let dz = targ_pos[2] - init_pos[2];
                         let dist = dx.hypot(dy);
-                        let within_capture = dist <= capture_radius_m + 0.02
+                        // The capture radius only decides whether a walk is needed at all: the
+                        // pair must also already stand at the stage separation, otherwise the
+                        // gap would be closed by sliding a locked actor in the align blend. Scenes
+                        // without the face-to-face align blend keep the capture-radius gate: their
+                        // Stage-2 warp moves only the mover, inside the capture radius.
+                        let no_walk_needed = dist <= capture_radius_m + 0.02
+                            && (contextual_staging
+                                || !spec.approach.pair_align_facing
+                                || (dist - stage_sep_m).abs() <= APPROACH_NO_WALK_RESIDUAL_M);
+                        let within_capture = no_walk_needed
                             && dz.abs() <= 1.5
                             && island_relocate_target.is_none();
                         if !within_capture || !dicts_ready {
-                            let mut nav_dest = init_pos;
                             if let Some((island_c, island_yaw)) = island_relocate_target {
-                                let stop_radius_m = 0.05f32;
-                                let pack_id = scene
-                                    .snapshot
-                                    .scene_packs
-                                    .get(&scene.scene_hash)
-                                    .map(String::as_str)
-                                    .unwrap_or("");
-                                let desired_sep = resolve_desired_pair_separation_m(
+                                scene.phase = Self::begin_island_relocate(
                                     spec,
-                                    &scene.snapshot,
-                                    pack_id,
-                                    init_skel,
-                                    targ_skel,
+                                    &pair,
                                     capture_radius_m,
-                                    stop_radius_m,
-                                    true,
+                                    stage_sep_m,
+                                    island_c,
+                                    island_yaw,
+                                    out_cmds,
                                 );
-                                let fwd = Quat::from_rotation_z(island_yaw) * Vec3::NEG_Y;
-                                let (fx, fy) = {
-                                    let l = fwd.x.hypot(fwd.y);
-                                    if l > 1e-4 {
-                                        (fwd.x / l, fwd.y / l)
-                                    } else {
-                                        (0.0, -1.0)
-                                    }
-                                };
-                                let init_slot = [
-                                    island_c[0] - fx * (0.5 * desired_sep),
-                                    island_c[1] - fy * (0.5 * desired_sep),
-                                    island_c[2],
-                                ];
-                                let targ_slot = [
-                                    island_c[0] + fx * (0.5 * desired_sep),
-                                    island_c[1] + fy * (0.5 * desired_sep),
-                                    island_c[2],
-                                ];
-                                nav_dest = init_slot;
-                                out_cmds.push(SceneCommand::NavigateToAnchor {
-                                    actor: mover,
-                                    target_world: init_slot,
-                                    heading_rad: island_yaw,
-                                    stop_radius_m,
-                                    speed_mps: spec.approach.move_speed.speed_mps(),
-                                });
-                                let target_slot_name = spec.roles.get(1).map(|r| r.slot.as_str());
-                                if let Some(targ_h) = target_slot_name
-                                    .and_then(|s| scene.role_bindings.get(s).copied())
-                                {
-                                    if targ_h != mover {
-                                        out_cmds.push(SceneCommand::NavigateToAnchor {
-                                            actor: targ_h,
-                                            target_world: targ_slot,
-                                            heading_rad: island_yaw + std::f32::consts::PI,
-                                            stop_radius_m,
-                                            speed_mps: spec.approach.move_speed.speed_mps(),
-                                        });
-                                    }
-                                }
-                            } else if !within_capture {
-                                let (ux, uy) = if dist > 1e-4 {
-                                    (dx / dist, dy / dist)
+                            } else {
+                                // Furniture-anchored staging keeps the capture-capped walk.
+                                let walk_sep_m = if contextual_staging {
+                                    stage_sep_m
+                                        .min((capture_radius_m - APPROACH_STOP_RADIUS_M).max(0.15))
                                 } else {
-                                    (0.0, 1.0)
+                                    stage_sep_m
                                 };
-                                let stop_radius_m = 0.05f32;
-                                let pack_id = scene
-                                    .snapshot
-                                    .scene_packs
-                                    .get(&scene.scene_hash)
-                                    .map(String::as_str)
-                                    .unwrap_or("");
-                                let desired_sep = resolve_desired_pair_separation_m(
+                                let mut nav_dest = init_pos;
+                                let mut path_len_m = 0.0f32;
+                                // Furniture places the pair itself; on open ground a steep
+                                // partner contour fixes the axis the walk ends on.
+                                let walk_axis = contour_axis.filter(|_| !contextual_staging);
+                                if !within_capture {
+                                    let (ux, uy) = walk_axis.unwrap_or_else(|| {
+                                        let (ux, uy, _) = pair.approach_dir();
+                                        (ux, uy)
+                                    });
+                                    let dest = [
+                                        targ_pos[0] - ux * walk_sep_m,
+                                        targ_pos[1] - uy * walk_sep_m,
+                                        targ_pos[2],
+                                    ];
+                                    nav_dest = dest;
+                                    path_len_m =
+                                        (dest[0] - init_pos[0]).hypot(dest[1] - init_pos[1]);
+                                    // Canonical `-Y` forward heading: `Quat::from_rotation_z(theta) * (0, -1, 0) = (sin(theta), -cos(theta), 0)`.
+                                    let heading_rad = if walk_axis.is_some() {
+                                        ux.atan2(-uy)
+                                    } else if dist > 1e-4 {
+                                        dx.atan2(-dy)
+                                    } else {
+                                        0.0
+                                    };
+                                    out_cmds.push(SceneCommand::NavigateToAnchor {
+                                        actor: mover,
+                                        target_world: dest,
+                                        heading_rad,
+                                        stop_radius_m: APPROACH_STOP_RADIUS_M,
+                                        speed_mps: spec.approach.move_speed.speed_mps(),
+                                    });
+                                }
+                                scene.phase = ScenePhase::approaching(
                                     spec,
-                                    &scene.snapshot,
-                                    pack_id,
-                                    init_skel,
-                                    targ_skel,
+                                    mover,
+                                    EntityHandle::INVALID,
+                                    path_len_m,
                                     capture_radius_m,
-                                    stop_radius_m,
-                                    true,
+                                    dist,
+                                    nav_dest,
+                                    walk_sep_m,
+                                    Self::approach_arrive_band_m(
+                                        spec,
+                                        capture_radius_m,
+                                        walk_sep_m,
+                                        contextual_staging,
+                                        !within_capture,
+                                    ),
+                                    [init_pos[0], init_pos[1]],
+                                    walk_axis
+                                        .filter(|_| !within_capture)
+                                        .map_or([0.0; 2], |(x, y)| [x, y]),
                                 );
-                                let dest = [
-                                    targ_pos[0] - ux * desired_sep,
-                                    targ_pos[1] - uy * desired_sep,
-                                    targ_pos[2],
-                                ];
-                                nav_dest = dest;
-                                // Canonical `-Y` forward heading: `Quat::from_rotation_z(theta) * (0, -1, 0) = (sin(theta), -cos(theta), 0)`.
-                                let heading_rad = if dist > 1e-4 { dx.atan2(-dy) } else { 0.0 };
-                                out_cmds.push(SceneCommand::NavigateToAnchor {
-                                    actor: mover,
-                                    target_world: dest,
-                                    heading_rad,
-                                    stop_radius_m,
-                                    speed_mps: spec.approach.move_speed.speed_mps(),
-                                });
                             }
-                            scene.phase = ScenePhase::Approaching {
-                                mover,
-                                elapsed_sec: 0.0,
-                                timeout_sec: spec.approach.timeout_sec,
-                                capture_radius_m,
-                                initial_dist_m: dist,
-                                last_nav_dest: nav_dest,
-                                repath_timer_sec: 0.0,
-                                settled_sec: 0.0,
-                                has_moved: false,
-                            };
                             scene.pending_inputs.clear();
                             continue;
                         }
@@ -3423,38 +4013,61 @@ impl SceneRunner {
                                 stop_radius_m: 0.20,
                                 speed_mps: spec.approach.move_speed.speed_mps(),
                             });
-                            scene.phase = ScenePhase::Approaching {
-                                mover: solo_h,
-                                elapsed_sec: 0.0,
-                                timeout_sec: spec.approach.timeout_sec,
-                                capture_radius_m: 0.50,
-                                initial_dist_m: 2.0,
-                                last_nav_dest: island_c,
-                                repath_timer_sec: 0.0,
-                                settled_sec: 0.0,
-                                has_moved: false,
-                            };
+                            let path_len_m = world
+                                .actors
+                                .iter()
+                                .find(|a| a.handle == solo_h)
+                                .map_or(2.0, |a| {
+                                    (island_c[0] - a.root.position[0])
+                                        .hypot(island_c[1] - a.root.position[1])
+                                });
+                            let solo_xy = world
+                                .actors
+                                .iter()
+                                .find(|a| a.handle == solo_h)
+                                .map_or([0.0; 2], |a| [a.root.position[0], a.root.position[1]]);
+                            scene.phase = ScenePhase::approaching(
+                                spec,
+                                solo_h,
+                                EntityHandle::INVALID,
+                                path_len_m,
+                                0.50,
+                                2.0,
+                                island_c,
+                                0.0,
+                                [0.0, 0.0],
+                                solo_xy,
+                                [0.0; 2],
+                            );
                             scene.pending_inputs.clear();
                             continue;
                         }
                     } else if !dicts_ready {
-                        scene.phase = ScenePhase::Approaching {
-                            mover: EntityHandle::INVALID,
-                            elapsed_sec: 0.0,
-                            timeout_sec: spec.approach.timeout_sec,
-                            capture_radius_m: 0.0,
-                            initial_dist_m: 0.0,
-                            last_nav_dest: [0.0; 3],
-                            repath_timer_sec: 0.0,
-                            settled_sec: 0.0,
-                            has_moved: false,
-                        };
+                        scene.phase = ScenePhase::approaching(
+                            spec,
+                            EntityHandle::INVALID,
+                            EntityHandle::INVALID,
+                            0.0,
+                            0.0,
+                            0.0,
+                            [0.0; 3],
+                            0.0,
+                            [0.0, 0.0],
+                            [0.0; 2],
+                            [0.0; 2],
+                        );
                         scene.pending_inputs.clear();
                         continue;
                     }
-                    Self::on_scene_enter_playing(
+                    match Self::try_enter_playing(
                         scene, spec, entry_node, world, ctx, clips, out_cmds,
-                    );
+                    ) {
+                        StageEntry::Entered => {}
+                        StageEntry::Replanned => {
+                            scene.pending_inputs.clear();
+                            continue;
+                        }
+                    }
                 }
                 ScenePhase::Approaching {
                     mover,
@@ -3466,12 +4079,22 @@ impl SceneRunner {
                     repath_timer_sec,
                     settled_sec,
                     has_moved,
+                    tasked_partner,
+                    stage_sep_m,
+                    arrive_band_m,
+                    timeout_cap_sec,
+                    best_remaining_m,
+                    straight_reissued,
+                    mover_start_xy,
+                    walk_axis,
+                    partner_slot,
+                    partner_start_xy,
+                    partner_reissues,
                 } => {
                     *elapsed_sec += effective_delta_sec;
                     *repath_timer_sec += effective_delta_sec;
                     let mover_h = *mover;
                     let cap_r = *capture_radius_m;
-                    let timed_out = *elapsed_sec >= *timeout_sec;
 
                     if !slope_ok {
                         finished.push((id, true));
@@ -3480,6 +4103,24 @@ impl SceneRunner {
 
                     let mut arrived = !mover_h.is_valid();
                     if !arrived {
+                        // A walk that is still closing in on its destination (navmesh detour,
+                        // island relocate, a ped slower than commanded) is not timed out
+                        // mid-stride: each gain keeps it alive, up to the hard cap.
+                        let mut mover_remaining_m = f32::INFINITY;
+                        let mut mover_displaced_m = 0.0f32;
+                        if let Some(a) = world.actors.iter().find(|a| a.handle == mover_h) {
+                            let remaining_m = (a.root.position[0] - last_nav_dest[0])
+                                .hypot(a.root.position[1] - last_nav_dest[1]);
+                            mover_remaining_m = remaining_m;
+                            mover_displaced_m = (a.root.position[0] - mover_start_xy[0])
+                                .hypot(a.root.position[1] - mover_start_xy[1]);
+                            if remaining_m + APPROACH_PROGRESS_EPS_M < *best_remaining_m {
+                                *best_remaining_m = remaining_m;
+                                *timeout_sec = timeout_sec
+                                    .max(*elapsed_sec + APPROACH_PROGRESS_GRACE_SEC)
+                                    .min(*timeout_cap_sec);
+                            }
+                        }
                         if let Some(pair) =
                             Self::resolve_approach_pair(spec, &scene.role_bindings, world)
                         {
@@ -3493,60 +4134,144 @@ impl SceneRunner {
                                 .iter()
                                 .find(|a| a.handle == mover_h)
                                 .map_or(0.0, |a| a.velocity[0].hypot(a.velocity[1]));
-                            if mover_horiz_speed > 0.20 || (*initial_dist_m - dist) >= 0.08 {
+                            // An island relocate walks the partner too: a stall handoff must not
+                            // lock a pair while either of them is still on the move.
+                            let partner_h = *tasked_partner;
+                            let partner_snap = world
+                                .actors
+                                .iter()
+                                .find(|a| a.handle == partner_h)
+                                .filter(|_| partner_h.is_valid());
+                            let partner_speed = partner_snap
+                                .map_or(0.0, |a| a.velocity[0].hypot(a.velocity[1]));
+                            let walk_speed = partner_speed.max(mover_horiz_speed);
+                            // The mover's own motion arms the short stall hand-off; a partner
+                            // drifting (pair distance changing) never does.
+                            if mover_horiz_speed > 0.20 || mover_displaced_m >= 0.08 {
                                 *has_moved = true;
                             }
+                            let relocating = scene.staged_open_island_relocate;
+                            // A relocate has started once either tasked actor has moved.
+                            let partner_moved = partner_snap.is_some_and(|a| {
+                                (a.root.position[0] - partner_start_xy[0])
+                                    .hypot(a.root.position[1] - partner_start_xy[1])
+                                    >= 0.08
+                            });
+                            let walk_started = *has_moved || partner_moved;
 
-                            let island_ready = !scene.staged_open_island_relocate
-                                || scene.staged_open_island_center.is_none_or(|c| {
+                            // Relocate partner whose walk task ended short of its slot: re-task
+                            // it on the repath throttle (a bounded number of times).
+                            let mut partner_reissued = false;
+                            if let Some(p) = partner_snap {
+                                let slot_off = (p.root.position[0] - partner_slot[0])
+                                    .hypot(p.root.position[1] - partner_slot[1]);
+                                if relocating
+                                    && *repath_timer_sec >= 0.45
+                                    && partner_speed < 0.12
+                                    && slot_off > OPEN_ISLAND_RELOCATE_MIN_SHIFT_M
+                                    && *partner_reissues < MAX_RELOCATE_PARTNER_REISSUES
+                                {
+                                    let (ax, ay) = (walk_axis[0], walk_axis[1]);
+                                    out_cmds.push(SceneCommand::NavigateToAnchor {
+                                        actor: partner_h,
+                                        target_world: *partner_slot,
+                                        heading_rad: (-ax).atan2(ay),
+                                        stop_radius_m: APPROACH_STOP_RADIUS_M,
+                                        speed_mps: spec.approach.move_speed.speed_mps(),
+                                    });
+                                    *partner_reissues += 1;
+                                    *repath_timer_sec = 0.0;
+                                    partner_reissued = true;
+                                }
+                            }
+
+                            // Pair-midpoint distance from the relocate island (0 when none).
+                            let island_off_m = scene
+                                .staged_open_island_center
+                                .filter(|_| relocating)
+                                .map_or(0.0, |c| {
                                     let mid_x = 0.5 * (pair.init_pos[0] + pair.targ_pos[0]);
                                     let mid_y = 0.5 * (pair.init_pos[1] + pair.targ_pos[1]);
-                                    (mid_x - c[0]).hypot(mid_y - c[1]) <= 0.75
+                                    (mid_x - c[0]).hypot(mid_y - c[1])
                                 });
-                            if dist <= cap_r + 0.02 && dz <= 1.5 && island_ready {
+                            // A walking relocate has arrived once its midpoint is close to the
+                            // island; one that stops short hands off through the stall path and
+                            // is staged where it stands (the centre is never snapped to).
+                            let island_reached =
+                                island_off_m <= OPEN_ISLAND_WALK_ARRIVE_M || !relocating;
+                            let has_walk_axis = walk_axis[0] != 0.0 || walk_axis[1] != 0.0;
+                            // A walk aimed at the partner's contour line must also have reached
+                            // its destination: the pair distance alone is met off the contour.
+                            let contour_reached = !has_walk_axis
+                                || relocating
+                                || mover_remaining_m <= CONTOUR_WALK_ARRIVE_M;
+                            // Arrival is measured against the separation Stage 2 stages the pair
+                            // at, so the walk ends where the scene starts and nothing is left
+                            // for a locked actor to slide across.
+                            let in_arrive_band =
+                                dist >= arrive_band_m[0] && dist <= arrive_band_m[1];
+                            if in_arrive_band && dz <= 1.5 && island_reached && contour_reached {
                                 arrived = true;
                             } else {
-                                // Geometry-derived settled handoff: if live engine locomotion
-                                // finishes just outside `cap_r` due to ped steering buffers,
-                                // hand off smoothly to Stage-2 `PairAlignBlend` instead of stalling.
+                                // Geometry-derived settled handoff: live peds cannot always
+                                // close to the stage separation (capsules, steering buffers), so
+                                // a mover that has stopped short hands off to Stage 2 instead of
+                                // stalling until the timeout; the align blend applies what is
+                                // left to the mover. A mover inside the capture radius that
+                                // never starts walking hands off too, after a longer wait.
                                 let torso_clearance_m = ((pair.init_skel.chest_depth_mm as f32
                                     + pair.targ_skel.chest_depth_mm as f32)
                                     / 1000.0)
                                     .clamp(0.35, 0.70);
-                                let handoff_radius_m = cap_r + torso_clearance_m;
-                                if *has_moved
-                                    && dist <= handoff_radius_m
+                                let handoff_radius_m =
+                                    cap_r.max(arrive_band_m[1]) + torso_clearance_m;
+                                // A long relocate hands off only once somebody actually walked
+                                // (729b764 also required it): one nobody walked keeps waiting
+                                // and times out. A short relocate (a shift 729b764 did not walk
+                                // at all) that no ped starts hands off after the no-start wait
+                                // and is staged where the pair stands, so a ped that ignores the
+                                // walk never costs a scene that used to start. Wherever a
+                                // stalled relocate stopped, the Stage-2 obstruction verdict
+                                // decides what happens next.
+                                let unwalked_short_relocate = relocating
+                                    && !walk_started
+                                    && island_off_m <= PLAYER_RELOCATE_MIN_SHIFT_M;
+                                let may_settle = if relocating {
+                                    walk_started || unwalked_short_relocate
+                                } else {
+                                    *has_moved || dist <= cap_r + 0.02
+                                };
+                                if may_settle
+                                    && !partner_reissued
+                                    && (relocating || dist <= handoff_radius_m)
                                     && dz <= 1.5
-                                    && island_ready
-                                    && mover_horiz_speed < 0.12
+                                    && walk_speed < 0.12
                                 {
                                     *settled_sec += effective_delta_sec;
                                 } else {
                                     *settled_sec = 0.0;
                                 }
-                                if *settled_sec >= 0.35 {
+                                let settle_needed_sec = if walk_started {
+                                    APPROACH_STALL_HANDOFF_SEC
+                                } else {
+                                    APPROACH_NO_START_HANDOFF_SEC
+                                };
+                                if *settled_sec >= settle_needed_sec {
                                     arrived = true;
+                                    if unwalked_short_relocate {
+                                        // These peds do not take the walk: asking again would
+                                        // only repeat the wait.
+                                        scene.stage_replans = MAX_STAGE_REPLANS;
+                                    }
                                 } else if *repath_timer_sec >= 0.45 && dist > 1e-4 {
-                                    let (ux, uy) = (dx / dist, dy / dist);
-                                    let stop_radius_m = 0.05f32;
-                                    let pack_id = scene
-                                        .snapshot
-                                        .scene_packs
-                                        .get(&scene.scene_hash)
-                                        .map(String::as_str)
-                                        .unwrap_or("");
-                                    let desired_sep = resolve_desired_pair_separation_m(
-                                        spec,
-                                        &scene.snapshot,
-                                        pack_id,
-                                        pair.init_skel,
-                                        pair.targ_skel,
-                                        cap_r,
-                                        stop_radius_m,
-                                        true,
-                                    );
+                                    let (ux, uy) = if has_walk_axis {
+                                        (walk_axis[0], walk_axis[1])
+                                    } else {
+                                        (dx / dist, dy / dist)
+                                    };
+                                    let desired_sep = *stage_sep_m;
                                     let dest = if let Some(c) =
-                                        scene.staged_open_island_center.filter(|_| !island_ready)
+                                        scene.staged_open_island_center.filter(|_| !island_reached)
                                     {
                                         [
                                             c[0] - ux * (0.5 * desired_sep),
@@ -3562,21 +4287,30 @@ impl SceneRunner {
                                     };
                                     let dest_drift = (dest[0] - last_nav_dest[0])
                                         .hypot(dest[1] - last_nav_dest[1]);
-                                    let switched_to_straight = *initial_dist_m
-                                        > STRAIGHT_LINE_MAX_DIST_M
-                                        && dist <= (STRAIGHT_LINE_MAX_DIST_M - 0.2)
-                                        && *last_nav_dest != dest;
-                                    if dest_drift > 0.30 || switched_to_straight {
-                                        let heading_rad = dx.atan2(-dy);
+                                    // The navmesh -> straight-line task switch is issued once per
+                                    // approach; after it only a destination that really moved
+                                    // re-tasks the ped.
+                                    let in_straight_range =
+                                        dist <= (STRAIGHT_LINE_MAX_DIST_M - 0.2);
+                                    let switch_to_straight = !*straight_reissued
+                                        && *initial_dist_m > STRAIGHT_LINE_MAX_DIST_M
+                                        && in_straight_range;
+                                    if dest_drift > 0.30 || switch_to_straight {
+                                        let heading_rad = ux.atan2(-uy);
                                         out_cmds.push(SceneCommand::NavigateToAnchor {
                                             actor: mover_h,
                                             target_world: dest,
                                             heading_rad,
-                                            stop_radius_m,
+                                            stop_radius_m: APPROACH_STOP_RADIUS_M,
                                             speed_mps: spec.approach.move_speed.speed_mps(),
                                         });
+                                        if in_straight_range {
+                                            *straight_reissued = true;
+                                        }
                                         *last_nav_dest = dest;
                                         *repath_timer_sec = 0.0;
+                                        *best_remaining_m = (dest[0] - pair.init_pos[0])
+                                            .hypot(dest[1] - pair.init_pos[1]);
                                     }
                                 }
                             }
@@ -3591,10 +4325,17 @@ impl SceneRunner {
                         }
                     }
 
+                    let timed_out = *elapsed_sec >= *timeout_sec;
                     if arrived && dicts_ready {
-                        Self::on_scene_enter_playing(
+                        match Self::try_enter_playing(
                             scene, spec, entry_node, world, ctx, clips, out_cmds,
-                        );
+                        ) {
+                            StageEntry::Entered => {}
+                            StageEntry::Replanned => {
+                                scene.pending_inputs.clear();
+                                continue;
+                            }
+                        }
                     } else {
                         if timed_out {
                             approach_failures.push((id, mover_h, scene.scene_hash));
@@ -3905,6 +4646,7 @@ impl SceneRunner {
                 world,
                 &warp_protected_actors,
                 &mut scene.active_pelvis_offsets,
+                &mut scene.last_emitted_pelvis_offsets,
                 out_cmds,
             );
             // Apply clamped companion `on_pre_ik` pelvis delta (`±40.0 mm` per axis) onto actor_a.
@@ -3981,11 +4723,9 @@ impl SceneRunner {
                             &mut scene.active_pelvis_offsets,
                             Some(&mut scene.last_emitted_pelvis_offsets),
                             actor,
-                            [
-                                delta[0] * warp_decay,
-                                delta[1] * warp_decay,
-                                delta[2] * warp_decay,
-                            ],
+                            // The decay rides in the weight (`delta * weight` is what consumers
+                            // apply), so the raw delta goes in: decaying both would square it.
+                            delta,
                             eff_w,
                             0.85,
                             (-0.85, 0.85),
@@ -4046,6 +4786,17 @@ impl SceneRunner {
             scene
                 .seated_prop_offsets
                 .retain(|key, _| scene.attached_props.contains(key));
+            // Corridors ramp in after the align blend: a blend lengthened to keep its glide at
+            // walking speed delays that ramp by the same amount.
+            let align_gate_sec = match (spec.approach.warp_duration_sec, scene.pair_align_extended)
+            {
+                (Some(d), Some((idx, ext)))
+                    if d > 1e-4 && spec.nodes.get(idx).is_some_and(|n| std::ptr::eq(n, node)) =>
+                {
+                    d.max(ext)
+                }
+                (d, _) => d.unwrap_or(0.0),
+            };
             Self::emit_node_corridors(
                 spec,
                 node,
@@ -4053,7 +4804,7 @@ impl SceneRunner {
                 scene.node_total_elapsed_sec,
                 scene.node_elapsed_sec,
                 scene.pair_align_blend.is_some(),
-                spec.approach.warp_duration_sec.unwrap_or(0.0),
+                align_gate_sec,
                 &scene.snapshot,
                 &scene.role_bindings,
                 &actor_profiles,
@@ -4085,6 +4836,7 @@ impl SceneRunner {
                 &mut scene.spatial_graph_state,
                 scene.instance_id,
                 &mut scene.seated_prop_offsets,
+                &mut scene.probe_grip_plans,
                 &scene.last_emitted_bclips,
                 &scene.island_cache,
                 Some(&pre_ik_hint),
@@ -4300,6 +5052,7 @@ impl SceneRunner {
                 scene_ik_cmds_start,
                 &mut scene.island_cache,
                 &mut scene.active_bclips,
+                &mut scene.last_emitted_ik_overrides,
                 out_cmds,
             );
 
@@ -4583,12 +5336,18 @@ impl SceneRunner {
         let mut faded_pelvis_actors: BTreeSet<EntityHandle> = BTreeSet::new();
 
         if allow_graceful_fade {
+            let mut ik_fade_durations: Vec<(EntityHandle, f32)> = Vec::new();
             for layer in scene.last_emitted_bclips.values() {
                 let dur = if layer.blend_out_sec.is_finite() {
                     layer.blend_out_sec.max(0.0)
                 } else {
                     0.0
                 };
+                // The IK layer on top of this base layer fades over the same duration, even when
+                // the base layer itself has already blended out by the time the scene ends.
+                if dur > 1e-4 && !ik_fade_durations.iter().any(|&(a, _)| a == layer.actor) {
+                    ik_fade_durations.push((layer.actor, dur));
+                }
                 if dur <= 1e-4 || !layer.weight.is_finite() || layer.weight <= 1e-4 || layer.overrides.is_empty() {
                     continue;
                 }
@@ -4636,11 +5395,43 @@ impl SceneRunner {
                     pelvis_offset,
                 });
             }
+            // The pre-expression IK layer rides on top of the base pose: fade it over the same
+            // duration instead of letting the zero-out below snap it.
+            for (actor, dur) in ik_fade_durations {
+                let key = (actor, PRE_EXPR_IK_CLIP_HASH, PRE_EXPR_IK_MASK_HASH);
+                let Some(ik_overrides) = scene
+                    .last_emitted_ik_overrides
+                    .get(&actor)
+                    .filter(|o| !o.is_empty())
+                else {
+                    continue;
+                };
+                if !scene.active_bclips.contains(&key) {
+                    continue;
+                }
+                faded_bclips.insert(key);
+                self.fading_releases.push(FadingPoseRelease {
+                    actor,
+                    clip_hash: PRE_EXPR_IK_CLIP_HASH,
+                    bone_mask: PRE_EXPR_IK_MASK_HASH,
+                    additive: false,
+                    start_weight: 1.0,
+                    elapsed_sec: 0.0,
+                    duration_sec: dur,
+                    overrides: ik_overrides.clone(),
+                    stop_layered_bone_mask: None,
+                    ik_pins: Vec::new(),
+                    pelvis_offset: None,
+                });
+            }
         }
 
-        if let ScenePhase::Approaching { mover, .. } = scene.phase {
+        if let ScenePhase::Approaching { mover, tasked_partner, .. } = scene.phase {
             if mover.is_valid() {
                 out_cmds.push(SceneCommand::CancelNavigation { actor: mover });
+            }
+            if tasked_partner.is_valid() {
+                out_cmds.push(SceneCommand::CancelNavigation { actor: tasked_partner });
             }
         } else if matches!(scene.phase, ScenePhase::Playing) {
             for &(actor, bone_mask, blend_out_sec, _base_rate) in &scene.active_clips {
@@ -5180,7 +5971,7 @@ impl SceneRunner {
                         let actor_profile = actor_profiles.get(&actor).map(Arc::as_ref);
                         let matched_socket = node
                             .into_iter()
-                            .flat_map(|n| n.contact_anchors.iter())
+                            .flat_map(|n| n.all_contact_anchors())
                             .filter(|a| a.source_role == kf.role)
                             .filter_map(|a| {
                                 let name = a.source_bone.as_deref()?;
@@ -5191,7 +5982,7 @@ impl SceneRunner {
                                     || s.prop_dimensions_m.is_some()
                             })
                             .or_else(|| {
-                                let pack_prefix = format!("{pack_id}::");
+                                let pack_prefix = format!("{pack_id}:");
                                 snapshot
                                     .sockets
                                     .iter()
@@ -5254,14 +6045,64 @@ impl SceneRunner {
                                 grip_pressure: 0.78,
                                 has_four_phalanx_fingers,
                             };
-                            let grasp_out = synthesize_grasp_with_station(
-                                &req,
-                                None,
-                                &grasp_radii,
-                                calibrated_hand,
-                                matched_socket.and_then(|s| s.grip_station_fraction),
-                                matched_socket.and_then(|s| s.tip_station_m),
-                            );
+                            // A prop that is the probe of a corridor contact is seated where its
+                            // holding hand stays clear of the opening (same plan as the corridor).
+                            let grasp_drives_tip = matched_socket.is_some_and(|s| {
+                                s.grasp_archetype.is_some()
+                                    && (measured_prop.is_some() || s.prop_dimensions_m.is_some())
+                                    && Vec3::from_array(s.offset_local).length_squared() < 1e-8
+                            });
+                            let probe_contact = node
+                                .into_iter()
+                                .filter(|_| grasp_drives_tip)
+                                .flat_map(|n| n.all_contact_anchors())
+                                .filter(|a| {
+                                    a.kind == ContactAnchorKind::CorridorAlign
+                                        && a.source_role == kf.role
+                                })
+                                .find(|a| {
+                                    a.source_bone
+                                        .as_deref()
+                                        .and_then(|name| {
+                                            snapshot.resolve_socket_for_actor(
+                                                pack_id,
+                                                name,
+                                                actor_profile,
+                                            )
+                                        })
+                                        .zip(matched_socket)
+                                        .is_some_and(|(s, m)| std::ptr::eq(s, m))
+                                });
+                            let planned = probe_contact.as_ref().and_then(|a| {
+                                let dst_h = *roles.get(&a.target_role)?;
+                                let dst_actor = world.actors.iter().find(|x| x.handle == dst_h)?;
+                                let (plan, _, _) = Self::plan_probe_grip_for_contact(
+                                    a,
+                                    Self::corridor_anchor_target(a, None),
+                                    pack_id,
+                                    snapshot,
+                                    world,
+                                    dst_actor,
+                                    actor_profiles.get(&dst_h).map(Arc::as_ref),
+                                    matched_socket,
+                                    measured_prop,
+                                    &req,
+                                    None,
+                                    &grasp_radii,
+                                    calibrated_hand,
+                                );
+                                Some(plan.grasp)
+                            });
+                            let grasp_out = planned.unwrap_or_else(|| {
+                                synthesize_grasp_with_station(
+                                    &req,
+                                    None,
+                                    &grasp_radii,
+                                    calibrated_hand,
+                                    matched_socket.and_then(|s| s.grip_station_fraction),
+                                    matched_socket.and_then(|s| s.tip_station_m),
+                                )
+                            });
                             let (final_off, final_rot) =
                                 if bone_id == PH_L_HAND || bone_id == PH_R_HAND {
                                     (grasp_out.prop_centroid_in_socket_m, grasp_out.prop_rot_in_socket)
@@ -6004,6 +6845,63 @@ impl SceneRunner {
         });
     }
 
+    /// Whether the commands already emitted this tick move `actor`'s hip joints away from the
+    /// animated pose: an active `SetPelvisOffset`, or an active `SetSixDofEffector` sourced on the
+    /// axial chain (pelvis, spine, neck or head), all of which the full-body solve resolves by
+    /// translating or rotating the pelvis. The last command per channel wins, matching how
+    /// consumers apply them. Allocation-free (scans the tick's command slice in reverse).
+    fn tick_cmds_move_actor_hips(cmds: &[SceneCommand], actor: EntityHandle) -> bool {
+        const AXIAL: [u16; 7] = [
+            SKEL_PELVIS,
+            SKEL_SPINE0,
+            SKEL_SPINE1,
+            SKEL_SPINE2,
+            SKEL_SPINE3,
+            SKEL_NECK_1,
+            SKEL_HEAD,
+        ];
+        let mut seen = [false; AXIAL.len()];
+        let mut offset_seen = false;
+        for cmd in cmds.iter().rev() {
+            match cmd {
+                SceneCommand::SetPelvisOffset {
+                    actor: a,
+                    delta_world,
+                    weight,
+                } if *a == actor && !offset_seen => {
+                    offset_seen = true;
+                    if weight.is_finite()
+                        && *weight > 1e-4
+                        && delta_world.iter().any(|v| v.is_finite() && v.abs() > 1e-5)
+                    {
+                        return true;
+                    }
+                }
+                SceneCommand::SetSixDofEffector {
+                    actor: a,
+                    source_bone_id,
+                    position_weight,
+                    orientation_weight,
+                    ..
+                } if *a == actor => {
+                    let Some(slot) = AXIAL.iter().position(|b| b == source_bone_id) else {
+                        continue;
+                    };
+                    if seen[slot] {
+                        continue;
+                    }
+                    seen[slot] = true;
+                    let active = |w: f32| w.is_finite() && w > 1e-4;
+                    if active(*position_weight) || active(*orientation_weight) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn emit_level0_grounding_and_ik_control(
         node: &NodeSpec,
@@ -6085,6 +6983,10 @@ impl SceneRunner {
                 grounding_foot_pins.contains_key(&(actor_h, LimbSlot::LeftFoot as u32));
             let r_was_pinned =
                 grounding_foot_pins.contains_key(&(actor_h, LimbSlot::RightFoot as u32));
+            let hips_driven = Self::tick_cmds_move_actor_hips(
+                out_cmds.get(scene_cmds_start..).unwrap_or(&[]),
+                actor_h,
+            );
 
             let mut l0_active_foot = false;
             if actor_probes.is_some() || !bones.is_empty() {
@@ -6145,9 +7047,44 @@ impl SceneRunner {
                     .iter()
                     .find_map(|&(id, tf)| (id == SKEL_R_FOOT).then_some(tf.position_vec3()));
 
+                // Hip hold: when this tick already moves the actor's hips (pelvis offset or a
+                // pelvis/spine/neck/head-sourced effector), every foot the clip's foot-lock curve
+                // marks as planted is pinned NOW, even while blend-in or pair alignment still
+                // defers the world latch. The hold target is the latched plant when latched, else
+                // the animated foot, so the pin cancels only the hip-induced swing and never
+                // locks the foot to stale pre-blend coordinates.
+                let (hold_l, hold_r) = match (hips_driven, curve_alphas) {
+                    (true, Some((al, ar))) => {
+                        let elig = sol.posture_foot_lock_eligibility.clamp(0.0, 1.0);
+                        let hold = |a: f32| {
+                            let w = if a.is_finite() { a.clamp(0.0, 1.0) * elig } else { 0.0 };
+                            if w > 0.05 {
+                                w
+                            } else {
+                                0.0
+                            }
+                        };
+                        (hold(al), hold(ar))
+                    }
+                    _ => (0.0, 0.0),
+                };
+                let left_target = match sol.left_foot_target {
+                    Some((t, p, w)) => Some((t, p, w.max(hold_l))),
+                    None if hold_l > 0.0 && kneel_sol.is_none() => {
+                        Some((sol.left_foot_hold.0, sol.left_foot_hold.1, hold_l))
+                    }
+                    None => None,
+                };
+                let right_target = match sol.right_foot_target {
+                    Some((t, p, w)) => Some((t, p, w.max(hold_r))),
+                    None if hold_r > 0.0 && kneel_sol.is_none() => {
+                        Some((sol.right_foot_hold.0, sol.right_foot_hold.1, hold_r))
+                    }
+                    None => None,
+                };
+
                 if !l_owned_by_l2 {
-                    if let Some((mut target_world, mut pole_world, weight)) = sol.left_foot_target
-                    {
+                    if let Some((mut target_world, mut pole_world, weight)) = left_target {
                         if let Some(ks) = kneel_sol.as_ref() {
                             if let Some(l_shin) = ks.left_shin_target {
                                 target_world = l_shin;
@@ -6158,6 +7095,7 @@ impl SceneRunner {
                         }
                         let l_needs_lock = actor_probes.is_some()
                             || l_was_pinned
+                            || hold_l > 0.0
                             || kneel_sol.is_some()
                             || (curve_alphas.is_some() && role_owns_legs);
                         let emit_l = if l_needs_lock {
@@ -6202,8 +7140,7 @@ impl SceneRunner {
                     }
                 }
                 if !r_owned_by_l2 {
-                    if let Some((mut target_world, mut pole_world, weight)) = sol.right_foot_target
-                    {
+                    if let Some((mut target_world, mut pole_world, weight)) = right_target {
                         if let Some(ks) = kneel_sol.as_ref() {
                             if let Some(r_shin) = ks.right_shin_target {
                                 target_world = r_shin;
@@ -6214,6 +7151,7 @@ impl SceneRunner {
                         }
                         let r_needs_lock = actor_probes.is_some()
                             || r_was_pinned
+                            || hold_r > 0.0
                             || kneel_sol.is_some()
                             || (curve_alphas.is_some() && role_owns_legs);
                         let emit_r = if r_needs_lock {
@@ -6373,6 +7311,7 @@ impl SceneRunner {
     /// [`solve_scene_island_pre_expression`], and emit a single `PRE_EXPR_IK_CLIP_HASH` Stage-1
     /// `ApplyBonePoseOverrides` layer per solved actor (zero forearm axial twist, `.yed`-native
     /// pronation on `SKEL_*_Hand.rx`, ergonomic outward/downward elbow pole with torso/OBB clearance).
+    #[allow(clippy::too_many_arguments)]
     fn emit_pre_expression_island_ik(
         roles: &BTreeMap<String, EntityHandle>,
         last_emitted_bclips: &BTreeMap<(EntityHandle, InternedId), EmittedBclipLayer>,
@@ -6380,6 +7319,7 @@ impl SceneRunner {
         scene_ik_cmds_start: usize,
         island_cache: &mut IslandTemporalCache,
         active_bclips: &mut Vec<(EntityHandle, InternedId, InternedId)>,
+        last_emitted_ik_overrides: &mut BTreeMap<EntityHandle, Vec<BonePoseOverride>>,
         out_cmds: &mut Vec<SceneCommand>,
     ) {
         let mut bound_set: BTreeSet<EntityHandle> = BTreeSet::new();
@@ -6531,16 +7471,9 @@ impl SceneRunner {
                 let Some(a_snap) = world.actors.iter().find(|a| a.handle == h) else {
                     continue;
                 };
-                let (base_ovs, base_w): (&[BonePoseOverride], f32) = last_emitted_bclips
-                    .values()
-                    .find(|l| {
-                        l.actor == h
-                            && !l.additive
-                            && !is_closed_loop_procedural_clip_hash(l.clip_hash)
-                            && !is_pre_expr_ik_clip_hash(l.clip_hash)
-                            && !l.overrides.is_empty()
-                    })
-                    .map_or((&[], 1.0), |l| (l.overrides.as_slice(), l.weight));
+                let (base_ovs, base_w): (&[BonePoseOverride], f32) =
+                    Self::select_island_base_layer(last_emitted_bclips, h)
+                        .map_or((&[], 1.0), |l| (l.overrides.as_slice(), l.weight));
                 actor_inputs.push(IslandActorInput {
                     actor: a_snap,
                     base_local_overrides: base_ovs,
@@ -6549,11 +7482,23 @@ impl SceneRunner {
                 });
             }
 
+            // Real frame time (not the scene playback-scaled delta): the pole slew limit and
+            // temporal damping bound how fast the elbow visibly moves on screen. Clamped to
+            // `[1/240, 1/15] s` (paused / hitching frames) inside the solver as well.
+            let island_dt_sec = if world.delta_sec.is_finite() {
+                world.delta_sec.clamp(
+                    crate::island_solver::ISLAND_MIN_DT_SEC,
+                    crate::island_solver::ISLAND_MAX_DT_SEC,
+                )
+            } else {
+                1.0 / 60.0
+            };
             let solutions = solve_scene_island_pre_expression(
                 &actor_inputs,
                 &goals,
                 &world.world_perception.obstacles,
                 island_cache,
+                island_dt_sec,
             );
             for sol in solutions {
                 if sol.overrides.is_empty() {
@@ -6564,6 +7509,9 @@ impl SceneRunner {
                 if !active_bclips.contains(&key) {
                     active_bclips.push(key);
                 }
+                let remembered = last_emitted_ik_overrides.entry(sol.actor).or_default();
+                remembered.clear();
+                remembered.extend_from_slice(&sol.overrides);
                 out_cmds.push(SceneCommand::ApplyBonePoseOverrides {
                     actor: sol.actor,
                     clip_hash: PRE_EXPR_IK_CLIP_HASH,
@@ -6584,6 +7532,9 @@ impl SceneRunner {
                 && bound_set.contains(&actor)
                 && !solved_actors.contains(&actor)
             {
+                if let Some(buf) = last_emitted_ik_overrides.get_mut(&actor) {
+                    buf.clear();
+                }
                 out_cmds.push(SceneCommand::ApplyBonePoseOverrides {
                     actor,
                     clip_hash: PRE_EXPR_IK_CLIP_HASH,
@@ -6597,6 +7548,37 @@ impl SceneRunner {
                 true
             }
         });
+    }
+
+    /// The non-additive open-loop `.bclip` layer the island solver treats as `actor`'s base pose.
+    /// Several such layers can be live for one actor (a full-body base plus masked overlays, one
+    /// per bone mask), and "first match" picked whichever mask hash happened to sort first.
+    /// Prefer the layer that owns the pelvis/root track, then the one driving the most bones;
+    /// remaining ties keep map order, so the choice is stable from tick to tick.
+    fn select_island_base_layer(
+        last_emitted_bclips: &BTreeMap<(EntityHandle, InternedId), EmittedBclipLayer>,
+        actor: EntityHandle,
+    ) -> Option<&EmittedBclipLayer> {
+        let mut best: Option<(&EmittedBclipLayer, (bool, usize))> = None;
+        for layer in last_emitted_bclips.values() {
+            if layer.actor != actor
+                || layer.additive
+                || is_closed_loop_procedural_clip_hash(layer.clip_hash)
+                || is_pre_expr_ik_clip_hash(layer.clip_hash)
+                || layer.overrides.is_empty()
+            {
+                continue;
+            }
+            let owns_root = layer
+                .overrides
+                .iter()
+                .any(|o| o.bone_id == SKEL_PELVIS || o.bone_id == backlot_bridge::bones::SKEL_ROOT);
+            let rank = (owns_root, layer.overrides.len());
+            if best.is_none_or(|(_, best_rank)| rank > best_rank) {
+                best = Some((layer, rank));
+            }
+        }
+        best.map(|(layer, _)| layer)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7577,10 +8559,16 @@ impl SceneRunner {
                         *delta_world = final_val.0;
                         *weight = final_val.1;
                     } else {
-                        delta_world[0] = (delta_world[0] + add_delta[0]).clamp(-clamp_xy, clamp_xy);
-                        delta_world[1] = (delta_world[1] + add_delta[1]).clamp(-clamp_xy, clamp_xy);
-                        delta_world[2] = (delta_world[2] + add_delta[2]).clamp(clamp_z.0, clamp_z.1);
-                        *weight = (*weight).max(final_val.1);
+                        // Consumers apply `delta * weight`: merge the pre-weighted contributions
+                        // and carry the sum at weight 1.0.
+                        let w_old = (*weight).clamp(0.0, 1.0);
+                        delta_world[0] = (delta_world[0] * w_old + add_delta[0] * final_val.1)
+                            .clamp(-clamp_xy, clamp_xy);
+                        delta_world[1] = (delta_world[1] * w_old + add_delta[1] * final_val.1)
+                            .clamp(-clamp_xy, clamp_xy);
+                        delta_world[2] = (delta_world[2] * w_old + add_delta[2] * final_val.1)
+                            .clamp(clamp_z.0, clamp_z.1);
+                        *weight = 1.0;
                     }
                     final_val = (*delta_world, *weight);
                     updated = true;
@@ -7637,6 +8625,7 @@ impl SceneRunner {
         world: &WorldSnapshot,
         warp_protected_actors: &BTreeSet<EntityHandle>,
         active_pelvis_offsets: &mut BTreeSet<EntityHandle>,
+        last_emitted_pelvis_offsets: &mut BTreeMap<EntityHandle, ([f32; 3], f32)>,
         out_cmds: &mut Vec<SceneCommand>,
     ) {
         let mut desired: BTreeMap<EntityHandle, ([f32; 3], f32)> = BTreeMap::new();
@@ -7909,6 +8898,7 @@ impl SceneRunner {
                 delta_world,
                 weight,
             });
+            last_emitted_pelvis_offsets.insert(actor, (delta_world, weight));
         }
         for &prev_actor in active_pelvis_offsets.iter() {
             if !desired.contains_key(&prev_actor) && !warp_protected_actors.contains(&prev_actor) {
@@ -7917,6 +8907,7 @@ impl SceneRunner {
                     delta_world: [0.0; 3],
                     weight: 0.0,
                 });
+                last_emitted_pelvis_offsets.remove(&prev_actor);
             }
         }
         *active_pelvis_offsets = desired.keys().copied().collect();
@@ -8711,6 +9702,86 @@ impl SceneRunner {
         radii
     }
 
+    /// Target socket/bone a corridor anchor currently feeds: the arbitrated candidate when one
+    /// was selected, else the anchor's first candidate (allocation-free).
+    fn corridor_anchor_target<'a>(
+        anchor: &'a ContactAnchorSpec,
+        selected: Option<&'a str>,
+    ) -> &'a str {
+        selected
+            .or_else(|| {
+                anchor
+                    .target_bone
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                anchor
+                    .candidate_target_bones
+                    .iter()
+                    .map(|c| c.trim())
+                    .find(|c| !c.is_empty())
+            })
+            .unwrap_or("SKEL_Pelvis")
+    }
+
+    /// Plan the grasp of a held probe for corridor contact `anchor` feeding `target_name`, so the
+    /// hand's leading edge stays clear of the opening at the contact's deepest allowed insertion
+    /// ([`plan_grasp_for_insertion`]). Returns the plan, whether its standoff was measured on the
+    /// target, and the static-input fingerprint the plan stays valid for.
+    #[allow(clippy::too_many_arguments)]
+    fn plan_probe_grip_for_contact(
+        anchor: &ContactAnchorSpec,
+        target_name: &str,
+        pack_id: &str,
+        snapshot: &ManifestSnapshot,
+        world: &WorldSnapshot,
+        dst_actor: &ActorSnapshot,
+        dst_profile: Option<&ResolvedBodyProfile>,
+        probe_socket: Option<&SocketSpec>,
+        measured_prop: Option<&AttachedPropSnapshot>,
+        grasp_req: &GraspRequest,
+        explicit_prop_pose_in_hand: Option<([f32; 3], Quat)>,
+        grasp_radii: &[f32],
+        calibrated_hand: Option<&crate::grasp::CalibratedHandGeometry>,
+    ) -> (InsertionGripPlan, bool, [f32; 8]) {
+        let corridor_socket = snapshot.resolve_socket_for_actor(pack_id, target_name, dst_profile);
+        let ctx = CorridorDepthContext {
+            anchor,
+            corridor_socket,
+            runtime_opening_radius_m: dst_profile
+                .and_then(|p| p.resolve_runtime_socket(target_name))
+                .map(|rs| rs.opening_radius_m),
+            parent_scale: corridor_parent_scale(dst_actor.skeleton),
+            probe_radii_base_to_tip_m: grasp_radii,
+            probe_length_m: corridor_probe_length_m(measured_prop, probe_socket),
+        };
+        let relief = corridor_socket
+            .and_then(|s| s.anchor_landmark.as_deref())
+            .and_then(|lm| measured_entry_surface_relief_m(world, dst_actor, dst_profile, lm));
+        let (demand, standoff_measured) = insertion_demand_for_contact(&ctx, relief);
+        let plan = plan_grasp_for_insertion(
+            grasp_req,
+            explicit_prop_pose_in_hand,
+            grasp_radii,
+            calibrated_hand,
+            probe_socket.and_then(|s| s.grip_station_fraction),
+            probe_socket.and_then(|s| s.tip_station_m),
+            demand,
+        );
+        let fingerprint = probe_grip_fingerprint(
+            grasp_req.prop.length_m,
+            grasp_req.prop.radius_m,
+            grasp_req.side == HandSide::Right,
+            grasp_req.has_four_phalanx_fingers,
+            explicit_prop_pose_in_hand.is_some(),
+            anchor,
+            corridor_socket,
+        );
+        (plan, standoff_measured, fingerprint)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn emit_node_corridors(
         spec: &SceneSpec,
@@ -8760,6 +9831,7 @@ impl SceneRunner {
         spatial_graph_state: &mut SpatialGraphSceneState,
         scene_id: SceneInstanceId,
         seated_prop_offsets: &mut BTreeMap<(EntityHandle, InternedId), [f32; 3]>,
+        probe_grip_plans: &mut BTreeMap<ProbeGripKey, ProbeGripClearance>,
         last_emitted_bclips: &BTreeMap<(EntityHandle, InternedId), EmittedBclipLayer>,
         island_cache: &IslandTemporalCache,
         pre_ik_hint: Option<&MicroSolvePreIkHint>,
@@ -9001,7 +10073,18 @@ impl SceneRunner {
                     if let Some(dims) = s.prop_dimensions_m {
                         if Vec3::from_array(s.offset_local).length() < 1e-4 {
                             let prop_len = dims[0].max(dims[1]).max(dims[2]);
-                            let grip = s.grip_station_fraction.unwrap_or(0.42).clamp(0.0, 1.0);
+                            let planned_grip = probe_grip_plans
+                                .get(&(
+                                    src_h,
+                                    dst_h,
+                                    hash_canonical_str(src_name),
+                                    hash_canonical_str(dst_name),
+                                ))
+                                .and_then(|p| p.station_fraction);
+                            let grip = planned_grip
+                                .or(s.grip_station_fraction)
+                                .unwrap_or(0.42)
+                                .clamp(0.0, 1.0);
                             let raw_to_corr = corr_pos_0 - probe_pos_0;
                             let tip_dir = if raw_to_corr.dot(inward_0) > 0.0 {
                                 raw_to_corr.normalize_or(inward_0)
@@ -9419,14 +10502,78 @@ impl SceneRunner {
                     grip_pressure: 0.78,
                     has_four_phalanx_fingers,
                 };
-                let grasp_out = synthesize_grasp_with_station(
-                    &grasp_req,
-                    explicit_prop_pose_in_hand,
-                    &grasp_radii,
-                    calibrated_hand,
-                    probe_socket.and_then(|s| s.grip_station_fraction),
-                    probe_socket.and_then(|s| s.tip_station_m),
+                // Hand clearance: the grip station is planned once per contact engagement so the
+                // hand's leading edge stays in front of the opening at the deepest insertion the
+                // contact allows; each tick re-solves the fingers at that fixed station.
+                let grip_target = Self::corridor_anchor_target(
+                    &anchor,
+                    corridor_selected_targets.get(&anchor_idx).map(String::as_str),
                 );
+                let grip_key: ProbeGripKey = (
+                    src_h,
+                    dst_h,
+                    hash_canonical_str(src_name),
+                    hash_canonical_str(grip_target),
+                );
+                let grip_fingerprint = probe_grip_fingerprint(
+                    grasp_req.prop.length_m,
+                    grasp_req.prop.radius_m,
+                    side == HandSide::Right,
+                    has_four_phalanx_fingers,
+                    explicit_prop_pose_in_hand.is_some(),
+                    &anchor,
+                    snapshot.resolve_socket_for_actor(pack_id, grip_target, dst_profile),
+                );
+                // Only when the solved prop tip *is* the probe tip (no authored tip offset) does
+                // the grasp decide how much prop is in front of the hand.
+                let grasp_drives_tip = probe_socket.and_then(|s| s.grasp_archetype).is_some()
+                    && (measured_prop.is_some()
+                        || probe_socket.is_some_and(|s| s.prop_dimensions_m.is_some()))
+                    && Vec3::from_array(source_offset_local).length_squared() < 1e-8;
+                let cached_station = probe_grip_plans
+                    .get(&grip_key)
+                    .filter(|p| p.matches(&grip_fingerprint))
+                    .map(|p| p.station_fraction);
+                let grasp_out = if !grasp_drives_tip {
+                    synthesize_grasp_with_station(
+                        &grasp_req,
+                        explicit_prop_pose_in_hand,
+                        &grasp_radii,
+                        calibrated_hand,
+                        probe_socket.and_then(|s| s.grip_station_fraction),
+                        probe_socket.and_then(|s| s.tip_station_m),
+                    )
+                } else if let Some(station) = cached_station {
+                    synthesize_grasp_with_station(
+                        &grasp_req,
+                        explicit_prop_pose_in_hand,
+                        &grasp_radii,
+                        calibrated_hand,
+                        station.or_else(|| probe_socket.and_then(|s| s.grip_station_fraction)),
+                        probe_socket.and_then(|s| s.tip_station_m),
+                    )
+                } else {
+                    let (plan, standoff_measured, fingerprint) = Self::plan_probe_grip_for_contact(
+                        &anchor,
+                        grip_target,
+                        pack_id,
+                        snapshot,
+                        world,
+                        dst_actor,
+                        dst_profile,
+                        probe_socket,
+                        measured_prop,
+                        &grasp_req,
+                        explicit_prop_pose_in_hand,
+                        &grasp_radii,
+                        calibrated_hand,
+                    );
+                    probe_grip_plans.insert(
+                        grip_key,
+                        ProbeGripClearance::from_plan(&plan, standoff_measured, fingerprint),
+                    );
+                    plan.grasp
+                };
                 // Authored-grip-first contract (Epic #34 Pillar 3.4):
                 // If the actor's authored `.bclip` already drives fingers on `side`, preserve
                 // the artist-authored finger pose verbatim whenever clear of the prop SDF, and
@@ -9925,11 +11072,26 @@ impl SceneRunner {
                     }
                 });
 
-            let avg_pelvis_mm = SkeletonMetrics::preset_average().pelvis_height_mm.max(1) as f32;
-            let corridor_parent_scale = if dst_actor.skeleton.pelvis_height_mm > 0 {
-                (dst_actor.skeleton.pelvis_height_mm as f32 / avg_pelvis_mm).clamp(0.75, 1.35)
-            } else {
-                1.0
+            let corridor_parent_scale = corridor_parent_scale(dst_actor.skeleton);
+            // A probe too short to keep its holding hand clear of the opening stops shallower
+            // (`free tip length - standoff`), so the tip stops short instead of the hand arriving.
+            let grip_key: ProbeGripKey = (
+                src_h,
+                dst_h,
+                hash_canonical_str(src_name),
+                hash_canonical_str(dst_name),
+            );
+            let corridor = match probe_grip_plans.get(&grip_key).filter(|p| p.depth_clamped) {
+                Some(plan) => {
+                    let cap = plan.effective_max_depth_m / corridor_parent_scale.clamp(0.25, 4.0);
+                    let max_depth_m = corridor.max_depth_m.min(cap);
+                    CorridorGeometry {
+                        max_depth_m,
+                        min_depth_m: corridor.min_depth_m.min(max_depth_m),
+                        ..corridor
+                    }
+                }
+                None => corridor,
             };
             let stretch_ratio = corridor_socket
                 .and_then(|s| s.max_stretch_ratio)
@@ -10519,20 +11681,7 @@ impl SceneRunner {
             };
             let tip_to_base_radii: Vec<f32> =
                 probe_segment_radii_m.iter().copied().rev().collect();
-            let probe_length_m = measured_prop
-                .map(|p| {
-                    (2.0 * p.bounds_half_extents[2].max(p.bounds_half_extents[1])).clamp(0.05, 0.60)
-                })
-                .or_else(|| {
-                    solve_input.chain.as_ref().map(|c| {
-                        c.segment_lengths_m
-                            .iter()
-                            .copied()
-                            .sum::<f32>()
-                            .clamp(0.05, 0.60)
-                    })
-                })
-                .unwrap_or(0.218);
+            let probe_length_m = corridor_probe_length_m(measured_prop, probe_socket);
             let max_safe_dilation_override = corridor_socket
                 .and_then(|s| s.max_stretch_ratio)
                 .filter(|v| v.is_finite() && *v >= 1.0)
@@ -10963,6 +12112,9 @@ impl SceneRunner {
                 }
             });
 
+            if let Some(plan) = probe_grip_plans.get_mut(&grip_key) {
+                plan.last_hand_entry_clearance_m = f32::NAN;
+            }
             if eff_w > 1e-4 {
                 tick_effectors.insert((src_h, source_bone_id));
                 emitted_corridor_effectors.insert((src_h, source_bone_id));
@@ -10996,6 +12148,26 @@ impl SceneRunner {
                     orientation_weight: eff_w,
                     align_mode: align_mode.as_u8(),
                 });
+
+                // Where the commanded tip pose puts the holding hand relative to the opening.
+                if let Some(plan) = probe_grip_plans.get_mut(&grip_key) {
+                    let src_rot = Quat::from_array(source_rot_local);
+                    let src_rot = if src_rot.is_finite() && src_rot.length_squared() > 1e-6 {
+                        src_rot.normalize()
+                    } else {
+                        Quat::IDENTITY
+                    };
+                    let hand_rot = (target_rot_world * src_rot.conjugate()).normalize();
+                    let hand_pos =
+                        target_tip_pos - hand_rot * Vec3::from_array(source_offset_local);
+                    plan.record_clearance(
+                        source_bone_id,
+                        hand_pos,
+                        hand_rot,
+                        corridor_pos,
+                        corridor_rot * Vec3::Y,
+                    );
+                }
 
                 // Whole-body CoM pelvis balance bias when reaching hands approach extension
                 // (`Spine2 -> Spine3` reach assist itself is solved coherently inside Stage-1
@@ -11628,28 +12800,32 @@ impl SceneRunner {
         }
     }
 
-    fn init_pair_align_blend(
-        scene: &mut ActiveScene,
+    /// Resolve where Stage 2 will place the approach pair, without touching the scene.
+    ///
+    /// On open ground (no matched furniture, no caller-bound anchor) the partner keeps its XY in
+    /// every path (it only turns in place to face the mover) and the mover takes up whatever is
+    /// left of the stage separation along the pair's own axis, so a locked actor is never slid
+    /// toward a solver- or island-chosen spot. Matched furniture still places both actors
+    /// relative to the affordance. `obstructed` reports an open-ground placement that overlaps a
+    /// perceived non-ped obstacle; `try_enter_playing` decides whether to re-plan.
+    fn plan_pair_align(
+        scene: &ActiveScene,
         spec: &SceneSpec,
         world: &WorldSnapshot,
-    ) -> bool {
-        scene.pair_align_blend = None;
+    ) -> Option<PairAlignPlan> {
         if !spec.approach.pair_align_facing {
-            return false;
+            return None;
         }
-        let Some(pair) = Self::resolve_approach_pair(spec, &scene.role_bindings, world) else {
-            return false;
-        };
+        let pair = Self::resolve_approach_pair(spec, &scene.role_bindings, world)?;
         let init_h = pair.mover;
-        let Some(&targ_h) = scene.role_bindings.values().find(|&&h| h != init_h) else {
-            return false;
-        };
-        let (Some(init_snap), Some(targ_snap)) = (
-            world.actors.iter().find(|a| a.handle == init_h),
-            world.actors.iter().find(|a| a.handle == targ_h),
-        ) else {
-            return false;
-        };
+        // The partner is the actor bound to `spec.roles[1]`: the same actor whose position and
+        // skeleton `pair` carries, whatever the slot names sort to in `role_bindings`.
+        let targ_h = pair.target;
+        if targ_h == init_h {
+            return None;
+        }
+        let init_snap = world.actors.iter().find(|a| a.handle == init_h)?;
+        let targ_snap = world.actors.iter().find(|a| a.handle == targ_h)?;
         let init_start_pos = init_snap.root.position_vec3();
         let init_start_rot = init_snap.root.rotation_quat();
         let targ_start_pos = targ_snap.root.position_vec3();
@@ -11693,11 +12869,6 @@ impl SceneRunner {
             false,
         );
 
-        let targ_z = if (pair.targ_pos[2] - pair.init_pos[2]).abs() <= 0.35 {
-            pair.init_pos[2]
-        } else {
-            pair.targ_pos[2]
-        };
         let mut stage_origin_init = Vec3::from_array(pair.init_pos);
         let non_ground_anchors: Vec<String> = spec
             .allowed_anchors
@@ -11705,7 +12876,7 @@ impl SceneRunner {
             .filter(|a| !a.eq_ignore_ascii_case("open_ground"))
             .cloned()
             .collect();
-        let mut matched_affordance = false;
+        let mut affordance: Option<(Option<EntityHandle>, f32)> = None;
         if !non_ground_anchors.is_empty() && !world.world_perception.affordances.is_empty() {
             if let Some(aff_snap) = resolve_perceived_affordance_staging(
                 &non_ground_anchors,
@@ -11713,9 +12884,7 @@ impl SceneRunner {
                 init_yaw,
                 &world.world_perception,
             ) {
-                matched_affordance = true;
-                scene.staged_ignore_entity = aff_snap.parent_entity;
-                scene.staged_surface_height_m = aff_snap.surface_height_m;
+                affordance = Some((aff_snap.parent_entity, aff_snap.surface_height_m));
                 stage_origin_init = Vec3::from_array(aff_snap.snapped_origin);
                 init_yaw = aff_snap.snapped_yaw_rad;
                 targ_yaw = init_yaw + std::f32::consts::PI;
@@ -11723,6 +12892,11 @@ impl SceneRunner {
                 targ_rot = Quat::from_rotation_z(targ_yaw).normalize();
             }
         }
+        let matched_affordance = affordance.is_some();
+        let ignore_entity = match affordance {
+            Some((parent_entity, _)) => parent_entity,
+            None => scene.staged_ignore_entity,
+        };
         let fwd_dir = init_rot * Vec3::NEG_Y;
         let (eff_ux, eff_uy) = {
             let l = fwd_dir.x.hypot(fwd_dir.y);
@@ -11732,41 +12906,47 @@ impl SceneRunner {
                 (ux, uy)
             }
         };
-        let mut init_dest = if stage_origin_init != Vec3::from_array(pair.init_pos) {
-            stage_origin_init
+        // Matched furniture places both actors relative to the affordance. On open ground the
+        // partner stays exactly where it stands (position and height) and the mover, the actor
+        // already in motion, closes whatever is left of the stage separation.
+        let (mut init_dest, mut targ_dest) = if matched_affordance {
+            (
+                stage_origin_init,
+                Vec3::new(
+                    stage_origin_init.x + eff_ux * desired_sep,
+                    stage_origin_init.y + eff_uy * desired_sep,
+                    stage_origin_init.z,
+                ),
+            )
         } else {
-            init_start_pos
+            (
+                Vec3::new(
+                    targ_start_pos.x - eff_ux * desired_sep,
+                    targ_start_pos.y - eff_uy * desired_sep,
+                    init_start_pos.z,
+                ),
+                targ_start_pos,
+            )
         };
-        let mut targ_dest = Vec3::new(
-            stage_origin_init.x + eff_ux * desired_sep,
-            stage_origin_init.y + eff_uy * desired_sep,
-            if stage_origin_init != Vec3::from_array(pair.init_pos) {
-                stage_origin_init.z
-            } else {
-                targ_z
-            },
-        );
+        // Open ground: no matched furniture and no caller-bound anchor. The partner's XY never
+        // changes here, whatever perception reports (it may only turn in place to face the
+        // mover), and the mover stands the stage separation from it along the axis the pair
+        // actually stands on. Perception only adjusts heights and judges whether THAT placement
+        // is clear; it is never a source of positions.
+        let open_ground = !matched_affordance && scene.anchor_id.is_none();
+        let mut obstructed = false;
         if !world.world_perception.obstacles.is_empty()
             || !world.world_perception.actor_terrain.is_empty()
         {
-            let mut pair_midpoint = Vec3::new(
-                stage_origin_init.x + eff_ux * (0.5 * desired_sep),
-                stage_origin_init.y + eff_uy * (0.5 * desired_sep),
-                targ_dest.z,
-            );
-            if !matched_affordance {
-                if let Some(island_c) = scene.staged_open_island_center {
-                    let ic = Vec3::from_array(island_c);
-                    if (ic.x - pair_midpoint.x).hypot(ic.y - pair_midpoint.y) <= 2.0 {
-                        pair_midpoint.x = ic.x;
-                        pair_midpoint.y = ic.y;
-                    }
-                }
-            }
+            // Terrain under this scene's own actors only: `actor_terrain` also lists perceived
+            // bystanders, whose ground must not tilt or re-orient the staged pair.
             let mut n_sum = Vec3::ZERO;
             let mut gz_a = init_start_pos.z;
             let mut gz_b = targ_start_pos.z;
             for t in &world.world_perception.actor_terrain {
+                if !scene.role_bindings.values().any(|&h| h == t.actor) {
+                    continue;
+                }
                 let n = Vec3::from_array(t.avg_normal);
                 if n.is_finite() && n.length_squared() > 1e-6 {
                     n_sum += n.normalize();
@@ -11775,12 +12955,14 @@ impl SceneRunner {
                     .into_iter()
                     .find(|s| s.valid && s.ground_z.is_finite())
                     .map(|s| s.ground_z);
+                // A probe far off the actor's own root height hit something other than the
+                // ground it stands on (furniture, a ledge): keep the root height instead.
                 if t.actor == init_h {
-                    if let Some(z) = foot_z {
+                    if let Some(z) = foot_z.filter(|z| (z - init_start_pos.z).abs() <= 0.35) {
                         gz_a = z;
                     }
                 } else if t.actor == targ_h {
-                    if let Some(z) = foot_z {
+                    if let Some(z) = foot_z.filter(|z| (z - targ_start_pos.z).abs() <= 0.35) {
                         gz_b = z;
                     }
                 }
@@ -11790,35 +12972,81 @@ impl SceneRunner {
             } else {
                 Vec3::Z
             };
-            let slope_staged = solve_paired_slope_placement(
-                pair_midpoint,
-                avg_n,
-                gz_a,
-                gz_b,
-                desired_sep,
-                true,
-                init_yaw,
-            );
-            let staged = solve_obstacle_free_paired_staging_with_ignore(
-                pair_midpoint,
-                slope_staged.resolved_yaw_rad,
-                desired_sep,
-                0.30,
-                &world.world_perception,
-                scene.staged_ignore_entity,
-            );
-            init_rot = Quat::from_rotation_z(staged.resolved_yaw_rad).normalize();
-            targ_rot =
-                Quat::from_rotation_z(staged.resolved_yaw_rad + std::f32::consts::PI).normalize();
-            let mut adapted_init_z = if (staged.pos_a[2] - init_start_pos.z).abs() <= 0.35 {
-                staged.pos_a[2]
+            let (pos_a, pos_b) = if open_ground {
+                // Fixed placement: partner where it stands, mover on the pair axis. Slope contour
+                // alignment happens in Stage 1 (the walk ends on the partner's contour line).
+                (init_dest.to_array(), targ_dest.to_array())
             } else {
-                init_start_pos.z
+                let pair_midpoint = if matched_affordance {
+                    Vec3::new(
+                        stage_origin_init.x + eff_ux * (0.5 * desired_sep),
+                        stage_origin_init.y + eff_uy * (0.5 * desired_sep),
+                        targ_dest.z,
+                    )
+                } else {
+                    Vec3::new(
+                        targ_start_pos.x - eff_ux * (0.5 * desired_sep),
+                        targ_start_pos.y - eff_uy * (0.5 * desired_sep),
+                        0.5 * (gz_a + gz_b),
+                    )
+                };
+                let slope_staged = solve_paired_slope_placement(
+                    pair_midpoint,
+                    avg_n,
+                    gz_a,
+                    gz_b,
+                    desired_sep,
+                    true,
+                    init_yaw,
+                );
+                let staged = solve_obstacle_free_paired_staging_on_ground(
+                    pair_midpoint,
+                    slope_staged.resolved_yaw_rad,
+                    desired_sep,
+                    STAGED_PAIR_ACTOR_RADIUS_M,
+                    &world.world_perception,
+                    ignore_entity,
+                    Some(avg_n),
+                );
+                // Furniture-anchored and caller-anchored scenes are placed by their anchor.
+                init_rot = Quat::from_rotation_z(staged.resolved_yaw_rad).normalize();
+                targ_rot = Quat::from_rotation_z(staged.resolved_yaw_rad + std::f32::consts::PI)
+                    .normalize();
+                (staged.pos_a, staged.pos_b)
             };
-            let mut adapted_targ_z = if (staged.pos_b[2] - targ_start_pos.z).abs() <= 0.35 {
-                staged.pos_b[2]
+            let (mut adapted_init_z, mut adapted_targ_z) = if matched_affordance {
+                (
+                    if (pos_a[2] - init_start_pos.z).abs() <= 0.35 {
+                        pos_a[2]
+                    } else {
+                        init_start_pos.z
+                    },
+                    if (pos_b[2] - targ_start_pos.z).abs() <= 0.35 {
+                        pos_b[2]
+                    } else {
+                        targ_start_pos.z
+                    },
+                )
             } else {
-                targ_start_pos.z
+                // Each actor lands on its own probed ground height, carried along the stage
+                // plane for however far the placement moves it horizontally.
+                let plane_dz = |from: Vec3, to: [f32; 3]| {
+                    -(avg_n.x * (to[0] - from.x) + avg_n.y * (to[1] - from.y)) / avg_n.z.max(0.25)
+                };
+                let init_z = gz_a + plane_dz(init_start_pos, pos_a);
+                let targ_z = gz_b + plane_dz(targ_start_pos, pos_b);
+                (
+                    if (init_z - init_start_pos.z).abs() <= 0.35 {
+                        init_z
+                    } else {
+                        init_start_pos.z
+                    },
+                    if (targ_z - targ_start_pos.z).abs() <= 0.35 {
+                        targ_z
+                    } else {
+                        targ_start_pos.z
+                    },
+                )
             };
             // When obstacles prevent pure contour-line placement on a slope, split the remaining
             // elevation delta across the shared scene contact plane (capped to ±0.10 m).
@@ -11827,8 +13055,27 @@ impl SceneRunner {
                 adapted_init_z += (shared_z - adapted_init_z).clamp(-0.10, 0.10);
                 adapted_targ_z += (shared_z - adapted_targ_z).clamp(-0.10, 0.10);
             }
-            init_dest = Vec3::new(staged.pos_a[0], staged.pos_a[1], adapted_init_z);
-            targ_dest = Vec3::new(staged.pos_b[0], staged.pos_b[1], adapted_targ_z);
+            init_dest = Vec3::new(pos_a[0], pos_a[1], adapted_init_z);
+            targ_dest = Vec3::new(pos_b[0], pos_b[1], adapted_targ_z);
+            if open_ground {
+                // Verdict on the fixed placement: only non-ped obstacles count (a bystander
+                // walking past never justifies moving the pair), and neither the scene's own
+                // actors nor the furniture the scene was staged against do.
+                let bound = &scene.role_bindings;
+                let pen = paired_placement_max_penetration_m(
+                    init_dest,
+                    targ_dest,
+                    STAGED_PAIR_ACTOR_RADIUS_M,
+                    &world.world_perception.obstacles,
+                    |o: &WorldObstacle| {
+                        o.kind != ObstacleKind::Ped
+                            && !o.entity.is_some_and(|e| {
+                                Some(e) == ignore_entity || bound.values().any(|&h| h == e)
+                            })
+                    },
+                );
+                obstructed = pen > 1e-5;
+            }
         }
 
         let init_needs = init_start_pos.distance(init_dest) > 0.015
@@ -11837,6 +13084,58 @@ impl SceneRunner {
         let targ_needs = targ_start_pos.distance(targ_dest) > 0.015
             || targ_start_rot.angle_between(targ_rot).to_degrees() > 1.5
             || targ_snap.velocity[0].hypot(targ_snap.velocity[1]) > 0.02;
+
+        Some(PairAlignPlan {
+            init_h,
+            targ_h,
+            init_start_pos,
+            init_start_rot,
+            targ_start_pos,
+            targ_start_rot,
+            init_dest,
+            targ_dest,
+            init_rot,
+            targ_rot,
+            init_needs,
+            targ_needs,
+            axis: (eff_ux, eff_uy),
+            desired_sep,
+            affordance,
+            obstructed,
+        })
+    }
+
+    fn init_pair_align_blend(
+        scene: &mut ActiveScene,
+        spec: &SceneSpec,
+        world: &WorldSnapshot,
+    ) -> bool {
+        scene.pair_align_blend = None;
+        let Some(plan) = Self::plan_pair_align(scene, spec, world) else {
+            return false;
+        };
+        let PairAlignPlan {
+            init_h,
+            targ_h,
+            init_start_pos,
+            init_start_rot,
+            targ_start_pos,
+            targ_start_rot,
+            init_dest,
+            targ_dest,
+            init_rot,
+            targ_rot,
+            init_needs,
+            targ_needs,
+            axis: (eff_ux, eff_uy),
+            desired_sep,
+            affordance,
+            obstructed: _,
+        } = plan;
+        if let Some((parent_entity, surface_height_m)) = affordance {
+            scene.staged_ignore_entity = parent_entity;
+            scene.staged_surface_height_m = surface_height_m;
+        }
 
         let mut entries = Vec::with_capacity(scene.role_bindings.len().max(2));
         if init_needs || targ_needs {
@@ -11877,8 +13176,34 @@ impl SceneRunner {
             }
         }
 
+        scene.pair_align_extended = None;
         if !entries.is_empty() {
-            let dur = spec.approach.warp_duration_sec.unwrap_or(0.35).clamp(0.05, 1.0);
+            let configured = spec.approach.warp_duration_sec.unwrap_or(0.35).clamp(0.05, 1.0);
+            // A hand-off (stall / no-start) can leave the mover well short of its slot: the
+            // `smootherstep` blend peaks at 15/8 of its mean speed, so it lasts long enough that
+            // the pair's glide never outpaces the approach walk. The configured duration stays
+            // the minimum. Roles beyond the pair, and placements anchored on furniture or a
+            // caller-bound anchor (which stage both actors themselves), keep the configured
+            // timing.
+            let walk_mps = spec.approach.move_speed.speed_mps().max(0.1);
+            let open_ground = affordance.is_none() && scene.anchor_id.is_none();
+            let pair_glide_m = [
+                xy_distance_m(init_start_pos, init_dest),
+                xy_distance_m(targ_start_pos, targ_dest),
+            ]
+            .into_iter()
+            .filter(|_| open_ground && (init_needs || targ_needs))
+            .fold(0.0f32, f32::max);
+            let walk_paced = SMOOTHERSTEP_PEAK_SPEED_RATIO * pair_glide_m / walk_mps;
+            let dur = if walk_paced.is_finite() && walk_paced > configured {
+                if let Some(idx) = spec.nodes.iter().position(|n| n.id == scene.current_node_id)
+                {
+                    scene.pair_align_extended = Some((idx, walk_paced));
+                }
+                walk_paced
+            } else {
+                configured
+            };
             scene.pair_align_blend = Some(PairAlignBlend {
                 elapsed_sec: 0.0,
                 duration_sec: dur,
@@ -11906,6 +13231,15 @@ impl SceneRunner {
             ctx,
         );
         scene.active_override_id = entry_ov.map(|o| o.id.clone());
+        // Actors Stage 1 tasked to walk (the approach / relocate mover and a relocate partner).
+        let (walk_mover, walk_partner) = match scene.phase {
+            ScenePhase::Approaching {
+                mover,
+                tasked_partner,
+                ..
+            } => (mover, tasked_partner),
+            _ => (EntityHandle::INVALID, EntityHandle::INVALID),
+        };
         let start_elapsed = Self::resolve_entry_match_time(
             scene,
             entry_node,
@@ -11925,6 +13259,14 @@ impl SceneRunner {
         // or `.bclip` poses (solo scenes with no Stage-1 mover do not emit `CancelNavigation`).
         if scene.role_bindings.len() >= 2 {
             for &actor in scene.role_bindings.values() {
+                if actor.is_valid() {
+                    out_cmds.push(SceneCommand::CancelNavigation { actor });
+                }
+            }
+        } else {
+            // Whatever the role count, an actor Stage 1 tasked to walk may still be walking
+            // (a solo relocate arrives inside 0.65 m of a 0.20 m-stop task): stop it.
+            for actor in [walk_mover, walk_partner] {
                 if actor.is_valid() {
                     out_cmds.push(SceneCommand::CancelNavigation { actor });
                 }
@@ -11965,6 +13307,10 @@ impl SceneRunner {
             scene, entry_node, entry_ov, half_life, clips, world,
         );
         let aligned = Self::init_pair_align_blend(scene, spec, world);
+        // The open-island centre only steered Stage 1 and the align placement just resolved; it
+        // must not outlive the approach it was planned for.
+        scene.staged_open_island_center = None;
+        scene.staged_open_island_relocate = false;
         if !aligned {
             Self::init_stage2_warp(scene, spec, world);
         } else {
@@ -12049,6 +13395,28 @@ impl SceneRunner {
             });
         }
         out
+    }
+
+    /// Drop per-corridor continuity state (hysteresis, previous depth) for corridors the incoming
+    /// node does not author; corridors it keeps retain their state across the node change.
+    fn retain_persisting_corridor_state(scene: &mut ActiveScene, next_node: &NodeSpec) {
+        let mut persisting: BTreeSet<(EntityHandle, EntityHandle, String)> = BTreeSet::new();
+        for anchor in next_node.all_contact_anchors() {
+            if anchor.kind != ContactAnchorKind::CorridorAlign {
+                continue;
+            }
+            let (Some(&src_h), Some(&dst_h)) = (
+                scene.role_bindings.get(&anchor.source_role),
+                scene.role_bindings.get(&anchor.target_role),
+            ) else {
+                continue;
+            };
+            for name in anchor.resolved_target_candidates() {
+                persisting.insert((src_h, dst_h, name.to_string()));
+            }
+        }
+        scene.corridor_hysteresis.retain(|k, _| persisting.contains(k));
+        scene.prev_corridor_depths.retain(|k, _| persisting.contains(k));
     }
 
     fn transition_to_edge(
@@ -12196,8 +13564,9 @@ impl SceneRunner {
             });
         }
         scene.spatial_graph_hand_pins.clear();
-        Self::zero_pelvis_offsets(&mut scene.active_pelvis_offsets, out_cmds);
-        Self::zero_effectors(&mut scene.active_effectors, out_cmds);
+        // Pelvis offsets, effectors, the pre-expression IK layer and corridor layers stay live
+        // across the node change: this tick's valid commands must stand, and the next tick's
+        // emission (plus `reconcile_active_effectors`) clears only what the new node drops.
         let outgoing_layers = std::mem::take(&mut scene.last_emitted_bclips);
         let next_bclip_keys: BTreeSet<(EntityHandle, InternedId)> =
             Self::resolve_effective_clips(next_node, next_ov)
@@ -12215,7 +13584,16 @@ impl SceneRunner {
         } else {
             0.0
         };
-        for (actor, clip_hash, bone_mask) in scene.active_bclips.drain(..) {
+        let active_bclips = std::mem::take(&mut scene.active_bclips);
+        for (actor, clip_hash, bone_mask) in active_bclips {
+            let persists = (clip_hash == PRE_EXPR_IK_CLIP_HASH && bone_mask == PRE_EXPR_IK_MASK_HASH)
+                || scene
+                    .active_corridor_layers
+                    .contains(&(actor, clip_hash, bone_mask));
+            if persists {
+                scene.active_bclips.push((actor, clip_hash, bone_mask));
+                continue;
+            }
             let handed_off = outgoing_layers.contains_key(&(actor, bone_mask))
                 && (next_bclip_keys.contains(&(actor, bone_mask)) || edge_crossfade_sec > 1e-4);
             if !handed_off {
@@ -12240,14 +13618,11 @@ impl SceneRunner {
         };
         scene.prev_bclip_times.clear();
         scene.last_emitted_foot_pins.clear();
-        scene.last_emitted_pelvis_offsets.clear();
         scene.corridor_telemetry.clear();
         scene.corridor_pair_telemetry.clear();
         scene.corridor_owners.clear();
         scene.corridor_selected_targets.clear();
-        scene.active_corridor_layers.clear();
-        scene.prev_corridor_depths.clear();
-        scene.corridor_hysteresis.clear();
+        Self::retain_persisting_corridor_state(scene, next_node);
         scene.spatial_graph_state.reset();
         scene.current_node_id = edge.to.clone();
         scene.node_elapsed_sec = start_elapsed;
@@ -12711,6 +14086,221 @@ posture_out = "standing"
         );
     }
 
+    type TestFootPin = (LimbSlot, [f32; 3], [f32; 3], f32);
+
+    /// Runs one Level 0 grounding tick after `pre_cmds` (the hip-moving commands emitted earlier in
+    /// the same tick) and folds the resulting foot pins into `active_pins` the way consumers do.
+    #[allow(clippy::too_many_arguments)]
+    fn grounding_tick_with_pre_cmds(
+        node: &NodeSpec,
+        snapshot: &ManifestSnapshot,
+        lib: &BclipLibrary,
+        roles: &BTreeMap<String, EntityHandle>,
+        world: &WorldSnapshot,
+        elapsed: f32,
+        pre_cmds: &[SceneCommand],
+        grounding_states: &mut BTreeMap<EntityHandle, ActorGroundingState>,
+        grounding_foot_pins: &mut BTreeMap<(EntityHandle, u32), LimbSlot>,
+        active_pins: &mut BTreeMap<u32, TestFootPin>,
+    ) {
+        let mut cmds = pre_cmds.to_vec();
+        SceneRunner::emit_level0_grounding_and_ik_control(
+            node,
+            None,
+            snapshot,
+            Some("backlot.poc.floss"),
+            elapsed,
+            1.0 / 60.0,
+            false,
+            0.0,
+            roles,
+            world,
+            Some(lib),
+            None,
+            &mut FootLockCache::default(),
+            &BTreeMap::new(),
+            0,
+            &mut BTreeSet::new(),
+            grounding_states,
+            grounding_foot_pins,
+            &mut BTreeMap::new(),
+            &mut BTreeMap::new(),
+            &BTreeSet::new(),
+            &mut BTreeSet::new(),
+            &mut cmds,
+        );
+        for cmd in &cmds {
+            if let SceneCommand::SetTwoBoneIkPin {
+                limb,
+                target_world,
+                pole_world,
+                weight,
+                ..
+            } = cmd
+            {
+                if *weight > 1e-4 {
+                    active_pins.insert(*limb as u32, (*limb, *target_world, *pole_world, *weight));
+                } else {
+                    active_pins.remove(&(*limb as u32));
+                }
+            }
+        }
+    }
+
+    /// Whenever the engine moves a standing actor's hips (a pelvis-sourced orientation effector or
+    /// a pelvis offset) while the feet are planted, the feet must be held from the very first tick
+    /// the hips move -- including while the clip's blend-in still defers the foot-lock latch.
+    #[test]
+    fn hip_moving_effector_or_pelvis_offset_holds_planted_feet_from_first_tick() {
+        let (snapshot, node, lib) = build_floss_test_fixture(1.0);
+        let actor_h = EntityHandle::new(44, 1);
+        let skel = SkeletonMetrics::preset_average();
+        let mut roles = BTreeMap::new();
+        roles.insert("target".to_string(), actor_h);
+        let mut node = node;
+        for clip in &mut node.clips {
+            clip.role = "target".to_string();
+        }
+        let rest = default_biped_bones(TransformPod::IDENTITY, skel);
+        let rest_tf = |id: u16| rest.iter().find(|(b, _)| *b == id).map(|(_, tf)| *tf).unwrap();
+        let world = make_world_with_foot_spread(actor_h, skel, rest_tf(SKEL_L_FOOT).position[0]);
+        let pelvis = rest_tf(SKEL_PELVIS);
+        // A 35 degree hip re-aim, ramped in over the ticks below.
+        let target_rot = (Quat::from_rotation_x(35f32.to_radians()) * pelvis.rotation_quat())
+            .normalize();
+        let dt = 1.0 / 60.0;
+
+        // (a) Pelvis orientation effector: every planted foot's per-tick world displacement must
+        //     stay far below the audit's 85 mm/s skate budget (1.4 mm per 60 Hz tick).
+        let mut grounding_states = BTreeMap::new();
+        let mut grounding_foot_pins = BTreeMap::new();
+        let mut active_pins = BTreeMap::new();
+        let mut prev_feet: Option<(Vec3, Vec3)> = None;
+        let mut worst_step_mm = 0.0f32;
+        for i in 0..40 {
+            let ow = 0.8 * (i + 1) as f32 / 40.0;
+            let eff_cmd = SceneCommand::SetSixDofEffector {
+                actor: actor_h,
+                source_bone_id: SKEL_PELVIS,
+                source_offset_local: [0.0; 3],
+                source_rot_local: [0.0, 0.0, 0.0, 1.0],
+                target_world: pelvis.position,
+                target_rot: Some(target_rot.to_array()),
+                position_weight: 0.0,
+                orientation_weight: ow,
+                align_mode: EffectorAlignMode::Full6DoF.as_u8(),
+            };
+            grounding_tick_with_pre_cmds(
+                &node,
+                &snapshot,
+                &lib,
+                &roles,
+                &world,
+                (i + 1) as f32 * dt,
+                std::slice::from_ref(&eff_cmd),
+                &mut grounding_states,
+                &mut grounding_foot_pins,
+                &mut active_pins,
+            );
+            let pins: Vec<_> = active_pins.values().copied().collect();
+            let eff = crate::ik::EffectorTarget {
+                source_bone_id: SKEL_PELVIS,
+                source_offset_local: Vec3::ZERO,
+                source_rot_local: Quat::IDENTITY,
+                target_world: Vec3::from_array(pelvis.position),
+                target_rot: Some(target_rot),
+                position_weight: 0.0,
+                orientation_weight: ow,
+                align_mode: EffectorAlignMode::Full6DoF,
+            };
+            let pose = crate::pose_eval::evaluate_actor_rig_pose_with_effectors(
+                "target",
+                actor_h,
+                TransformPod::IDENTITY,
+                skel,
+                PostureState::Standing,
+                &[],
+                [0.0; 3],
+                &pins,
+                &[eff],
+            );
+            let foot = |id: u16| {
+                pose.bones
+                    .iter()
+                    .find(|(b, _)| *b == id)
+                    .map(|(_, tf)| tf.position_vec3())
+                    .unwrap()
+            };
+            let feet = (foot(SKEL_L_FOOT), foot(SKEL_R_FOOT));
+            if let Some((pl, pr)) = prev_feet {
+                for (now, prev) in [(feet.0, pl), (feet.1, pr)] {
+                    worst_step_mm = worst_step_mm.max((now - prev).length() * 1000.0);
+                }
+            }
+            prev_feet = Some(feet);
+        }
+        assert!(
+            worst_step_mm < 0.5,
+            "planted feet moved {worst_step_mm:.2} mm in one tick while a pelvis orientation \
+             effector re-aimed the hips (feet must be held from the first hip-moving tick)"
+        );
+
+        // (b) Pelvis offset: both feet must be pinned at their animated plant on the first tick.
+        let mut grounding_states = BTreeMap::new();
+        let mut grounding_foot_pins = BTreeMap::new();
+        let mut active_pins = BTreeMap::new();
+        let offset_cmd = SceneCommand::SetPelvisOffset {
+            actor: actor_h,
+            delta_world: [0.0, 0.03, -0.04],
+            weight: 1.0,
+        };
+        grounding_tick_with_pre_cmds(
+            &node,
+            &snapshot,
+            &lib,
+            &roles,
+            &world,
+            dt,
+            std::slice::from_ref(&offset_cmd),
+            &mut grounding_states,
+            &mut grounding_foot_pins,
+            &mut active_pins,
+        );
+        for (limb, foot_id) in [(LimbSlot::LeftFoot, SKEL_L_FOOT), (LimbSlot::RightFoot, SKEL_R_FOOT)] {
+            let (_, target, _, w) = active_pins
+                .get(&(limb as u32))
+                .copied()
+                .unwrap_or_else(|| panic!("{limb:?} not pinned on the first pelvis-offset tick"));
+            let anim = world
+                .bones
+                .iter()
+                .find(|(b, _)| *b == foot_id)
+                .map(|(_, tf)| tf.position_vec3())
+                .unwrap();
+            let horiz_mm = Vec2::new(target[0] - anim.x, target[1] - anim.y).length() * 1000.0;
+            assert!(w >= 0.9, "{limb:?} hold weight {w:.3} too low on first offset tick");
+            assert!(horiz_mm < 1.0, "{limb:?} hold target {horiz_mm:.2} mm off the animated plant");
+        }
+
+        // (c) Without any hip-moving command the blend-in deferral is unchanged: no foot pins.
+        let mut grounding_states = BTreeMap::new();
+        let mut grounding_foot_pins = BTreeMap::new();
+        let mut active_pins = BTreeMap::new();
+        grounding_tick_with_pre_cmds(
+            &node,
+            &snapshot,
+            &lib,
+            &roles,
+            &world,
+            dt,
+            &[],
+            &mut grounding_states,
+            &mut grounding_foot_pins,
+            &mut active_pins,
+        );
+        assert!(active_pins.is_empty(), "no hip motion: blend-in must still defer foot pins");
+    }
+
     #[test]
     fn intensity_rate_scale_maps_anchor_points_monotonically() {
         assert!((intensity_rate_scale(0.0) - 0.70).abs() < 1e-6);
@@ -13098,7 +14688,9 @@ posture_out = "standing"
         cmds.clear();
         assert!(runner.stop_scene_graceful(&mut manager, sid, Some(&snap), &mut cmds));
         assert_eq!(runner.active_count(), 0);
-        assert_eq!(runner.active_fading_release_count(), 1);
+        // Base pose + the pre-expression IK layer riding on it (previously the IK layer was
+        // hard-zeroed here, so only one release was detached).
+        assert_eq!(runner.active_fading_release_count(), 2);
         assert!(cmds.iter().any(|c| matches!(
             c,
             SceneCommand::SetAmbientAiLock { actor: a, locked: false } if *a == actor
@@ -13181,7 +14773,7 @@ posture_out = "standing"
         }
         cmds.clear();
         assert!(runner.stop_scene_graceful(&mut manager, sid2, Some(&snap), &mut cmds));
-        assert_eq!(runner.active_fading_release_count(), 1);
+        assert_eq!(runner.active_fading_release_count(), 2);
 
         // Mark actor RAGDOLL in snapshot -> next tick cuts immediately to 0.0!
         bridge.capture_snapshot(29, &mut snap);
@@ -13193,6 +14785,1247 @@ posture_out = "standing"
             c,
             SceneCommand::ApplyBonePoseOverrides { weight, .. } if *weight == 0.0
         )));
+    }
+
+    /// Constant single-track `.bclip` (static `SKEL_Spine2` yaw) for runner lifecycle tests.
+    fn make_static_spine_bclip(name: &str, yaw_rad: f32) -> Bclip {
+        let rot = Quat::from_rotation_z(yaw_rad).to_array();
+        Bclip {
+            header: crate::bclip::BclipHeader {
+                version: crate::bclip::BCLIP_VERSION,
+                flags: BclipFlags::empty(),
+                fps: 30,
+                bone_count: 1,
+                frame_count: 19,
+                marker_count: 0,
+                reserved: 0,
+                duration_ms: 600,
+                clip_id_hash: hash_canonical_str(name),
+            },
+            tracks: vec![crate::bclip::BclipTrack {
+                bone_id: SKEL_SPINE2,
+                translations: None,
+                rotations: Some(vec![rot; 19]),
+            }],
+            root_motion: None,
+            markers: Vec::new(),
+        }
+    }
+
+    /// `(weight, override_count)` of every `PRE_EXPR_IK` apply emitted for `actor`, in order.
+    fn pre_expr_ik_applies(cmds: &[SceneCommand], actor: EntityHandle) -> Vec<(f32, usize)> {
+        cmds.iter()
+            .filter_map(|c| match c {
+                SceneCommand::ApplyBonePoseOverrides {
+                    actor: a,
+                    clip_hash,
+                    bone_mask,
+                    weight,
+                    overrides,
+                    ..
+                } if *a == actor
+                    && *clip_hash == PRE_EXPR_IK_CLIP_HASH
+                    && *bone_mask == PRE_EXPR_IK_MASK_HASH =>
+                {
+                    Some((*weight, overrides.len()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `(delta_world, weight)` of every `SetPelvisOffset` emitted for `actor`, in order.
+    fn pelvis_offset_cmds(cmds: &[SceneCommand], actor: EntityHandle) -> Vec<([f32; 3], f32)> {
+        cmds.iter()
+            .filter_map(|c| match c {
+                SceneCommand::SetPelvisOffset {
+                    actor: a,
+                    delta_world,
+                    weight,
+                } if *a == actor => Some((*delta_world, *weight)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Single-actor scene: a static full-body `.bclip` (`blend_out_sec = 0.30`) plus a constant
+    /// right-hand 6-DoF effector, so every `Playing` tick emits one `PRE_EXPR_IK` layer.
+    fn ik_reach_pack(looping: bool, duration_sec: f32) -> crate::manifest::PackManifest {
+        parse_manifest_toml(&format!(
+            r#"
+schema_version = 1
+[pack]
+id = "acme.ik-reach"
+name = "IK Reach"
+version = "1.0.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+
+[[scenes]]
+id = "reach"
+display_name = "Reach"
+entry_node = "hold"
+allowed_anchors = ["open_ground"]
+[[scenes.roles]]
+slot = "initiator"
+
+[[scenes.nodes]]
+id = "hold"
+duration_sec = {duration_sec:.3}
+looping = {looping}
+posture_in = "standing"
+posture_out = "standing"
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  bclip_path = "clips/hold.bclip"
+  bone_mask = "full"
+  blend_in_sec = 0.0
+  blend_out_sec = 0.30
+  [[scenes.nodes.effectors]]
+  source_role = "initiator"
+  source_bone = "SKEL_R_Hand"
+  target_kind = "world_ground"
+  offset_local = [-0.25, -0.35, 1.20]
+  position_weight_curve = [[0.0, 1.0], [10.0, 1.0]]
+"#
+        ))
+        .expect("parse ik-reach manifest")
+    }
+
+    #[test]
+    fn graceful_stop_fades_pre_expr_ik_layer_alongside_base_pose() {
+        use backlot_bridge::{GameBridge, MockBridge};
+
+        let base_clip_hash = hash_canonical_str("clips/hold.bclip");
+        let base_weight = |cmds: &[SceneCommand], actor: EntityHandle| {
+            cmds.iter().find_map(|c| match c {
+                SceneCommand::ApplyBonePoseOverrides {
+                    actor: a,
+                    clip_hash,
+                    weight,
+                    ..
+                } if *a == actor && *clip_hash == base_clip_hash => Some(*weight),
+                _ => None,
+            })
+        };
+        let mut clip_lib = BclipLibrary::new();
+        clip_lib.insert(
+            "clips/hold.bclip",
+            Arc::new(make_static_spine_bclip("clips/hold.bclip", 0.3)),
+        );
+
+        // 1) Explicit graceful stop in the middle of a looping node.
+        let mut cmds = Vec::new();
+        let mut manager = ManifestManager::new(&[ik_reach_pack(true, 2.0)], &mut cmds);
+        let mut runner = SceneRunner::new(4);
+        let mut bridge = MockBridge::new(0.05);
+        let actor =
+            bridge.spawn_actor(1, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".to_string(), actor);
+        cmds.clear();
+        let sid = runner
+            .start_scene(
+                &mut manager,
+                hash_canonical_str("acme.ik-reach:reach"),
+                roles.clone(),
+                None,
+                &mut cmds,
+            )
+            .expect("scene starts");
+        let mut world = WorldSnapshot::with_capacity(2, 64, 1, 1);
+        for t in 1..=12u64 {
+            bridge.capture_snapshot(t, &mut world);
+            cmds.clear();
+            runner.tick_with_clips(
+                &world,
+                &mut manager,
+                &Stage2DummyCtx,
+                None,
+                Some(&clip_lib),
+                &mut cmds,
+            );
+        }
+        let live = pre_expr_ik_applies(&cmds, actor);
+        assert!(
+            matches!(live.as_slice(), [(w, n)] if *w > 0.99 && *n > 0),
+            "expected exactly one live PRE_EXPR_IK apply per Playing tick, got {live:?}"
+        );
+        assert!(base_weight(&cmds, actor).is_some_and(|w| (w - 1.0).abs() < 1e-5));
+
+        cmds.clear();
+        assert!(runner.stop_scene_graceful(&mut manager, sid, Some(&world), &mut cmds));
+        let stop_ik = pre_expr_ik_applies(&cmds, actor);
+        assert!(
+            stop_ik.iter().all(|(w, _)| *w > 1e-4),
+            "graceful stop must not hard-zero the PRE_EXPR_IK layer while the base pose fades: {stop_ik:?}"
+        );
+        assert_eq!(
+            runner.active_fading_release_count(),
+            2,
+            "base pose and PRE_EXPR_IK layer must both be handed to the detached fade"
+        );
+
+        let mut ik_fade = Vec::new();
+        let mut base_fade = Vec::new();
+        for t in 13..=22u64 {
+            bridge.capture_snapshot(t, &mut world);
+            cmds.clear();
+            runner.tick_with_clips(
+                &world,
+                &mut manager,
+                &Stage2DummyCtx,
+                None,
+                Some(&clip_lib),
+                &mut cmds,
+            );
+            let ik = pre_expr_ik_applies(&cmds, actor);
+            assert!(ik.len() <= 1, "one PRE_EXPR_IK apply per fade tick at most: {ik:?}");
+            if let Some(&(w, n)) = ik.first() {
+                assert!(
+                    w <= 1e-4 || n > 0,
+                    "a fading PRE_EXPR_IK apply must replay the last solved overrides"
+                );
+                ik_fade.push(w);
+            }
+            if let Some(w) = base_weight(&cmds, actor) {
+                base_fade.push(w);
+            }
+        }
+        assert_eq!(runner.active_fading_release_count(), 0);
+        assert!(
+            ik_fade.len() >= 5
+                && ik_fade[0] < 1.0
+                && ik_fade[0] > 0.5
+                && *ik_fade.last().unwrap() == 0.0,
+            "PRE_EXPR_IK layer must fade over several ticks and end at 0.0, got {ik_fade:?}"
+        );
+        for pair in ik_fade.windows(2) {
+            assert!(
+                pair[1] < pair[0],
+                "PRE_EXPR_IK fade weights must strictly decrease: {ik_fade:?}"
+            );
+        }
+        assert_eq!(
+            ik_fade.len(),
+            base_fade.len(),
+            "PRE_EXPR_IK layer must fade over the base layer's duration: ik={ik_fade:?} base={base_fade:?}"
+        );
+        for (ik_w, base_w) in ik_fade.iter().zip(&base_fade) {
+            assert!(
+                (ik_w - base_w).abs() < 1e-5,
+                "PRE_EXPR_IK fade must track the base pose fade: ik={ik_fade:?} base={base_fade:?}"
+            );
+        }
+
+        // 2) A non-looping node that runs out ends the scene gracefully from inside the tick:
+        // that tick's own valid PRE_EXPR_IK apply must not be overridden by a zero-weight one.
+        let mut cmds = Vec::new();
+        let mut manager = ManifestManager::new(&[ik_reach_pack(false, 0.5)], &mut cmds);
+        let mut runner = SceneRunner::new(4);
+        cmds.clear();
+        runner
+            .start_scene(
+                &mut manager,
+                hash_canonical_str("acme.ik-reach:reach"),
+                roles,
+                None,
+                &mut cmds,
+            )
+            .expect("scene starts");
+        let mut finish_cmds = None;
+        let mut tick = 100u64;
+        while finish_cmds.is_none() && tick < 140 {
+            tick += 1;
+            bridge.capture_snapshot(tick, &mut world);
+            cmds.clear();
+            runner.tick_with_clips(
+                &world,
+                &mut manager,
+                &Stage2DummyCtx,
+                None,
+                Some(&clip_lib),
+                &mut cmds,
+            );
+            if runner.active_count() == 0 {
+                finish_cmds = Some(cmds.clone());
+            }
+        }
+        let finish_cmds = finish_cmds.expect("non-looping scene must finish");
+        let finish_ik = pre_expr_ik_applies(&finish_cmds, actor);
+        assert!(
+            !finish_ik.is_empty() && finish_ik.iter().all(|(w, _)| *w > 1e-4),
+            "the finishing tick must not zero the PRE_EXPR_IK layer it just emitted: {finish_ik:?}"
+        );
+        let mut tail_fade = Vec::new();
+        for _ in 0..10 {
+            tick += 1;
+            bridge.capture_snapshot(tick, &mut world);
+            cmds.clear();
+            runner.tick_with_clips(
+                &world,
+                &mut manager,
+                &Stage2DummyCtx,
+                None,
+                Some(&clip_lib),
+                &mut cmds,
+            );
+            if let Some(&(w, _)) = pre_expr_ik_applies(&cmds, actor).first() {
+                tail_fade.push(w);
+            }
+        }
+        assert!(
+            tail_fade.len() >= 5 && *tail_fade.last().unwrap() == 0.0,
+            "PRE_EXPR_IK layer must fade out after a natural scene end, got {tail_fade:?}"
+        );
+        for pair in tail_fade.windows(2) {
+            assert!(
+                pair[1] < pair[0],
+                "PRE_EXPR_IK fade weights must strictly decrease: {tail_fade:?}"
+            );
+        }
+        assert_eq!(runner.active_fading_release_count(), 0);
+    }
+
+    #[test]
+    fn graceful_stop_pelvis_fade_follows_what_the_last_tick_emitted() {
+        use std::cell::Cell;
+
+        use backlot_bridge::{GameBridge, MockBridge, StampedCommand};
+
+        let mut clip_lib = BclipLibrary::new();
+        clip_lib.insert(
+            "clips/hold.bclip",
+            Arc::new(make_static_spine_bclip("clips/hold.bclip", 0.3)),
+        );
+
+        // (a) The only pelvis offset is node-authored (height-delta compensation pushed directly
+        // by `emit_node_pelvis_offsets`): a graceful stop must fade it with the pose, not snap it.
+        let pack = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "acme.pelvis-fade"
+name = "Pelvis Fade"
+version = "1.0.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+
+[[scenes]]
+id = "tall_reach"
+display_name = "Tall Reach"
+entry_node = "hold"
+[scenes.approach]
+capture_radius_m = 2.0
+warp_duration_sec = 0.0
+[[scenes.roles]]
+slot = "initiator"
+allow_pelvis_compensation = true
+max_knee_flex_deg = 48.0
+[[scenes.roles]]
+slot = "target"
+
+[[scenes.nodes]]
+id = "hold"
+duration_sec = 2.0
+looping = true
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  bclip_path = "clips/hold.bclip"
+  bone_mask = "full"
+  blend_in_sec = 0.0
+  blend_out_sec = 0.30
+  [[scenes.nodes.ik_pins]]
+  source_role = "initiator"
+  limb = "right_hand"
+  target_kind = "role_bone"
+  target_role = "target"
+  target_bone = "SKEL_Head"
+  weight_curve = [[0.0, 1.0], [10.0, 1.0]]
+"#,
+        )
+        .expect("parse pelvis-fade manifest");
+        let mut cmds = Vec::new();
+        let mut manager = ManifestManager::new(&[pack], &mut cmds);
+        let mut runner = SceneRunner::new(4);
+        let mut bridge = MockBridge::new(0.05);
+        let init =
+            bridge.spawn_actor(1, TransformPod::IDENTITY, SkeletonMetrics::preset_6ft5(), false);
+        let targ = bridge.spawn_actor(
+            2,
+            TransformPod::from_glam(
+                Vec3::new(0.0, -0.60, 0.0),
+                Quat::from_rotation_z(std::f32::consts::PI),
+            ),
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".to_string(), init);
+        roles.insert("target".to_string(), targ);
+        let sid = runner
+            .start_scene(
+                &mut manager,
+                hash_canonical_str("acme.pelvis-fade:tall_reach"),
+                roles,
+                None,
+                &mut cmds,
+            )
+            .expect("scene starts");
+        let st0: Vec<_> = cmds
+            .drain(..)
+            .map(|command| StampedCommand {
+                issued_tick: 0,
+                command,
+            })
+            .collect();
+        bridge.execute_commands(0, &st0);
+
+        let mut world = WorldSnapshot::with_capacity(2, 64, 1, 1);
+        for t in 1..=12u64 {
+            bridge.capture_snapshot(t, &mut world);
+            cmds.clear();
+            runner.tick_with_clips(
+                &world,
+                &mut manager,
+                &Stage2DummyCtx,
+                None,
+                Some(&clip_lib),
+                &mut cmds,
+            );
+        }
+        let live = pelvis_offset_cmds(&cmds, init);
+        assert!(
+            matches!(live.as_slice(), [(d, w)] if *w > 0.5 && d[2] < -1e-3),
+            "expected one node-authored pelvis drop per Playing tick, got {live:?}"
+        );
+        let (live_delta, live_w) = live[0];
+
+        cmds.clear();
+        assert!(runner.stop_scene_graceful(&mut manager, sid, Some(&world), &mut cmds));
+        let stop_pelvis = pelvis_offset_cmds(&cmds, init);
+        assert!(
+            stop_pelvis.iter().all(|(_, w)| *w > 1e-4),
+            "graceful stop must not snap a node-authored pelvis offset to zero: {stop_pelvis:?}"
+        );
+        let mut pelvis_fade = Vec::new();
+        for t in 13..=22u64 {
+            bridge.capture_snapshot(t, &mut world);
+            cmds.clear();
+            runner.tick_with_clips(
+                &world,
+                &mut manager,
+                &Stage2DummyCtx,
+                None,
+                Some(&clip_lib),
+                &mut cmds,
+            );
+            for (d, w) in pelvis_offset_cmds(&cmds, init) {
+                if w > 1e-4 {
+                    assert_eq!(d, live_delta, "pelvis fade must replay the last emitted delta");
+                }
+                pelvis_fade.push(w);
+            }
+        }
+        assert!(
+            pelvis_fade.len() >= 5
+                && pelvis_fade[0] < live_w
+                && pelvis_fade[0] > 0.5 * live_w
+                && *pelvis_fade.last().unwrap() == 0.0,
+            "node-authored pelvis offset must fade over the base blend-out, got {pelvis_fade:?}"
+        );
+        for pair in pelvis_fade.windows(2) {
+            assert!(
+                pair[1] < pair[0],
+                "pelvis fade weights must strictly decrease: {pelvis_fade:?}"
+            );
+        }
+
+        // (b) A merged pelvis offset that already went quiet before the stop must not be
+        // re-applied and faded (stale `last_emitted_pelvis_offsets` entry => visible dip).
+        struct PelvisHook {
+            on: Cell<bool>,
+        }
+        impl MicroSolveHooks for PelvisHook {
+            fn on_scene_intent(&self, _: &MicroSolveIntent) {}
+            fn on_pre_ik(&self, _: &MicroSolveIntent) -> MicroSolvePreIkHint {
+                MicroSolvePreIkHint {
+                    has_pelvis_delta: self.on.get(),
+                    pelvis_delta_mm: [0.0, 0.0, -30.0],
+                    ..MicroSolvePreIkHint::default()
+                }
+            }
+            fn on_post_ik(&self, _: &MicroSolveIntent) {}
+        }
+        let hook = PelvisHook { on: Cell::new(true) };
+        let mut cmds = Vec::new();
+        let mut manager = ManifestManager::new(&[ik_reach_pack(true, 2.0)], &mut cmds);
+        let mut runner = SceneRunner::new(4);
+        let mut bridge = MockBridge::new(0.05);
+        let actor =
+            bridge.spawn_actor(1, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".to_string(), actor);
+        cmds.clear();
+        let sid = runner
+            .start_scene(
+                &mut manager,
+                hash_canonical_str("acme.ik-reach:reach"),
+                roles,
+                None,
+                &mut cmds,
+            )
+            .expect("scene starts");
+        let mut world = WorldSnapshot::with_capacity(2, 64, 1, 1);
+        let mut saw_hook_offset = false;
+        for t in 1..=12u64 {
+            hook.on.set(t <= 6);
+            bridge.capture_snapshot(t, &mut world);
+            cmds.clear();
+            runner.tick_with_ground_probes_and_micro_hooks(
+                &world,
+                &mut manager,
+                &Stage2DummyCtx,
+                None,
+                Some(&clip_lib),
+                None,
+                Some(&hook),
+                &mut cmds,
+            );
+            let pelvis = pelvis_offset_cmds(&cmds, actor);
+            if t == 6 {
+                saw_hook_offset = matches!(
+                    pelvis.as_slice(),
+                    [(d, w)] if *w > 0.99 && (d[2] + 0.030).abs() < 1e-5
+                );
+            }
+            if t >= 8 {
+                assert!(
+                    pelvis.is_empty(),
+                    "tick {t}: quiet pelvis source must emit nothing, got {pelvis:?}"
+                );
+            }
+        }
+        assert!(saw_hook_offset, "companion pelvis delta must be emitted while the hook is on");
+
+        cmds.clear();
+        assert!(runner.stop_scene_graceful(&mut manager, sid, Some(&world), &mut cmds));
+        let mut after_stop = pelvis_offset_cmds(&cmds, actor);
+        for t in 13..=22u64 {
+            bridge.capture_snapshot(t, &mut world);
+            cmds.clear();
+            runner.tick_with_clips(
+                &world,
+                &mut manager,
+                &Stage2DummyCtx,
+                None,
+                Some(&clip_lib),
+                &mut cmds,
+            );
+            after_stop.extend(pelvis_offset_cmds(&cmds, actor));
+        }
+        assert!(
+            after_stop.iter().all(|(_, w)| *w <= 1e-4),
+            "a pelvis offset that ended before the stop must not be re-applied by the fade: {after_stop:?}"
+        );
+    }
+
+    #[test]
+    fn merged_pelvis_offset_applies_the_weighted_sum_of_its_sources() {
+        let h = EntityHandle::new(601, 1);
+        let only = |cmds: &[SceneCommand]| -> ([f32; 3], f32) {
+            let all = pelvis_offset_cmds(cmds, h);
+            assert_eq!(all.len(), 1, "exactly one SetPelvisOffset per actor per tick: {all:?}");
+            all[0]
+        };
+        let applied = |(d, w): ([f32; 3], f32)| [d[0] * w, d[1] * w, d[2] * w];
+        let approx = |a: [f32; 3], b: [f32; 3]| a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-6);
+
+        // A single un-merged source is emitted exactly as given: raw delta and its own weight.
+        let mut cmds = Vec::new();
+        let mut active = BTreeSet::new();
+        SceneRunner::merge_pelvis_offset_cmd(
+            &mut cmds,
+            0,
+            &mut active,
+            None,
+            h,
+            [0.0, 0.10, -0.20],
+            0.07,
+            0.35,
+            (-0.35, 0.85),
+        );
+        let (d, w) = only(&cmds);
+        assert!(approx(d, [0.0, 0.10, -0.20]) && (w - 0.07).abs() < 1e-6, "got {d:?} @ {w}");
+
+        // A ramping source (weight 0.07) meeting a weight-1.0 source must contribute only
+        // `0.07 x` its delta: consumers apply `delta * weight`, so the merged command carries the
+        // pre-weighted sum at weight 1.0 (not the raw sum at the larger weight).
+        SceneRunner::merge_pelvis_offset_cmd(
+            &mut cmds,
+            0,
+            &mut active,
+            None,
+            h,
+            [0.01, 0.0, 0.03],
+            1.0,
+            0.35,
+            (-0.35, 0.85),
+        );
+        let merged = only(&cmds);
+        assert!(
+            approx(applied(merged), [0.01, 0.007, -0.014 + 0.03]),
+            "merged pelvis offset must apply the weighted sum of both sources, got {merged:?}"
+        );
+        assert!((merged.1 - 1.0).abs() < 1e-6);
+
+        // A third source accumulates onto the already pre-weighted result.
+        SceneRunner::merge_pelvis_offset_cmd(
+            &mut cmds,
+            0,
+            &mut active,
+            None,
+            h,
+            [0.0, 0.0, -0.05],
+            0.5,
+            0.35,
+            (-0.35, 0.85),
+        );
+        let merged = only(&cmds);
+        assert!(
+            approx(applied(merged), [0.01, 0.007, 0.016 - 0.025]),
+            "third source must add `delta * weight`, got {merged:?}"
+        );
+        assert!((merged.1 - 1.0).abs() < 1e-6);
+
+        // A mid-tick zero-clear is replaced in place by the raw single source.
+        let mut cmds = vec![SceneCommand::SetPelvisOffset {
+            actor: h,
+            delta_world: [0.0; 3],
+            weight: 0.0,
+        }];
+        SceneRunner::merge_pelvis_offset_cmd(
+            &mut cmds,
+            0,
+            &mut active,
+            None,
+            h,
+            [0.0, 0.0, 0.04],
+            0.6,
+            0.35,
+            (-0.35, 0.85),
+        );
+        let (d, w) = only(&cmds);
+        assert!(approx(d, [0.0, 0.0, 0.04]) && (w - 0.6).abs() < 1e-6, "got {d:?} @ {w}");
+
+        // The clamp still bounds the merged (pre-weighted) delta.
+        let mut cmds = vec![SceneCommand::SetPelvisOffset {
+            actor: h,
+            delta_world: [0.0, 0.0, 0.80],
+            weight: 1.0,
+        }];
+        SceneRunner::merge_pelvis_offset_cmd(
+            &mut cmds,
+            0,
+            &mut active,
+            None,
+            h,
+            [0.50, 0.0, 0.50],
+            1.0,
+            0.35,
+            (-0.35, 0.85),
+        );
+        let (d, w) = only(&cmds);
+        assert!(approx(d, [0.35, 0.0, 0.85]) && (w - 1.0).abs() < 1e-6, "got {d:?} @ {w}");
+        assert!(active.contains(&h));
+    }
+
+    #[test]
+    fn stage2_warp_pelvis_offset_applies_the_decay_once_not_squared() {
+        use backlot_bridge::{GameBridge, MockBridge, StampedCommand};
+
+        let pack = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "acme.warp-decay"
+name = "Warp Decay"
+version = "1.0.0"
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+[[scenes]]
+id = "warp_scene"
+display_name = "Warp Scene"
+entry_node = "hold"
+[scenes.approach]
+capture_radius_m = 1.2
+warp_duration_sec = 0.25
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.roles]]
+slot = "target"
+[[scenes.nodes]]
+id = "hold"
+duration_sec = 2.0
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "a@b"
+  anim_clip = "c"
+  bone_mask = "full"
+"#,
+        )
+        .expect("parse warp-decay manifest");
+        let mut cmds = Vec::new();
+        let mut manager = ManifestManager::new(&[pack], &mut cmds);
+        let mut runner = SceneRunner::default();
+        let mut bridge = MockBridge::new(0.05);
+        let mover = bridge.spawn_actor(
+            10,
+            TransformPod::from_glam(Vec3::new(0.0, 0.80, 0.0), Quat::IDENTITY),
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+        let other =
+            bridge.spawn_actor(11, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), false);
+        let mut roles = BTreeMap::new();
+        roles.insert("initiator".to_string(), mover);
+        roles.insert("target".to_string(), other);
+        runner
+            .start_scene(
+                &mut manager,
+                hash_canonical_str("acme.warp-decay:warp_scene"),
+                roles,
+                None,
+                &mut cmds,
+            )
+            .expect("scene starts");
+        let st0: Vec<_> = cmds
+            .drain(..)
+            .map(|command| StampedCommand {
+                issued_tick: 0,
+                command,
+            })
+            .collect();
+        bridge.execute_commands(0, &st0);
+
+        // Applied pelvis shift (`delta * weight`, what every consumer evaluates) per warp tick.
+        let mut world = WorldSnapshot::default();
+        let mut applied: Vec<Vec3> = Vec::new();
+        let mut first_weight = None;
+        for tick in 1..=10u64 {
+            bridge.capture_snapshot(tick, &mut world);
+            world.delta_sec = 0.05;
+            cmds.clear();
+            runner.tick(&mut manager, &world, &Stage2DummyCtx, &mut cmds);
+            if let Some(&(d, w)) = pelvis_offset_cmds(&cmds, mover).last() {
+                if w > 1e-4 {
+                    first_weight.get_or_insert(w);
+                    applied.push(Vec3::from_array(d) * w);
+                }
+            }
+        }
+        assert_eq!(first_weight, Some(1.0), "warp must start at full weight (decay = 1.0)");
+        assert_eq!(applied.len(), 5, "0.25 s warp at 50 ms ticks emits 5 offsets: {applied:?}");
+        let initial = applied[0];
+        assert!(initial.length() > 0.05, "expected a real warp delta, got {initial:?}");
+        for (k, got) in applied.iter().enumerate() {
+            let u = (k as f32 * 0.05 / 0.25).clamp(0.0, 1.0);
+            let decay = 1.0 - u * u * (3.0 - 2.0 * u);
+            let want = initial * decay;
+            assert!(
+                got.distance(want) < 1e-4,
+                "warp tick {k}: applied pelvis shift must be `initial * decay` ({want:?}), got {got:?}"
+            );
+        }
+    }
+
+    /// Two-node corridor scene (`hold_a` -> `hold_b` on completion). Both corridor contacts of
+    /// `hold_a` persist into `hold_b` when `second_node_contacts` is set, otherwise `hold_b` has
+    /// none. `hold_a` also plays a `.bclip` under a mask `hold_b` never uses (not handed off).
+    fn corridor_two_node_pack(second_node_contacts: bool) -> crate::manifest::PackManifest {
+        let contacts = r#"
+  [[scenes.nodes.contact_anchors]]
+  source_role = "initiator"
+  target_role = "target"
+  kind = "corridor_align"
+  source_bone = "hand_probe"
+  target_bone = "mouth_corridor"
+  max_cone_deg = 35.0
+  min_depth_m = 0.0
+  max_depth_m = 0.12
+  [[scenes.nodes.contact_anchors]]
+  source_role = "initiator"
+  target_role = "target"
+  kind = "corridor_align"
+  source_bone = "pelvis_probe"
+  target_bone = "pelvic_corridor"
+  max_cone_deg = 35.0
+  min_depth_m = 0.0
+  max_depth_m = 0.12
+  [[scenes.nodes.contact_anchors]]
+  source_role = "initiator"
+  target_role = "target"
+  kind = "pelvis_to_pelvis"
+  offset_local = [0.0, 0.30, 0.0]
+  [[scenes.nodes.effectors]]
+  source_role = "initiator"
+  source_bone = "SKEL_R_Hand"
+  target_kind = "world_ground"
+  offset_local = [-0.25, -0.35, 1.20]
+  position_weight_curve = [[0.0, 1.0], [10.0, 1.0]]
+"#;
+        let second = if second_node_contacts { contacts } else { "" };
+        parse_manifest_toml(&format!(
+            r#"
+schema_version = 1
+[pack]
+id = "acme.node-change"
+name = "Node Change Contacts"
+version = "1.0.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+
+[bone_masks.aux]
+mode = "override"
+bones = ["SKEL_Spine2"]
+
+[sockets.hand_probe]
+parent_bone = "SKEL_R_Hand"
+offset_local = [0.0, 0.14, 0.0]
+kind = "point"
+entry_radius_m = 0.014
+compliance = 0.0
+
+[sockets.pelvis_probe]
+parent_bone = "SKEL_Pelvis"
+offset_local = [0.0, -0.10, 0.0]
+kind = "chain"
+chain_bones = ["AUX_genital_01", "AUX_genital_02"]
+entry_radius_m = 0.020
+segment_radii_m = [0.020, 0.018]
+segment_lengths_m = [0.05, 0.05]
+compliance = 0.5
+
+[sockets.mouth_corridor]
+parent_bone = "SKEL_Head"
+anchor_landmark = "face.mouth_center"
+kind = "corridor"
+entry_radius_m = 0.024
+min_depth_m = 0.0
+max_depth_m = 0.12
+compliance = 0.0
+
+[sockets.pelvic_corridor]
+parent_bone = "SKEL_Pelvis"
+anchor_landmark = "pelvis.corridor_entry"
+kind = "corridor"
+entry_radius_m = 0.020
+min_depth_m = 0.0
+max_depth_m = 0.12
+compliance = 0.5
+
+[[scenes]]
+id = "two_holds"
+display_name = "Two Holds"
+entry_node = "hold_a"
+[scenes.approach]
+capture_radius_m = 2.0
+warp_duration_sec = 0.0
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.roles]]
+slot = "target"
+
+[[scenes.nodes]]
+id = "hold_a"
+duration_sec = 0.25
+looping = false
+{contacts}
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "a@b"
+  anim_clip = "c"
+  bone_mask = "full"
+  blend_in_sec = 0.0
+  blend_out_sec = 0.0
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  bclip_path = "clips/aux.bclip"
+  bone_mask = "aux"
+  blend_in_sec = 0.0
+  blend_out_sec = 0.0
+
+[[scenes.nodes]]
+id = "hold_b"
+duration_sec = 4.0
+looping = true
+{second}
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "a@b"
+  anim_clip = "d"
+  bone_mask = "full"
+  blend_in_sec = 0.0
+  blend_out_sec = 0.0
+
+[[scenes.edges]]
+from = "hold_a"
+to = "hold_b"
+trigger = "on_complete"
+crossfade_sec = 0.0
+"#
+        ))
+        .expect("parse node-change manifest")
+    }
+
+    #[test]
+    fn node_change_keeps_persisting_contacts_live_and_clears_dropped_ones_within_one_tick() {
+        use backlot_bridge::{GameBridge, MockBridge, StampedCommand};
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        enum LiveKey {
+            Pelvis(EntityHandle),
+            Effector(EntityHandle, u16),
+            Layer(EntityHandle, InternedId, InternedId),
+        }
+        // Every weight written this tick per pelvis offset / 6-DoF effector / pose layer, in order.
+        fn weight_writes(cmds: &[SceneCommand]) -> BTreeMap<LiveKey, Vec<f32>> {
+            let mut out: BTreeMap<LiveKey, Vec<f32>> = BTreeMap::new();
+            for c in cmds {
+                match c {
+                    SceneCommand::SetPelvisOffset { actor, weight, .. } => {
+                        out.entry(LiveKey::Pelvis(*actor)).or_default().push(*weight);
+                    }
+                    SceneCommand::SetSixDofEffector {
+                        actor,
+                        source_bone_id,
+                        position_weight,
+                        orientation_weight,
+                        ..
+                    } => {
+                        out.entry(LiveKey::Effector(*actor, *source_bone_id))
+                            .or_default()
+                            .push(position_weight.max(*orientation_weight));
+                    }
+                    SceneCommand::ApplyBonePoseOverrides {
+                        actor,
+                        clip_hash,
+                        bone_mask,
+                        weight,
+                        ..
+                    } => {
+                        out.entry(LiveKey::Layer(*actor, *clip_hash, *bone_mask))
+                            .or_default()
+                            .push(*weight);
+                    }
+                    _ => {}
+                }
+            }
+            out
+        }
+
+        let skel = SkeletonMetrics::preset_average();
+        let init_root =
+            TransformPod::from_glam(Vec3::ZERO, Quat::from_rotation_z(std::f32::consts::PI));
+        let targ_root = TransformPod::from_glam(Vec3::new(0.0, 0.36, 0.0), Quat::IDENTITY);
+        let targ_bones = default_biped_bones(targ_root, skel);
+        let head_tf = targ_bones
+            .iter()
+            .find_map(|&(id, tf)| (id == SKEL_HEAD).then_some(tf))
+            .unwrap();
+        let mouth_world =
+            head_tf.position_vec3() + head_tf.rotation_quat() * Vec3::new(0.0, -0.09, -0.02);
+        let mut init_bones = default_biped_bones(init_root, skel);
+        for (id, tf) in &mut init_bones {
+            if *id == SKEL_R_HAND {
+                *tf = TransformPod::from_glam(
+                    mouth_world + Vec3::new(0.02, -0.10, 0.01),
+                    Quat::from_rotation_z(15.0_f32.to_radians()),
+                );
+            }
+        }
+        let mut clip_lib = BclipLibrary::new();
+        clip_lib.insert(
+            "clips/aux.bclip",
+            Arc::new(make_static_spine_bclip("clips/aux.bclip", 0.2)),
+        );
+        let aux_layer = |actor: EntityHandle| {
+            LiveKey::Layer(
+                actor,
+                hash_canonical_str("clips/aux.bclip"),
+                hash_canonical_str("aux"),
+            )
+        };
+
+        for second_node_contacts in [true, false] {
+            let mut init_cmds = Vec::new();
+            let mut manager = ManifestManager::new(
+                &[corridor_two_node_pack(second_node_contacts)],
+                &mut init_cmds,
+            );
+            let mut runner = SceneRunner::new(4);
+            let mut bridge = MockBridge::new(1.0 / 60.0);
+            let h_init = bridge.spawn_actor(1, init_root, skel, false);
+            let h_targ = bridge.spawn_actor(2, targ_root, skel, false);
+            bridge.set_actor_bones(h_init, init_bones.clone());
+            bridge.set_actor_bones(h_targ, targ_bones.clone());
+            let mut roles = BTreeMap::new();
+            roles.insert("initiator".to_string(), h_init);
+            roles.insert("target".to_string(), h_targ);
+            let sid = runner
+                .start_scene(
+                    &mut manager,
+                    hash_canonical_str("acme.node-change:two_holds"),
+                    roles,
+                    None,
+                    &mut init_cmds,
+                )
+                .expect("scene starts");
+            let stamped: Vec<_> = init_cmds
+                .into_iter()
+                .map(|command| StampedCommand {
+                    issued_tick: 0,
+                    command,
+                })
+                .collect();
+            bridge.execute_commands(0, &stamped);
+
+            let mut world = WorldSnapshot::with_capacity(2, 64, 1, 1);
+            let capture = |bridge: &mut MockBridge, world: &mut WorldSnapshot, tick: u64| {
+                bridge.capture_snapshot(tick, world);
+                world.delta_sec = 1.0 / 60.0;
+                let i_start = world.pre_ik_bones.len() as u32;
+                world.pre_ik_bones.extend_from_slice(&init_bones);
+                let t_start = world.pre_ik_bones.len() as u32;
+                world.pre_ik_bones.extend_from_slice(&targ_bones);
+                for actor in &mut world.actors {
+                    actor
+                        .flags
+                        .insert(backlot_bridge::ActorStateFlags::BONES_LIVE_WORLD_SPACE);
+                    if actor.handle == h_init {
+                        actor.pre_ik_bone_slice = (i_start, init_bones.len() as u16);
+                    } else if actor.handle == h_targ {
+                        actor.pre_ik_bone_slice = (t_start, targ_bones.len() as u16);
+                    }
+                }
+            };
+            let ik_layer = LiveKey::Layer(h_init, PRE_EXPR_IK_CLIP_HASH, PRE_EXPR_IK_MASK_HASH);
+            let hand_effector = LiveKey::Effector(h_init, SKEL_R_HAND);
+            let mouth_key = (h_init, h_targ, "mouth_corridor".to_string());
+            // Contact state the scene owns after a tick: every pelvis offset, 6-DoF effector, the
+            // island IK layer and all corridor-owned layers whose final write was non-zero.
+            let live_contact_keys = |runner: &SceneRunner, writes: &BTreeMap<LiveKey, Vec<f32>>| {
+                let scene = runner.active.get(&sid).expect("scene active");
+                writes
+                    .iter()
+                    .filter(|(key, ws)| {
+                        ws.last().is_some_and(|w| *w > 1e-4)
+                            && match key {
+                                LiveKey::Pelvis(_) | LiveKey::Effector(..) => true,
+                                LiveKey::Layer(a, c, m) => {
+                                    **key == ik_layer
+                                        || scene.active_corridor_layers.contains(&(*a, *c, *m))
+                                }
+                            }
+                    })
+                    .map(|(key, _)| *key)
+                    .collect::<BTreeSet<LiveKey>>()
+            };
+
+            // Run `hold_a` until the tick that fires the edge into `hold_b`.
+            let mut tick = 0u64;
+            let mut live = BTreeSet::new();
+            let mut edge_writes = None;
+            while edge_writes.is_none() && tick < 60 {
+                tick += 1;
+                capture(&mut bridge, &mut world, tick);
+                let mut cmds = Vec::new();
+                runner.tick_with_clips(
+                    &world,
+                    &mut manager,
+                    &Stage2DummyCtx,
+                    None,
+                    Some(&clip_lib),
+                    &mut cmds,
+                );
+                let writes = weight_writes(&cmds);
+                if runner.current_node_id(sid) == Some("hold_b") {
+                    edge_writes = Some(writes);
+                } else {
+                    live = live_contact_keys(&runner, &writes);
+                }
+            }
+            let edge_writes = edge_writes.expect("hold_a must transition into hold_b");
+            assert!(
+                live.contains(&ik_layer)
+                    && live.contains(&hand_effector)
+                    && live.contains(&LiveKey::Pelvis(h_init))
+                    && live.iter().any(|k| matches!(k, LiveKey::Layer(..)) && *k != ik_layer),
+                "hold_a must own an IK layer, a hand effector, a pelvis offset and a corridor layer: {live:?}"
+            );
+
+            // Transition tick: this tick's valid contact commands must stand (the native side is
+            // last-write-wins per tick), so no zero-weight write may follow or precede them.
+            for key in &live {
+                let ws = edge_writes.get(key).map(Vec::as_slice).unwrap_or(&[]);
+                assert!(
+                    !ws.is_empty() && ws.iter().all(|w| *w > 1e-4),
+                    "transition tick (contacts persist = {second_node_contacts}) must not zero live {key:?}: {ws:?}"
+                );
+            }
+            // A base `.bclip` layer the next node does not take over is still released right away.
+            assert_eq!(
+                edge_writes
+                    .get(&aux_layer(h_init))
+                    .and_then(|ws| ws.last())
+                    .copied(),
+                Some(0.0),
+                "a base clip layer that is not handed off must still be zeroed on the transition tick"
+            );
+            {
+                let scene = runner.active.get(&sid).unwrap();
+                assert_eq!(
+                    scene.corridor_hysteresis.contains_key(&mouth_key),
+                    second_node_contacts,
+                    "corridor hysteresis must survive the node change exactly for contacts the next node keeps"
+                );
+            }
+
+            // First tick of `hold_b`.
+            tick += 1;
+            capture(&mut bridge, &mut world, tick);
+            let mut cmds = Vec::new();
+            runner.tick_with_clips(
+                &world,
+                &mut manager,
+                &Stage2DummyCtx,
+                None,
+                Some(&clip_lib),
+                &mut cmds,
+            );
+            let first_b = weight_writes(&cmds);
+            if second_node_contacts {
+                for key in &live {
+                    let ws = first_b.get(key).map(Vec::as_slice).unwrap_or(&[]);
+                    assert!(
+                        !ws.is_empty() && ws.iter().all(|w| *w > 1e-4),
+                        "persisting {key:?} must stay live on the first tick of hold_b: {ws:?}"
+                    );
+                }
+            } else {
+                for key in &live {
+                    let ws = first_b.get(key).map(Vec::as_slice).unwrap_or(&[]);
+                    assert_eq!(
+                        ws,
+                        &[0.0],
+                        "dropped {key:?} must be cleared exactly once on the first tick of hold_b"
+                    );
+                }
+                let scene = runner.active.get(&sid).unwrap();
+                assert!(scene.active_effectors.is_empty(), "{:?}", scene.active_effectors);
+                assert!(scene.active_pelvis_offsets.is_empty());
+                assert!(scene.active_corridor_layers.is_empty());
+                assert!(scene.corridor_hysteresis.is_empty());
+                assert!(!scene.active_bclips.iter().any(|&(a, c, m)| {
+                    live.contains(&LiveKey::Layer(a, c, m))
+                }));
+
+                // Nothing is zeroed a second time afterwards.
+                tick += 1;
+                capture(&mut bridge, &mut world, tick);
+                let mut cmds = Vec::new();
+                runner.tick_with_clips(
+                    &world,
+                    &mut manager,
+                    &Stage2DummyCtx,
+                    None,
+                    Some(&clip_lib),
+                    &mut cmds,
+                );
+                let second_b = weight_writes(&cmds);
+                for key in &live {
+                    assert!(
+                        !second_b.contains_key(key),
+                        "dropped {key:?} must not be written again: {:?}",
+                        second_b.get(key)
+                    );
+                }
+                continue;
+            }
+
+            // Imperative `jump_to_node` while the contacts persist: same guarantees.
+            let mut live_b = BTreeSet::new();
+            for _ in 0..5 {
+                tick += 1;
+                capture(&mut bridge, &mut world, tick);
+                let mut cmds = Vec::new();
+                runner.tick_with_clips(
+                    &world,
+                    &mut manager,
+                    &Stage2DummyCtx,
+                    None,
+                    Some(&clip_lib),
+                    &mut cmds,
+                );
+                live_b = live_contact_keys(&runner, &weight_writes(&cmds));
+            }
+            assert!(live_b.contains(&ik_layer) && live_b.contains(&hand_effector));
+            let mut jump_cmds = Vec::new();
+            assert!(runner.jump_to_node(
+                sid,
+                "hold_b",
+                &world,
+                &Stage2DummyCtx,
+                None,
+                Some(&clip_lib),
+                &mut jump_cmds,
+            ));
+            let jump_writes = weight_writes(&jump_cmds);
+            for key in &live_b {
+                let ws = jump_writes.get(key).map(Vec::as_slice).unwrap_or(&[]);
+                assert!(
+                    ws.iter().all(|w| *w > 1e-4),
+                    "jump_to_node must not zero persisting {key:?}: {ws:?}"
+                );
+            }
+            {
+                let scene = runner.active.get(&sid).unwrap();
+                assert!(scene.corridor_hysteresis.contains_key(&mouth_key));
+                assert!(scene.active_bclips.contains(&(
+                    h_init,
+                    PRE_EXPR_IK_CLIP_HASH,
+                    PRE_EXPR_IK_MASK_HASH
+                )));
+            }
+            tick += 1;
+            capture(&mut bridge, &mut world, tick);
+            let mut cmds = Vec::new();
+            runner.tick_with_clips(
+                &world,
+                &mut manager,
+                &Stage2DummyCtx,
+                None,
+                Some(&clip_lib),
+                &mut cmds,
+            );
+            let after_jump = weight_writes(&cmds);
+            for key in &live_b {
+                let ws = after_jump.get(key).map(Vec::as_slice).unwrap_or(&[]);
+                assert!(
+                    !ws.is_empty() && ws.iter().all(|w| *w > 1e-4),
+                    "persisting {key:?} must stay live on the tick after jump_to_node: {ws:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -13528,6 +16361,253 @@ duration_sec = 2.0
             "without segment_radii_m, AttachedPropSnapshot.radius_m (0.054) must drive probe_radius_m, got {}",
             t_plain.effective_probe_radius_m
         );
+    }
+
+    /// A held prop that is short relative to the contact's depth range must not carry its holding
+    /// hand into the opening: the commanded tip pose, re-expressed as a hand pose and checked
+    /// against the solved hand surface, keeps every finger/palm sphere in front of the entry plane
+    /// even with the hand driven deep past the opening.
+    #[test]
+    fn corridor_held_short_prop_keeps_the_hand_in_front_of_the_entry_plane() {
+        use backlot_bridge::{AttachedPropSnapshot, GameBridge, MockBridge, StampedCommand, TickId};
+        use crate::WillingnessResult;
+
+        struct DummyCtx;
+        impl ActorContextView for DummyCtx {
+            fn tick(&self) -> TickId {
+                1
+            }
+            fn core_meter(&self, _: EntityHandle, _: CoreMeter) -> Option<f32> {
+                Some(0.5)
+            }
+            fn custom_meter(&self, _: EntityHandle, _: InternedId) -> Option<f32> {
+                None
+            }
+            fn has_status_tag(&self, _: EntityHandle, _: InternedId) -> bool {
+                false
+            }
+            fn relationship(&self, _: EntityHandle, _: EntityHandle, _: RelMetric) -> f32 {
+                0.5
+            }
+            fn evaluate_willingness(
+                &self,
+                _: EntityHandle,
+                _: &[EntityHandle],
+                _: &[InternedId],
+            ) -> WillingnessResult {
+                WillingnessResult {
+                    accepted: true,
+                    score: 1.0,
+                    reason_tag: 0,
+                }
+            }
+        }
+
+        let pack = parse_manifest_toml(
+            r#"
+schema_version = 1
+[pack]
+id = "acme.short-prop"
+name = "Short Prop"
+version = "1.0.0"
+
+[bone_masks.full]
+mode = "override"
+bones = ["SKEL_ROOT"]
+
+[sockets.bottle_tip]
+parent_bone = "SKEL_R_Hand"
+grasp_archetype = "cylinder_wrap"
+kind = "point"
+segment_radii_m = [0.030, 0.030, 0.012]
+compliance = 0.0
+
+[sockets.mouth_entry]
+parent_bone = "SKEL_Head"
+offset_local = [0.0, 0.0, 0.0]
+kind = "corridor"
+entry_radius_m = 0.036
+min_depth_m = 0.0
+max_depth_m = 0.10
+compliance = 0.0
+
+[[scenes]]
+id = "feed_short"
+display_name = "Feed Short"
+entry_node = "engage"
+[scenes.approach]
+capture_radius_m = 2.0
+[[scenes.roles]]
+slot = "initiator"
+[[scenes.roles]]
+slot = "target"
+[[scenes.nodes]]
+id = "engage"
+duration_sec = 2.0
+looping = true
+  [scenes.nodes.contact_anchor]
+  source_role = "initiator"
+  target_role = "target"
+  kind = "corridor_align"
+  source_bone = "bottle_tip"
+  target_bone = "mouth_entry"
+  min_depth_m = 0.0
+  max_depth_m = 0.10
+  [[scenes.nodes.clips]]
+  role = "initiator"
+  anim_dict = "a@b"
+  anim_clip = "c"
+  bone_mask = "full"
+  blend_in_sec = 0.0
+  blend_out_sec = 0.0
+"#,
+        )
+        .expect("parse short-prop manifest");
+
+        // Tip depth the animated hand pushes the bottle to (the contact allows 100 mm).
+        for push_in_m in [0.04_f32, 0.09] {
+            let mut init_cmds = Vec::new();
+            let mut manager = ManifestManager::new(std::slice::from_ref(&pack), &mut init_cmds);
+            let mut runner = SceneRunner::new(4);
+            let mut bridge = MockBridge::new(1.0 / 60.0);
+            let skel = SkeletonMetrics::preset_average();
+            let h_init = bridge.spawn_actor(1, TransformPod::IDENTITY, skel, false);
+            let h_targ = bridge.spawn_actor(2, TransformPod::IDENTITY, skel, false);
+            let targ_bones = default_biped_bones(TransformPod::IDENTITY, skel);
+            let head_pos = targ_bones
+                .iter()
+                .find_map(|&(id, tf)| (id == SKEL_HEAD).then_some(tf.position_vec3()))
+                .unwrap();
+            // Hand turned so the wrapped bottle (hand -Y) points into the mouth (+Y), placed so
+            // the solved prop tip sits `push_in_m` inside the entry plane.
+            let hand_rot = Quat::from_rotation_z(std::f32::consts::PI);
+            // 160 mm x 60 mm bottle: the fist covers most of it.
+            let bottle = AttachedPropSnapshot::from_half_extents(
+                h_init,
+                hash_canonical_str("prop_short_bottle"),
+                SKEL_R_HAND,
+                [0.030, 0.030, 0.080],
+            );
+            let req = GraspRequest {
+                archetype: GraspArchetype::CylinderWrap,
+                side: HandSide::Right,
+                prop: build_prop_geometry_for_socket(None, Some(&bottle), ""),
+                hand_scale: 1.0,
+                grip_pressure: 0.78,
+                has_four_phalanx_fingers: false,
+            };
+            let probe_radii = [0.030_f32, 0.030, 0.012];
+            let tip_in_hand = Vec3::from_array(
+                synthesize_grasp_with_station(&req, None, &probe_radii, None, None, None)
+                    .prop_tip_offset_in_hand_m,
+            );
+            let hand_pos = head_pos + Vec3::new(0.0, push_in_m, 0.0) - hand_rot * tip_in_hand;
+            let mut init_bones = default_biped_bones(TransformPod::IDENTITY, skel);
+            for (id, tf) in &mut init_bones {
+                if *id == SKEL_R_HAND {
+                    *tf = TransformPod::from_glam(hand_pos, hand_rot);
+                }
+            }
+            bridge.set_actor_bones(h_init, init_bones);
+            bridge.set_actor_bones(h_targ, targ_bones);
+            let mut roles = BTreeMap::new();
+            roles.insert("initiator".into(), h_init);
+            roles.insert("target".into(), h_targ);
+            let sid = runner
+                .start_scene(
+                    &mut manager,
+                    hash_canonical_str("acme.short-prop:feed_short"),
+                    roles,
+                    None,
+                    &mut init_cmds,
+                )
+                .expect("scene starts");
+            let stamped: Vec<_> = init_cmds
+                .iter()
+                .cloned()
+                .map(|command| StampedCommand {
+                    issued_tick: 0,
+                    command,
+                })
+                .collect();
+            bridge.execute_commands(0, &stamped);
+
+            let mut world = WorldSnapshot::with_capacity(2, 48, 1, 1);
+            let mut cmds = Vec::new();
+            for tick in 1..=90 {
+                bridge.capture_snapshot(tick, &mut world);
+                world.delta_sec = 1.0 / 60.0;
+                world.attached_props.clear();
+                world.attached_props.push(bottle.clone());
+                cmds.clear();
+                runner.tick(&mut manager, &world, &DummyCtx, &mut cmds);
+            }
+
+            let plans = runner.probe_grip_clearances(sid);
+            assert_eq!(plans.len(), 1, "one held-probe engagement");
+            let plan = plans[0].1;
+            assert!(
+                plan.depth_clamped && plan.effective_max_depth_m < plan.requested_max_depth_m,
+                "a 160 mm bottle cannot reach 100 mm deep without the fist arriving: {plan:?}"
+            );
+            assert!(
+                plan.effective_max_depth_m + plan.standoff_m
+                    <= plan.hand.free_tip_length_m + 1e-4
+                    || plan.effective_max_depth_m <= plan.min_depth_m + 1e-6,
+                "{plan:?}"
+            );
+
+            let (offset, rot, target, target_rot) = cmds
+                .iter()
+                .rev()
+                .find_map(|c| match c {
+                    SceneCommand::SetSixDofEffector {
+                        actor,
+                        source_offset_local,
+                        source_rot_local,
+                        target_world,
+                        target_rot: Some(target_rot),
+                        position_weight,
+                        ..
+                    } if *actor == h_init && *position_weight > 1e-4 => Some((
+                        Vec3::from_array(*source_offset_local),
+                        Quat::from_array(*source_rot_local),
+                        Vec3::from_array(*target_world),
+                        Quat::from_array(*target_rot),
+                    )),
+                    _ => None,
+                })
+                .expect("probe effector emitted");
+            // Hand pose the IK is asked for, from the emitted command alone.
+            let hand_rot = (target_rot * rot.normalize().conjugate()).normalize();
+            let hand_pos = target - hand_rot * offset;
+            // The mouth entry is the identity-rotated head origin; its inward axis is +Y.
+            let inward = Vec3::Y;
+            let tip_depth = (target - head_pos).dot(inward);
+            assert!(
+                tip_depth <= plan.effective_max_depth_m + 2e-3,
+                "push {push_in_m}: tip commanded to {tip_depth} past the {} cap",
+                plan.effective_max_depth_m
+            );
+            let leading = plan
+                .hand
+                .samples()
+                .map(|(p, r, _)| (hand_pos + hand_rot * p - head_pos).dot(inward) + r)
+                .fold(f32::NEG_INFINITY, f32::max);
+            assert!(
+                leading + plan.standoff_m <= 1e-3,
+                "push {push_in_m}: hand leading edge only {:.1} mm in front of the entry plane \
+                 (standoff {:.1} mm)",
+                -leading * 1000.0,
+                plan.standoff_m * 1000.0
+            );
+            assert!(
+                (plan.last_hand_entry_clearance_m + leading).abs() < 1e-3,
+                "runner-recorded clearance {} must match the emitted pose ({})",
+                plan.last_hand_entry_clearance_m,
+                -leading
+            );
+        }
     }
 
     #[test]
@@ -15870,12 +18950,16 @@ looping = true
         let mut runner = SceneRunner::new(4);
 
         let skel = SkeletonMetrics::preset_average();
+        let expected_sep =
+            (0.65 + compute_pair_torso_separation_delta_m(skel, skel)).clamp(0.30, 2.50);
+        // The pair stands just inside the no-walk gate: 0.10 m wider than the stage separation.
+        let targ_y = -(expected_sep + 0.10);
         let mut bridge = MockBridge::new(1.0 / 60.0);
         let h_init = bridge.spawn_actor(1, TransformPod::IDENTITY, skel, true);
         let h_targ = bridge.spawn_actor(
             2,
             TransformPod::from_glam(
-                Vec3::new(0.0, -1.15, 0.0),
+                Vec3::new(0.0, targ_y, 0.0),
                 Quat::from_rotation_z(std::f32::consts::PI),
             ),
             skel,
@@ -15946,20 +19030,25 @@ looping = true
         );
         assert!(
             saw_targ_anchor_cmd,
-            "PairAlignBlend must steer target to exact desired_sep (scene={sid})"
+            "PairAlignBlend must anchor the target too (scene={sid})"
         );
         let final_init = bridge.actor_root(h_init).expect("initiator root");
         let final_targ = bridge.actor_root(h_targ).expect("target root");
         let sep = Vec3::from_array(final_init.position).distance(Vec3::from_array(final_targ.position));
-        let expected_sep =
-            (0.65 + compute_pair_torso_separation_delta_m(skel, skel)).clamp(0.30, 2.50);
         assert!(
             (sep - expected_sep).abs() <= 0.02,
             "expected converged separation ~{expected_sep:.4} m, got {sep:.4} m"
         );
+        // The residual belongs to the mover (initiator): the stationary target is anchored where
+        // it stands and the initiator closes the remaining 0.10 m.
         assert!(
-            Vec3::from_array(final_init.position).length() <= 0.02,
-            "initiator must remain anchored near origin, got {:?}",
+            Vec3::from_array(final_targ.position).distance(Vec3::new(0.0, targ_y, 0.0)) <= 0.005,
+            "stationary target must stay where it stands, got {:?}",
+            final_targ.position
+        );
+        assert!(
+            Vec3::from_array(final_init.position).distance(Vec3::new(0.0, -0.10, 0.0)) <= 0.02,
+            "initiator must close the residual, got {:?}",
             final_init.position
         );
     }
@@ -17580,12 +20669,13 @@ looping = true
         let mut bridge = MockBridge::new(1.0 / 60.0);
         let skel = SkeletonMetrics::preset_average();
         let h_a = bridge.spawn_actor(1, TransformPod::IDENTITY, skel, false);
-        // Seat NPC B at `(0, -0.75, 0)` facing `+Y` (toward Arthur) so front-normal `+0.55 m`
-        // step-out places NPC B cleanly at `(0, -0.20, 0)` within capture radius.
+        // Seat NPC B facing `+Y` (toward Arthur) so the front-normal `+0.55 m` step-out places it
+        // exactly at the stage separation from Arthur: no Stage-1 walk is needed afterwards.
+        let stage_sep = (0.55 + compute_pair_torso_separation_delta_m(skel, skel)).clamp(0.15, 2.50);
         let h_b = bridge.spawn_actor(
             2,
             TransformPod::from_glam(
-                Vec3::new(0.0, -0.75, 0.0),
+                Vec3::new(0.0, -(stage_sep + 0.55), 0.0),
                 Quat::from_rotation_z(std::f32::consts::PI),
             ),
             skel,
@@ -18029,6 +21119,74 @@ looping = true
             )),
             "abort must emit zero-weight cleanup for PRE_EXPR_IK_CLIP_HASH"
         );
+    }
+
+    #[test]
+    fn island_base_layer_selection_prefers_the_pelvis_owner_regardless_of_mask_order() {
+        let actor = EntityHandle::new(77, 1);
+        let other = EntityHandle::new(78, 1);
+        let layer = |actor: EntityHandle, clip_hash: InternedId, bone_mask: InternedId, additive: bool, bones: &[u16]| {
+            EmittedBclipLayer {
+                actor,
+                clip_hash,
+                bone_mask,
+                additive,
+                weight: 0.5,
+                blend_out_sec: 0.0,
+                overrides: bones
+                    .iter()
+                    .map(|&bone_id| BonePoseOverride {
+                        bone_id,
+                        local_translation: None,
+                        local_rotation: Some([0.0, 0.0, 0.0, 1.0]),
+                        local_scale: None,
+                        weight: 1.0,
+                    })
+                    .collect(),
+            }
+        };
+        const OVERLAY_CLIP: InternedId = 1001;
+        const BASE_CLIP: InternedId = 1002;
+        // The arm overlay drives more bones than the base and, in the first ordering, also sorts
+        // first: "first non-additive match" used to hand the solver the overlay as its base pose.
+        for (overlay_mask, base_mask) in [(10u64, 20u64), (20, 10)] {
+            let mut layers: BTreeMap<(EntityHandle, InternedId), EmittedBclipLayer> = BTreeMap::new();
+            layers.insert(
+                (actor, overlay_mask),
+                layer(
+                    actor,
+                    OVERLAY_CLIP,
+                    overlay_mask,
+                    false,
+                    &[SKEL_R_UPPER_ARM, SKEL_R_FOREARM, SKEL_R_HAND, SKEL_L_UPPER_ARM],
+                ),
+            );
+            layers.insert(
+                (actor, base_mask),
+                layer(actor, BASE_CLIP, base_mask, false, &[SKEL_PELVIS, SKEL_SPINE0]),
+            );
+            // Never eligible: additive, the solver's own layer, another actor's base.
+            layers.insert((actor, 5), layer(actor, 1003, 5, true, &[SKEL_PELVIS, SKEL_SPINE0, SKEL_SPINE1]));
+            layers.insert((actor, 6), layer(actor, PRE_EXPR_IK_CLIP_HASH, 6, false, &[SKEL_PELVIS]));
+            layers.insert((other, 1), layer(other, 1004, 1, false, &[SKEL_PELVIS]));
+            let chosen = SceneRunner::select_island_base_layer(&layers, actor).expect("base layer");
+            assert_eq!(
+                chosen.clip_hash, BASE_CLIP,
+                "overlay_mask={overlay_mask} base_mask={base_mask}: the pelvis-owning clip is the base"
+            );
+        }
+        // Without a pelvis owner the layer driving the most bones wins, again in either order.
+        for (small_mask, big_mask) in [(10u64, 20u64), (20, 10)] {
+            let mut layers: BTreeMap<(EntityHandle, InternedId), EmittedBclipLayer> = BTreeMap::new();
+            layers.insert((actor, small_mask), layer(actor, OVERLAY_CLIP, small_mask, false, &[SKEL_R_HAND]));
+            layers.insert(
+                (actor, big_mask),
+                layer(actor, BASE_CLIP, big_mask, false, &[SKEL_SPINE0, SKEL_SPINE1, SKEL_SPINE2]),
+            );
+            let chosen = SceneRunner::select_island_base_layer(&layers, actor).expect("base layer");
+            assert_eq!(chosen.clip_hash, BASE_CLIP);
+        }
+        assert!(SceneRunner::select_island_base_layer(&BTreeMap::new(), actor).is_none());
     }
 
     #[test]

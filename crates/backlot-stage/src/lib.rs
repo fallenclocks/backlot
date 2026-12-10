@@ -23,6 +23,7 @@ pub mod facial;
 pub mod first_person;
 pub mod garment;
 pub mod grasp;
+pub mod grip_clearance;
 pub mod grounding;
 pub mod ik;
 pub mod inertialize;
@@ -3702,11 +3703,19 @@ trigger = "on_complete"
                 if *actor == init && *weight > 0.5 && (delta_world[0].abs() + delta_world[1].abs() + delta_world[2].abs()) > 1e-3
         )));
 
-        // Tick 2 (elapsed = 0.5 >= 0.4 -> transitions to "stand"): must zero pelvis offset on transition!
+        // Tick 2 (elapsed = 0.5 >= 0.4 -> transitions to "stand"): the tick's valid offset stands
+        // (no zero write may follow it); the dropped offset is zeroed by the NEXT tick.
         cmds.clear();
         bridge.capture_snapshot(2, &mut snap);
         runner.tick(&mut manager, &snap, &DummyCtx, &mut cmds);
         assert_eq!(runner.current_node_id(sid), Some("stand"));
+        assert!(!cmds.iter().any(|c| matches!(
+            c,
+            SceneCommand::SetPelvisOffset { actor, weight, .. } if *actor == init && *weight == 0.0
+        )));
+        cmds.clear();
+        bridge.capture_snapshot(3, &mut snap);
+        runner.tick(&mut manager, &snap, &DummyCtx, &mut cmds);
         assert!(cmds.iter().any(|c| matches!(
             c,
             SceneCommand::SetPelvisOffset { actor, delta_world, weight }
@@ -6273,6 +6282,7 @@ duration_sec = 2.0
             skel,
             posture: PostureState::Standing,
             base_layers: &base_layers,
+            pre_expr_ik_layer: None,
             additive_layers: &additive_layers,
             pelvis_offset_m: [0.0; 3],
             ik_pins: &[],
@@ -7044,16 +7054,23 @@ trigger = "on_complete"
         );
         let chain_hash = hash_canonical_str("__backlot_corridor_chain:clip");
         assert!(
-            edge_cmds.iter().any(|c| matches!(
+            runner.all_corridor_telemetry(sid).is_empty(),
+            "transition_to_edge must clear stale corridor_telemetry"
+        );
+        // Corridor layers are no longer zeroed on the transition tick itself (that write would
+        // follow this tick's valid ones and snap them): the dropped chain layer is cleared by the
+        // next tick's emission instead.
+        bridge.capture_snapshot(11, &mut world);
+        world.delta_sec = 0.1;
+        let mut next_cmds = Vec::new();
+        runner.tick_with_clips(&world, &mut manager, &DummyCtx, None, Some(&clip_lib), &mut next_cmds);
+        assert!(
+            next_cmds.iter().any(|c| matches!(
                 c,
                 SceneCommand::ApplyBonePoseOverrides { actor, clip_hash, weight, .. }
                 if *actor == h1 && *clip_hash == chain_hash && *weight == 0.0
             )),
-            "transition_to_edge must zero tracked corridor chain_bone_overrides"
-        );
-        assert!(
-            runner.all_corridor_telemetry(sid).is_empty(),
-            "transition_to_edge must clear stale corridor_telemetry"
+            "the tick after transition_to_edge must zero tracked corridor chain_bone_overrides"
         );
 
         // 2. Stage-2 warp vs emit_node_pelvis_offsets: no zeroing tug-of-war while warp is active!

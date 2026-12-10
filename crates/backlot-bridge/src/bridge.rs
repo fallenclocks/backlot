@@ -159,6 +159,12 @@ pub trait GameBridge: Send + 'static {
         }
     }
 
+    /// How many calls this backend has refused because they came from off its script fiber
+    /// (it then rejects the whole command batch). A backend without thread affinity returns 0.
+    fn fiber_violations(&self) -> u64 {
+        0
+    }
+
     /// Short human-readable label for the active execution backend (`mock`, `stub`, `scripthook`, `direct_rage`).
     fn backend_mode_label(&self) -> &'static str {
         "mock"
