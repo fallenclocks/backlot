@@ -385,7 +385,13 @@ impl SolvedRig {
         } else {
             1.0
         };
-        let lookup_base_ov = |id: u16| -> Option<Quat> {
+        // Base `.bclip` local rotation of one bone as Stage-1 will composite it this tick:
+        // `slerp(live_local, clip_local, weight)`, exactly what the engine does with the layer
+        // (`retarget_local_rotation_with_align`, `PoseLayerMode::Override`). `live_local` is the
+        // actor's live parent-relative rotation; blending from `Quat::IDENTITY` instead skews the
+        // base toward T-pose for the whole clip blend-in / blend-out. `None` (no live bone
+        // available) falls back to identity.
+        let lookup_base_ov = |id: u16, live_local: Option<Quat>| -> Option<Quat> {
             input
                 .base_local_overrides
                 .iter()
@@ -406,7 +412,13 @@ impl SolvedRig {
                         if eff_w >= 0.999 {
                             qn
                         } else {
-                            Quat::IDENTITY.slerp(qn, eff_w).normalize()
+                            let from = live_local
+                                .filter(|l| l.is_finite() && l.length_squared() > 1e-6)
+                                .map_or(Quat::IDENTITY, Quat::normalize);
+                            if from.dot(qn) < 0.0 {
+                                qn = -qn;
+                            }
+                            from.slerp(qn, eff_w).normalize()
                         }
                     })
                 })
@@ -447,22 +459,26 @@ impl SolvedRig {
                     // never feed back across ticks. For clavicles without explicit `.bclip` tracks,
                     // keep `Quat::IDENTITY` so `clav_spine_bridge_rot` preserves the full multi-spine
                     // intermediate chain (`Spine4..6`) even if overreach assist fires.
-                    base_local[bi] = lookup_base_ov(bone.canonical_id()).unwrap_or_else(|| {
-                        if matches!(bone, RigBone::LClavicle | RigBone::RClavicle) {
-                            Quat::IDENTITY
-                        } else {
-                            (pq.conjugate() * cq).normalize()
-                        }
-                    });
-                } else if let Some(ov_q) = lookup_base_ov(bone.canonical_id()) {
+                    //
+                    // A partially weighted clip track blends from the live parent-relative
+                    // rotation, like the engine. Clavicles are the exception: their rig parent
+                    // (`Spine3`) is not their skeletal parent, so "live relative to `Spine3`" is
+                    // the `Spine4..6` bridge, not a clavicle local; their base stays a pure
+                    // factorisation term that `clav_spine_bridge_rot` absorbs.
+                    let is_clav = matches!(bone, RigBone::LClavicle | RigBone::RClavicle);
+                    let live_local = (pq.conjugate() * cq).normalize();
+                    base_local[bi] =
+                        lookup_base_ov(bone.canonical_id(), (!is_clav).then_some(live_local))
+                            .unwrap_or(if is_clav { Quat::IDENTITY } else { live_local });
+                } else if let Some(ov_q) = lookup_base_ov(bone.canonical_id(), None) {
                     base_local[bi] = ov_q;
                 }
             } else {
                 // Pelvis
-                base_local[bi] = lookup_base_ov(SKEL_PELVIS).unwrap_or_else(|| {
-                    lookup_live(SKEL_PELVIS)
-                        .map_or(Quat::IDENTITY, |(_, q)| (root_rot.conjugate() * q).normalize())
-                });
+                let live_pelvis_local =
+                    lookup_live(SKEL_PELVIS).map(|(_, q)| (root_rot.conjugate() * q).normalize());
+                base_local[bi] = lookup_base_ov(SKEL_PELVIS, live_pelvis_local)
+                    .unwrap_or_else(|| live_pelvis_local.unwrap_or(Quat::IDENTITY));
             }
         }
 
@@ -1959,6 +1975,7 @@ mod tests {
     #[derive(Debug, Clone)]
     struct MockUpperBody {
         pelvis_pos: Vec3,
+        pelvis_rot: Quat,
         sp1_pos: Vec3,
         sp1_rot: Quat,
         sp2_off: Vec3,
@@ -2012,6 +2029,7 @@ mod tests {
             let sh_off_r = Vec3::new(-0.155, 0.035, -0.015);
             Self {
                 pelvis_pos: Vec3::new(0.0, 0.0, 0.96),
+                pelvis_rot: Quat::IDENTITY,
                 sp1_pos: Vec3::new(0.0, 0.0, 1.12),
                 sp1_rot: Quat::from_rotation_x((-4.0f32).to_radians()),
                 sp2_off: Vec3::new(0.0, 0.0, 0.06),
@@ -2082,7 +2100,7 @@ mod tests {
         /// The live pre-IK bone snapshot the solver would read back for `pose`.
         fn live_bones(&self, pose: &MockPose) -> Vec<(u16, TransformPod)> {
             let mut bones = vec![
-                (SKEL_PELVIS, TransformPod::from_glam(self.pelvis_pos, Quat::IDENTITY)),
+                (SKEL_PELVIS, TransformPod::from_glam(self.pelvis_pos, self.pelvis_rot)),
                 (SKEL_SPINE1, TransformPod::from_glam(self.sp1_pos, self.sp1_rot)),
                 (SKEL_SPINE2, TransformPod::from_glam(pose.sp2_pos, pose.sp2_rot)),
                 (SKEL_SPINE3, TransformPod::from_glam(pose.sp3_pos, pose.sp3_rot)),
@@ -2163,6 +2181,137 @@ mod tests {
                 "is_left={is_left}: spine jumped Spine2={max_sp2_step:.3} deg / Spine3={max_sp3_step:.3} deg in one tick"
             );
         }
+    }
+
+    fn rot_override(bone_id: u16, q: Quat) -> BonePoseOverride {
+        BonePoseOverride {
+            bone_id,
+            local_translation: None,
+            local_rotation: Some(q.to_array()),
+            local_scale: None,
+            weight: 1.0,
+        }
+    }
+
+    /// `[UpperArm, Forearm, Hand]` locals for both arms from a right-arm description.
+    fn mirrored_arm_locals(right: [Quat; 3]) -> [[Quat; 3]; 2] {
+        [[mirror_q(right[0]), mirror_q(right[1]), mirror_q(right[2])], right]
+    }
+
+    #[test]
+    fn partial_base_clip_weight_blends_from_the_live_pose_not_t_pose() {
+        // Live game animation: arms hanging, forearms raised 70 deg, hands rolled to mid-range.
+        // Base clip: arms reaching forward. The engine composites the clip as
+        // `slerp(live_local, clip_local, w)`, so the solver's base pose must equal the live pose
+        // at `w = 0`, the clip pose at `w = 1`, and move continuously in between. The unfixed
+        // base blended from `Quat::IDENTITY`, i.e. started every blend-in from T-pose.
+        let mut body = MockUpperBody::standing();
+        body.pelvis_rot = Quat::from_rotation_z(0.20);
+        body.arm_anim = mirrored_arm_locals([
+            Quat::from_rotation_y((-72.0f32).to_radians()),
+            Quat::from_rotation_z(70.0f32.to_radians()),
+            Quat::from_rotation_x((-65.0f32).to_radians()),
+        ]);
+        let clip_arms = mirrored_arm_locals([
+            (Quat::from_rotation_z(60.0f32.to_radians()) * Quat::from_rotation_y((-15.0f32).to_radians()))
+                .normalize(),
+            Quat::from_rotation_z(50.0f32.to_radians()),
+            Quat::from_rotation_x((-20.0f32).to_radians()),
+        ]);
+        let clip_pelvis = Quat::from_rotation_z(-0.50);
+        let mut clip_ovs = vec![rot_override(SKEL_PELVIS, clip_pelvis)];
+        for side in 0..2 {
+            for joint in 0..3 {
+                clip_ovs.push(rot_override(MOCK_ARM_BONES[side][joint + 1], clip_arms[side][joint]));
+            }
+        }
+        let actor = make_actor(9, [0.0, 0.0, 0.0], 0.0, SkeletonMetrics::preset_average());
+        let live_pose = body.pose(&[]);
+        let live = body.live_bones(&live_pose);
+        let mut clip_body = body.clone();
+        clip_body.arm_anim = clip_arms;
+        let clip_pose = clip_body.pose(&[]);
+
+        for side in 0..2 {
+            let hand_id = MOCK_ARM_BONES[side][3];
+            let base_hand = |w: f32| {
+                eval_open_loop_bone_world(&actor, &clip_ovs, w, &live, hand_id).expect("base hand")
+            };
+            let (p0, q0) = base_hand(0.0);
+            assert!(
+                (p0 - live_pose.arms[side].wrist_pos).length() < 1e-3
+                    && quat_angle_deg(q0, live_pose.arms[side].hand_rot) < 0.1,
+                "side {side}: base at w=0 must be the live pose (wrist off by {:.1} mm, hand by {:.1} deg)",
+                (p0 - live_pose.arms[side].wrist_pos).length() * 1000.0,
+                quat_angle_deg(q0, live_pose.arms[side].hand_rot)
+            );
+            let (p1, q1) = base_hand(1.0);
+            assert!(
+                (p1 - clip_pose.arms[side].wrist_pos).length() < 1e-3
+                    && quat_angle_deg(q1, clip_pose.arms[side].hand_rot) < 0.1,
+                "side {side}: base at w=1 must be the clip pose"
+            );
+            let (mut prev_p, mut prev_q) = (p0, q0);
+            for k in 1..=100 {
+                let w = k as f32 / 100.0;
+                let (p, q) = base_hand(w);
+                assert!(
+                    (p - prev_p).length() < 0.03 && quat_angle_deg(q, prev_q) < 5.0,
+                    "side {side}: base hand jumped {:.1} mm / {:.1} deg at w={w}",
+                    (p - prev_p).length() * 1000.0,
+                    quat_angle_deg(q, prev_q)
+                );
+                (prev_p, prev_q) = (p, q);
+            }
+
+            // Solver output, measured through the engine composite: a position-only wrist pin
+            // keeps the base hand orientation, so at clip weight 0 the emitted hand must still
+            // look like the live hand (not swing to its T-pose orientation).
+            let arm_live = live_pose.arms[side];
+            let inputs = [IslandActorInput {
+                actor: &actor,
+                base_local_overrides: &clip_ovs,
+                base_weight: 0.0,
+                live_bones: &live,
+            }];
+            let goals = [IslandLimbGoal::ArmPin {
+                actor: actor.handle,
+                is_left: side == 0,
+                target_world: arm_live.wrist_pos,
+                pole_hint_world: Some(arm_live.elbow_pos),
+                weight: 1.0,
+            }];
+            let mut cache = IslandTemporalCache::default();
+            let sols = solve_scene_island_pre_expression(&inputs, &goals, &[], &mut cache);
+            assert_eq!(sols.len(), 1);
+            let solved = body.pose(&sols[0].overrides).arms[side];
+            assert!(
+                (solved.wrist_pos - arm_live.wrist_pos).length() < 0.002,
+                "side {side}: pinned wrist missed by {:.2} mm",
+                (solved.wrist_pos - arm_live.wrist_pos).length() * 1000.0
+            );
+            assert!(
+                quat_angle_deg(solved.hand_rot, arm_live.hand_rot) < 3.0,
+                "side {side}: hand swung {:.1} deg away from the live hand at clip weight 0",
+                quat_angle_deg(solved.hand_rot, arm_live.hand_rot)
+            );
+        }
+
+        // Pelvis track: same rule relative to the actor root.
+        let base_pelvis = |w: f32| {
+            eval_open_loop_bone_world(&actor, &clip_ovs, w, &live, SKEL_PELVIS)
+                .expect("base pelvis")
+                .1
+        };
+        assert!(quat_angle_deg(base_pelvis(0.0), body.pelvis_rot) < 0.1);
+        assert!(quat_angle_deg(base_pelvis(1.0), clip_pelvis) < 0.1);
+        // No live bone for a clip-driven joint: identity remains the only available origin.
+        let thigh_clip = Quat::from_rotation_x(0.60);
+        let thigh_ovs = [rot_override(SKEL_L_THIGH, thigh_clip)];
+        let (_, thigh_world) =
+            eval_open_loop_bone_world(&actor, &thigh_ovs, 0.5, &live, SKEL_L_THIGH).expect("thigh");
+        let expected_thigh = (body.pelvis_rot * Quat::IDENTITY.slerp(thigh_clip, 0.5)).normalize();
+        assert!(quat_angle_deg(thigh_world, expected_thigh) < 0.1);
     }
 
     #[test]
