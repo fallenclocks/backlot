@@ -6531,16 +6531,9 @@ impl SceneRunner {
                 let Some(a_snap) = world.actors.iter().find(|a| a.handle == h) else {
                     continue;
                 };
-                let (base_ovs, base_w): (&[BonePoseOverride], f32) = last_emitted_bclips
-                    .values()
-                    .find(|l| {
-                        l.actor == h
-                            && !l.additive
-                            && !is_closed_loop_procedural_clip_hash(l.clip_hash)
-                            && !is_pre_expr_ik_clip_hash(l.clip_hash)
-                            && !l.overrides.is_empty()
-                    })
-                    .map_or((&[], 1.0), |l| (l.overrides.as_slice(), l.weight));
+                let (base_ovs, base_w): (&[BonePoseOverride], f32) =
+                    Self::select_island_base_layer(last_emitted_bclips, h)
+                        .map_or((&[], 1.0), |l| (l.overrides.as_slice(), l.weight));
                 actor_inputs.push(IslandActorInput {
                     actor: a_snap,
                     base_local_overrides: base_ovs,
@@ -6549,11 +6542,23 @@ impl SceneRunner {
                 });
             }
 
+            // Real frame time (not the scene playback-scaled delta): the pole slew limit and
+            // temporal damping bound how fast the elbow visibly moves on screen. Clamped to
+            // `[1/240, 1/15] s` (paused / hitching frames) inside the solver as well.
+            let island_dt_sec = if world.delta_sec.is_finite() {
+                world.delta_sec.clamp(
+                    crate::island_solver::ISLAND_MIN_DT_SEC,
+                    crate::island_solver::ISLAND_MAX_DT_SEC,
+                )
+            } else {
+                1.0 / 60.0
+            };
             let solutions = solve_scene_island_pre_expression(
                 &actor_inputs,
                 &goals,
                 &world.world_perception.obstacles,
                 island_cache,
+                island_dt_sec,
             );
             for sol in solutions {
                 if sol.overrides.is_empty() {
@@ -6597,6 +6602,37 @@ impl SceneRunner {
                 true
             }
         });
+    }
+
+    /// The non-additive open-loop `.bclip` layer the island solver treats as `actor`'s base pose.
+    /// Several such layers can be live for one actor (a full-body base plus masked overlays, one
+    /// per bone mask), and "first match" picked whichever mask hash happened to sort first.
+    /// Prefer the layer that owns the pelvis/root track, then the one driving the most bones;
+    /// remaining ties keep map order, so the choice is stable from tick to tick.
+    fn select_island_base_layer(
+        last_emitted_bclips: &BTreeMap<(EntityHandle, InternedId), EmittedBclipLayer>,
+        actor: EntityHandle,
+    ) -> Option<&EmittedBclipLayer> {
+        let mut best: Option<(&EmittedBclipLayer, (bool, usize))> = None;
+        for layer in last_emitted_bclips.values() {
+            if layer.actor != actor
+                || layer.additive
+                || is_closed_loop_procedural_clip_hash(layer.clip_hash)
+                || is_pre_expr_ik_clip_hash(layer.clip_hash)
+                || layer.overrides.is_empty()
+            {
+                continue;
+            }
+            let owns_root = layer
+                .overrides
+                .iter()
+                .any(|o| o.bone_id == SKEL_PELVIS || o.bone_id == backlot_bridge::bones::SKEL_ROOT);
+            let rank = (owns_root, layer.overrides.len());
+            if best.is_none_or(|(_, best_rank)| rank > best_rank) {
+                best = Some((layer, rank));
+            }
+        }
+        best.map(|(layer, _)| layer)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -18029,6 +18065,74 @@ looping = true
             )),
             "abort must emit zero-weight cleanup for PRE_EXPR_IK_CLIP_HASH"
         );
+    }
+
+    #[test]
+    fn island_base_layer_selection_prefers_the_pelvis_owner_regardless_of_mask_order() {
+        let actor = EntityHandle::new(77, 1);
+        let other = EntityHandle::new(78, 1);
+        let layer = |actor: EntityHandle, clip_hash: InternedId, bone_mask: InternedId, additive: bool, bones: &[u16]| {
+            EmittedBclipLayer {
+                actor,
+                clip_hash,
+                bone_mask,
+                additive,
+                weight: 0.5,
+                blend_out_sec: 0.0,
+                overrides: bones
+                    .iter()
+                    .map(|&bone_id| BonePoseOverride {
+                        bone_id,
+                        local_translation: None,
+                        local_rotation: Some([0.0, 0.0, 0.0, 1.0]),
+                        local_scale: None,
+                        weight: 1.0,
+                    })
+                    .collect(),
+            }
+        };
+        const OVERLAY_CLIP: InternedId = 1001;
+        const BASE_CLIP: InternedId = 1002;
+        // The arm overlay drives more bones than the base and, in the first ordering, also sorts
+        // first: "first non-additive match" used to hand the solver the overlay as its base pose.
+        for (overlay_mask, base_mask) in [(10u64, 20u64), (20, 10)] {
+            let mut layers: BTreeMap<(EntityHandle, InternedId), EmittedBclipLayer> = BTreeMap::new();
+            layers.insert(
+                (actor, overlay_mask),
+                layer(
+                    actor,
+                    OVERLAY_CLIP,
+                    overlay_mask,
+                    false,
+                    &[SKEL_R_UPPER_ARM, SKEL_R_FOREARM, SKEL_R_HAND, SKEL_L_UPPER_ARM],
+                ),
+            );
+            layers.insert(
+                (actor, base_mask),
+                layer(actor, BASE_CLIP, base_mask, false, &[SKEL_PELVIS, SKEL_SPINE0]),
+            );
+            // Never eligible: additive, the solver's own layer, another actor's base.
+            layers.insert((actor, 5), layer(actor, 1003, 5, true, &[SKEL_PELVIS, SKEL_SPINE0, SKEL_SPINE1]));
+            layers.insert((actor, 6), layer(actor, PRE_EXPR_IK_CLIP_HASH, 6, false, &[SKEL_PELVIS]));
+            layers.insert((other, 1), layer(other, 1004, 1, false, &[SKEL_PELVIS]));
+            let chosen = SceneRunner::select_island_base_layer(&layers, actor).expect("base layer");
+            assert_eq!(
+                chosen.clip_hash, BASE_CLIP,
+                "overlay_mask={overlay_mask} base_mask={base_mask}: the pelvis-owning clip is the base"
+            );
+        }
+        // Without a pelvis owner the layer driving the most bones wins, again in either order.
+        for (small_mask, big_mask) in [(10u64, 20u64), (20, 10)] {
+            let mut layers: BTreeMap<(EntityHandle, InternedId), EmittedBclipLayer> = BTreeMap::new();
+            layers.insert((actor, small_mask), layer(actor, OVERLAY_CLIP, small_mask, false, &[SKEL_R_HAND]));
+            layers.insert(
+                (actor, big_mask),
+                layer(actor, BASE_CLIP, big_mask, false, &[SKEL_SPINE0, SKEL_SPINE1, SKEL_SPINE2]),
+            );
+            let chosen = SceneRunner::select_island_base_layer(&layers, actor).expect("base layer");
+            assert_eq!(chosen.clip_hash, BASE_CLIP);
+        }
+        assert!(SceneRunner::select_island_base_layer(&BTreeMap::new(), actor).is_none());
     }
 
     #[test]
