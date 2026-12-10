@@ -1593,6 +1593,60 @@ fn corridor_safe_rotation_arc(from: Vec3, to: Vec3, fallback_axis: Vec3) -> Quat
     }
 }
 
+/// Depth past the entry plane (meters at `scale = 1.0`) over which engagement-only terms of the
+/// [`KinematicsTarget`] (the `min_depth_m` floor and the `.bsdf` wall push) fade in, so the
+/// target never steps when the authored tip crosses the plane.
+const ENTRY_ENGAGE_FADE_M: f32 = 0.006;
+
+/// Probe-axis angle (degrees off the corridor axis) up to which the coaxial pull keeps its full
+/// comfort-margin weight, and the width of the band above it over which the pull fades to zero.
+const COAXIAL_PULL_FULL_DEG: f32 = 85.0;
+const COAXIAL_PULL_FADE_BAND_DEG: f32 = 20.0;
+
+fn smoothstep01(t: f32) -> f32 {
+    let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Coaxial alignment pull weight in `[0, 1]` shared by the engaged and pre-entry
+/// [`KinematicsTarget`] branches for a probe axis `angle_deg` off the corridor axis.
+///
+/// Exact coaxial pull (`1.0`) up to `55°`, then a comfort margin growing C^1 to `16°` across
+/// `[55°, 85°]` (weight `(85 - 16) / 85` at `85°`), then a smoothstep fade to zero across
+/// `[85°, 105°]`. Continuous everywhere: a probe axis sweeping through `85°` never flips the
+/// target orientation in one tick.
+fn coaxial_align_pull_weight(angle_deg: f32) -> f32 {
+    if !angle_deg.is_finite() {
+        return 0.0;
+    }
+    let margin_deg = 16.0 * smoothstep01((angle_deg - 55.0) / 30.0);
+    let excess_pull = if angle_deg <= margin_deg.max(1e-3) {
+        1.0
+    } else {
+        ((angle_deg - margin_deg) / angle_deg).clamp(0.0, 1.0)
+    };
+    let fade = 1.0 - smoothstep01((angle_deg - COAXIAL_PULL_FULL_DEG) / COAXIAL_PULL_FADE_BAND_DEG);
+    (excess_pull * fade).clamp(0.0, 1.0)
+}
+
+/// Axial station (meters, `>= 0`) of the [`KinematicsTarget`] for an authored tip depth.
+///
+/// Identical to `depth_m.clamp(min_depth, max_depth).max(0.0)` once `depth_m >= min_depth`. Below
+/// a positive `min_depth` the floor is faded in from the entry plane (value `0`, slope `1` at
+/// `depth_m = 0`, matching the pre-entry branch) instead of stepping the target by `min_depth`
+/// the moment the tip crosses the plane. The fade span is at least half of `min_depth`, which
+/// keeps the target below ~3x the authored axial speed while it catches up.
+fn kinematic_target_depth_m(depth_m: f32, min_depth: f32, max_depth: f32, scale: f32) -> f32 {
+    let d = depth_m.max(0.0);
+    let lifted = if d >= min_depth {
+        d
+    } else {
+        let span = (ENTRY_ENGAGE_FADE_M * scale).max(0.5 * min_depth).max(1e-5);
+        d + (min_depth - d) * smoothstep01(d / span)
+    };
+    lifted.min(max_depth).max(0.0)
+}
+
 /// Evaluate corridor-local Cubic Hermite spline `(position, unit_tangent)` at physical depth
 /// `depth_m` (meters) across either explicit `waypoints` or a synthesized 2-point Hermite curve
 /// from `curve_bend_deg`.
@@ -2523,6 +2577,30 @@ fn solve_corridor_contact_inner(
             probe_radius,
         )
     };
+    // Station and probe radius of the kinematic target itself. They equal the telemetry values
+    // above except while a positive `min_depth` floor is still fading in: there the telemetry
+    // station jumps from the tip (`u = 0`) to `min_depth` at the entry plane, which would step the
+    // radial play of the target, so the radius is taken at the target's own (faded) station.
+    let kin_depth_m = kinematic_target_depth_m(depth_m, min_depth, max_depth, scale);
+    let taper_radius_active = opts.probe_segment_radii_m.is_empty()
+        && taper.is_some_and(|t| !t.segment_radii_tip_to_base_m.is_empty());
+    let kin_probe_radius_m = if depth_m < 0.0 || depth_m >= min_depth || taper_radius_active {
+        effective_probe_radius_m
+    } else {
+        interpolate_probe_radius(
+            opts.probe_segment_radii_m,
+            input.chain.as_ref(),
+            (kin_depth_m / max_depth.max(1e-4)).clamp(0.0, 1.0),
+            probe_radius,
+        )
+    };
+    // Bounded radial play of the kinematic target about the centerline, shared by the pre-entry
+    // and engaged branches so both produce the same position at the entry plane.
+    let kin_play_max_m = if kin_probe_radius_m >= effective_corridor_radius * 0.85 {
+        0.0
+    } else {
+        (effective_corridor_radius - kin_probe_radius_m).max(0.0) * 0.5
+    };
     let radial_strain = if entry_contact {
         (effective_probe_radius_m / effective_corridor_radius) * yield_gate
     } else {
@@ -2833,6 +2911,9 @@ fn solve_corridor_contact_inner(
     );
     let t0_world = (corridor_rot * t0_local).normalize_or(corridor_inward_world);
 
+    // Radial offset (meters) of the engaged target from the centerline, i.e. how much of the
+    // radial play it is using; bounds the `.bsdf` wall push in 8b.
+    let mut kin_radial_offset_m = 0.0_f32;
     let mut kinematics_target = if approach_hemi_rejected || radial_capture_rejected {
         KinematicsTarget {
             centerline_world: probe_tip_pos,
@@ -2842,25 +2923,24 @@ fn solve_corridor_contact_inner(
             is_engaged: false,
         }
     } else if depth_m >= 0.0 {
+        // `kin_depth_m` is the authored depth clamped to `[min_depth, max_depth]`, with a positive
+        // `min_depth` floor faded in from the entry plane (see `kinematic_target_depth_m`).
         let (c_local, t_local) = eval_corridor_centerline_at_depth(
             opts.waypoints,
             input.corridor.curve_bend_deg,
             max_depth,
-            clamped_depth_m.max(0.0),
+            kin_depth_m,
             scale,
             has_curve_bend,
         );
         let c_world_exact = corridor_pos + corridor_rot * c_local;
         let t_world = (corridor_rot * t_local).normalize_or(t0_world);
-        let play_max = if effective_probe_radius_m >= effective_corridor_radius * 0.85 {
-            0.0
-        } else {
-            (effective_corridor_radius - effective_probe_radius_m).max(0.0) * 0.5
-        };
         let radial_world = (probe_tip_pos - c_world_exact)
             - t_world * (probe_tip_pos - c_world_exact).dot(t_world);
-        let centerline_world = if play_max > 1e-6 && radial_world.length_squared() > 1e-12 {
-            c_world_exact + radial_world.clamp_length_max(play_max)
+        let centerline_world = if kin_play_max_m > 1e-6 && radial_world.length_squared() > 1e-12 {
+            let radial_play_world = radial_world.clamp_length_max(kin_play_max_m);
+            kin_radial_offset_m = radial_play_world.length();
+            c_world_exact + radial_play_world
         } else {
             c_world_exact
         };
@@ -2870,23 +2950,14 @@ fn solve_corridor_contact_inner(
         if arc.w < 0.0 {
             arc = -arc;
         }
-        // When engaged inside the corridor (`depth_m >= 0`) from the valid front hemisphere and
-        // within `85°` of the corridor inward axis, align `target_rot_world` smoothly and
-        // continuously with ZERO cliff at `aim_angle_deg`: exact coaxial (`0°` margin) up to `55°`
-        // (covering all standing/tilted-head feeding poses), then C^1 tapering a comfort margin up
-        // to `16°` across `[55°, 85°]` so extreme mismatches (`6'5"` -> kneeling `5'0"`) stay ergonomic.
-        let engaged_align_w = if current_angle_deg.is_finite() && current_angle_deg <= 85.0 {
-            let margin_t = ((current_angle_deg - 55.0) / 30.0).clamp(0.0, 1.0);
-            let margin_deg = 16.0 * (margin_t * margin_t * (3.0 - 2.0 * margin_t));
-            let excess_pull = if current_angle_deg <= margin_deg.max(1e-3) {
-                1.0
-            } else {
-                ((current_angle_deg - margin_deg) / current_angle_deg).clamp(0.0, 1.0)
-            };
-            (excess_pull * hemi_weight).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        // When engaged inside the corridor (`depth_m >= 0`) from the valid front hemisphere, align
+        // `target_rot_world` smoothly and continuously with ZERO cliff at `aim_angle_deg` or at
+        // `85°`: exact coaxial (`0°` margin) up to `55°` (covering all standing/tilted-head
+        // feeding poses), then C^1 tapering a comfort margin up to `16°` across `[55°, 85°]` so
+        // extreme mismatches (`6'5"` -> kneeling `5'0"`) stay ergonomic, then fading the pull out
+        // across `[85°, 105°]` (see `coaxial_align_pull_weight`).
+        let engaged_align_w =
+            (coaxial_align_pull_weight(current_angle_deg) * hemi_weight).clamp(0.0, 1.0);
         let rot_w = cone_weight.max(engaged_align_w).clamp(0.0, 1.0);
         let rot_delta = Quat::IDENTITY.slerp(arc, rot_w).normalize();
         KinematicsTarget {
@@ -2897,21 +2968,26 @@ fn solve_corridor_contact_inner(
             is_engaged: true,
         }
     } else if approach_weight > 1e-4 {
-        // Corridor-local C^1 radial-first funnel convergence: eliminates outward Hermite S-bulge
-        // and centers the probe radially (>95% by 3.5 cm before entry) while advancing smoothly
-        // and monotonically to `C(0)` with zero overshoot and single-stage coaxial orientation blend.
+        // Radial-only pre-entry funnel. Axially the target stays on the authored depth (no lead,
+        // stall or suction toward the opening); radially it converges from the raw tip offset to
+        // the same bounded-play offset the engaged branch uses (>95% by 3.5 cm before entry), so
+        // position and axial slope match the engaged branch at `depth_m = 0`. Expressed about the
+        // entry frame `(C(0), T(0))`, exactly as the engaged branch is about `(C(d), T(d))`.
         let u_lead = (1.0 + depth_m / entry_capture_m).clamp(0.0, 1.0);
         let u_smooth = u_lead * u_lead * (3.0 - 2.0 * u_lead);
         let u_r = u_lead.sqrt();
         let u_rad = u_r * u_r * (3.0 - 2.0 * u_r);
-        let y_lead = depth_m * (1.0 - u_smooth);
-        let p_lead = corridor_pos
-            + corridor_rot
-                * Vec3::new(
-                    c0_local.x + dx * (1.0 - u_rad),
-                    c0_local.y + y_lead,
-                    c0_local.z + dz * (1.0 - u_rad),
-                );
+        let c0_world = corridor_pos + corridor_rot * c0_local;
+        let radial0_world =
+            (probe_tip_pos - c0_world) - t0_world * (probe_tip_pos - c0_world).dot(t0_world);
+        let radial0_play_world = if kin_play_max_m > 1e-6 && radial0_world.length_squared() > 1e-12
+        {
+            radial0_world.clamp_length_max(kin_play_max_m)
+        } else {
+            Vec3::ZERO
+        };
+        let p_lead =
+            c0_world + t0_world * depth_m + radial0_world.lerp(radial0_play_world, u_rad);
         let t_lead = t0_world;
         let align_arc =
             corridor_safe_rotation_arc(probe_axis_world, t_lead, probe_base_rot * Vec3::X);
@@ -2919,18 +2995,8 @@ fn solve_corridor_contact_inner(
         if arc.w < 0.0 {
             arc = -arc;
         }
-        let pre_align_w = if current_angle_deg.is_finite() && current_angle_deg <= 85.0 {
-            let margin_t = ((current_angle_deg - 55.0) / 30.0).clamp(0.0, 1.0);
-            let margin_deg = 16.0 * (margin_t * margin_t * (3.0 - 2.0 * margin_t));
-            let excess_pull = if current_angle_deg <= margin_deg.max(1e-3) {
-                1.0
-            } else {
-                ((current_angle_deg - margin_deg) / current_angle_deg).clamp(0.0, 1.0)
-            };
-            (u_smooth * excess_pull * hemi_weight).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        let pre_align_w =
+            (u_smooth * coaxial_align_pull_weight(current_angle_deg) * hemi_weight).clamp(0.0, 1.0);
         let rot_w = cone_weight.max(pre_align_w).clamp(0.0, 1.0);
         let rot_delta = Quat::IDENTITY.slerp(arc, rot_w).normalize();
         KinematicsTarget {
@@ -2952,13 +3018,13 @@ fn solve_corridor_contact_inner(
 
     // 8b. Optional `.bsdf` cavity signed-distance refinement (Tier 1 Body Contract):
     //     measure actual positive lumen radius at current centerline depth, refine `radial_strain`,
-    //     and project solid-wall penetrations (`tip_sdf < 0`) gently back into the open lumen.
+    //     and keep the probe surface of the engaged kinematic target inside the open lumen.
     let mut sdf_sampled = false;
     let mut sdf_clearance_m: Option<f32> = None;
     let mut sdf_lumen_radius_m: Option<f32> = None;
     let mut effective_radial_strain = radial_strain;
     if let Some((sdf_grid, parent_bone_world)) = opts.corridor_sdf {
-        if let Some((c_dist, _)) =
+        if let Some((c_dist, c_normal_world)) =
             sdf_grid.sample_world_scaled(parent_bone_world, scale, kinematics_target.centerline_world)
         {
             sdf_sampled = true;
@@ -2970,16 +3036,35 @@ fn solve_corridor_contact_inner(
                     effective_radial_strain = effective_radial_strain.max(sdf_strain);
                 }
             }
+            // Wall push. The grid is sampled at the target itself (not at the raw authored tip,
+            // which may sit deep in tissue on the far side of the target), the wall distance is
+            // compared against the probe radius (not zero), and the push is radial only. It is
+            // capped by the target's own offset from the lumen axis: the most it can do is return
+            // the target to the centerline, never carry it across toward the opposite wall (a
+            // probe wider than the lumen simply rides the centerline). It fades in past the entry
+            // plane so it cannot step the target when the tip crosses it.
+            let wall_deficit_m = kin_probe_radius_m - c_dist;
+            if kinematics_target.is_engaged
+                && wall_deficit_m > 0.0
+                && kin_radial_offset_m > 1e-6
+                && c_normal_world.is_finite()
+            {
+                let axis = kinematics_target.tangent_world;
+                let radial_normal = c_normal_world - axis * c_normal_world.dot(axis);
+                if let Some(push_dir) = radial_normal.try_normalize() {
+                    let entry_fade = smoothstep01(depth_m / (ENTRY_ENGAGE_FADE_M * scale));
+                    let push_m = wall_deficit_m.min(kin_radial_offset_m) * entry_fade;
+                    kinematics_target.centerline_world += push_dir * push_m;
+                }
+            }
         }
-        if let Some((tip_dist, tip_normal_world)) =
+        // Clearance telemetry stays on the raw authored tip (how far the open-loop animation
+        // itself is from the wall); it no longer moves the target.
+        if let Some((tip_dist, _)) =
             sdf_grid.sample_world_scaled(parent_bone_world, scale, probe_tip_pos)
         {
             sdf_sampled = true;
             sdf_clearance_m = Some(tip_dist - effective_probe_radius_m);
-            if entry_contact && tip_dist < 0.0 && tip_normal_world.is_finite() {
-                let push_m = (-tip_dist).min(0.025 * scale);
-                kinematics_target.centerline_world += tip_normal_world * push_m;
-            }
         }
     }
 
@@ -5011,6 +5096,456 @@ default_opening_radii_m = [0.012, 0.026]
         assert!(
             err_deg <= 18.5,
             "engaged corridor probe within 85 deg must pull into comfort margin (<= 18 deg), got {err_deg:.2} deg"
+        );
+    }
+
+    /// Sweep the authored tip along the corridor axis through the entry plane at a fixed radial
+    /// offset and return `(authored_depth_mm, kinematic_target_corridor_local_mm)` per step.
+    /// The corridor frame is deliberately rotated and translated so frame handling is exercised.
+    fn sweep_kinematic_target_local_mm(
+        corridor: &CorridorGeometry,
+        probe_radius_m: f32,
+        probe_segment_radii_m: &[f32],
+        radial_offset_m: [f32; 2],
+        step_mm: f32,
+        half_range_mm: f32,
+        sdf: Option<(&crate::local_sdf::LocalSdfGrid, TransformPod)>,
+    ) -> Vec<(f32, Vec3)> {
+        let corridor_pos = Vec3::new(0.30, -0.20, 1.40);
+        let corridor_rot =
+            Quat::from_euler(glam::EulerRot::XYZ, 0.40, -0.30, 0.70).normalize();
+        let (corridor_pos, corridor_rot) = if sdf.is_some() {
+            (Vec3::ZERO, Quat::IDENTITY)
+        } else {
+            (corridor_pos, corridor_rot)
+        };
+        let opts = CorridorExtendedOptions {
+            probe_segment_radii_m,
+            corridor_sdf: sdf,
+            ..CorridorExtendedOptions::default()
+        };
+        let steps = (half_range_mm / step_mm).round() as i32;
+        let mut out = Vec::with_capacity((2 * steps + 1) as usize);
+        for i in -steps..=steps {
+            let depth_mm = i as f32 * step_mm;
+            let tip_local =
+                Vec3::new(radial_offset_m[0], depth_mm * 0.001, radial_offset_m[1]);
+            let tip_world = corridor_pos + corridor_rot * tip_local;
+            let input = CorridorSolveInput {
+                corridor_world: TransformPod::from_glam(corridor_pos, corridor_rot),
+                corridor: corridor.clone(),
+                probe_base_world: TransformPod::from_glam(
+                    tip_world - corridor_rot * Vec3::Y * 0.15,
+                    corridor_rot,
+                ),
+                probe_tip_world: tip_world,
+                probe_radius_m,
+                chain: None,
+                prev_depth_m: None,
+                dt: 1.0 / 60.0,
+                probe_yield: 1.0,
+                corridor_yield: 0.0,
+            };
+            let kt = solve_corridor_contact_extended(&input, &opts, None)
+                .base
+                .kinematics_target;
+            assert!(
+                kt.kinematic_weight > 0.5,
+                "sweep must stay inside the capture funnel (depth {depth_mm} mm, w={})",
+                kt.kinematic_weight
+            );
+            let local_mm = corridor_rot.inverse() * (kt.centerline_world - corridor_pos) * 1000.0;
+            out.push((depth_mm, local_mm));
+        }
+        out
+    }
+
+    /// Bound the per-step change of the swept target (value) and of its finite difference
+    /// (slope). `skip_slope_near_mm` excludes one known, intentional hard corner from the slope
+    /// check only (the value check always covers the whole sweep).
+    fn assert_sweep_value_and_slope_continuous(
+        label: &str,
+        samples: &[(f32, Vec3)],
+        max_step_mm: f32,
+        max_slope_change_mm: f32,
+        skip_slope_near_mm: Option<(f32, f32)>,
+    ) {
+        let mut prev_delta: Option<Vec3> = None;
+        for w in samples.windows(2) {
+            let (d0, p0) = w[0];
+            let (d1, p1) = w[1];
+            let delta = p1 - p0;
+            assert!(
+                delta.length() <= max_step_mm,
+                "{label}: target moved {:.3} mm in one step ({d0:.2} -> {d1:.2} mm authored depth), limit {max_step_mm} mm; {p0:?} -> {p1:?}",
+                delta.length()
+            );
+            let skip = skip_slope_near_mm
+                .is_some_and(|(centre, half_width)| (d0 - centre).abs() <= half_width);
+            if let Some(pd) = prev_delta {
+                if !skip {
+                    assert!(
+                        (delta - pd).length() <= max_slope_change_mm,
+                        "{label}: target step changed by {:.3} mm between consecutive steps at {d0:.2} mm authored depth, limit {max_slope_change_mm} mm; {pd:?} -> {delta:?}",
+                        (delta - pd).length()
+                    );
+                }
+            }
+            prev_delta = Some(delta);
+        }
+    }
+
+    #[test]
+    fn kinematics_target_is_value_and_slope_continuous_through_the_entry_plane() {
+        const STEP_MM: f32 = 0.25;
+        const RANGE_MM: f32 = 30.0;
+        let plain = |entry_radius_m: f32| CorridorGeometry {
+            entry_radius_m,
+            min_depth_m: 0.0,
+            max_depth_m: 0.120,
+            curve_bend_deg: [0.0, 0.0],
+            max_cone_deg: 35.0,
+        };
+
+        // (label, corridor radius, probe radius, raw radial offset of the authored tip)
+        //  - slim probe, tip inside the radial play: engaged target keeps the raw offset
+        //  - slim probe, tip beyond the radial play: engaged target sits on the play limit
+        //  - thick probe (>= 0.85 of the corridor radius): engaged target is the exact centerline
+        let plain_cases = [
+            ("slim probe inside play", 0.020_f32, 0.005_f32, [0.006_f32, 0.003_f32]),
+            ("slim probe beyond play", 0.020, 0.005, [0.012, -0.006]),
+            ("thick probe", 0.020, 0.018, [0.006, 0.003]),
+        ];
+        for (label, corridor_r, probe_r, offset) in plain_cases {
+            let samples = sweep_kinematic_target_local_mm(
+                &plain(corridor_r),
+                probe_r,
+                &[],
+                offset,
+                STEP_MM,
+                RANGE_MM,
+                None,
+            );
+            assert_sweep_value_and_slope_continuous(label, &samples, 0.30, 0.02, None);
+            // No axial lead, stall or suction: with `min_depth_m = 0` the target's axial
+            // coordinate is the authored depth on both sides of the plane.
+            for &(depth_mm, p) in &samples {
+                assert!(
+                    (p.y - depth_mm).abs() < 0.02,
+                    "{label}: target axial {:.3} mm must follow authored depth {depth_mm:.2} mm",
+                    p.y
+                );
+            }
+            // Both branches agree on the radial position at the plane: bounded play for a slim
+            // probe, exact centerline for a thick one.
+            let play_mm = if probe_r >= corridor_r * 0.85 {
+                0.0
+            } else {
+                (corridor_r - probe_r) * 0.5 * 1000.0
+            };
+            let raw_mm = Vec3::new(offset[0], 0.0, offset[1]).length() * 1000.0;
+            let expect_mm = raw_mm.min(play_mm);
+            for &(depth_mm, p) in samples.iter().filter(|(d, _)| d.abs() <= 0.5) {
+                let radial_mm = Vec3::new(p.x, 0.0, p.z).length();
+                assert!(
+                    (radial_mm - expect_mm).abs() < 0.05,
+                    "{label}: radial offset at {depth_mm:.2} mm must be {expect_mm:.3} mm on both sides of the entry plane, got {radial_mm:.3} mm"
+                );
+            }
+        }
+
+        // Socket with `min_depth_m > 0` (the showcase body profiles use 12-15 mm): the floor
+        // fades in past the plane instead of stepping the target 15 mm in one tick. The only
+        // remaining corner is the clamp release at `depth == min_depth` (target at rest, then
+        // following the authored motion again), which is not at the entry plane.
+        let floored = CorridorGeometry {
+            entry_radius_m: 0.021,
+            min_depth_m: 0.015,
+            max_depth_m: 0.120,
+            curve_bend_deg: [0.0, 0.0],
+            max_cone_deg: 35.0,
+        };
+        let samples = sweep_kinematic_target_local_mm(
+            &floored,
+            0.008,
+            &[],
+            [0.005, 0.002],
+            STEP_MM,
+            RANGE_MM,
+            None,
+        );
+        assert_sweep_value_and_slope_continuous(
+            "min_depth socket",
+            &samples,
+            0.80,
+            0.13,
+            Some((15.0, 0.5)),
+        );
+        for &(depth_mm, p) in &samples {
+            if depth_mm <= 0.0 {
+                assert!(
+                    (p.y - depth_mm).abs() < 0.02,
+                    "min_depth socket: pre-entry axial {:.3} mm must follow authored depth {depth_mm:.2} mm",
+                    p.y
+                );
+            } else {
+                assert!(
+                    p.y >= depth_mm - 0.02 && p.y <= depth_mm.max(15.0) + 0.02,
+                    "min_depth socket: engaged axial {:.3} mm must lie between authored depth {depth_mm:.2} mm and the 15 mm floor",
+                    p.y
+                );
+            }
+            if depth_mm >= 15.0 {
+                assert!((p.y - depth_mm).abs() < 0.02);
+            }
+        }
+        let at_10mm = samples
+            .iter()
+            .find(|(d, _)| (*d - 10.0).abs() < 1e-3)
+            .expect("10 mm sample")
+            .1;
+        assert!(
+            (at_10mm.y - 15.0).abs() < 0.05,
+            "min_depth floor must be fully in effect once the fade has completed, got {:.3} mm",
+            at_10mm.y
+        );
+
+        // Same floor with a depth-varying probe radius (base -> tip): the radial play must not
+        // step at the plane when the telemetry station jumps from the tip to `min_depth`.
+        let samples = sweep_kinematic_target_local_mm(
+            &CorridorGeometry {
+                entry_radius_m: 0.020,
+                ..floored
+            },
+            0.006,
+            &[0.011, 0.009, 0.006],
+            [0.012, -0.006],
+            STEP_MM,
+            RANGE_MM,
+            None,
+        );
+        assert_sweep_value_and_slope_continuous(
+            "min_depth socket with tapered probe",
+            &samples,
+            0.80,
+            0.13,
+            Some((15.0, 0.5)),
+        );
+    }
+
+    /// Fraction of the probe-axis -> corridor-axis arc applied to the kinematic target rotation.
+    fn kinematic_rotation_weight(angle_deg: f32, depth_m: f32) -> f32 {
+        let tilt = Quat::from_rotation_x(angle_deg.to_radians());
+        let opts = CorridorExtendedOptions {
+            cone_hysteresis: Some(CorridorConeHysteresisConfig {
+                aim_angle_deg: 38.0,
+                hold_aim_angle_deg: 42.0,
+                approach_angle_deg: Some(120.0),
+            }),
+            probe_axis_world: Some((tilt * Vec3::Y).normalize()),
+            ..CorridorExtendedOptions::default()
+        };
+        let input = CorridorSolveInput {
+            corridor_world: TransformPod::IDENTITY,
+            corridor: CorridorGeometry {
+                entry_radius_m: 0.024,
+                min_depth_m: 0.0,
+                max_depth_m: 0.065,
+                curve_bend_deg: [0.0, 0.0],
+                max_cone_deg: 38.0,
+            },
+            probe_base_world: TransformPod::from_glam(Vec3::new(0.0, -0.14, 0.0), tilt),
+            probe_tip_world: Vec3::new(0.0, depth_m, 0.0),
+            probe_radius_m: 0.012,
+            chain: None,
+            prev_depth_m: None,
+            dt: 1.0 / 60.0,
+            probe_yield: 1.0,
+            corridor_yield: 0.0,
+        };
+        let kt = solve_corridor_contact_extended(&input, &opts, None)
+            .base
+            .kinematics_target;
+        let mut delta = (kt.target_rot_world * tilt.inverse()).normalize();
+        if delta.w < 0.0 {
+            delta = -delta;
+        }
+        let applied_deg = (2.0 * delta.xyz().length().atan2(delta.w)).to_degrees();
+        applied_deg / angle_deg
+    }
+
+    #[test]
+    fn kinematic_alignment_weight_has_no_cliff_across_probe_axis_angles() {
+        const STEP_DEG: f32 = 0.25;
+        // Largest tolerated change of the rotation weight per degree of probe-axis angle. The
+        // old hard gate dropped the weight by ~0.81 between 85.0 and 85.01 degrees.
+        const MAX_WEIGHT_CHANGE_PER_DEG: f32 = 0.08;
+        for (label, depth_m) in [("engaged", 0.020_f32), ("pre-entry", -0.010_f32)] {
+            let mut prev: Option<(f32, f32)> = None;
+            let mut w_at_85 = f32::NAN;
+            let mut w_at_120 = f32::NAN;
+            for i in 4..=480 {
+                let angle_deg = i as f32 * STEP_DEG;
+                let w = kinematic_rotation_weight(angle_deg, depth_m);
+                assert!(
+                    w.is_finite() && (-1e-3..=1.0 + 1e-3).contains(&w),
+                    "{label}: rotation weight {w} out of range at {angle_deg} deg"
+                );
+                if let Some((prev_angle, prev_w)) = prev {
+                    assert!(
+                        (w - prev_w).abs() <= MAX_WEIGHT_CHANGE_PER_DEG * STEP_DEG,
+                        "{label}: rotation weight jumped {prev_w:.3} -> {w:.3} between {prev_angle:.2} and {angle_deg:.2} deg"
+                    );
+                    if angle_deg > 55.0 {
+                        assert!(
+                            w <= prev_w + 1e-3,
+                            "{label}: rotation weight must not rise again past the comfort margin ({prev_w:.3} -> {w:.3} at {angle_deg:.2} deg)"
+                        );
+                    }
+                }
+                if (angle_deg - 85.0).abs() < 1e-3 {
+                    w_at_85 = w;
+                }
+                if (angle_deg - 120.0).abs() < 1e-3 {
+                    w_at_120 = w;
+                }
+                prev = Some((angle_deg, w));
+            }
+            // Behaviour up to 85 degrees is unchanged (16 degree comfort margin at 85), and the
+            // pull has fully released well before the probe points backwards.
+            assert!(
+                w_at_85 > 0.75 && w_at_85 < 0.85,
+                "{label}: weight at 85 deg must stay ~(85-16)/85, got {w_at_85:.3}"
+            );
+            assert!(
+                w_at_120.abs() < 1e-3,
+                "{label}: weight must have faded to zero by 120 deg, got {w_at_120:.3}"
+            );
+        }
+    }
+
+    /// Straight synthetic cavity: open lumen of `lumen_radius_m` around the grid-local `+Y`
+    /// axis (positive inside the lumen, negative in tissue), 1 mm voxels.
+    fn straight_lumen_grid(lumen_radius_m: f32) -> crate::local_sdf::LocalSdfGrid {
+        crate::local_sdf::LocalSdfGrid::bake_from_fn(
+            [32, 32, 32],
+            1.0,
+            [-0.0155, -0.004, -0.0155],
+            0,
+            |p| lumen_radius_m - p.x.hypot(p.z),
+        )
+        .expect("bake straight lumen grid")
+    }
+
+    #[test]
+    fn bsdf_wall_push_keeps_probe_surface_inside_lumen_for_tips_offset_toward_either_wall() {
+        const LUMEN_R: f32 = 0.006;
+        const DEPTH: f32 = 0.015;
+        // One voxel of `.bsdf` quantisation slack.
+        const TOL: f32 = 0.00075;
+        let grid = straight_lumen_grid(LUMEN_R);
+        // Authored corridor is wider than the real lumen, so the play-limited target would rub
+        // the wall without the grid.
+        let corridor = CorridorGeometry {
+            entry_radius_m: 0.012,
+            min_depth_m: 0.0,
+            max_depth_m: 0.025,
+            curve_bend_deg: [0.0, 0.0],
+            max_cone_deg: 35.0,
+        };
+        let solve = |probe_r: f32, tip_offset: Vec3, with_grid: bool| {
+            let tip = Vec3::new(0.0, DEPTH, 0.0) + tip_offset;
+            let input = CorridorSolveInput {
+                corridor_world: TransformPod::IDENTITY,
+                corridor: corridor.clone(),
+                probe_base_world: TransformPod::from_glam(tip - Vec3::Y * 0.15, Quat::IDENTITY),
+                probe_tip_world: tip,
+                probe_radius_m: probe_r,
+                chain: None,
+                prev_depth_m: Some(DEPTH),
+                dt: 1.0 / 60.0,
+                probe_yield: 1.0,
+                corridor_yield: 0.0,
+            };
+            let opts = CorridorExtendedOptions {
+                corridor_sdf: with_grid.then_some((&grid, TransformPod::IDENTITY)),
+                ..CorridorExtendedOptions::default()
+            };
+            solve_corridor_contact_extended(&input, &opts, None)
+        };
+
+        // Slim probe (4 mm in a 6 mm lumen), authored tip 14 mm off-axis: 8 mm inside tissue.
+        let probe_r = 0.004_f32;
+        let play_max = (corridor.entry_radius_m - probe_r) * 0.5;
+        for dir in [Vec3::X, -Vec3::X, Vec3::Z, -Vec3::Z] {
+            let tip_offset = dir * 0.014;
+            let without = solve(probe_r, tip_offset, false).base.kinematics_target;
+            let with = solve(probe_r, tip_offset, true);
+            assert!(with.sdf_sampled);
+            assert!(
+                with.sdf_clearance_m.is_some_and(|c| c < 0.0),
+                "authored tip is inside tissue, telemetry must say so: {:?}",
+                with.sdf_clearance_m
+            );
+            let kt = with.base.kinematics_target;
+            assert!(kt.is_engaged);
+            let radial = Vec3::new(kt.centerline_world.x, 0.0, kt.centerline_world.z);
+            let radial_without =
+                Vec3::new(without.centerline_world.x, 0.0, without.centerline_world.z);
+            assert!(
+                (radial_without.length() - play_max).abs() < 1e-4,
+                "control without a grid sits on the play limit, got {radial_without:?}"
+            );
+            assert!(
+                radial.length() + probe_r <= LUMEN_R + TOL,
+                "tip toward {dir:?}: probe surface must stay inside the {LUMEN_R} m lumen, target offset {:.4} m + radius {probe_r} m",
+                radial.length()
+            );
+            assert!(
+                radial.length() < radial_without.length() - 0.001,
+                "tip toward {dir:?}: the grid must pull the target off the wall ({:.4} m -> {:.4} m)",
+                radial_without.length(),
+                radial.length()
+            );
+            assert!(
+                radial.dot(dir) > -1e-4,
+                "tip toward {dir:?}: push must never carry the target across the centerline, got {radial:?}"
+            );
+            assert!(
+                (kt.centerline_world.y - DEPTH).abs() < 1e-4,
+                "wall push is radial only, axial moved to {}",
+                kt.centerline_world.y
+            );
+        }
+
+        // Probe wider than the lumen (7 mm in 6 mm): the best the target can do is the
+        // centerline; it must not be pushed through it into the far wall.
+        let wide_r = 0.007_f32;
+        for dir in [Vec3::X, -Vec3::X] {
+            let kt = solve(wide_r, dir * 0.014, true).base.kinematics_target;
+            let radial = Vec3::new(kt.centerline_world.x, 0.0, kt.centerline_world.z);
+            assert!(
+                radial.length() < 0.0005 && radial.dot(dir) > -0.0005,
+                "oversize probe toward {dir:?} must settle on the centerline, got {radial:?}"
+            );
+        }
+
+        // The push fades in past the entry plane rather than switching on at depth 0.
+        let samples = sweep_kinematic_target_local_mm(
+            &corridor,
+            probe_r,
+            &[],
+            [0.014, 0.0],
+            0.25,
+            3.5,
+            Some((&grid, TransformPod::IDENTITY)),
+        );
+        assert_sweep_value_and_slope_continuous(
+            "bsdf push at entry",
+            &samples,
+            0.35,
+            0.05,
+            None,
         );
     }
 }
