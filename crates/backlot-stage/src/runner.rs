@@ -11,6 +11,7 @@ use backlot_bridge::{
         SKEL_R_HAND, SKEL_R_THIGH, SKEL_R_UPPER_ARM, SKEL_SPINE0, SKEL_SPINE1, SKEL_SPINE2,
         SKEL_SPINE3,
     },
+    perception::{ObstacleKind, WorldObstacle},
     hash_canonical_str, is_closed_loop_procedural_clip_hash, is_pre_expr_ik_clip_hash, joaat,
     limb_chain_bone_ids, resolve_bone_id, ActorSnapshot, ActorStateFlags, AnatomyIdentityKey,
     AttachedPropSnapshot, BonePoseOverride, EntityHandle, GarmentActionKind, GraspArchetype,
@@ -81,9 +82,11 @@ use crate::{
     },
     grounding::{
         compute_obstacle_avoidance_pole_bias, compute_posture_surface_support,
+        horizontal_clearance_filtered_m, paired_placement_max_penetration_m,
         root_snap_needs_cloth_reset, should_disable_native_leg_ik,
         solve_kneeling_terrain_adaptation, solve_obstacle_free_paired_staging_on_ground,
         solve_paired_slope_placement, ActorGroundingState, FootLockCache,
+        PAIRED_SLOPE_CONTOUR_THRESHOLD_DEG,
     },
     ik::{
         compute_pair_torso_separation_delta_m, compute_pole_pushout_offset_for_pair_m,
@@ -454,19 +457,25 @@ const APPROACH_PROGRESS_GRACE_SEC: f32 = 1.5;
 /// An open island further than this (m) from where the pair would otherwise be staged is walked
 /// to; every stored island centre is therefore also a relocate target.
 const OPEN_ISLAND_RELOCATE_MIN_SHIFT_M: f32 = 0.30;
-/// Largest pair-midpoint distance (m) from the island centre at which a relocate counts as
-/// arrived (see [`open_island_arrive_tolerance_m`]).
-const OPEN_ISLAND_ARRIVAL_TOLERANCE_M: f32 = 0.75;
-
-/// Arrival tolerance (m) for an open-island relocate of `shift_m`: at most half the shift, so a
-/// relocate can never count as arrived (and the align step never snaps onto the centre) before
-/// the actors have actually walked most of the way there.
-fn open_island_arrive_tolerance_m(shift_m: f32) -> f32 {
-    (0.5 * shift_m).clamp(0.0, OPEN_ISLAND_ARRIVAL_TOLERANCE_M)
-}
+/// Island shift (m), measured from the bound actors' current midpoint, beyond which 729b764
+/// relocated a scene. The player is never tasked to relocate below it.
+const PLAYER_RELOCATE_MIN_SHIFT_M: f32 = 1.20;
 /// Pair-midpoint distance (m) from the island centre at which a relocate that is still walking
-/// counts as arrived; a stalled relocate uses the looser per-relocate tolerance.
+/// counts as arrived. A relocate that stalls short hands off through the stall path instead, and
+/// the island centre is never a place the align step moves anyone to.
 const OPEN_ISLAND_WALK_ARRIVE_M: f32 = 0.15;
+/// Times a relocate partner that stopped short of its slot is re-tasked to walk there.
+const MAX_RELOCATE_PARTNER_REISSUES: u8 = 2;
+/// A walk aimed at the partner's contour line has arrived only within this of its destination
+/// (m); the pair distance alone is reached before the mover gets onto the contour.
+const CONTOUR_WALK_ARRIVE_M: f32 = 0.15;
+/// Peak / mean speed ratio of the `smootherstep` align blend (`15/8`).
+const SMOOTHERSTEP_PEAK_SPEED_RATIO: f32 = 1.875;
+
+/// Horizontal distance (m) between `a` and `b`.
+fn xy_distance_m(a: Vec3, b: Vec3) -> f32 {
+    (b.x - a.x).hypot(b.y - a.y)
+}
 /// Actor cylinder radius (m) the paired staging solver keeps clear of perceived obstacles.
 const STAGED_PAIR_ACTOR_RADIUS_M: f32 = 0.30;
 /// Stage-2 entry re-plans allowed per scene when the staged placement is obstructed.
@@ -655,6 +664,18 @@ pub enum ScenePhase {
         best_remaining_m: f32,
         /// Set once the navmesh -> straight-line task switch has been issued.
         straight_reissued: bool,
+        /// Horizontal position of `mover` when the walk was planned (`has_moved` is measured
+        /// from it, never from the pair distance a drifting partner also changes).
+        mover_start_xy: [f32; 2],
+        /// Fixed unit pair axis (mover -> partner) the walk is aimed along: the partner's contour
+        /// line, or the slot axis of an island relocate. `[0, 0]` follows the live pair axis.
+        walk_axis: [f32; 2],
+        /// Slot `tasked_partner` was sent to (meaningful only while it is valid).
+        partner_slot: [f32; 3],
+        /// Horizontal position of `tasked_partner` when the relocate was planned.
+        partner_start_xy: [f32; 2],
+        /// Times `tasked_partner` has been re-tasked to `partner_slot` after stopping short.
+        partner_reissues: u8,
     },
     /// Stage 2: Synchronized motion-warped scene graph + analytic Two-Bone IK.
     Playing,
@@ -674,6 +695,8 @@ impl ScenePhase {
         nav_dest: [f32; 3],
         stage_sep_m: f32,
         arrive_band_m: [f32; 2],
+        mover_start_xy: [f32; 2],
+        walk_axis: [f32; 2],
     ) -> Self {
         let path_len_m = if path_len_m.is_finite() {
             path_len_m.max(0.0)
@@ -706,6 +729,11 @@ impl ScenePhase {
             timeout_cap_sec,
             best_remaining_m: path_len_m,
             straight_reissued: false,
+            mover_start_xy,
+            walk_axis,
+            partner_slot: [0.0; 3],
+            partner_start_xy: [0.0; 2],
+            partner_reissues: 0,
         }
     }
 }
@@ -1043,8 +1071,10 @@ pub struct ActiveScene {
     staged_open_island_center: Option<[f32; 3]>,
     /// True when Stage 1 actively issued `NavigateToAnchor` to walk actors to `staged_open_island_center`.
     staged_open_island_relocate: bool,
-    /// Pair-midpoint arrival tolerance (m) of the current open-island relocate.
-    staged_open_island_arrive_m: f32,
+    /// `(entry node index, blend duration s)` when the Stage-2 align blend was lengthened past
+    /// the pack's `warp_duration_sec` so its glide stays at walking speed; the entry node's
+    /// corridor ramp-in then starts after the longer blend.
+    pair_align_extended: Option<(usize, f32)>,
     /// Stage-2 entry re-plans spent because the staged pair placement was obstructed.
     stage_replans: u8,
     /// Epic #34 Phase 2 pre-expression XPBD/PBIK temporal elbow-pole & solved-bone cache.
@@ -1201,9 +1231,8 @@ impl ApproachPair {
     }
 
     /// Midpoint the pair will occupy once the mover stands `stage_sep_m` from its partner:
-    /// half the stage separation back from the stationary actor along the approach direction.
-    fn predicted_stage_midpoint(&self, stage_sep_m: f32) -> Vec3 {
-        let (ux, uy, _) = self.approach_dir();
+    /// half the stage separation back from the stationary actor along the walk axis `(ux, uy)`.
+    fn predicted_stage_midpoint(&self, stage_sep_m: f32, (ux, uy): (f32, f32)) -> Vec3 {
         Vec3::new(
             self.targ_pos[0] - ux * (0.5 * stage_sep_m),
             self.targ_pos[1] - uy * (0.5 * stage_sep_m),
@@ -1241,8 +1270,6 @@ enum StageEntry {
     Entered,
     /// The staged placement was obstructed: the pair is walking to a re-planned open island.
     Replanned,
-    /// No unobstructed placement is available: abort through the approach-failure path.
-    Blocked,
 }
 
 impl Default for SceneRunner {
@@ -3127,7 +3154,7 @@ impl SceneRunner {
                 extracted_scenario_actors: BTreeSet::new(),
                 staged_open_island_center: None,
                 staged_open_island_relocate: false,
-                staged_open_island_arrive_m: 0.0,
+                pair_align_extended: None,
                 stage_replans: 0,
                 island_cache: IslandTemporalCache::default(),
             },
@@ -3155,6 +3182,85 @@ impl SceneRunner {
             targ_pos: targ_a.root.position,
             targ_skel: targ_a.skeleton,
         })
+    }
+
+    /// `true` when `h` is the player ped (`WorldSnapshot::player_handle` or `IS_PLAYER`).
+    fn actor_is_player(world: &WorldSnapshot, h: EntityHandle) -> bool {
+        h.is_valid()
+            && (h == world.player_handle
+                || world
+                    .actors
+                    .iter()
+                    .any(|a| a.handle == h && a.flags.contains(ActorStateFlags::IS_PLAYER)))
+    }
+
+    /// Whether an open-island relocate may task this scene's actors to walk.
+    ///
+    /// - More than two bound roles: never. A relocate walks only the pair and the align blend
+    ///   would then slide every other role by the whole relocate distance.
+    /// - The partner (`roles[1]`) is the player: never; the mover is staged beside the player
+    ///   where they stand (729b764 only ever tasked a player partner through a relocate).
+    /// - The walker (`roles[0]`, or the solo actor) is the player: only for a Stage-1 relocate
+    ///   whose island lies beyond 729b764's 1.20 m threshold from the actors' current midpoint
+    ///   (`base_shift_m`); Stage-2 re-plans (`None`) never task the player.
+    fn relocate_permitted(
+        spec: &SceneSpec,
+        roles: &BTreeMap<String, EntityHandle>,
+        world: &WorldSnapshot,
+        base_shift_m: Option<f32>,
+    ) -> bool {
+        if roles.len() > 2 {
+            return false;
+        }
+        let bound = |idx: usize| {
+            spec.roles
+                .get(idx)
+                .and_then(|r| roles.get(&r.slot))
+                .copied()
+                .unwrap_or(EntityHandle::INVALID)
+        };
+        let (walker, partner) = (bound(0), bound(1));
+        if Self::actor_is_player(world, partner) {
+            return false;
+        }
+        if Self::actor_is_player(world, walker) {
+            return base_shift_m.is_some_and(|s| s > PLAYER_RELOCATE_MIN_SHIFT_M);
+        }
+        true
+    }
+
+    /// Unit walk axis (mover -> partner) that ends the approach on the partner's contour line
+    /// when the ground under the partner is steeper than the paired-slope contour threshold.
+    /// Of the two contour directions the one closer to the current approach is used, so the
+    /// mover stays on its own side of the partner. `None` on gentler ground.
+    fn contour_walk_axis(pair: &ApproachPair, world: &WorldSnapshot) -> Option<(f32, f32)> {
+        let normal = world
+            .world_perception
+            .terrain_for(pair.target)
+            .map(|t| t.avg_normal)
+            .or_else(|| {
+                world
+                    .actors
+                    .iter()
+                    .find(|a| a.handle == pair.target)
+                    .map(|a| a.ground_normal)
+            })?;
+        let n = Vec3::from_array(normal);
+        if !n.is_finite() || n.z <= 1e-3 {
+            return None;
+        }
+        if slope_deg_from_normal(normal) <= PAIRED_SLOPE_CONTOUR_THRESHOLD_DEG {
+            return None;
+        }
+        let grad = Vec2::new(-n.x, -n.y).try_normalize()?;
+        let contour = Vec2::new(-grad.y, grad.x);
+        let (ux, uy, _) = pair.approach_dir();
+        let c = if contour.dot(Vec2::new(ux, uy)) >= 0.0 {
+            contour
+        } else {
+            -contour
+        };
+        Some((c.x, c.y))
     }
 
     /// Pair separation Stage 2 will actually stage `pair` at: the face-to-face align blend places
@@ -3275,7 +3381,7 @@ impl SceneRunner {
             path_len_m = path_len_m
                 .max((targ_slot[0] - pair.targ_pos[0]).hypot(targ_slot[1] - pair.targ_pos[1]));
         }
-        ScenePhase::approaching(
+        let mut phase = ScenePhase::approaching(
             spec,
             pair.mover,
             tasked_partner,
@@ -3285,13 +3391,28 @@ impl SceneRunner {
             init_slot,
             stage_sep_m,
             Self::approach_arrive_band_m(spec, capture_radius_m, stage_sep_m, false, true),
-        )
+            [pair.init_pos[0], pair.init_pos[1]],
+            [ux, uy],
+        );
+        if let ScenePhase::Approaching {
+            partner_slot,
+            partner_start_xy,
+            ..
+        } = &mut phase
+        {
+            *partner_slot = targ_slot;
+            *partner_start_xy = [pair.targ_pos[0], pair.targ_pos[1]];
+        }
+        phase
     }
 
-    /// Stage-2 entry gate. Enters `Playing` unless the paired staging solver could only place the
-    /// pair overlapping a perceived obstacle; then nothing is locked or blended and the pair is
-    /// re-planned onto an open island around where it currently stands (at most
-    /// [`MAX_STAGE_REPLANS`] times per scene).
+    /// Stage-2 entry gate. Enters `Playing` unless the placement the align step would blend into
+    /// (partner where it stands, mover at the stage separation) overlaps a perceived non-ped
+    /// obstacle and a re-plan is possible: then nothing is locked or blended and the pair walks
+    /// to an open island around where it currently stands (at most [`MAX_STAGE_REPLANS`] times
+    /// per scene). When no re-plan is possible (budget spent, relocate not permitted, planner
+    /// declined, or no island meaningfully away from here) the scene starts on that placement,
+    /// as 729b764 did; it never fails to start because of the verdict.
     #[allow(clippy::too_many_arguments)]
     fn try_enter_playing(
         scene: &mut ActiveScene,
@@ -3304,17 +3425,30 @@ impl SceneRunner {
     ) -> StageEntry {
         let obstructed =
             Self::plan_pair_align(scene, spec, world).is_some_and(|plan| plan.obstructed);
-        if !obstructed {
-            Self::on_scene_enter_playing(scene, spec, entry_node, world, ctx, clips, out_cmds);
-            return StageEntry::Entered;
+        if obstructed && scene.stage_replans < MAX_STAGE_REPLANS {
+            if let Some(phase) = Self::plan_stage_replan(scene, spec, world, out_cmds) {
+                scene.stage_replans += 1;
+                scene.phase = phase;
+                return StageEntry::Replanned;
+            }
         }
-        if scene.stage_replans >= MAX_STAGE_REPLANS {
-            return StageEntry::Blocked;
+        Self::on_scene_enter_playing(scene, spec, entry_node, world, ctx, clips, out_cmds);
+        StageEntry::Entered
+    }
+
+    /// Re-plan an obstructed Stage-2 placement onto an open island around the pair's current
+    /// midpoint. Returns the Stage-1 phase walking there, or `None` (nothing emitted) when no
+    /// relocate is possible.
+    fn plan_stage_replan(
+        scene: &mut ActiveScene,
+        spec: &SceneSpec,
+        world: &WorldSnapshot,
+        out_cmds: &mut Vec<SceneCommand>,
+    ) -> Option<ScenePhase> {
+        if !Self::relocate_permitted(spec, &scene.role_bindings, world, None) {
+            return None;
         }
-        scene.stage_replans += 1;
-        let Some(pair) = Self::resolve_approach_pair(spec, &scene.role_bindings, world) else {
-            return StageEntry::Blocked;
-        };
+        let pair = Self::resolve_approach_pair(spec, &scene.role_bindings, world)?;
         let capture_radius_m = compute_pair_capture_radius_m(spec, pair.init_skel, pair.targ_skel);
         let stage_sep_m =
             Self::resolve_stage_pair_separation_m(scene, spec, &pair, capture_radius_m);
@@ -3338,17 +3472,16 @@ impl SceneRunner {
             center, yaw_rad, ..
         } = decision
         else {
-            return StageEntry::Blocked;
+            return None;
         };
         let shift = (center[0] - current_mid.x).hypot(center[1] - current_mid.y);
         if shift <= OPEN_ISLAND_RELOCATE_MIN_SHIFT_M {
-            // The planner has nowhere better than the spot the solver just rejected.
-            return StageEntry::Blocked;
+            // The planner has nowhere better than the spot just judged obstructed.
+            return None;
         }
         scene.staged_open_island_center = Some(center);
         scene.staged_open_island_relocate = true;
-        scene.staged_open_island_arrive_m = open_island_arrive_tolerance_m(shift);
-        scene.phase = Self::begin_island_relocate(
+        Some(Self::begin_island_relocate(
             spec,
             &pair,
             capture_radius_m,
@@ -3356,8 +3489,7 @@ impl SceneRunner {
             center,
             yaw_rad,
             out_cmds,
-        );
-        StageEntry::Replanned
+        ))
     }
 
     /// Advance all active scenes synchronously on the main tick.
@@ -3586,6 +3718,18 @@ impl SceneRunner {
                             );
                             (pair, capture_radius_m, stage_sep_m)
                         });
+                    // On a slope the align step no longer rotates the pair onto the contour (it
+                    // never moves the partner), so a planned walk is aimed at the partner's
+                    // contour line instead.
+                    let contour_axis = approach
+                        .as_ref()
+                        .filter(|(pair, cap_r, sep)| {
+                            let dist = pair.approach_dir().2;
+                            spec.approach.pair_align_facing
+                                && (dist > cap_r + 0.02
+                                    || (dist - sep).abs() > APPROACH_NO_WALK_RESIDUAL_M)
+                        })
+                        .and_then(|(pair, _, _)| Self::contour_walk_axis(pair, world));
                     if let Some(aid) = scene.anchor_id {
                         scene.staged_open_island_center = None;
                         scene.staged_ignore_entity = world
@@ -3602,9 +3746,13 @@ impl SceneRunner {
                         };
                         // Plan around where the pair will stand after the walk (beside the
                         // stationary actor), not around the pre-approach midpoint.
-                        let stage_origin = approach
-                            .as_ref()
-                            .map(|(pair, _, sep)| pair.predicted_stage_midpoint(*sep));
+                        let stage_origin = approach.as_ref().map(|(pair, _, sep)| {
+                            let axis = contour_axis.unwrap_or_else(|| {
+                                let (ux, uy, _) = pair.approach_dir();
+                                (ux, uy)
+                            });
+                            pair.predicted_stage_midpoint(*sep, axis)
+                        });
                         let decision = plan_open_world_staging_at(
                             &spec.allowed_anchors,
                             &bound_actors,
@@ -3687,14 +3835,47 @@ impl SceneRunner {
                                     });
                                     if let Some(mid) = stage_ref {
                                         let shift = (center[0] - mid.x).hypot(center[1] - mid.y);
+                                        // Only non-ped clutter justifies walking the actors
+                                        // somewhere else: a bystander walking past does not.
+                                        let clutter_m = horizontal_clearance_filtered_m(
+                                            mid,
+                                            &world.world_perception.obstacles,
+                                            |o: &WorldObstacle| {
+                                                o.kind != ObstacleKind::Ped
+                                                    && !o.entity.is_some_and(|e| {
+                                                        bound_actors.contains(&e)
+                                                    })
+                                            },
+                                        );
+                                        // 729b764's shift metric (from where the actors stand
+                                        // now) gates any relocate that would task the player.
+                                        let mut now_mid = Vec3::ZERO;
+                                        let mut now_count = 0usize;
+                                        for &h in &bound_actors {
+                                            if let Some(a) =
+                                                world.actors.iter().find(|a| a.handle == h)
+                                            {
+                                                now_mid += a.root.position_vec3();
+                                                now_count += 1;
+                                            }
+                                        }
+                                        let base_shift = (now_count > 0).then(|| {
+                                            let m = now_mid / now_count as f32;
+                                            (center[0] - m.x).hypot(center[1] - m.y)
+                                        });
                                         // One threshold: an island is only remembered when the
-                                        // actors are also sent to walk there, so Stage 2 can never
-                                        // drag a locked pair onto a centre nobody walked to.
-                                        if shift > OPEN_ISLAND_RELOCATE_MIN_SHIFT_M {
+                                        // actors are also sent to walk there.
+                                        if shift > OPEN_ISLAND_RELOCATE_MIN_SHIFT_M
+                                            && clutter_m < staging_cfg.min_clearance_m
+                                            && Self::relocate_permitted(
+                                                spec,
+                                                &scene.role_bindings,
+                                                world,
+                                                base_shift,
+                                            )
+                                        {
                                             scene.staged_open_island_center = Some(center);
                                             scene.staged_open_island_relocate = true;
-                                            scene.staged_open_island_arrive_m =
-                                                open_island_arrive_tolerance_m(shift);
                                             island_relocate_target = Some((center, yaw_rad));
                                         }
                                     }
@@ -3703,9 +3884,6 @@ impl SceneRunner {
                         }
                     }
 
-                    let entry_mover = approach
-                        .as_ref()
-                        .map_or(EntityHandle::INVALID, |(pair, _, _)| pair.mover);
                     if let Some((pair, capture_radius_m, stage_sep_m)) = approach {
                         let mover = pair.mover;
                         let init_pos = pair.init_pos;
@@ -3747,8 +3925,14 @@ impl SceneRunner {
                                 };
                                 let mut nav_dest = init_pos;
                                 let mut path_len_m = 0.0f32;
+                                // Furniture places the pair itself; on open ground a steep
+                                // partner contour fixes the axis the walk ends on.
+                                let walk_axis = contour_axis.filter(|_| !contextual_staging);
                                 if !within_capture {
-                                    let (ux, uy, _) = pair.approach_dir();
+                                    let (ux, uy) = walk_axis.unwrap_or_else(|| {
+                                        let (ux, uy, _) = pair.approach_dir();
+                                        (ux, uy)
+                                    });
                                     let dest = [
                                         targ_pos[0] - ux * walk_sep_m,
                                         targ_pos[1] - uy * walk_sep_m,
@@ -3758,8 +3942,13 @@ impl SceneRunner {
                                     path_len_m =
                                         (dest[0] - init_pos[0]).hypot(dest[1] - init_pos[1]);
                                     // Canonical `-Y` forward heading: `Quat::from_rotation_z(theta) * (0, -1, 0) = (sin(theta), -cos(theta), 0)`.
-                                    let heading_rad =
-                                        if dist > 1e-4 { dx.atan2(-dy) } else { 0.0 };
+                                    let heading_rad = if walk_axis.is_some() {
+                                        ux.atan2(-uy)
+                                    } else if dist > 1e-4 {
+                                        dx.atan2(-dy)
+                                    } else {
+                                        0.0
+                                    };
                                     out_cmds.push(SceneCommand::NavigateToAnchor {
                                         actor: mover,
                                         target_world: dest,
@@ -3784,6 +3973,10 @@ impl SceneRunner {
                                         contextual_staging,
                                         !within_capture,
                                     ),
+                                    [init_pos[0], init_pos[1]],
+                                    walk_axis
+                                        .filter(|_| !within_capture)
+                                        .map_or([0.0; 2], |(x, y)| [x, y]),
                                 );
                             }
                             scene.pending_inputs.clear();
@@ -3806,6 +3999,11 @@ impl SceneRunner {
                                     (island_c[0] - a.root.position[0])
                                         .hypot(island_c[1] - a.root.position[1])
                                 });
+                            let solo_xy = world
+                                .actors
+                                .iter()
+                                .find(|a| a.handle == solo_h)
+                                .map_or([0.0; 2], |a| [a.root.position[0], a.root.position[1]]);
                             scene.phase = ScenePhase::approaching(
                                 spec,
                                 solo_h,
@@ -3816,6 +4014,8 @@ impl SceneRunner {
                                 island_c,
                                 0.0,
                                 [0.0, 0.0],
+                                solo_xy,
+                                [0.0; 2],
                             );
                             scene.pending_inputs.clear();
                             continue;
@@ -3831,6 +4031,8 @@ impl SceneRunner {
                             [0.0; 3],
                             0.0,
                             [0.0, 0.0],
+                            [0.0; 2],
+                            [0.0; 2],
                         );
                         scene.pending_inputs.clear();
                         continue;
@@ -3840,12 +4042,6 @@ impl SceneRunner {
                     ) {
                         StageEntry::Entered => {}
                         StageEntry::Replanned => {
-                            scene.pending_inputs.clear();
-                            continue;
-                        }
-                        StageEntry::Blocked => {
-                            approach_failures.push((id, entry_mover, scene.scene_hash));
-                            finished.push((id, true));
                             scene.pending_inputs.clear();
                             continue;
                         }
@@ -3867,6 +4063,11 @@ impl SceneRunner {
                     timeout_cap_sec,
                     best_remaining_m,
                     straight_reissued,
+                    mover_start_xy,
+                    walk_axis,
+                    partner_slot,
+                    partner_start_xy,
+                    partner_reissues,
                 } => {
                     *elapsed_sec += effective_delta_sec;
                     *repath_timer_sec += effective_delta_sec;
@@ -3883,9 +4084,14 @@ impl SceneRunner {
                         // A walk that is still closing in on its destination (navmesh detour,
                         // island relocate, a ped slower than commanded) is not timed out
                         // mid-stride: each gain keeps it alive, up to the hard cap.
+                        let mut mover_remaining_m = f32::INFINITY;
+                        let mut mover_displaced_m = 0.0f32;
                         if let Some(a) = world.actors.iter().find(|a| a.handle == mover_h) {
                             let remaining_m = (a.root.position[0] - last_nav_dest[0])
                                 .hypot(a.root.position[1] - last_nav_dest[1]);
+                            mover_remaining_m = remaining_m;
+                            mover_displaced_m = (a.root.position[0] - mover_start_xy[0])
+                                .hypot(a.root.position[1] - mover_start_xy[1]);
                             if remaining_m + APPROACH_PROGRESS_EPS_M < *best_remaining_m {
                                 *best_remaining_m = remaining_m;
                                 *timeout_sec = timeout_sec
@@ -3909,46 +4115,80 @@ impl SceneRunner {
                             // An island relocate walks the partner too: a stall handoff must not
                             // lock a pair while either of them is still on the move.
                             let partner_h = *tasked_partner;
-                            let walk_speed = if partner_h.is_valid() {
-                                world
-                                    .actors
-                                    .iter()
-                                    .find(|a| a.handle == partner_h)
-                                    .map_or(0.0, |a| a.velocity[0].hypot(a.velocity[1]))
-                                    .max(mover_horiz_speed)
-                            } else {
-                                mover_horiz_speed
-                            };
-                            if mover_horiz_speed > 0.20 || (*initial_dist_m - dist).abs() >= 0.08
-                            {
+                            let partner_snap = world
+                                .actors
+                                .iter()
+                                .find(|a| a.handle == partner_h)
+                                .filter(|_| partner_h.is_valid());
+                            let partner_speed = partner_snap
+                                .map_or(0.0, |a| a.velocity[0].hypot(a.velocity[1]));
+                            let walk_speed = partner_speed.max(mover_horiz_speed);
+                            // The mover's own motion arms the short stall hand-off; a partner
+                            // drifting (pair distance changing) never does.
+                            if mover_horiz_speed > 0.20 || mover_displaced_m >= 0.08 {
                                 *has_moved = true;
+                            }
+                            let relocating = scene.staged_open_island_relocate;
+                            // A relocate has started once either tasked actor has moved.
+                            let partner_moved = partner_snap.is_some_and(|a| {
+                                (a.root.position[0] - partner_start_xy[0])
+                                    .hypot(a.root.position[1] - partner_start_xy[1])
+                                    >= 0.08
+                            });
+                            let walk_started = *has_moved || partner_moved;
+
+                            // Relocate partner whose walk task ended short of its slot: re-task
+                            // it on the repath throttle (a bounded number of times).
+                            let mut partner_reissued = false;
+                            if let Some(p) = partner_snap {
+                                let slot_off = (p.root.position[0] - partner_slot[0])
+                                    .hypot(p.root.position[1] - partner_slot[1]);
+                                if relocating
+                                    && *repath_timer_sec >= 0.45
+                                    && partner_speed < 0.12
+                                    && slot_off > OPEN_ISLAND_RELOCATE_MIN_SHIFT_M
+                                    && *partner_reissues < MAX_RELOCATE_PARTNER_REISSUES
+                                {
+                                    let (ax, ay) = (walk_axis[0], walk_axis[1]);
+                                    out_cmds.push(SceneCommand::NavigateToAnchor {
+                                        actor: partner_h,
+                                        target_world: *partner_slot,
+                                        heading_rad: (-ax).atan2(ay),
+                                        stop_radius_m: APPROACH_STOP_RADIUS_M,
+                                        speed_mps: spec.approach.move_speed.speed_mps(),
+                                    });
+                                    *partner_reissues += 1;
+                                    *repath_timer_sec = 0.0;
+                                    partner_reissued = true;
+                                }
                             }
 
                             // Pair-midpoint distance from the relocate island (0 when none).
                             let island_off_m = scene
                                 .staged_open_island_center
-                                .filter(|_| scene.staged_open_island_relocate)
+                                .filter(|_| relocating)
                                 .map_or(0.0, |c| {
                                     let mid_x = 0.5 * (pair.init_pos[0] + pair.targ_pos[0]);
                                     let mid_y = 0.5 * (pair.init_pos[1] + pair.targ_pos[1]);
                                     (mid_x - c[0]).hypot(mid_y - c[1])
                                 });
-                            // A pair still walking has reached the island only once its midpoint
-                            // is close; a pair that has stopped (stall handoff below) may be up
-                            // to the relocate's arrival tolerance away.
-                            let island_reached = island_off_m
-                                <= scene
-                                    .staged_open_island_arrive_m
-                                    .min(OPEN_ISLAND_WALK_ARRIVE_M)
-                                || !scene.staged_open_island_relocate;
-                            let island_ready = island_off_m <= scene.staged_open_island_arrive_m
-                                || !scene.staged_open_island_relocate;
+                            // A walking relocate has arrived once its midpoint is close to the
+                            // island; one that stops short hands off through the stall path and
+                            // is staged where it stands (the centre is never snapped to).
+                            let island_reached =
+                                island_off_m <= OPEN_ISLAND_WALK_ARRIVE_M || !relocating;
+                            let has_walk_axis = walk_axis[0] != 0.0 || walk_axis[1] != 0.0;
+                            // A walk aimed at the partner's contour line must also have reached
+                            // its destination: the pair distance alone is met off the contour.
+                            let contour_reached = !has_walk_axis
+                                || relocating
+                                || mover_remaining_m <= CONTOUR_WALK_ARRIVE_M;
                             // Arrival is measured against the separation Stage 2 stages the pair
                             // at, so the walk ends where the scene starts and nothing is left
                             // for a locked actor to slide across.
                             let in_arrive_band =
                                 dist >= arrive_band_m[0] && dist <= arrive_band_m[1];
-                            if in_arrive_band && dz <= 1.5 && island_reached {
+                            if in_arrive_band && dz <= 1.5 && island_reached && contour_reached {
                                 arrived = true;
                             } else {
                                 // Geometry-derived settled handoff: live peds cannot always
@@ -3963,17 +4203,27 @@ impl SceneRunner {
                                     .clamp(0.35, 0.70);
                                 let handoff_radius_m =
                                     cap_r.max(arrive_band_m[1]) + torso_clearance_m;
-                                if (*has_moved || dist <= cap_r + 0.02)
-                                    && dist <= handoff_radius_m
+                                // A relocate hands off only once somebody actually walked
+                                // (729b764 also required it): a relocate nobody walked keeps
+                                // waiting and times out instead of starting where the pair was
+                                // judged obstructed. Wherever a stalled relocate stopped, the
+                                // Stage-2 obstruction verdict decides what happens next.
+                                let may_settle = if relocating {
+                                    walk_started
+                                } else {
+                                    *has_moved || dist <= cap_r + 0.02
+                                };
+                                if may_settle
+                                    && !partner_reissued
+                                    && (relocating || dist <= handoff_radius_m)
                                     && dz <= 1.5
-                                    && island_ready
                                     && walk_speed < 0.12
                                 {
                                     *settled_sec += effective_delta_sec;
                                 } else {
                                     *settled_sec = 0.0;
                                 }
-                                let settle_needed_sec = if *has_moved {
+                                let settle_needed_sec = if walk_started {
                                     APPROACH_STALL_HANDOFF_SEC
                                 } else {
                                     APPROACH_NO_START_HANDOFF_SEC
@@ -3981,7 +4231,11 @@ impl SceneRunner {
                                 if *settled_sec >= settle_needed_sec {
                                     arrived = true;
                                 } else if *repath_timer_sec >= 0.45 && dist > 1e-4 {
-                                    let (ux, uy) = (dx / dist, dy / dist);
+                                    let (ux, uy) = if has_walk_axis {
+                                        (walk_axis[0], walk_axis[1])
+                                    } else {
+                                        (dx / dist, dy / dist)
+                                    };
                                     let desired_sep = *stage_sep_m;
                                     let dest = if let Some(c) =
                                         scene.staged_open_island_center.filter(|_| !island_reached)
@@ -4009,7 +4263,7 @@ impl SceneRunner {
                                         && *initial_dist_m > STRAIGHT_LINE_MAX_DIST_M
                                         && in_straight_range;
                                     if dest_drift > 0.30 || switch_to_straight {
-                                        let heading_rad = dx.atan2(-dy);
+                                        let heading_rad = ux.atan2(-uy);
                                         out_cmds.push(SceneCommand::NavigateToAnchor {
                                             actor: mover_h,
                                             target_world: dest,
@@ -4045,12 +4299,6 @@ impl SceneRunner {
                         ) {
                             StageEntry::Entered => {}
                             StageEntry::Replanned => {
-                                scene.pending_inputs.clear();
-                                continue;
-                            }
-                            StageEntry::Blocked => {
-                                approach_failures.push((id, mover_h, scene.scene_hash));
-                                finished.push((id, true));
                                 scene.pending_inputs.clear();
                                 continue;
                             }
@@ -4505,6 +4753,17 @@ impl SceneRunner {
             scene
                 .seated_prop_offsets
                 .retain(|key, _| scene.attached_props.contains(key));
+            // Corridors ramp in after the align blend: a blend lengthened to keep its glide at
+            // walking speed delays that ramp by the same amount.
+            let align_gate_sec = match (spec.approach.warp_duration_sec, scene.pair_align_extended)
+            {
+                (Some(d), Some((idx, ext)))
+                    if d > 1e-4 && spec.nodes.get(idx).is_some_and(|n| std::ptr::eq(n, node)) =>
+                {
+                    d.max(ext)
+                }
+                (d, _) => d.unwrap_or(0.0),
+            };
             Self::emit_node_corridors(
                 spec,
                 node,
@@ -4512,7 +4771,7 @@ impl SceneRunner {
                 scene.node_total_elapsed_sec,
                 scene.node_elapsed_sec,
                 scene.pair_align_blend.is_some(),
-                spec.approach.warp_duration_sec.unwrap_or(0.0),
+                align_gate_sec,
                 &scene.snapshot,
                 &scene.role_bindings,
                 &actor_profiles,
@@ -12181,11 +12440,12 @@ impl SceneRunner {
 
     /// Resolve where Stage 2 will place the approach pair, without touching the scene.
     ///
-    /// On open ground the stationary actor (the mover's partner) keeps its position and the
-    /// mover takes up whatever is left of the stage separation, so the actor nobody tasked to
-    /// walk is never slid while frozen. Matched furniture still places both actors relative to
-    /// the affordance. `obstructed` reports an open-ground placement the paired staging solver
-    /// could not clear of perceived obstacles; callers must not blend into it.
+    /// On open ground (no matched furniture, no caller-bound anchor) the partner keeps its XY in
+    /// every path (it only turns in place to face the mover) and the mover takes up whatever is
+    /// left of the stage separation along the pair's own axis, so a locked actor is never slid
+    /// toward a solver- or island-chosen spot. Matched furniture still places both actors
+    /// relative to the affordance. `obstructed` reports an open-ground placement that overlaps a
+    /// perceived non-ped obstacle; `try_enter_playing` decides whether to re-plan.
     fn plan_pair_align(
         scene: &ActiveScene,
         spec: &SceneSpec,
@@ -12306,6 +12566,12 @@ impl SceneRunner {
                 targ_start_pos,
             )
         };
+        // Open ground: no matched furniture and no caller-bound anchor. The partner's XY never
+        // changes here, whatever perception reports (it may only turn in place to face the
+        // mover), and the mover stands the stage separation from it along the axis the pair
+        // actually stands on. Perception only adjusts heights and judges whether THAT placement
+        // is clear; it is never a source of positions.
+        let open_ground = !matched_affordance && scene.anchor_id.is_none();
         let mut obstructed = false;
         if !world.world_perception.obstacles.is_empty()
             || !world.world_perception.actor_terrain.is_empty()
@@ -12344,67 +12610,57 @@ impl SceneRunner {
             } else {
                 Vec3::Z
             };
-            let mut pair_midpoint = if matched_affordance {
-                Vec3::new(
-                    stage_origin_init.x + eff_ux * (0.5 * desired_sep),
-                    stage_origin_init.y + eff_uy * (0.5 * desired_sep),
-                    targ_dest.z,
-                )
+            let (pos_a, pos_b) = if open_ground {
+                // Fixed placement: partner where it stands, mover on the pair axis. Slope contour
+                // alignment happens in Stage 1 (the walk ends on the partner's contour line).
+                (init_dest.to_array(), targ_dest.to_array())
             } else {
-                Vec3::new(
-                    targ_start_pos.x - eff_ux * (0.5 * desired_sep),
-                    targ_start_pos.y - eff_uy * (0.5 * desired_sep),
-                    0.5 * (gz_a + gz_b),
-                )
+                let pair_midpoint = if matched_affordance {
+                    Vec3::new(
+                        stage_origin_init.x + eff_ux * (0.5 * desired_sep),
+                        stage_origin_init.y + eff_uy * (0.5 * desired_sep),
+                        targ_dest.z,
+                    )
+                } else {
+                    Vec3::new(
+                        targ_start_pos.x - eff_ux * (0.5 * desired_sep),
+                        targ_start_pos.y - eff_uy * (0.5 * desired_sep),
+                        0.5 * (gz_a + gz_b),
+                    )
+                };
+                let slope_staged = solve_paired_slope_placement(
+                    pair_midpoint,
+                    avg_n,
+                    gz_a,
+                    gz_b,
+                    desired_sep,
+                    true,
+                    init_yaw,
+                );
+                let staged = solve_obstacle_free_paired_staging_on_ground(
+                    pair_midpoint,
+                    slope_staged.resolved_yaw_rad,
+                    desired_sep,
+                    STAGED_PAIR_ACTOR_RADIUS_M,
+                    &world.world_perception,
+                    ignore_entity,
+                    Some(avg_n),
+                );
+                // Furniture-anchored and caller-anchored scenes are placed by their anchor.
+                init_rot = Quat::from_rotation_z(staged.resolved_yaw_rad).normalize();
+                targ_rot = Quat::from_rotation_z(staged.resolved_yaw_rad + std::f32::consts::PI)
+                    .normalize();
+                (staged.pos_a, staged.pos_b)
             };
-            // An open-island centre is only honoured when the actors were actually walked there
-            // and have arrived: it is never a place to drag an already-locked pair to.
-            if !matched_affordance && scene.staged_open_island_relocate {
-                if let Some(island_c) = scene.staged_open_island_center {
-                    let ic = Vec3::from_array(island_c);
-                    let cur_mid = 0.5 * (init_start_pos + targ_start_pos);
-                    if (ic.x - cur_mid.x).hypot(ic.y - cur_mid.y)
-                        <= scene.staged_open_island_arrive_m
-                    {
-                        pair_midpoint.x = ic.x;
-                        pair_midpoint.y = ic.y;
-                    }
-                }
-            }
-            let slope_staged = solve_paired_slope_placement(
-                pair_midpoint,
-                avg_n,
-                gz_a,
-                gz_b,
-                desired_sep,
-                true,
-                init_yaw,
-            );
-            let staged = solve_obstacle_free_paired_staging_on_ground(
-                pair_midpoint,
-                slope_staged.resolved_yaw_rad,
-                desired_sep,
-                STAGED_PAIR_ACTOR_RADIUS_M,
-                &world.world_perception,
-                ignore_entity,
-                Some(avg_n),
-            );
-            // Furniture-anchored and caller-anchored scenes are placed by their anchor; only an
-            // open-ground placement can be moved somewhere clearer.
-            obstructed =
-                !matched_affordance && scene.anchor_id.is_none() && !staged.obstruction_free;
-            init_rot = Quat::from_rotation_z(staged.resolved_yaw_rad).normalize();
-            targ_rot =
-                Quat::from_rotation_z(staged.resolved_yaw_rad + std::f32::consts::PI).normalize();
             let (mut adapted_init_z, mut adapted_targ_z) = if matched_affordance {
                 (
-                    if (staged.pos_a[2] - init_start_pos.z).abs() <= 0.35 {
-                        staged.pos_a[2]
+                    if (pos_a[2] - init_start_pos.z).abs() <= 0.35 {
+                        pos_a[2]
                     } else {
                         init_start_pos.z
                     },
-                    if (staged.pos_b[2] - targ_start_pos.z).abs() <= 0.35 {
-                        staged.pos_b[2]
+                    if (pos_b[2] - targ_start_pos.z).abs() <= 0.35 {
+                        pos_b[2]
                     } else {
                         targ_start_pos.z
                     },
@@ -12415,8 +12671,8 @@ impl SceneRunner {
                 let plane_dz = |from: Vec3, to: [f32; 3]| {
                     -(avg_n.x * (to[0] - from.x) + avg_n.y * (to[1] - from.y)) / avg_n.z.max(0.25)
                 };
-                let init_z = gz_a + plane_dz(init_start_pos, staged.pos_a);
-                let targ_z = gz_b + plane_dz(targ_start_pos, staged.pos_b);
+                let init_z = gz_a + plane_dz(init_start_pos, pos_a);
+                let targ_z = gz_b + plane_dz(targ_start_pos, pos_b);
                 (
                     if (init_z - init_start_pos.z).abs() <= 0.35 {
                         init_z
@@ -12437,8 +12693,27 @@ impl SceneRunner {
                 adapted_init_z += (shared_z - adapted_init_z).clamp(-0.10, 0.10);
                 adapted_targ_z += (shared_z - adapted_targ_z).clamp(-0.10, 0.10);
             }
-            init_dest = Vec3::new(staged.pos_a[0], staged.pos_a[1], adapted_init_z);
-            targ_dest = Vec3::new(staged.pos_b[0], staged.pos_b[1], adapted_targ_z);
+            init_dest = Vec3::new(pos_a[0], pos_a[1], adapted_init_z);
+            targ_dest = Vec3::new(pos_b[0], pos_b[1], adapted_targ_z);
+            if open_ground {
+                // Verdict on the fixed placement: only non-ped obstacles count (a bystander
+                // walking past never justifies moving the pair), and neither the scene's own
+                // actors nor the furniture the scene was staged against do.
+                let bound = &scene.role_bindings;
+                let pen = paired_placement_max_penetration_m(
+                    init_dest,
+                    targ_dest,
+                    STAGED_PAIR_ACTOR_RADIUS_M,
+                    &world.world_perception.obstacles,
+                    |o: &WorldObstacle| {
+                        o.kind != ObstacleKind::Ped
+                            && !o.entity.is_some_and(|e| {
+                                Some(e) == ignore_entity || bound.values().any(|&h| h == e)
+                            })
+                    },
+                );
+                obstructed = pen > 1e-5;
+            }
         }
 
         let init_needs = init_start_pos.distance(init_dest) > 0.015
@@ -12539,8 +12814,34 @@ impl SceneRunner {
             }
         }
 
+        scene.pair_align_extended = None;
         if !entries.is_empty() {
-            let dur = spec.approach.warp_duration_sec.unwrap_or(0.35).clamp(0.05, 1.0);
+            let configured = spec.approach.warp_duration_sec.unwrap_or(0.35).clamp(0.05, 1.0);
+            // A hand-off (stall / no-start) can leave the mover well short of its slot: the
+            // `smootherstep` blend peaks at 15/8 of its mean speed, so it lasts long enough that
+            // the pair's glide never outpaces the approach walk. The configured duration stays
+            // the minimum. Roles beyond the pair, and placements anchored on furniture or a
+            // caller-bound anchor (which stage both actors themselves), keep the configured
+            // timing.
+            let walk_mps = spec.approach.move_speed.speed_mps().max(0.1);
+            let open_ground = affordance.is_none() && scene.anchor_id.is_none();
+            let pair_glide_m = [
+                xy_distance_m(init_start_pos, init_dest),
+                xy_distance_m(targ_start_pos, targ_dest),
+            ]
+            .into_iter()
+            .filter(|_| open_ground && (init_needs || targ_needs))
+            .fold(0.0f32, f32::max);
+            let walk_paced = SMOOTHERSTEP_PEAK_SPEED_RATIO * pair_glide_m / walk_mps;
+            let dur = if walk_paced.is_finite() && walk_paced > configured {
+                if let Some(idx) = spec.nodes.iter().position(|n| n.id == scene.current_node_id)
+                {
+                    scene.pair_align_extended = Some((idx, walk_paced));
+                }
+                walk_paced
+            } else {
+                configured
+            };
             scene.pair_align_blend = Some(PairAlignBlend {
                 elapsed_sec: 0.0,
                 duration_sec: dur,
@@ -12568,6 +12869,15 @@ impl SceneRunner {
             ctx,
         );
         scene.active_override_id = entry_ov.map(|o| o.id.clone());
+        // Actors Stage 1 tasked to walk (the approach / relocate mover and a relocate partner).
+        let (walk_mover, walk_partner) = match scene.phase {
+            ScenePhase::Approaching {
+                mover,
+                tasked_partner,
+                ..
+            } => (mover, tasked_partner),
+            _ => (EntityHandle::INVALID, EntityHandle::INVALID),
+        };
         let start_elapsed = Self::resolve_entry_match_time(
             scene,
             entry_node,
@@ -12587,6 +12897,14 @@ impl SceneRunner {
         // or `.bclip` poses (solo scenes with no Stage-1 mover do not emit `CancelNavigation`).
         if scene.role_bindings.len() >= 2 {
             for &actor in scene.role_bindings.values() {
+                if actor.is_valid() {
+                    out_cmds.push(SceneCommand::CancelNavigation { actor });
+                }
+            }
+        } else {
+            // Whatever the role count, an actor Stage 1 tasked to walk may still be walking
+            // (a solo relocate arrives inside 0.65 m of a 0.20 m-stop task): stop it.
+            for actor in [walk_mover, walk_partner] {
                 if actor.is_valid() {
                     out_cmds.push(SceneCommand::CancelNavigation { actor });
                 }
@@ -12631,7 +12949,6 @@ impl SceneRunner {
         // must not outlive the approach it was planned for.
         scene.staged_open_island_center = None;
         scene.staged_open_island_relocate = false;
-        scene.staged_open_island_arrive_m = 0.0;
         if !aligned {
             Self::init_stage2_warp(scene, spec, world);
         } else {
