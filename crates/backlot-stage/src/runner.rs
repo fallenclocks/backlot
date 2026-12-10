@@ -6502,6 +6502,63 @@ impl SceneRunner {
         });
     }
 
+    /// Whether the commands already emitted this tick move `actor`'s hip joints away from the
+    /// animated pose: an active `SetPelvisOffset`, or an active `SetSixDofEffector` sourced on the
+    /// axial chain (pelvis, spine, neck or head), all of which the full-body solve resolves by
+    /// translating or rotating the pelvis. The last command per channel wins, matching how
+    /// consumers apply them. Allocation-free (scans the tick's command slice in reverse).
+    fn tick_cmds_move_actor_hips(cmds: &[SceneCommand], actor: EntityHandle) -> bool {
+        const AXIAL: [u16; 7] = [
+            SKEL_PELVIS,
+            SKEL_SPINE0,
+            SKEL_SPINE1,
+            SKEL_SPINE2,
+            SKEL_SPINE3,
+            SKEL_NECK_1,
+            SKEL_HEAD,
+        ];
+        let mut seen = [false; AXIAL.len()];
+        let mut offset_seen = false;
+        for cmd in cmds.iter().rev() {
+            match cmd {
+                SceneCommand::SetPelvisOffset {
+                    actor: a,
+                    delta_world,
+                    weight,
+                } if *a == actor && !offset_seen => {
+                    offset_seen = true;
+                    if weight.is_finite()
+                        && *weight > 1e-4
+                        && delta_world.iter().any(|v| v.is_finite() && v.abs() > 1e-5)
+                    {
+                        return true;
+                    }
+                }
+                SceneCommand::SetSixDofEffector {
+                    actor: a,
+                    source_bone_id,
+                    position_weight,
+                    orientation_weight,
+                    ..
+                } if *a == actor => {
+                    let Some(slot) = AXIAL.iter().position(|b| b == source_bone_id) else {
+                        continue;
+                    };
+                    if seen[slot] {
+                        continue;
+                    }
+                    seen[slot] = true;
+                    let active = |w: f32| w.is_finite() && w > 1e-4;
+                    if active(*position_weight) || active(*orientation_weight) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn emit_level0_grounding_and_ik_control(
         node: &NodeSpec,
@@ -6583,6 +6640,10 @@ impl SceneRunner {
                 grounding_foot_pins.contains_key(&(actor_h, LimbSlot::LeftFoot as u32));
             let r_was_pinned =
                 grounding_foot_pins.contains_key(&(actor_h, LimbSlot::RightFoot as u32));
+            let hips_driven = Self::tick_cmds_move_actor_hips(
+                out_cmds.get(scene_cmds_start..).unwrap_or(&[]),
+                actor_h,
+            );
 
             let mut l0_active_foot = false;
             if actor_probes.is_some() || !bones.is_empty() {
@@ -6643,9 +6704,44 @@ impl SceneRunner {
                     .iter()
                     .find_map(|&(id, tf)| (id == SKEL_R_FOOT).then_some(tf.position_vec3()));
 
+                // Hip hold: when this tick already moves the actor's hips (pelvis offset or a
+                // pelvis/spine/neck/head-sourced effector), every foot the clip's foot-lock curve
+                // marks as planted is pinned NOW, even while blend-in or pair alignment still
+                // defers the world latch. The hold target is the latched plant when latched, else
+                // the animated foot, so the pin cancels only the hip-induced swing and never
+                // locks the foot to stale pre-blend coordinates.
+                let (hold_l, hold_r) = match (hips_driven, curve_alphas) {
+                    (true, Some((al, ar))) => {
+                        let elig = sol.posture_foot_lock_eligibility.clamp(0.0, 1.0);
+                        let hold = |a: f32| {
+                            let w = if a.is_finite() { a.clamp(0.0, 1.0) * elig } else { 0.0 };
+                            if w > 0.05 {
+                                w
+                            } else {
+                                0.0
+                            }
+                        };
+                        (hold(al), hold(ar))
+                    }
+                    _ => (0.0, 0.0),
+                };
+                let left_target = match sol.left_foot_target {
+                    Some((t, p, w)) => Some((t, p, w.max(hold_l))),
+                    None if hold_l > 0.0 && kneel_sol.is_none() => {
+                        Some((sol.left_foot_hold.0, sol.left_foot_hold.1, hold_l))
+                    }
+                    None => None,
+                };
+                let right_target = match sol.right_foot_target {
+                    Some((t, p, w)) => Some((t, p, w.max(hold_r))),
+                    None if hold_r > 0.0 && kneel_sol.is_none() => {
+                        Some((sol.right_foot_hold.0, sol.right_foot_hold.1, hold_r))
+                    }
+                    None => None,
+                };
+
                 if !l_owned_by_l2 {
-                    if let Some((mut target_world, mut pole_world, weight)) = sol.left_foot_target
-                    {
+                    if let Some((mut target_world, mut pole_world, weight)) = left_target {
                         if let Some(ks) = kneel_sol.as_ref() {
                             if let Some(l_shin) = ks.left_shin_target {
                                 target_world = l_shin;
@@ -6656,6 +6752,7 @@ impl SceneRunner {
                         }
                         let l_needs_lock = actor_probes.is_some()
                             || l_was_pinned
+                            || hold_l > 0.0
                             || kneel_sol.is_some()
                             || (curve_alphas.is_some() && role_owns_legs);
                         let emit_l = if l_needs_lock {
@@ -6700,8 +6797,7 @@ impl SceneRunner {
                     }
                 }
                 if !r_owned_by_l2 {
-                    if let Some((mut target_world, mut pole_world, weight)) = sol.right_foot_target
-                    {
+                    if let Some((mut target_world, mut pole_world, weight)) = right_target {
                         if let Some(ks) = kneel_sol.as_ref() {
                             if let Some(r_shin) = ks.right_shin_target {
                                 target_world = r_shin;
@@ -6712,6 +6808,7 @@ impl SceneRunner {
                         }
                         let r_needs_lock = actor_probes.is_some()
                             || r_was_pinned
+                            || hold_r > 0.0
                             || kneel_sol.is_some()
                             || (curve_alphas.is_some() && role_owns_legs);
                         let emit_r = if r_needs_lock {
@@ -13405,6 +13502,221 @@ posture_out = "standing"
             l_w >= 0.90,
             "blend_in_sec = 0.0 must emit full curve alpha on Frame 1, got {l_w:.4}"
         );
+    }
+
+    type TestFootPin = (LimbSlot, [f32; 3], [f32; 3], f32);
+
+    /// Runs one Level 0 grounding tick after `pre_cmds` (the hip-moving commands emitted earlier in
+    /// the same tick) and folds the resulting foot pins into `active_pins` the way consumers do.
+    #[allow(clippy::too_many_arguments)]
+    fn grounding_tick_with_pre_cmds(
+        node: &NodeSpec,
+        snapshot: &ManifestSnapshot,
+        lib: &BclipLibrary,
+        roles: &BTreeMap<String, EntityHandle>,
+        world: &WorldSnapshot,
+        elapsed: f32,
+        pre_cmds: &[SceneCommand],
+        grounding_states: &mut BTreeMap<EntityHandle, ActorGroundingState>,
+        grounding_foot_pins: &mut BTreeMap<(EntityHandle, u32), LimbSlot>,
+        active_pins: &mut BTreeMap<u32, TestFootPin>,
+    ) {
+        let mut cmds = pre_cmds.to_vec();
+        SceneRunner::emit_level0_grounding_and_ik_control(
+            node,
+            None,
+            snapshot,
+            Some("backlot.poc.floss"),
+            elapsed,
+            1.0 / 60.0,
+            false,
+            0.0,
+            roles,
+            world,
+            Some(lib),
+            None,
+            &mut FootLockCache::default(),
+            &BTreeMap::new(),
+            0,
+            &mut BTreeSet::new(),
+            grounding_states,
+            grounding_foot_pins,
+            &mut BTreeMap::new(),
+            &mut BTreeMap::new(),
+            &BTreeSet::new(),
+            &mut BTreeSet::new(),
+            &mut cmds,
+        );
+        for cmd in &cmds {
+            if let SceneCommand::SetTwoBoneIkPin {
+                limb,
+                target_world,
+                pole_world,
+                weight,
+                ..
+            } = cmd
+            {
+                if *weight > 1e-4 {
+                    active_pins.insert(*limb as u32, (*limb, *target_world, *pole_world, *weight));
+                } else {
+                    active_pins.remove(&(*limb as u32));
+                }
+            }
+        }
+    }
+
+    /// Whenever the engine moves a standing actor's hips (a pelvis-sourced orientation effector or
+    /// a pelvis offset) while the feet are planted, the feet must be held from the very first tick
+    /// the hips move -- including while the clip's blend-in still defers the foot-lock latch.
+    #[test]
+    fn hip_moving_effector_or_pelvis_offset_holds_planted_feet_from_first_tick() {
+        let (snapshot, node, lib) = build_floss_test_fixture(1.0);
+        let actor_h = EntityHandle::new(44, 1);
+        let skel = SkeletonMetrics::preset_average();
+        let mut roles = BTreeMap::new();
+        roles.insert("target".to_string(), actor_h);
+        let mut node = node;
+        for clip in &mut node.clips {
+            clip.role = "target".to_string();
+        }
+        let rest = default_biped_bones(TransformPod::IDENTITY, skel);
+        let rest_tf = |id: u16| rest.iter().find(|(b, _)| *b == id).map(|(_, tf)| *tf).unwrap();
+        let world = make_world_with_foot_spread(actor_h, skel, rest_tf(SKEL_L_FOOT).position[0]);
+        let pelvis = rest_tf(SKEL_PELVIS);
+        // A 35 degree hip re-aim, ramped in over the ticks below.
+        let target_rot = (Quat::from_rotation_x(35f32.to_radians()) * pelvis.rotation_quat())
+            .normalize();
+        let dt = 1.0 / 60.0;
+
+        // (a) Pelvis orientation effector: every planted foot's per-tick world displacement must
+        //     stay far below the audit's 85 mm/s skate budget (1.4 mm per 60 Hz tick).
+        let mut grounding_states = BTreeMap::new();
+        let mut grounding_foot_pins = BTreeMap::new();
+        let mut active_pins = BTreeMap::new();
+        let mut prev_feet: Option<(Vec3, Vec3)> = None;
+        let mut worst_step_mm = 0.0f32;
+        for i in 0..40 {
+            let ow = 0.8 * (i + 1) as f32 / 40.0;
+            let eff_cmd = SceneCommand::SetSixDofEffector {
+                actor: actor_h,
+                source_bone_id: SKEL_PELVIS,
+                source_offset_local: [0.0; 3],
+                source_rot_local: [0.0, 0.0, 0.0, 1.0],
+                target_world: pelvis.position,
+                target_rot: Some(target_rot.to_array()),
+                position_weight: 0.0,
+                orientation_weight: ow,
+                align_mode: EffectorAlignMode::Full6DoF.as_u8(),
+            };
+            grounding_tick_with_pre_cmds(
+                &node,
+                &snapshot,
+                &lib,
+                &roles,
+                &world,
+                (i + 1) as f32 * dt,
+                std::slice::from_ref(&eff_cmd),
+                &mut grounding_states,
+                &mut grounding_foot_pins,
+                &mut active_pins,
+            );
+            let pins: Vec<_> = active_pins.values().copied().collect();
+            let eff = crate::ik::EffectorTarget {
+                source_bone_id: SKEL_PELVIS,
+                source_offset_local: Vec3::ZERO,
+                source_rot_local: Quat::IDENTITY,
+                target_world: Vec3::from_array(pelvis.position),
+                target_rot: Some(target_rot),
+                position_weight: 0.0,
+                orientation_weight: ow,
+                align_mode: EffectorAlignMode::Full6DoF,
+            };
+            let pose = crate::pose_eval::evaluate_actor_rig_pose_with_effectors(
+                "target",
+                actor_h,
+                TransformPod::IDENTITY,
+                skel,
+                PostureState::Standing,
+                &[],
+                [0.0; 3],
+                &pins,
+                &[eff],
+            );
+            let foot = |id: u16| {
+                pose.bones
+                    .iter()
+                    .find(|(b, _)| *b == id)
+                    .map(|(_, tf)| tf.position_vec3())
+                    .unwrap()
+            };
+            let feet = (foot(SKEL_L_FOOT), foot(SKEL_R_FOOT));
+            if let Some((pl, pr)) = prev_feet {
+                for (now, prev) in [(feet.0, pl), (feet.1, pr)] {
+                    worst_step_mm = worst_step_mm.max((now - prev).length() * 1000.0);
+                }
+            }
+            prev_feet = Some(feet);
+        }
+        assert!(
+            worst_step_mm < 0.5,
+            "planted feet moved {worst_step_mm:.2} mm in one tick while a pelvis orientation \
+             effector re-aimed the hips (feet must be held from the first hip-moving tick)"
+        );
+
+        // (b) Pelvis offset: both feet must be pinned at their animated plant on the first tick.
+        let mut grounding_states = BTreeMap::new();
+        let mut grounding_foot_pins = BTreeMap::new();
+        let mut active_pins = BTreeMap::new();
+        let offset_cmd = SceneCommand::SetPelvisOffset {
+            actor: actor_h,
+            delta_world: [0.0, 0.03, -0.04],
+            weight: 1.0,
+        };
+        grounding_tick_with_pre_cmds(
+            &node,
+            &snapshot,
+            &lib,
+            &roles,
+            &world,
+            dt,
+            std::slice::from_ref(&offset_cmd),
+            &mut grounding_states,
+            &mut grounding_foot_pins,
+            &mut active_pins,
+        );
+        for (limb, foot_id) in [(LimbSlot::LeftFoot, SKEL_L_FOOT), (LimbSlot::RightFoot, SKEL_R_FOOT)] {
+            let (_, target, _, w) = active_pins
+                .get(&(limb as u32))
+                .copied()
+                .unwrap_or_else(|| panic!("{limb:?} not pinned on the first pelvis-offset tick"));
+            let anim = world
+                .bones
+                .iter()
+                .find(|(b, _)| *b == foot_id)
+                .map(|(_, tf)| tf.position_vec3())
+                .unwrap();
+            let horiz_mm = Vec2::new(target[0] - anim.x, target[1] - anim.y).length() * 1000.0;
+            assert!(w >= 0.9, "{limb:?} hold weight {w:.3} too low on first offset tick");
+            assert!(horiz_mm < 1.0, "{limb:?} hold target {horiz_mm:.2} mm off the animated plant");
+        }
+
+        // (c) Without any hip-moving command the blend-in deferral is unchanged: no foot pins.
+        let mut grounding_states = BTreeMap::new();
+        let mut grounding_foot_pins = BTreeMap::new();
+        let mut active_pins = BTreeMap::new();
+        grounding_tick_with_pre_cmds(
+            &node,
+            &snapshot,
+            &lib,
+            &roles,
+            &world,
+            dt,
+            &[],
+            &mut grounding_states,
+            &mut grounding_foot_pins,
+            &mut active_pins,
+        );
+        assert!(active_pins.is_empty(), "no hip motion: blend-in must still defer foot pins");
     }
 
     #[test]

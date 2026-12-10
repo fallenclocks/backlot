@@ -1204,6 +1204,13 @@ pub struct GroundingSolution {
     pub alpha_r: f32,
     pub left_anti_clip_pushback_m: f32,
     pub right_anti_clip_pushback_m: f32,
+    /// `(target_world, pole_world)` for each foot regardless of weight: the latched plant while
+    /// latched, otherwise the animated (pre-IK) foot with the anti-clip floor applied. Lets the
+    /// caller hold a planted foot against hip motion while the foot-lock curve is still gated.
+    pub left_foot_hold: ([f32; 3], [f32; 3]),
+    pub right_foot_hold: ([f32; 3], [f32; 3]),
+    /// Smoothed `[0, 1]` posture foot-lock eligibility applied to this tick's alphas.
+    pub posture_foot_lock_eligibility: f32,
 }
 
 /// Stateful anti-clip hold/release filter preventing 1-frame post-IK readback bang-bang
@@ -1702,6 +1709,9 @@ impl ActorGroundingState {
             alpha_r,
             left_anti_clip_pushback_m: push_l,
             right_anti_clip_pushback_m: push_r,
+            left_foot_hold: (target_l.to_array(), left_pole),
+            right_foot_hold: (target_r.to_array(), right_pole),
+            posture_foot_lock_eligibility: elig_blend,
         }
     }
 }
