@@ -50,6 +50,12 @@ const HAND_MAX_ULNAR_DEV_RAD: f32 = std::f32::consts::FRAC_PI_4;
 const HAND_MAX_RADIAL_DEV_RAD: f32 = 0.488_692_2;
 /// Maximum per-bone upstream spine lean for arm reach assist (`10°` per segment).
 const MAX_SPINE_REACH_RAD: f32 = 0.174_532_92;
+/// Shoulder-to-wrist distance, as a fraction of arm length, beyond which the upstream spine lean
+/// engages. The lean removes exactly the excess beyond this gate, so it is zero at the gate and
+/// grows continuously with over-reach. `0.94 * 0.96` is the depth the assist used to settle at
+/// once engaged (it previously engaged at `0.94` but pulled back to `0.94 * 0.96`, stepping the
+/// shoulder by ~4% of arm length on the tick the target crossed the gate).
+const ARM_REACH_ASSIST_GATE: f32 = 0.94 * 0.96;
 
 /// Limb-coverage bit flags returned on [`IslandActorSolution::solved_limbs_mask`].
 pub const SOLVED_LIMB_L_HAND: u8 = 1 << 0;
@@ -813,6 +819,18 @@ fn clamp_hand_local_rot(q_loc: Quat, is_left: bool) -> (Quat, f32, f32, f32) {
             HAND_NEUTRAL_HANDSHAKE_TWIST_RAD,
         )
     };
+    // `twist_rad` arrives wrapped to `[-pi, pi]`, but the allowed range is asymmetric, so a twist
+    // just past the half turn is nearest to the supination limit, not the pronation one. Re-wrap
+    // around the centre of the allowed range before clamping (in-range twists are untouched) so
+    // the clamp always picks the nearest limit and never flips the wrist ~180 deg at `+/-pi`.
+    let twist_mid = 0.5 * (twist_min + twist_max);
+    let twist_rad = if twist_rad > twist_mid + std::f32::consts::PI {
+        twist_rad - std::f32::consts::TAU
+    } else if twist_rad < twist_mid - std::f32::consts::PI {
+        twist_rad + std::f32::consts::TAU
+    } else {
+        twist_rad
+    };
     let twist_clamped = twist_rad.clamp(twist_min, twist_max);
     let twist_excess = (twist_rad - twist_clamped).abs();
     let twist_effort = twist_clamped - twist_neutral;
@@ -905,9 +923,9 @@ fn evaluate_arm_clearance(
     min_clear
 }
 
-/// Coupled XPBD/PBIK upstream spine + clavicle reach assist (`Spine2 -> Spine3 -> Clavicle`)
-/// engaged gently when `wrist_target` approaches/exceeds `92%` of arm length so shoulder joints
-/// never hyper-extend or yank unnaturally.
+/// Coupled XPBD/PBIK upstream spine reach assist (`Spine2 -> Spine3`, clavicles riding rigidly)
+/// engaged when `wrist_target` exceeds [`ARM_REACH_ASSIST_GATE`] of arm length so shoulder joints
+/// never hyper-extend or yank unnaturally. The lean is zero at the gate (no engage/release step).
 fn apply_upstream_arm_reach_assist(
     rig: &mut SolvedRig,
     is_left: bool,
@@ -931,7 +949,7 @@ fn apply_upstream_arm_reach_assist(
     };
     let l_max = (rig.parent_local_offset[fore as usize].length()
         + rig.parent_local_offset[hand as usize].length())
-        * 0.94;
+        * ARM_REACH_ASSIST_GATE;
     let sh0 = rig.pos[upper as usize];
     let dist0 = (wrist_target - sh0).length();
     if dist0 <= l_max || dist0 <= 1e-5 || blend_w <= 1e-4 {
@@ -952,7 +970,8 @@ fn apply_upstream_arm_reach_assist(
         if d <= l_max || d <= 1e-5 {
             break;
         }
-        let excess = (wrist_target - sh) * ((d - l_max * 0.96) / d) * blend_w;
+        // Remove only what lies beyond the gate: zero at `d == l_max`, continuous either side.
+        let excess = (wrist_target - sh) * ((d - l_max) / d) * blend_w;
         for &(bone, max_rad, share) in &chain {
             let bi = bone as usize;
             let pi = bone.parent().unwrap() as usize;
@@ -1915,6 +1934,300 @@ mod tests {
         }
     }
 
+    /// Mirror a rotation / point across the character's sagittal plane (`x -> -x`) so every
+    /// regression scenario below can be replayed unchanged for the opposite arm.
+    fn mirror_q(q: Quat) -> Quat {
+        Quat::from_xyzw(q.x, -q.y, -q.z, q.w)
+    }
+
+    fn mirror_v(v: Vec3) -> Vec3 {
+        Vec3::new(-v.x, v.y, v.z)
+    }
+
+    /// Angle between two rotations in degrees, accurate for tiny angles (`Quat::angle_between`
+    /// goes through `acos(dot)` and cannot resolve below ~0.05 deg in `f32`).
+    fn quat_angle_deg(a: Quat, b: Quat) -> f32 {
+        let d = a.conjugate() * b;
+        (2.0 * Vec3::new(d.x, d.y, d.z).length().atan2(d.w.abs())).to_degrees()
+    }
+
+    /// Stand-in for the game's Stage-1 composite on a 7-bone-spine upper body. It owns the "game
+    /// animation" locals, applies emitted overrides the way the engine does
+    /// (`slerp(animation_local, override_local, weight)`), and forward-kinematics the result, so
+    /// tests measure where the emitted locals really put the shoulder / elbow / wrist instead of
+    /// trusting the solver's own diagnostics. Index `0` is the left arm, `1` the right arm.
+    #[derive(Debug, Clone)]
+    struct MockUpperBody {
+        pelvis_pos: Vec3,
+        sp1_pos: Vec3,
+        sp1_rot: Quat,
+        sp2_off: Vec3,
+        sp3_off: Vec3,
+        sp2_anim: Quat,
+        sp3_anim: Quat,
+        /// `Spine3 -> clavicle` relative rotation (untracked `Spine4..6` times the clavicle local).
+        bridge: [Quat; 2],
+        clav_off: [Vec3; 2],
+        sh_off: [Vec3; 2],
+        upper_len: f32,
+        fore_len: f32,
+        /// Game-animation locals for `[UpperArm, Forearm, Hand]`.
+        arm_anim: [[Quat; 3]; 2],
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct MockArmPose {
+        clav_pos: Vec3,
+        clav_rot: Quat,
+        sh_pos: Vec3,
+        upper_rot: Quat,
+        elbow_pos: Vec3,
+        fore_rot: Quat,
+        wrist_pos: Vec3,
+        hand_rot: Quat,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct MockPose {
+        sp2_pos: Vec3,
+        sp2_rot: Quat,
+        sp3_pos: Vec3,
+        sp3_rot: Quat,
+        arms: [MockArmPose; 2],
+    }
+
+    const MOCK_ARM_BONES: [[u16; 4]; 2] = [
+        [SKEL_L_CLAVICLE, SKEL_L_UPPER_ARM, SKEL_L_FOREARM, SKEL_L_HAND],
+        [SKEL_R_CLAVICLE, SKEL_R_UPPER_ARM, SKEL_R_FOREARM, SKEL_R_HAND],
+    ];
+
+    impl MockUpperBody {
+        /// Standing idle with a forward-pitched, slightly yawed `Spine4..6` chain and both arms
+        /// hanging in their T-pose-relative animation pose; left/right are exact mirrors.
+        fn standing() -> Self {
+            let bridge_r =
+                Quat::from_euler(glam::EulerRot::YXZ, 0.08, (-16.34f32).to_radians(), -0.10)
+                    .normalize();
+            let clav_off_r = Vec3::new(-0.025, -0.055, 0.195);
+            let sh_off_r = Vec3::new(-0.155, 0.035, -0.015);
+            Self {
+                pelvis_pos: Vec3::new(0.0, 0.0, 0.96),
+                sp1_pos: Vec3::new(0.0, 0.0, 1.12),
+                sp1_rot: Quat::from_rotation_x((-4.0f32).to_radians()),
+                sp2_off: Vec3::new(0.0, 0.0, 0.06),
+                sp3_off: Vec3::new(0.0, 0.0, 0.07),
+                sp2_anim: Quat::from_rotation_x((-6.0f32).to_radians()),
+                sp3_anim: Quat::from_rotation_x((-5.0f32).to_radians()),
+                bridge: [mirror_q(bridge_r), bridge_r],
+                clav_off: [mirror_v(clav_off_r), clav_off_r],
+                sh_off: [mirror_v(sh_off_r), sh_off_r],
+                upper_len: 0.2995,
+                fore_len: 0.2588,
+                arm_anim: [[Quat::IDENTITY; 3]; 2],
+            }
+        }
+
+        /// Engine composite + FK for the given emitted overrides (empty = pure game animation).
+        fn pose(&self, ovs: &[BonePoseOverride]) -> MockPose {
+            let comp = |id: u16, anim: Quat| -> Quat {
+                let ov = ovs.iter().find(|o| o.bone_id == id).and_then(|o| {
+                    o.local_rotation
+                        .map(|r| (Quat::from_array(r).normalize(), o.weight.clamp(0.0, 1.0)))
+                });
+                match ov {
+                    Some((mut q, w)) => {
+                        if anim.dot(q) < 0.0 {
+                            q = -q;
+                        }
+                        anim.slerp(q, w).normalize()
+                    }
+                    None => anim,
+                }
+            };
+            let sp2_pos = self.sp1_pos + self.sp1_rot * self.sp2_off;
+            let sp2_rot = (self.sp1_rot * comp(SKEL_SPINE2, self.sp2_anim)).normalize();
+            let sp3_pos = sp2_pos + sp2_rot * self.sp3_off;
+            let sp3_rot = (sp2_rot * comp(SKEL_SPINE3, self.sp3_anim)).normalize();
+            let arm = |side: usize| -> MockArmPose {
+                let sign = if side == 0 { 1.0f32 } else { -1.0f32 };
+                let ids = MOCK_ARM_BONES[side];
+                let clav_pos = sp3_pos + sp3_rot * self.clav_off[side];
+                let clav_rot = (sp3_rot * self.bridge[side]).normalize();
+                let sh_pos = clav_pos + clav_rot * self.sh_off[side];
+                let upper_rot = (clav_rot * comp(ids[1], self.arm_anim[side][0])).normalize();
+                let elbow_pos = sh_pos + upper_rot * Vec3::new(sign * self.upper_len, 0.0, 0.0);
+                let fore_rot = (upper_rot * comp(ids[2], self.arm_anim[side][1])).normalize();
+                let wrist_pos = elbow_pos + fore_rot * Vec3::new(sign * self.fore_len, 0.0, 0.0);
+                let hand_rot = (fore_rot * comp(ids[3], self.arm_anim[side][2])).normalize();
+                MockArmPose {
+                    clav_pos,
+                    clav_rot,
+                    sh_pos,
+                    upper_rot,
+                    elbow_pos,
+                    fore_rot,
+                    wrist_pos,
+                    hand_rot,
+                }
+            };
+            MockPose {
+                sp2_pos,
+                sp2_rot,
+                sp3_pos,
+                sp3_rot,
+                arms: [arm(0), arm(1)],
+            }
+        }
+
+        /// The live pre-IK bone snapshot the solver would read back for `pose`.
+        fn live_bones(&self, pose: &MockPose) -> Vec<(u16, TransformPod)> {
+            let mut bones = vec![
+                (SKEL_PELVIS, TransformPod::from_glam(self.pelvis_pos, Quat::IDENTITY)),
+                (SKEL_SPINE1, TransformPod::from_glam(self.sp1_pos, self.sp1_rot)),
+                (SKEL_SPINE2, TransformPod::from_glam(pose.sp2_pos, pose.sp2_rot)),
+                (SKEL_SPINE3, TransformPod::from_glam(pose.sp3_pos, pose.sp3_rot)),
+            ];
+            for (side, ids) in MOCK_ARM_BONES.iter().enumerate() {
+                let a = &pose.arms[side];
+                bones.push((ids[0], TransformPod::from_glam(a.clav_pos, a.clav_rot)));
+                bones.push((ids[1], TransformPod::from_glam(a.sh_pos, a.upper_rot)));
+                bones.push((ids[2], TransformPod::from_glam(a.elbow_pos, a.fore_rot)));
+                bones.push((ids[3], TransformPod::from_glam(a.wrist_pos, a.hand_rot)));
+            }
+            bones
+        }
+    }
+
+    #[test]
+    fn reach_assist_engages_and_releases_without_a_shoulder_step_at_the_gate() {
+        // Sweep a wrist pin outward through the reach-assist gate and back in 0.5 mm steps,
+        // feeding each tick's emitted pose back as the next tick's live skeleton. The spine lean
+        // must grow from zero at the gate: the shoulder may never move further than the target
+        // did in one tick (the unfixed assist removed `d - 0.96 * l_max` at `d == l_max`, a
+        // ~2 cm / ~4 deg one-tick jump of the whole upper torso in both directions).
+        const STEP_M: f32 = 0.0005;
+        for is_left in [false, true] {
+            let side = usize::from(!is_left);
+            let body = MockUpperBody::standing();
+            let actor = make_actor(7, [0.0, 0.0, 0.0], 0.0, SkeletonMetrics::preset_average());
+            let rest = body.pose(&[]);
+            let sh0 = rest.arms[side].sh_pos;
+            let arm_len = body.upper_len + body.fore_len;
+            let reach_dir = Vec3::new(if is_left { 0.25 } else { -0.25 }, -0.95, -0.10).normalize();
+            let steps = ((arm_len * 0.18) / STEP_M) as i32;
+
+            let mut cache = IslandTemporalCache::default();
+            let mut ovs: Vec<BonePoseOverride> = Vec::new();
+            let mut prev: Option<MockPose> = None;
+            let (mut max_sh_step, mut max_sp2_step, mut max_sp3_step) = (0.0f32, 0.0f32, 0.0f32);
+            let mut max_lean_deg = 0.0f32;
+            for k in (0..=steps).chain((0..steps).rev()) {
+                let target = sh0 + reach_dir * (arm_len * 0.84 + STEP_M * k as f32);
+                let live = body.live_bones(&body.pose(&ovs));
+                let inputs = [IslandActorInput {
+                    actor: &actor,
+                    base_local_overrides: &[],
+                    base_weight: 1.0,
+                    live_bones: &live,
+                }];
+                let goals = [IslandLimbGoal::ArmPin {
+                    actor: actor.handle,
+                    is_left,
+                    target_world: target,
+                    pole_hint_world: None,
+                    weight: 1.0,
+                }];
+                let sols = solve_scene_island_pre_expression(&inputs, &goals, &[], &mut cache);
+                ovs = sols.first().map(|s| s.overrides.clone()).unwrap_or_default();
+                let pose = body.pose(&ovs);
+                max_lean_deg = max_lean_deg.max(quat_angle_deg(pose.sp3_rot, rest.sp3_rot));
+                if let Some(p) = prev {
+                    max_sh_step = max_sh_step.max((pose.arms[side].sh_pos - p.arms[side].sh_pos).length());
+                    max_sp2_step = max_sp2_step.max(quat_angle_deg(pose.sp2_rot, p.sp2_rot));
+                    max_sp3_step = max_sp3_step.max(quat_angle_deg(pose.sp3_rot, p.sp3_rot));
+                }
+                prev = Some(pose);
+            }
+            assert!(
+                max_lean_deg > 3.0,
+                "is_left={is_left}: sweep must actually engage the spine lean, got {max_lean_deg:.2} deg"
+            );
+            assert!(
+                max_sh_step <= 3.0 * STEP_M,
+                "is_left={is_left}: shoulder jumped {:.2} mm in one {:.1} mm target step",
+                max_sh_step * 1000.0,
+                STEP_M * 1000.0
+            );
+            assert!(
+                max_sp2_step <= 0.30 && max_sp3_step <= 0.30,
+                "is_left={is_left}: spine jumped Spine2={max_sp2_step:.3} deg / Spine3={max_sp3_step:.3} deg in one tick"
+            );
+        }
+    }
+
+    #[test]
+    fn hand_twist_clamp_is_continuous_through_the_half_turn_for_both_hands() {
+        // The allowed pronation/supination range is asymmetric (right `[-25, +155]` deg, left
+        // mirrored), so a desired twist just past +/-180 deg is still nearest to the supination
+        // limit. The unfixed clamp compared the `[-pi, pi]`-wrapped angle directly and snapped
+        // such a twist to the opposite limit: a ~180 deg wrist roll flip at the half turn.
+        for is_left in [false, true] {
+            let sign = if is_left { 1.0f32 } else { -1.0f32 };
+            let axis = Vec3::new(sign, 0.0, 0.0);
+            let (lo, hi) = if is_left {
+                (-HAND_MAX_SUPINATION_RAD, HAND_MAX_EXTRA_PRONATION_RAD)
+            } else {
+                (-HAND_MAX_EXTRA_PRONATION_RAD, HAND_MAX_SUPINATION_RAD)
+            };
+            let mid = 0.5 * (lo + hi);
+            // The only place a clamp on a circle may switch limits: opposite the range centre.
+            let antipode = mid + std::f32::consts::PI;
+            let circ_dist = |a: f32, b: f32| -> f32 {
+                let d = (a - b).rem_euclid(std::f32::consts::TAU);
+                d.min(std::f32::consts::TAU - d)
+            };
+            for swing in [Quat::IDENTITY, Quat::from_rotation_y(0.30)] {
+                let mut prev: Option<(f32, Quat, f32)> = None;
+                for k in -720..=720 {
+                    let desired = (k as f32 * 0.5).to_radians();
+                    let q_in = (Quat::from_axis_angle(axis, desired) * swing).normalize();
+                    let (q_out, _, _, excess) = clamp_hand_local_rot(q_in, is_left);
+                    if circ_dist(desired, antipode) < 1.0f32.to_radians() {
+                        prev = None;
+                        continue;
+                    }
+                    // Geometric expectation: the nearest allowed twist on the circle.
+                    let wrapped = mid + (desired - mid + std::f32::consts::PI)
+                        .rem_euclid(std::f32::consts::TAU)
+                        - std::f32::consts::PI;
+                    let expected_twist = wrapped.clamp(lo, hi);
+                    let q_expected = (Quat::from_axis_angle(axis, expected_twist) * swing).normalize();
+                    let err_deg = quat_angle_deg(q_out, q_expected);
+                    assert!(
+                        err_deg < 0.05,
+                        "is_left={is_left}: desired twist {:.1} deg clamped {err_deg:.2} deg away from the nearest limit",
+                        desired.to_degrees()
+                    );
+                    if let Some((p_desired, p_q, p_excess)) = prev {
+                        let step_deg = quat_angle_deg(q_out, p_q);
+                        assert!(
+                            step_deg < 0.6,
+                            "is_left={is_left}: clamped wrist rolled {step_deg:.1} deg between desired twists {:.1} and {:.1} deg",
+                            p_desired.to_degrees(),
+                            desired.to_degrees()
+                        );
+                        assert!(
+                            (excess - p_excess).abs().to_degrees() < 0.6,
+                            "is_left={is_left}: clamp excess jumped at desired twist {:.1} deg",
+                            desired.to_degrees()
+                        );
+                    }
+                    prev = Some((desired, q_out, excess));
+                }
+            }
+        }
+    }
+
     #[test]
     fn tonic_bottle_align_normal_has_zero_forearm_twist_and_forward_ergonomic_elbow() {
         let arthur = make_actor(1, [0.0, 0.0, 0.0], 0.0, SkeletonMetrics::preset_average());
@@ -2307,7 +2620,7 @@ mod tests {
 
         let src_off = Vec3::new(-0.074, -0.137, -0.0369);
         let src_rot = Quat::from_rotation_x(std::f32::consts::PI);
-        // Reach beyond `l_max = 0.525 m` (`dist(sh -> wrist) ~ 0.58 m`) -> triggers `Spine2`/`Spine3`
+        // Reach beyond the assist gate (`0.504 m`; `dist(sh -> wrist) ~ 0.58 m`) -> triggers `Spine2`/`Spine3`
         // overreach assist while staying physically reachable with `20°` combined spine lean!
         let mouth_target = Vec3::new(0.0, -0.66, 1.38);
         let mouth_inward = Vec3::new(0.0, -0.82, -0.57).normalize();
