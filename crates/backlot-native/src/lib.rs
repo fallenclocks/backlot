@@ -15,6 +15,7 @@ pub mod graphics_hook;
 pub mod intercept;
 pub mod native_invoker;
 pub mod overlay_tessellator;
+mod pose_capture;
 pub mod ragdoll_bounds;
 pub mod rdr2_natives;
 pub mod safety_gate;
@@ -190,6 +191,7 @@ use std::{
     thread::ThreadId,
 };
 
+use backlot_bridge::pose_capture::{ObservedBox, ObservedPose, PoseQuery};
 use backlot_bridge::{
     bones::bone_id_to_name, default_biped_bones, ActorSnapshot, ActorStateFlags,
     AnatomyIdentityKey, AnimClipHash, AnimCommand, AnimDictHash, AnimDictStatus,
@@ -724,6 +726,14 @@ pub trait Rage9NativeOps: Send + std::fmt::Debug + 'static {
     fn is_entity_valid(&self, handle: EntityHandle) -> bool;
 
     fn capture_snapshot(&mut self, tick: TickId, out: &mut WorldSnapshot);
+
+    fn observe_capture_pose(&self, _query: &PoseQuery) -> Option<ObservedPose> {
+        None
+    }
+
+    fn observe_fixed_box(&self, _raw: u32) -> Option<ObservedBox> {
+        None
+    }
 
     fn request_anim_dict(&mut self, dict: AnimDictHash);
     fn anim_dict_status(&self, dict: AnimDictHash) -> AnimDictStatus;
@@ -10834,6 +10844,14 @@ impl Rage9NativeOps for Win32Rage9Ops {
         })
     }
 
+    fn observe_capture_pose(&self, query: &PoseQuery) -> Option<ObservedPose> {
+        self.read_capture_pose(query)
+    }
+
+    fn observe_fixed_box(&self, raw: u32) -> Option<ObservedBox> {
+        self.read_fixed_box(raw)
+    }
+
     fn probe_world_batch(&self, requests: &[WorldProbeRequest]) -> Vec<Option<WorldProbeHit>> {
         if self.mode == LiveBackendMode::StubFallback {
             return self.inner.probe_world_batch(requests);
@@ -13629,6 +13647,23 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
             return None;
         }
         self.ops.raycast_surface(origin, dir, max_dist, ignore)
+    }
+
+    fn observe_capture_pose(&self, query: &PoseQuery) -> Option<ObservedPose> {
+        if !self.check_fiber_affinity()
+            || self.known_generations.get(&query.player.raw) != Some(&query.player.gen)
+            || self.known_generations.get(&query.target.raw) != Some(&query.target.gen)
+        {
+            return None;
+        }
+        self.ops.observe_capture_pose(query)
+    }
+
+    fn observe_fixed_box(&self, raw: u32) -> Option<ObservedBox> {
+        if !self.check_fiber_affinity() {
+            return None;
+        }
+        self.ops.observe_fixed_box(raw)
     }
 
     fn probe_world_batch(&self, requests: &[WorldProbeRequest]) -> Vec<Option<WorldProbeHit>> {

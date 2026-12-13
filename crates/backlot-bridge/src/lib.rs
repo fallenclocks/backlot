@@ -15,6 +15,7 @@ pub mod ipc;
 pub mod mock;
 pub mod paths;
 pub mod perception;
+pub mod pose_capture;
 pub mod safety_gate;
 pub mod snapshot_buffer;
 pub mod streaming;

@@ -965,6 +965,23 @@ impl ActorMicroLifeState {
     }
 }
 
+/// References from the actual solve, including actor-specific socket overrides.
+/// No desired transform is treated as a measurement of the attached object.
+#[derive(Debug, Clone, Copy)]
+pub struct SolvedPropContact {
+    pub sample: backlot_bridge::pose_capture::SolverContact,
+    pub source: EntityHandle,
+    pub target: EntityHandle,
+    pub prop_hash: InternedId,
+    pub target_bone: u16,
+}
+
+#[derive(Debug)]
+struct CorridorSelection {
+    name: String,
+    solved: Option<SolvedPropContact>,
+}
+
 #[derive(Debug)]
 pub struct ActiveScene {
     pub instance_id: SceneInstanceId,
@@ -1014,7 +1031,7 @@ pub struct ActiveScene {
     pub corridor_telemetry: BTreeMap<String, CorridorContactTelemetry>,
     corridor_pair_telemetry: BTreeMap<(EntityHandle, EntityHandle, String), CorridorContactTelemetry>,
     corridor_owners: BTreeMap<String, (EntityHandle, EntityHandle, CorridorBodyRegion, u16)>,
-    corridor_selected_targets: BTreeMap<usize, String>,
+    corridor_selected_targets: BTreeMap<usize, CorridorSelection>,
     active_corridor_layers: BTreeSet<(EntityHandle, InternedId, InternedId)>,
     pub prev_corridor_depths: BTreeMap<(EntityHandle, EntityHandle, String), f32>,
     pub phase_warp_profile: PhaseWarpProfile,
@@ -2338,6 +2355,23 @@ impl SceneRunner {
         self.active.get(&id).map(|s| &s.phase)
     }
 
+    /// Borrow the instance and its pinned manifest without cloning role bindings.
+    pub fn active_scene(&self, id: SceneInstanceId) -> Option<&ActiveScene> {
+        self.active.get(&id)
+    }
+
+    /// Lookup by anchor index so contacts sharing a target name cannot alias.
+    pub fn solved_prop_contact(
+        &self,
+        id: SceneInstanceId,
+        anchor_index: usize,
+        socket: &str,
+    ) -> Option<SolvedPropContact> {
+        let scene = self.active.get(&id)?;
+        let selected = scene.corridor_selected_targets.get(&anchor_index)?;
+        selected.solved.filter(|_| selected.name == socket)
+    }
+
     pub fn current_node_id(&self, id: SceneInstanceId) -> Option<&str> {
         self.active.get(&id).map(|s| s.current_node_id.as_str())
     }
@@ -2496,7 +2530,8 @@ impl SceneRunner {
     ) -> Option<String> {
         self.active
             .get(&scene_id)
-            .and_then(|s| s.corridor_selected_targets.get(&anchor_idx).cloned())
+            .and_then(|s| s.corridor_selected_targets.get(&anchor_idx))
+            .map(|selection| selection.name.clone())
     }
 
     /// Held-probe grasp plans (and their measured hand-to-entry clearance) for every corridor
@@ -9899,7 +9934,7 @@ impl SceneRunner {
             String,
             (EntityHandle, EntityHandle, CorridorBodyRegion, u16),
         >,
-        corridor_selected_targets: &mut BTreeMap<usize, String>,
+        corridor_selected_targets: &mut BTreeMap<usize, CorridorSelection>,
         prev_corridor_depths: &mut BTreeMap<(EntityHandle, EntityHandle, String), f32>,
         corridor_hysteresis: &mut BTreeMap<
             (EntityHandle, EntityHandle, String),
@@ -9995,7 +10030,7 @@ impl SceneRunner {
                 let dst_name = if cands.len() > 1 {
                     corridor_selected_targets
                         .get(&anchor_idx)
-                        .map(String::as_str)
+                        .map(|s| s.name.as_str())
                         .or_else(|| cands.first().copied())
                         .unwrap_or("SKEL_Pelvis")
                 } else {
@@ -10587,7 +10622,7 @@ impl SceneRunner {
                 // contact allows; each tick re-solves the fingers at that fixed station.
                 let grip_target = Self::corridor_anchor_target(
                     &anchor,
-                    corridor_selected_targets.get(&anchor_idx).map(String::as_str),
+                    corridor_selected_targets.get(&anchor_idx).map(|s| s.name.as_str()),
                 );
                 let grip_key: ProbeGripKey = (
                     src_h,
@@ -11056,7 +11091,7 @@ impl SceneRunner {
                         hold_aim_angle_deg: *hold,
                     })
                     .collect();
-                let prev_locked = corridor_selected_targets.get(&anchor_idx).map(String::as_str);
+                let prev_locked = corridor_selected_targets.get(&anchor_idx).map(|s| s.name.as_str());
                 let sel = select_best_corridor(
                     probe_base_world,
                     probe_tip_pos,
@@ -11069,17 +11104,21 @@ impl SceneRunner {
                     corridor_selected_targets.remove(&anchor_idx);
                     continue;
                 };
-                corridor_selected_targets.insert(anchor_idx, winner.clone());
                 winner
             } else {
-                let single = raw_candidates
+                raw_candidates
                     .first()
                     .copied()
                     .unwrap_or("SKEL_Pelvis")
-                    .to_string();
-                corridor_selected_targets.insert(anchor_idx, single.clone());
-                single
+                    .to_string()
             };
+            corridor_selected_targets.insert(
+                anchor_idx,
+                CorridorSelection {
+                    name: chosen_dst_owned.clone(),
+                    solved: None,
+                },
+            );
             let dst_name = chosen_dst_owned.as_str();
 
             let (
@@ -12129,6 +12168,23 @@ impl SceneRunner {
             };
             next_telemetry.insert(telemetry_key.clone(), out.telemetry.clone());
             next_owners.insert(telemetry_key, (src_h, dst_h, region, dst_bone_id));
+            if let (Some(selected), Some(model)) = (
+                corridor_selected_targets.get_mut(&anchor_idx),
+                probe_socket.and_then(|s| s.prop_model.as_deref()),
+            ) {
+                selected.solved = Some(SolvedPropContact {
+                    sample: backlot_bridge::pose_capture::SolverContact {
+                        tick: world.tick,
+                        depth_m: out.telemetry.depth_m,
+                        radial_offset_m: out.telemetry.radial_offset_m,
+                        entry_contact: out.telemetry.entry_contact,
+                    },
+                    source: src_h,
+                    target: dst_h,
+                    prop_hash: hash_canonical_str(model),
+                    target_bone: dst_bone_id,
+                });
+            }
             prev_corridor_depths.insert(pair_corridor_key, out.telemetry.depth_m);
 
             if allow_pelvis_split

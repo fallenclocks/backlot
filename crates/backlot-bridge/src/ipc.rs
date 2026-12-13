@@ -417,6 +417,17 @@ pub enum StudioIpcRequest {
     Ping,
     GetStatus,
     GetLiveSnapshot,
+    StartPoseCapture {
+        plan: Box<crate::pose_capture::PoseCapturePlan>,
+    },
+    ReadPoseCapture {
+        capture_id: u64,
+        #[serde(default)]
+        after_seq: u64,
+    },
+    StopPoseCapture {
+        capture_id: u64,
+    },
     GetProfilerStats,
     SetNudge {
         scene_id: String,
@@ -613,6 +624,10 @@ pub enum StudioIpcResponse {
     },
     Status(LiveSessionStatus),
     LiveSnapshot(LiveWorldSummary),
+    PoseCaptureStarted {
+        capture_id: u64,
+    },
+    PoseCapturePage(Box<crate::pose_capture::PoseCapturePage>),
     ProfilerStats {
         entries: Vec<LivePluginProfileEntry>,
     },
