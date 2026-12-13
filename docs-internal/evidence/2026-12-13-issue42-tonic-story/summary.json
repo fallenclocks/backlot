@@ -1,0 +1,567 @@
+{
+  "date_local": "2026-12-13",
+  "issue": 42,
+  "verdict": "wired-but-unverified",
+  "strict_passes": 0,
+  "strict_runs": 3,
+  "revision": "0e8dfb5275b0c936638dd14c20a745364a28f5cb",
+  "pr_head": "b004dcd8735ae1d6b297be6b446f05ed7cedea7b",
+  "source_tree": "daff897b5c75ae450a887b6c978c911e1217e161",
+  "profile": "dev-fast",
+  "game_build": "1.0.1491.50",
+  "mode": "RDR2 Story Mode",
+  "startup": {
+    "single_player_safe": true,
+    "tick": 255,
+    "core_generation": 1,
+    "loaded_packs": 1,
+    "loaded_plugins": 1
+  },
+  "smoke": {
+    "checks": [
+      {
+        "detail": "attached=true sp_safe=true tick=2360 player_ped=69634 cam_pos=Some([-715.7427, 441.3787, 97.4677])",
+        "elapsed_ms": 22,
+        "name": "session_and_camera",
+        "passed": true
+      },
+      {
+        "elapsed_ms": 135,
+        "name": "anim_stream_play_stop",
+        "passed": true
+      },
+      {
+        "elapsed_ms": 79,
+        "name": "scripted_camera_lifecycle",
+        "passed": true
+      },
+      {
+        "elapsed_ms": 15,
+        "name": "plugin_load_errors",
+        "passed": true
+      },
+      {
+        "elapsed_ms": 253,
+        "name": "latency_budget",
+        "passed": true
+      }
+    ],
+    "elapsed_ms": 253,
+    "ok": true,
+    "timeout_ms": 3000
+  },
+  "offline": {
+    "workspace_clippy": "passed",
+    "workspace_tests": {
+      "passed": 1141,
+      "failed": 0,
+      "ignored": 0,
+      "measured": 0,
+      "filtered": 0
+    }
+  },
+  "prop_export": {
+    "model_name": "p_bottlemedicine01x",
+    "model_hash": 2375735792,
+    "min_local": [
+      -0.034121197,
+      -0.031851,
+      0.0
+    ],
+    "max_local": [
+      0.0341052,
+      0.033953,
+      0.21764499
+    ],
+    "half_extents": [
+      0.0341132,
+      0.032902002,
+      0.108822495
+    ],
+    "pivot_offset_local": [
+      -7.998198e-06,
+      0.0010509994,
+      0.108822495
+    ],
+    "principal_axis_local": [
+      0.0,
+      0.0,
+      1.0
+    ],
+    "radius_m": 0.0335076,
+    "length_m": 0.21764499,
+    "default_grasp": "cylinder_wrap"
+  },
+  "deployed_sha256": {
+    "Backlot.asi": "4e6df522c07c5f98dd3bdbf181f31ef48732149b45efa69694b34837a98f14cd",
+    "BacklotCore.dll": "5943c535ed63922c9ee6d843e07c16d1477264a60ed6819bf00e5cd6d62313d6",
+    "manifest.toml": "6967acee6688a545e32d389b0575f1ce7767193796fa2471946985410e69e6ce",
+    "backlot_tonic_initiator.bclip": "229f8c962dbf03c1b55fe89cd75b5a5d5e97ed041a9de0ebcae83260eb0e6e20",
+    "backlot_tonic_target.bclip": "53db0fb795c24cfd1df16fb4c19132970bea5fcb5f1ad1106992c5da0201d37a",
+    "plugin.lua": "a23fd7a450b751ab3a868db165d38142fd3bf699ff5240b3e720fa6c65b31545",
+    "plugin.toml": "43f0660beaac7da31221dc798eee14d78bb5fe8cf694385b45d193272a283db6",
+    "BacklotLoader.toml": "37e252748fe3bf5ccc9b56ae022ffa7d0f4af13f0745a4531f86d7f55bac1c2a",
+    "version.dll": "90215800a034850472c8a40f72d23cbab5d6e6442b3602c1058ec125acb727d3"
+  },
+  "fixture": {
+    "tick": 10827,
+    "start": {
+      "handle_raw": 69634,
+      "handle_gen": 1,
+      "pos": [
+        -719.8713,
+        441.5562,
+        96.414406
+      ],
+      "bone_count": 68,
+      "in_combat": false
+    },
+    "models": {
+      "ped": 1423490702,
+      "crate": 78404028
+    },
+    "box": 131905,
+    "placed": 1,
+    "actor": 148289,
+    "checks": [
+      {
+        "tick": 12389,
+        "raw": 131905,
+        "model_hash": 78404028,
+        "position": [
+          -719.3913,
+          443.0762,
+          96.41623
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "attached": false,
+        "parent": 0
+      },
+      {
+        "tick": 14737,
+        "raw": 131905,
+        "model_hash": 78404028,
+        "position": [
+          -719.3913,
+          443.0762,
+          96.41623
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "attached": false,
+        "parent": 0
+      },
+      {
+        "tick": 16901,
+        "raw": 131905,
+        "model_hash": 78404028,
+        "position": [
+          -719.3913,
+          443.0762,
+          96.41623
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "attached": false,
+        "parent": 0
+      },
+      {
+        "tick": 18152,
+        "raw": 131905,
+        "model_hash": 78404028,
+        "position": [
+          -719.3913,
+          443.0762,
+          96.41623
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "attached": false,
+        "parent": 0
+      },
+      {
+        "tick": 20672,
+        "raw": 131905,
+        "model_hash": 78404028,
+        "position": [
+          -719.3913,
+          443.0762,
+          96.41623
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "attached": false,
+        "parent": 0
+      }
+    ]
+  },
+  "attachment": [
+    {
+      "seq": 154,
+      "tick": 14663,
+      "op": "PROP_ATTACH",
+      "detail": "ped=69634 obj=88920 model=0x8D9AD9F0 req_bone=57005 sock_bone=28422 bone_idx=329 off=[-0.001,-0.068,-0.034] rot=[86.6,180.0,0.0] half=[0.034,0.033,0.109] pivot=[-0.000,0.001,0.109] r=0.034m len=0.218m",
+      "ok": true
+    }
+  ],
+  "runs": [
+    {
+      "report": "run01-report.json",
+      "sha256": "7d8e86fd13ce8739ab54d644eb39d3e6cc6d969ea030e53800afd19a78097c3b",
+      "requested": 420,
+      "retained": 419,
+      "tick_range": [
+        16912,
+        17330
+      ],
+      "sequence_range": [
+        2,
+        420
+      ],
+      "stopped": "limit",
+      "dropped": 1,
+      "stale": 0,
+      "gaps": 1,
+      "synchronized": 419,
+      "rig_samples": 0,
+      "solver_entry_contact": 0,
+      "stage1_wrist_clamped": 419,
+      "fault_deltas": {
+        "caught_seh": 0,
+        "hook_errors": 0,
+        "native_failures": 0
+      },
+      "solver_radial_offset_norm_mm": [
+        93.51397916378644,
+        166.89556715280958
+      ],
+      "box_clearance_mm": [
+        974.0365809709413,
+        1085.911420500262
+      ],
+      "nonpositive_box_samples": 0,
+      "collector_exit": 1,
+      "strict_exit": 1,
+      "diagnostic": {
+        "code": "E1212",
+        "severity": "error",
+        "path": "run01-report.json",
+        "message": "Incomplete collection: \"incomplete window (Some(Limit), 419 attempts, 0 failed, 0 stale, 1 dropped, 1 gaps)\""
+      }
+    },
+    {
+      "report": "run02-report.json",
+      "sha256": "c07bf4bf7f06ee19380a5db649b6f771bc8b87c9776eacc8b836ae38d0d39922",
+      "requested": 320,
+      "retained": 319,
+      "tick_range": [
+        18163,
+        18481
+      ],
+      "sequence_range": [
+        2,
+        320
+      ],
+      "stopped": "limit",
+      "dropped": 1,
+      "stale": 0,
+      "gaps": 1,
+      "synchronized": 319,
+      "rig_samples": 0,
+      "solver_entry_contact": 0,
+      "stage1_wrist_clamped": 319,
+      "fault_deltas": {
+        "caught_seh": 0,
+        "hook_errors": 0,
+        "native_failures": 0
+      },
+      "solver_radial_offset_norm_mm": [
+        84.00314942915276,
+        155.1750914989223
+      ],
+      "box_clearance_mm": [
+        960.1678996824123,
+        1078.6060322417077
+      ],
+      "nonpositive_box_samples": 0,
+      "collector_exit": 1,
+      "strict_exit": 1,
+      "diagnostic": {
+        "code": "E1212",
+        "severity": "error",
+        "path": "run02-report.json",
+        "message": "Incomplete collection: \"incomplete window (Some(Limit), 319 attempts, 0 failed, 0 stale, 1 dropped, 1 gaps)\""
+      }
+    },
+    {
+      "report": "run03-report.json",
+      "sha256": "aafa54525b8b6191ff3ed0bdf850ce62e0ddca9de54d67eb1d0c21a320c355d0",
+      "requested": 150,
+      "retained": 150,
+      "tick_range": [
+        20681,
+        20830
+      ],
+      "sequence_range": [
+        1,
+        150
+      ],
+      "stopped": "limit",
+      "dropped": 0,
+      "stale": 0,
+      "gaps": 0,
+      "synchronized": 150,
+      "rig_samples": 0,
+      "solver_entry_contact": 0,
+      "stage1_wrist_clamped": 150,
+      "fault_deltas": {
+        "caught_seh": 0,
+        "hook_errors": 0,
+        "native_failures": 0
+      },
+      "solver_radial_offset_norm_mm": [
+        98.59310939900227,
+        146.61396523778168
+      ],
+      "box_clearance_mm": [
+        960.5580508118493,
+        1072.5064179741587
+      ],
+      "nonpositive_box_samples": 0,
+      "collector_exit": 1,
+      "strict_exit": 1,
+      "diagnostic": {
+        "code": "E1212",
+        "severity": "error",
+        "path": "run03-report.json",
+        "message": "Incomplete collection: \"missing rig bindings or signatures\""
+      }
+    }
+  ],
+  "controls": {
+    "overlap": {
+      "exit": 1,
+      "ok": false,
+      "sha256": "2c5b8b604325046d21230ded065bd76421a93799a8a3cd12665d19a20049946c",
+      "diagnostics": [
+        {
+          "code": "E1212",
+          "severity": "error",
+          "path": "overlap.json",
+          "message": "Incomplete collection: \"missing rig bindings or signatures\""
+        }
+      ]
+    },
+    "drop": {
+      "exit": 1,
+      "ok": false,
+      "sha256": "afd505792b21066b46165d281f4e998763bbf070d758282e2fd28adf8c4c51f3",
+      "diagnostics": [
+        {
+          "code": "E1212",
+          "severity": "error",
+          "path": "drop.json",
+          "message": "Incomplete collection: \"missing rig bindings or signatures\""
+        }
+      ]
+    },
+    "stale": {
+      "exit": 1,
+      "ok": false,
+      "sha256": "54c704b6774936d19478aadfd3c5e526778a445acf04aa4c436f5a4edc3c17ec",
+      "diagnostics": [
+        {
+          "code": "E1212",
+          "severity": "error",
+          "path": "stale.json",
+          "message": "Incomplete collection: \"missing rig bindings or signatures\""
+        }
+      ]
+    }
+  },
+  "geometry_validator": [
+    "run01-report.json: Ok(())",
+    "run02-report.json: Ok(())",
+    "run03-report.json: Ok(())",
+    "overlap.json: Err(\"samples[0] touches or overlaps obstacle 131905\")",
+    "drop.json: Err(\"samples[75] requires consecutive ticks\")",
+    "stale.json: Err(\"samples[74] requires complete coverage and matching pose_tick, obstacle_scan_tick and tick\")"
+  ],
+  "historical_gen21": {
+    "gen21-strict": {
+      "exit": 1,
+      "sha256": "e447266a8e8bacd5bb06dce49a5c784d1b2df8692de1b1f55c66cba1d9e30ced",
+      "ok": false
+    },
+    "gen21-legacy": {
+      "exit": 0,
+      "sha256": "e447266a8e8bacd5bb06dce49a5c784d1b2df8692de1b1f55c66cba1d9e30ced",
+      "ok": true
+    }
+  },
+  "wrist": {
+    "bone": "SKEL_R_Hand",
+    "rotation": "local XYZW",
+    "default_xyzw": [
+      0,
+      0,
+      0,
+      1
+    ],
+    "counts": {
+      "side": 48,
+      "front": 48
+    },
+    "local_x_twist_deg": [
+      154.9999966000919,
+      155.00004266231645
+    ],
+    "within_0_001_deg_of_155": 96,
+    "nonzero_stage2_counter": 0
+  },
+  "cancel": {
+    "capture_id": 4,
+    "stopped": "requested",
+    "latest_seq": 18,
+    "dropped": 1,
+    "last_retained_tick": 28196,
+    "later_tick": 28219,
+    "later_seq": 18,
+    "new_rows": 0
+  },
+  "temporary_diagnostics": [
+    {
+      "generation": 2,
+      "core_sha256": "ec78adb33ec81baf2708b8866ff018e5a774a9122891d979ebac6d5b75c009bd",
+      "patch_sha256": "1623132ffc57c0ad739cb7c5cb1e17af5a0677708249e435884c7ea81b0aa6ac",
+      "target": {
+        "raw": 148289,
+        "gen": 1
+      },
+      "requested": 96,
+      "retained": 95,
+      "dropped": 1,
+      "stale": 0,
+      "tick_range": [
+        3149,
+        3243
+      ],
+      "marker_counts": {
+        "42": 95
+      },
+      "meaning": "Left ankle read succeeded, raycast_surface returned None"
+    },
+    {
+      "generation": 3,
+      "core_sha256": "bffb8d2bb634057651310342c081bdff0ec61a5f6d4d21822387bca3ce17bd3a",
+      "patch_sha256": "b83c10118ae6caf323cb287e1c256fe647d696058b6f9c6b361ab1747350b381",
+      "target": {
+        "raw": 262255,
+        "gen": 1
+      },
+      "requested": 96,
+      "retained": 96,
+      "dropped": 0,
+      "stale": 0,
+      "tick_range": [
+        5265,
+        5360
+      ],
+      "marker_counts": {
+        "61": 96
+      },
+      "meaning": "Surface probe start returned Some with zero handle before result lookup"
+    }
+  ],
+  "scene_stops": [
+    {
+      "generation": 1,
+      "status_tick": 29057,
+      "single_player_safe": true,
+      "active_scenes": 0,
+      "teardown": [
+        {
+          "seq": 262,
+          "tick": 28967,
+          "op": "PROP_DETACH",
+          "detail": "ped=69634 obj=88920 model=0x8D9AD9F0 sock_bone=28422",
+          "ok": true
+        },
+        {
+          "seq": 264,
+          "tick": 28967,
+          "op": "AI_RELEASE",
+          "detail": "ped=148289 mission=true resume=wander_in_area",
+          "ok": true
+        }
+      ]
+    },
+    {
+      "generation": 2,
+      "status_tick": 16182,
+      "single_player_safe": true,
+      "active_scenes": 0,
+      "teardown": [
+        {
+          "seq": 97,
+          "tick": 16060,
+          "op": "PROP_DETACH",
+          "detail": "ped=69634 obj=95273 model=0x8D9AD9F0 sock_bone=28422",
+          "ok": true
+        },
+        {
+          "seq": 99,
+          "tick": 16060,
+          "op": "AI_RELEASE",
+          "detail": "ped=148289 mission=true resume=wander_in_area",
+          "ok": true
+        }
+      ]
+    },
+    {
+      "generation": 3,
+      "status_tick": 6628,
+      "single_player_safe": true,
+      "active_scenes": 0,
+      "teardown": [
+        {
+          "seq": 59,
+          "tick": 6512,
+          "op": "PROP_DETACH",
+          "detail": "ped=69634 obj=358915 model=0x8D9AD9F0 sock_bone=28422",
+          "ok": true
+        },
+        {
+          "seq": 62,
+          "tick": 6512,
+          "op": "AI_RELEASE",
+          "detail": "ped=262255 mission=true resume=wander_in_area",
+          "ok": true
+        }
+      ]
+    }
+  ],
+  "cleanup": {
+    "process_exited": true,
+    "deployment_hashes_matched": 9,
+    "staged_diagnostic_dlls_archived": 2,
+    "temporary_installation_removed": true,
+    "previous_safe_mode_restored": true
+  }
+}
