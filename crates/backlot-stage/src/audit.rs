@@ -1,3 +1,5 @@
+mod release;
+
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::PathBuf,
@@ -219,6 +221,12 @@ pub struct FlaggedTick {
 /// Full 3D snapshot captured at a flagged or sampled simulation tick for Studio / `--render-sheet`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AuditKeyFrame {
+    #[cfg(test)]
+    #[serde(skip)]
+    effector_weights: BTreeMap<(EntityHandle, u16), f32>,
+    #[cfg(test)]
+    #[serde(skip)]
+    judged_gaps_mm: BTreeMap<(EntityHandle, u16), f32>,
     pub tick: TickId,
     pub time_sec: f32,
     pub node_id: String,
@@ -291,6 +299,9 @@ pub struct AuditSceneResult {
     /// This models offline layer composition only.
     #[serde(default)]
     pub canonical_pelvis: bool,
+    /// Preview clearance correction on the recomposed offline Stage 1 arm.
+    #[serde(default)]
+    pub blend_clearance: bool,
 }
 
 /// Top-level biomechanical & collision audit report across a pack set.
@@ -311,6 +322,9 @@ pub struct AuditReport {
     /// This models offline layer composition only.
     #[serde(default)]
     pub canonical_pelvis: bool,
+    /// Preview clearance correction on the recomposed offline Stage 1 arm.
+    #[serde(default)]
+    pub blend_clearance: bool,
 }
 
 /// Configuration for [`audit_scene`] and [`audit_pack_set`].
@@ -342,6 +356,9 @@ pub struct AuditConfig {
     /// This models offline layer composition only.
     #[serde(default)]
     pub canonical_pelvis: bool,
+    /// Preview clearance correction on the recomposed offline Stage 1 arm.
+    #[serde(default)]
+    pub blend_clearance: bool,
 }
 
 impl Default for AuditConfig {
@@ -358,6 +375,7 @@ impl Default for AuditConfig {
             pack_base_dirs: BTreeMap::new(),
             stage1_ik_layer: false,
             canonical_pelvis: false,
+            blend_clearance: false,
         }
     }
 }
@@ -1165,6 +1183,7 @@ fn audit_single_pair(
     }
     let mut ticks_simulated = 0u64;
     let mut entered_playing = false;
+    let mut releases = release::Releases::default();
 
     for tick in 1..=total_ticks {
         ticks_simulated = tick;
@@ -1366,8 +1385,36 @@ fn audit_single_pair(
         let mut tick_max_ground = 0.0f32;
         let mut tick_max_ik_err = 0.0f32;
         let mut tick_peak_contact = 0.0f32;
+        #[cfg(test)]
+        let mut judged_gaps_mm = BTreeMap::new();
 
-        for role_name in &role_order {
+        let expected_contacts = build_expected_contacts(
+            node_spec,
+            &snapshot,
+            pack_id,
+            &active_windows,
+            profile,
+            &role_order,
+            &active_ik,
+            &role_handles,
+            config.budgets.max_expected_contact_squish_mm,
+        );
+
+        // The preview needs a same-tick partner chest even when the giver is
+        // evaluated first. Only precompute targets of active probe contacts.
+        let preview = config.stage1_ik_layer && config.blend_clearance;
+        let mut partners = BTreeMap::new();
+        let terminal = node_spec.filter(|n| preview && !n.looping
+            && !scene.edges.iter().any(|edge| edge.from == n.id));
+        releases.advance(tick);
+        let targets = role_order.iter().filter(|role| {
+            preview && probe_grips.iter().any(|((_, target, ..), grip)| {
+                role_handles.get(*role) == Some(target) && grip.last_hand_entry_clearance_m.is_finite()
+            })
+        });
+        for (role_name, prepass) in targets.map(|r| (r, true))
+            .chain(role_order.iter().map(|r| (r, false)))
+        {
             let Some(&actor_h) = role_handles.get(role_name) else {
                 continue;
             };
@@ -1405,31 +1452,70 @@ fn audit_single_pair(
                 .map(|m| m.values().copied().collect())
                 .unwrap_or_default();
 
-            let mut pose = evaluate_pose_layer_stack_into(
-                &mut pose_scratch,
-                &PoseLayerStackInput {
-                    role: role_name,
-                    actor: actor_h,
-                    root: actor_snap.root,
-                    skel,
-                    posture,
-                    base_layers: &base_layers,
-                    pre_expr_ik_layer: pre_expr_layer,
-                    additive_layers: &additive_layers,
-                    pelvis_offset_m: pelvis_off,
-                    ik_pins: &pins,
-                    effectors: &effectors,
-                    reactive_layers: &[],
-                    facial_state: FacialArbitrationState::default(),
-                    facial_layers: &[],
-                },
-            );
+            let mut input = PoseLayerStackInput {
+                role: role_name,
+                actor: actor_h,
+                root: actor_snap.root,
+                skel,
+                posture,
+                base_layers: &base_layers,
+                pre_expr_ik_layer: pre_expr_layer,
+                additive_layers: &additive_layers,
+                pelvis_offset_m: pelvis_off,
+                ik_pins: &pins,
+                effectors: &effectors,
+                reactive_layers: &[],
+                facial_state: FacialArbitrationState::default(),
+                facial_layers: &[],
+            };
+            if prepass {
+                let pose = evaluate_pose_layer_stack_into(&mut pose_scratch, &input);
+                partners.insert(actor_h, ActorBodyVolume::from_rig_pose(&pose, skel));
+                continue;
+            }
+            // A single unambiguous, measured grasp can opt in. Keep the
+            // correction local to this frame and judge it through normal FK.
+            let mut plans = probe_grips.iter().filter(|(key, grip)| {
+                key.0 == actor_h && (grip.last_hand_entry_clearance_m.is_finite()
+                    || releases.returning(*key, grip.source_bone_id))
+            });
+            let plan = match (preview, plans.next(), plans.next()) {
+                (true, Some((key, grip)), None) if role_handles.values().any(|h| *h == key.1) => {
+                    Some((*key, grip))
+                }
+                _ => None,
+            };
+            let corrected = plan.and_then(|(key, grip)| {
+                crate::blend_clearance::refine_blended_arm(
+                    &input, grip.source_bone_id, partners.get(&key.1)?, &expected_contacts, Some(grip),
+                )
+            });
+            if let Some(layer) = &corrected {
+                input.pre_expr_ik_layer = Some(layer);
+            }
+            let mut pose = evaluate_pose_layer_stack_into(&mut pose_scratch, &input);
+            if let (Some(node), Some((key, grip))) = (terminal, plan) {
+                if let Some(delta) = releases.correction(
+                    key, grip.source_bone_id, node, node_elapsed, &input, &pose,
+                ) {
+                    let mut layers = additive_layers.clone();
+                    layers.push(delta);
+                    pose = evaluate_pose_layer_stack_into(
+                        &mut pose_scratch,
+                        &PoseLayerStackInput {
+                            additive_layers: &layers,
+                            facial_state: input.facial_state.clone(),
+                            ..input
+                        },
+                    );
+                }
+            }
             // Pole flips on limbs the island solver drove: the elbow / knee bend plane reversing
             // between consecutive poses (same node and posture, both clearly bent).
             let continuous = prev_poses.get(&actor_h).is_some_and(|(nid, p, _, _)| {
                 *nid == node_id && *p == posture
             });
-            let root_rot_inv = actor_snap.root.rotation_quat().normalize().conjugate();
+            let root_rot_inv = input.root.rotation_quat().normalize().conjugate();
             for pin in &mut pose.ik_pins_applied {
                 if !pin.pre_expr_ik {
                     continue;
@@ -1501,6 +1587,8 @@ fn audit_single_pair(
                     grip.clearance_for_hand_pose(hand_tf.position_vec3(), hand_tf.rotation_quat())
                 {
                     let c_mm = c * 1000.0;
+                    #[cfg(test)]
+                    judged_gaps_mm.insert((actor_h, grip.source_bone_id), c_mm);
                     min_hand_entry_clearance_mm =
                         Some(min_hand_entry_clearance_mm.map_or(c_mm, |m: f32| m.min(c_mm)));
                 }
@@ -1614,17 +1702,6 @@ fn audit_single_pair(
         prev_root_warped = root_warped_this_tick;
 
         // Pairwise body-volume penetrations and hovering pinned hands.
-        let expected_contacts = build_expected_contacts(
-            node_spec,
-            &snapshot,
-            pack_id,
-            &active_windows,
-            profile,
-            &role_order,
-            &active_ik,
-            &role_handles,
-            config.budgets.max_expected_contact_squish_mm,
-        );
         let mut tick_penetrations: Vec<PenetrationSample> = Vec::new();
         for i in 0..volumes.len() {
             for j in (i + 1)..volumes.len() {
@@ -1704,6 +1781,15 @@ fn audit_single_pair(
 
         if config.capture_keyframes {
             let make_kf = |reason: &str| AuditKeyFrame {
+                #[cfg(test)]
+                effector_weights: active_effectors
+                    .iter()
+                    .flat_map(|(&actor, targets)| {
+                        targets.iter().map(move |(&id, e)| ((actor, id), e.position_weight))
+                    })
+                    .collect(),
+                #[cfg(test)]
+                judged_gaps_mm: judged_gaps_mm.clone(),
                 tick,
                 time_sec: snap.sim_time_sec as f32,
                 node_id: node_id.clone(),
@@ -2006,6 +2092,7 @@ pub fn audit_scene(
         pairs,
         stage1_ik_layer: config.stage1_ik_layer,
         canonical_pelvis: config.stage1_ik_layer && config.canonical_pelvis,
+        blend_clearance: config.stage1_ik_layer && config.blend_clearance,
     }
 }
 
@@ -2373,6 +2460,7 @@ pub fn audit_pack_set(
         scenes,
         stage1_ik_layer: config.stage1_ik_layer,
         canonical_pelvis: config.stage1_ik_layer && config.canonical_pelvis,
+        blend_clearance: config.stage1_ik_layer && config.blend_clearance,
     }
 }
 
@@ -3609,3 +3697,6 @@ duration_sec = 1.0
         );
     }
 }
+
+#[cfg(test)]
+mod release_tests;

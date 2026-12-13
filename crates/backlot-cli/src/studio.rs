@@ -3347,6 +3347,7 @@ pub fn handle_audit_api(pack_path: &Path, req: AuditRequest) -> Result<AuditRepo
             scenes: vec![scene_res],
             stage1_ik_layer: config.stage1_ik_layer,
             canonical_pelvis: config.canonical_pelvis,
+            blend_clearance: config.blend_clearance,
         });
     }
 

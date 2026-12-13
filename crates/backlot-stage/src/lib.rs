@@ -7,6 +7,8 @@ pub mod anim_layer;
 pub mod audit;
 pub mod auto_transition;
 pub mod bclip;
+#[cfg(any(test, feature = "mock"))]
+pub mod blend_clearance;
 pub mod body_mesh;
 pub mod body_profile;
 pub mod body_proxy;

@@ -64,6 +64,19 @@ Original key poses keep their exact values, and looping clips smooth cleanly acr
   ```
 
   Both runs may exit with failed gates. Compare ground penetration, IK error, hand clearance and unintended collisions separately. The `canonical_pelvis` field marks the selected mode in the report and each scene. It does not guarantee that every pin used a clip translation. Missing or ambiguous tracks, overlapping root writers and unsupported root transforms retain the measured anchor. This experiment covers a single non-additive pelvis writer. It cannot establish the native game's pose before blending or verify live foot contact.
+- **Preview hand clearance during blending** with `--stage1-ik --blend-clearance`. You can also include `--canonical-pelvis`. Run the same command without `--blend-clearance` and save a separate baseline report.
+
+  ```sh
+  backlot-cli audit showcase/phase1-pocs/tonic-care/packs/backlot.poc.tonic-care --scene tonic_care_feed --matrix full --stage1-ik --canonical-pelvis --blend-clearance --out-report preview.json
+  ```
+
+  The preview handles one measured `AlignNormal` grasp per giver. It tests the blended hand capsule against the recipient’s chest and the hand surface against the entry plane. On approach it tapers the shoulder correction near first contact and eases the hand into the grip. The shoulder adjustment is limited to about eight degrees and preserves authored weights, expected contacts and local wrist roll. Ambiguous plans and unsupported effectors keep the original layer.
+
+  **To check withdrawal**, copy the entire tonic-care pack to a separate directory, set `looping = false` on `tonic_feed_loop` in the copy, and repeat both commands on that copy. Keep the authored fade durations. The original loop holds contact throughout the audit, so a passing loop alone cannot establish a clean release.
+
+  For a standing actor facing a partner on a terminal node, the preview can guide the elbow back before lowering the hand. This uses an extra additive arm layer during the fade, after the grip has been seated and its weight is falling. It assumes one contributing base clip and a return to standing rest. Check other rest poses, overlapping arm animations, short fades and scene transitions separately. An aborted scene uses the runner’s teardown path.
+
+  The report and each scene record the requested mode in `blend_clearance`. Compare unexpected overlap, hand clearance and tracking across the same pairs. A missing clearance measurement leaves that contact unverified. This offline-only preview uses body proxies and cannot verify rendered surfaces or live game behavior.
 - **Available `ik-probe --preset` values:** `6ft5-to-5ft0`, `5ft0-to-6ft5`, `avg-to-avg`, `skinny-to-heavy`, `heavy-to-skinny`, `muscular-to-skinny`.
 
 ### Per-Pack Quarantine vs. Strict `backlot-cli lint`
