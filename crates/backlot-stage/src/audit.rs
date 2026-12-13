@@ -1,3 +1,5 @@
+mod release;
+
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::PathBuf,
@@ -219,6 +221,12 @@ pub struct FlaggedTick {
 /// Full 3D snapshot captured at a flagged or sampled simulation tick for Studio / `--render-sheet`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AuditKeyFrame {
+    #[cfg(test)]
+    #[serde(skip)]
+    effector_weights: BTreeMap<(EntityHandle, u16), f32>,
+    #[cfg(test)]
+    #[serde(skip)]
+    judged_gaps_mm: BTreeMap<(EntityHandle, u16), f32>,
     pub tick: TickId,
     pub time_sec: f32,
     pub node_id: String,
@@ -1175,6 +1183,7 @@ fn audit_single_pair(
     }
     let mut ticks_simulated = 0u64;
     let mut entered_playing = false;
+    let mut releases = release::Releases::default();
 
     for tick in 1..=total_ticks {
         ticks_simulated = tick;
@@ -1376,6 +1385,8 @@ fn audit_single_pair(
         let mut tick_max_ground = 0.0f32;
         let mut tick_max_ik_err = 0.0f32;
         let mut tick_peak_contact = 0.0f32;
+        #[cfg(test)]
+        let mut judged_gaps_mm = BTreeMap::new();
 
         let expected_contacts = build_expected_contacts(
             node_spec,
@@ -1393,6 +1404,9 @@ fn audit_single_pair(
         // evaluated first. Only precompute targets of active probe contacts.
         let preview = config.stage1_ik_layer && config.blend_clearance;
         let mut partners = BTreeMap::new();
+        let terminal = node_spec.filter(|n| preview && !n.looping
+            && !scene.edges.iter().any(|edge| edge.from == n.id));
+        releases.advance(tick);
         let targets = role_order.iter().filter(|role| {
             preview && probe_grips.iter().any(|((_, target, ..), grip)| {
                 role_handles.get(*role) == Some(target) && grip.last_hand_entry_clearance_m.is_finite()
@@ -1461,21 +1475,41 @@ fn audit_single_pair(
             }
             // A single unambiguous, measured grasp can opt in. Keep the
             // correction local to this frame and judge it through normal FK.
-            let mut plans = probe_grips.iter().filter(|((src, ..), grip)| {
-                *src == actor_h && grip.last_hand_entry_clearance_m.is_finite()
+            let mut plans = probe_grips.iter().filter(|(key, grip)| {
+                key.0 == actor_h && (grip.last_hand_entry_clearance_m.is_finite()
+                    || releases.returning(*key, grip.source_bone_id))
             });
-            let corrected = match (preview, plans.next(), plans.next()) {
-                (true, Some(((_, target, ..), grip)), None) => partners.get(target).and_then(|partner| {
-                    crate::blend_clearance::refine_blended_arm(
-                        &input, grip.source_bone_id, partner, &expected_contacts, Some(grip),
-                    )
-                }),
+            let plan = match (preview, plans.next(), plans.next()) {
+                (true, Some((key, grip)), None) if role_handles.values().any(|h| *h == key.1) => {
+                    Some((*key, grip))
+                }
                 _ => None,
             };
+            let corrected = plan.and_then(|(key, grip)| {
+                crate::blend_clearance::refine_blended_arm(
+                    &input, grip.source_bone_id, partners.get(&key.1)?, &expected_contacts, Some(grip),
+                )
+            });
             if let Some(layer) = &corrected {
                 input.pre_expr_ik_layer = Some(layer);
             }
             let mut pose = evaluate_pose_layer_stack_into(&mut pose_scratch, &input);
+            if let (Some(node), Some((key, grip))) = (terminal, plan) {
+                if let Some(delta) = releases.correction(
+                    key, grip.source_bone_id, node, node_elapsed, &input, &pose,
+                ) {
+                    let mut layers = additive_layers.clone();
+                    layers.push(delta);
+                    pose = evaluate_pose_layer_stack_into(
+                        &mut pose_scratch,
+                        &PoseLayerStackInput {
+                            additive_layers: &layers,
+                            facial_state: input.facial_state.clone(),
+                            ..input
+                        },
+                    );
+                }
+            }
             // Pole flips on limbs the island solver drove: the elbow / knee bend plane reversing
             // between consecutive poses (same node and posture, both clearly bent).
             let continuous = prev_poses.get(&actor_h).is_some_and(|(nid, p, _, _)| {
@@ -1553,6 +1587,8 @@ fn audit_single_pair(
                     grip.clearance_for_hand_pose(hand_tf.position_vec3(), hand_tf.rotation_quat())
                 {
                     let c_mm = c * 1000.0;
+                    #[cfg(test)]
+                    judged_gaps_mm.insert((actor_h, grip.source_bone_id), c_mm);
                     min_hand_entry_clearance_mm =
                         Some(min_hand_entry_clearance_mm.map_or(c_mm, |m: f32| m.min(c_mm)));
                 }
@@ -1745,6 +1781,15 @@ fn audit_single_pair(
 
         if config.capture_keyframes {
             let make_kf = |reason: &str| AuditKeyFrame {
+                #[cfg(test)]
+                effector_weights: active_effectors
+                    .iter()
+                    .flat_map(|(&actor, targets)| {
+                        targets.iter().map(move |(&id, e)| ((actor, id), e.position_weight))
+                    })
+                    .collect(),
+                #[cfg(test)]
+                judged_gaps_mm: judged_gaps_mm.clone(),
                 tick,
                 time_sec: snap.sim_time_sec as f32,
                 node_id: node_id.clone(),
@@ -3470,57 +3515,6 @@ contact_rules = [
     }
 
     #[test]
-    fn blend_preview_preserves_tonic_grip_on_both_extreme_reaches() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../showcase/phase1-pocs/tonic-care/packs/backlot.poc.tonic-care");
-        let pack = parse_manifest_toml(&std::fs::read_to_string(dir.join("manifest.toml")).unwrap())
-            .unwrap();
-        let scene = pack.scenes.iter().find(|s| s.id == "tonic_care_feed").unwrap();
-        let mut clips = BclipLibrary::new();
-        let loaded = clips.load_dir_for_pack(
-            &pack.pack.id,
-            &dir,
-            pack.assets.clips_dir.as_deref().unwrap_or("clips"),
-        ).unwrap();
-        assert!(loaded >= 2);
-        let builds = canonical_audit_builds();
-        let config = AuditConfig {
-            stage1_ik_layer: true,
-            canonical_pelvis: true,
-            blend_clearance: true,
-            sample_stride_ticks: 1,
-            ..AuditConfig::default()
-        };
-        // The fast matrix omits the muscular recipient. Exercise both original failures.
-        for receiver in [&builds[2], &builds[4]] {
-            let pair = audit_single_pair(
-                std::slice::from_ref(&pack),
-                &pack.pack.id,
-                scene,
-                resolve_scene_profile(scene, config.profile),
-                Some(&clips),
-                &builds[0],
-                Some(receiver),
-                &config,
-            );
-            assert!(pair.passed, "{}: {:?}", receiver.label, pair.issues);
-            assert!(pair.min_hand_to_entry_clearance_mm.is_some_and(|gap| gap >= 0.0));
-            // Check the transition into the grip. A step at the tracking gate
-            // previously moved the wrist 46 mm in one tick without failing ROM.
-            let wrists: Vec<_> = pair.keyframes.iter()
-                .filter(|frame| (78..=92).contains(&frame.tick))
-                .map(|frame| {
-                    let giver = frame.poses.iter().find(|p| p.role == scene.roles[0].slot).unwrap();
-                    bone_pos(&giver.bones, SKEL_R_HAND).unwrap()
-                }).collect();
-            assert_eq!(wrists.len(), 15);
-            for step in wrists.windows(2) {
-                assert!(step[0].distance(step[1]) < 0.030, "{}: wrist jump", receiver.label);
-            }
-        }
-    }
-
-    #[test]
     fn showcase_tonic_care_and_corridor_qa_audit_clean_across_5ft0_to_6ft5_builds() {
         let tonic = parse_manifest_toml(include_str!(
             "../../../showcase/phase1-pocs/tonic-care/packs/backlot.poc.tonic-care/manifest.toml"
@@ -3703,3 +3697,6 @@ duration_sec = 1.0
         );
     }
 }
+
+#[cfg(test)]
+mod release_tests;

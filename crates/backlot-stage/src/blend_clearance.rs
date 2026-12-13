@@ -3,7 +3,7 @@
 //! alters the authored weights, or feeds a result back into the runner.
 use crate::{
     body_proxy::{capsule_vs_ellipsoid, find_expected_contact, ActorBodyVolume, ExpectedContact},
-    grip_clearance::{ProbeGripClearance, ENTRY_LATERAL_EXTENT_M},
+    grip_clearance::ProbeGripClearance,
     ik::EffectorAlignMode,
     pose_eval::{
         evaluate_pose_layer_stack_into, PoseEvalScratch, PoseLayerStackInput, PoseOverrideLayer,
@@ -81,8 +81,11 @@ pub fn refine_blended_arm(
     let mut scratch = PoseEvalScratch::default();
     let mut trial = layer.clone();
     let mut evaluate = |delta: Vec3| -> Option<Sample> {
-        trial.overrides[joint].local_rotation =
-            Some((Quat::from_scaled_axis(delta) * q0).normalize().to_array());
+        trial.overrides[joint].local_rotation = Some(if delta == Vec3::ZERO {
+            q0.to_array()
+        } else {
+            (Quat::from_scaled_axis(delta) * q0).normalize().to_array()
+        });
         let pose = evaluate_pose_layer_stack_into(
             &mut scratch,
             &PoseLayerStackInput {
@@ -112,14 +115,36 @@ pub fn refine_blended_arm(
     let mut offset = Vec3::ZERO;
     let mut current = initial;
     let protect_grip = initial.entry.is_some();
-    // Ease in over the last part of the approach. Switching the correction
-    // on at an audit weight would make the wrist jump in a single frame.
-    // Use the physical entry region as a scale, independently of audit gates.
-    // Far from the target, permit a fraction of the remaining reach
-    // error. Tighten the bound continuously as the grip comes into place.
-    // This also avoids pulling a still-distant hand abruptly to the plane.
-    let residual_reach = (initial.miss - 0.60 * ENTRY_LATERAL_EXTENT_M).max(0.0);
-    let entry_goal = SURFACE_MARGIN_M - 0.75 * residual_reach;
+    // Smoothstep has zero slope at both ends. Fade in the entry correction
+    // over the last part of the reach, independent of the audit weight gate.
+    let ease = |t: f32| {
+        let t = t.clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    // A rounded hinge spreads the transition from free approach to
+    // a seated grip across 22 mm of travel. Soften the onset of the
+    // correction as well, without moving an already-clear hand.
+    const TRANSITION_M: f32 = 0.022;
+    const SEATED_REACH_M: f32 = 0.055;
+    const ONSET_M: f32 = 0.015;
+    let x = (initial.miss - SEATED_REACH_M).max(0.0);
+    let h = x.min(TRANSITION_M);
+    let residual = 0.90 * (x - h + h * h / (2.0 * TRANSITION_M));
+    let entry_goal = initial.entry.map_or(0.0, |gap| {
+        let depth = SURFACE_MARGIN_M - gap;
+        let radius = ONSET_M.min(depth);
+        let need = depth - residual;
+        let correction = if need.abs() >= radius {
+            need.max(0.0)
+        } else {
+            (need + radius).powi(2) / (4.0 * radius)
+        };
+        gap + correction
+    });
+    // At a grazing contact the clearance gradient can be nearly tangent
+    // to the swing. Bound the angular correction by the initial depth so
+    // a tiny overlap can't demand the entire rotation in one frame.
+    let chest_cap = MAX_SWING_RAD * ease(-initial.chest / 0.021);
     // The offline preview can afford up to 13 stack evaluations. Limit the
     // change in the unblended local rotation to about eight degrees.
     const MAX_SWING_RAD: f32 = 0.14;
@@ -150,7 +175,8 @@ pub fn refine_blended_arm(
         }
         let goal = if chest { SURFACE_MARGIN_M } else { entry_goal };
         let step = gradient * ((goal - gap) / gradient.length_squared().max(1e-6));
-        let proposal = (offset + step).clamp_length_max(MAX_SWING_RAD);
+        let cap = if chest { chest_cap } else { MAX_SWING_RAD };
+        let proposal = (offset + step).clamp_length_max(cap);
         let candidate = evaluate(proposal)?;
         if distance(candidate)? <= gap
             || (initial.entry.is_some() && candidate.entry.is_none())
