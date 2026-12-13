@@ -1782,7 +1782,7 @@ pub fn apply_contact_rules_to_expected(
     }
 }
 
-fn find_expected_contact<'a>(
+pub(crate) fn find_expected_contact<'a>(
     expected_contacts: &'a [ExpectedContact],
     role_a: &str,
     part_a: &str,

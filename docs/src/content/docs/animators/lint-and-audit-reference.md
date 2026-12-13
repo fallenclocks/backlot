@@ -64,6 +64,15 @@ Original key poses keep their exact values, and looping clips smooth cleanly acr
   ```
 
   Both runs may exit with failed gates. Compare ground penetration, IK error, hand clearance and unintended collisions separately. The `canonical_pelvis` field marks the selected mode in the report and each scene. It does not guarantee that every pin used a clip translation. Missing or ambiguous tracks, overlapping root writers and unsupported root transforms retain the measured anchor. This experiment covers a single non-additive pelvis writer. It cannot establish the native game's pose before blending or verify live foot contact.
+- **Preview hand clearance during blending** with `--stage1-ik --blend-clearance`. You can also include `--canonical-pelvis`. Run the same command without `--blend-clearance` and save a separate baseline report.
+
+  ```sh
+  backlot-cli audit showcase/phase1-pocs/tonic-care/packs/backlot.poc.tonic-care --scene tonic_care_feed --matrix full --stage1-ik --canonical-pelvis --blend-clearance --out-report preview.json
+  ```
+
+  The preview handles one measured `AlignNormal` grasp per giver. It tests the blended hand capsule against the recipient’s chest and the hand surface against the entry plane. It adjusts the upper-arm rotation by up to eight degrees, preserving authored weights, expected contacts and local wrist roll. Ambiguous plans and unsupported effectors keep the original layer.
+
+  The report and each scene record the requested mode in `blend_clearance`. Compare unexpected overlap, hand clearance and tracking across the same pairs. A missing clearance measurement leaves that contact unverified. This offline-only preview uses body proxies and cannot verify rendered surfaces or live game behavior.
 - **Available `ik-probe --preset` values:** `6ft5-to-5ft0`, `5ft0-to-6ft5`, `avg-to-avg`, `skinny-to-heavy`, `heavy-to-skinny`, `muscular-to-skinny`.
 
 ### Per-Pack Quarantine vs. Strict `backlot-cli lint`
