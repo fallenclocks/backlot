@@ -3307,6 +3307,7 @@ impl MockBridge {
         others: impl Iterator<Item = &'a ActorSnapshot>,
         vehicles: impl Iterator<Item = &'a VehicleSnapshot>,
     ) {
+        wp.obstacle_scan_tick = None;
         wp.obstacles.clear();
         wp.affordances.clear();
         wp.actor_dimensions.clear();
@@ -4191,8 +4192,12 @@ mod tests {
         let via_snapshot = snap.world_perception.clone();
         assert!(via_snapshot.actor_terrain[0].avg_normal[1] < -0.1);
 
-        let mut out = WorldPerceptionSnapshot::default();
+        let mut out = WorldPerceptionSnapshot {
+            obstacle_scan_tick: Some(9),
+            ..Default::default()
+        };
         bridge.capture_world_perception(9, &snap.actors, &mut out);
+        assert_eq!(out.obstacle_scan_tick, None);
         assert_eq!(out, via_snapshot);
 
         bridge.set_world_perception_enabled(false);
