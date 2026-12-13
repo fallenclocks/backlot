@@ -1204,6 +1204,13 @@ pub struct GroundingSolution {
     pub alpha_r: f32,
     pub left_anti_clip_pushback_m: f32,
     pub right_anti_clip_pushback_m: f32,
+    /// `(target_world, pole_world)` for each foot regardless of weight: the latched plant while
+    /// latched, otherwise the animated (pre-IK) foot with the anti-clip floor applied. Lets the
+    /// caller hold a planted foot against hip motion while the foot-lock curve is still gated.
+    pub left_foot_hold: ([f32; 3], [f32; 3]),
+    pub right_foot_hold: ([f32; 3], [f32; 3]),
+    /// Smoothed `[0, 1]` posture foot-lock eligibility applied to this tick's alphas.
+    pub posture_foot_lock_eligibility: f32,
 }
 
 /// Stateful anti-clip hold/release filter preventing 1-frame post-IK readback bang-bang
@@ -1702,6 +1709,9 @@ impl ActorGroundingState {
             alpha_r,
             left_anti_clip_pushback_m: push_l,
             right_anti_clip_pushback_m: push_r,
+            left_foot_hold: (target_l.to_array(), left_pole),
+            right_foot_hold: (target_r.to_array(), right_pole),
+            posture_foot_lock_eligibility: elig_blend,
         }
     }
 }
@@ -2196,6 +2206,70 @@ fn obstacle_horizontal_signed_dist(
     Some(dist)
 }
 
+/// Deepest horizontal penetration (m) of the fixed paired placement `pos_a` / `pos_b` into any
+/// obstacle `include` accepts: both actor cylinders at `actor_radius_m` plus three thin corridor
+/// samples between them, over the same vertical band as
+/// [`solve_obstacle_free_paired_staging_on_ground`]. `0.0` means the placement is clear. Unlike
+/// the solver this never proposes another placement: it is a verdict on the one given.
+pub fn paired_placement_max_penetration_m(
+    pos_a: Vec3,
+    pos_b: Vec3,
+    actor_radius_m: f32,
+    obstacles: &[WorldObstacle],
+    include: impl Fn(&WorldObstacle) -> bool,
+) -> f32 {
+    if !pos_a.is_finite() || !pos_b.is_finite() {
+        return 0.0;
+    }
+    let radius = if actor_radius_m.is_finite() {
+        actor_radius_m.clamp(0.10, 0.75)
+    } else {
+        0.30
+    };
+    let z_lo = pos_a.z.min(pos_b.z) + 0.05;
+    let z_hi = pos_a.z.max(pos_b.z) + 1.80;
+    let samples = [
+        (pos_a, radius),
+        (pos_b, radius),
+        (pos_a.lerp(pos_b, 0.25), radius * 0.35),
+        (pos_a.lerp(pos_b, 0.50), radius * 0.35),
+        (pos_a.lerp(pos_b, 0.75), radius * 0.35),
+    ];
+    let mut max_pen = 0.0f32;
+    for obs in obstacles.iter().filter(|o| include(o)) {
+        for (pt, r_req) in samples {
+            if let Some(sdist) = obstacle_horizontal_signed_dist(obs, pt, z_lo, z_hi) {
+                let pen = r_req - sdist;
+                if pen.is_finite() && pen > max_pen {
+                    max_pen = pen;
+                }
+            }
+        }
+    }
+    max_pen
+}
+
+/// Smallest horizontal clearance (m) from `pos` to any obstacle `include` accepts over an
+/// actor-height band above `pos` (`10.0` when none overlaps).
+pub fn horizontal_clearance_filtered_m(
+    pos: Vec3,
+    obstacles: &[WorldObstacle],
+    include: impl Fn(&WorldObstacle) -> bool,
+) -> f32 {
+    let mut min_d = 10.0f32;
+    if !pos.is_finite() {
+        return min_d;
+    }
+    for obs in obstacles.iter().filter(|o| include(o)) {
+        if let Some(d) = obstacle_horizontal_signed_dist(obs, pos, pos.z + 0.08, pos.z + 1.80) {
+            if d.is_finite() {
+                min_d = min_d.min(d);
+            }
+        }
+    }
+    min_d
+}
+
 /// Shortest signed angular difference `(a - b)` wrapped into `[-PI, PI]`.
 fn shortest_angle_diff_rad(a: f32, b: f32) -> f32 {
     let mut d = (a - b) % std::f32::consts::TAU;
@@ -2265,6 +2339,33 @@ pub fn solve_obstacle_free_paired_staging_with_ignore(
     perception: &WorldPerceptionSnapshot,
     ignore_entity: Option<EntityHandle>,
 ) -> StagedPairPlacement {
+    solve_obstacle_free_paired_staging_on_ground(
+        anchor_pos,
+        preferred_yaw_rad,
+        separation_m,
+        actor_radius_m,
+        perception,
+        ignore_entity,
+        None,
+    )
+}
+
+/// Obstacle-free paired staging solver with an explicit staging-site ground normal.
+///
+/// `perception.actor_terrain` holds one entry per *perceived* actor, which includes bystanders
+/// that are not part of the scene being staged. Callers that know which actors they are staging
+/// pass the normal of the ground under those actors as `site_ground_normal`, so a bystander on a
+/// nearby bank or staircase cannot tilt the staging plane or trigger contour alignment. `None`
+/// keeps the legacy behaviour (average over every perceived actor).
+pub fn solve_obstacle_free_paired_staging_on_ground(
+    anchor_pos: Vec3,
+    preferred_yaw_rad: f32,
+    separation_m: f32,
+    actor_radius_m: f32,
+    perception: &WorldPerceptionSnapshot,
+    ignore_entity: Option<EntityHandle>,
+    site_ground_normal: Option<Vec3>,
+) -> StagedPairPlacement {
     let base_anchor = if anchor_pos.is_finite() {
         anchor_pos
     } else {
@@ -2286,16 +2387,21 @@ pub fn solve_obstacle_free_paired_staging_with_ignore(
         0.30
     };
 
-    // Representative terrain normal from perceived actors.
-    let mut n_sum = Vec3::ZERO;
-    for t in &perception.actor_terrain {
-        let n = sanitize_ground_normal(t.avg_normal);
-        n_sum += n;
-    }
-    let ground_n = if n_sum.length_squared() > 1e-8 {
-        n_sum.normalize()
+    // Representative terrain normal: the caller's staging-site normal when given, otherwise the
+    // average over every perceived actor.
+    let ground_n = if let Some(n) = site_ground_normal {
+        sanitize_ground_normal(n.to_array())
     } else {
-        Vec3::Z
+        let mut n_sum = Vec3::ZERO;
+        for t in &perception.actor_terrain {
+            let n = sanitize_ground_normal(t.avg_normal);
+            n_sum += n;
+        }
+        if n_sum.length_squared() > 1e-8 {
+            n_sum.normalize()
+        } else {
+            Vec3::Z
+        }
     };
     let site_slope_deg = slope_deg(ground_n);
 

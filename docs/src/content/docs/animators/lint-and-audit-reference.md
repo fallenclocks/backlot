@@ -55,6 +55,7 @@ Original key poses keep their exact values, and looping clips smooth cleanly acr
 - **3D Backlot Live Studio (`studio --packs-dir <dir>`, or `--pack <manifest.toml>` for one pack):** Renders interactive **22-bone proxy rigs**, 16-volume body proxies, red clipping markers, IK error vectors, **Body-Size Stress Matrix**, SVG scene graphs, `.bclip` frame stepping, and alignment nudges (`.backlot_studio_nudges.json`).
 - **Custom `.bmesh` Meshes, 15 Corrective Morphs & `.bsdf` Deformation:** Previewed directly via **Blender OpenGL renders** (`tools/blender/build_studio_custom_bodies.py`) or in-game DX12 `DebugCutawayOnly` visualization — Studio itself uses 22-bone proxy rigs rather than custom `.bmesh` meshes.
 - **3D Body-Size Audit (`backlot-cli audit`):** Sweeps `5'0" Skinny` through `6'5" Heavy` in `--matrix fast` (7 pairs) or `--matrix full` (25 pairs) and exports dark-themed 4-panel SVG contact sheets with `--render-sheet`.
+- **Stage-1 IK audit (`backlot-cli audit --stage1-ik`, opt-in, offline-only):** Evaluates the island solver's Stage-1 `PRE_EXPR_IK` layer the way the live game composes it (after base layers, before additive layers) instead of re-solving hands and feet offline, then measures pins on the layer-driven pose (tracking error judged at full pin weight). The summary line reads `stage-1 IK layer` and the JSON report sets `stage1_ik_layer: true`. Hand orientation and angular velocity while an arm blends in are unreliable offline in this mode; full-weight positions are not affected. The showcase packs do not pass it yet, so it is not the default.
 - **Available `ik-probe --preset` values:** `6ft5-to-5ft0`, `5ft0-to-6ft5`, `avg-to-avg`, `skinny-to-heavy`, `heavy-to-skinny`, `muscular-to-skinny`.
 
 ### Per-Pack Quarantine vs. Strict `backlot-cli lint`
@@ -122,7 +123,9 @@ Symptoms seen while authoring packs and verifying scenes in RDR2 Story Mode (`D1
 | `E1006` | Audit Error | `backlot-cli audit`: Planted foot skate violation. |
 | `E1007` | Audit Error | `backlot-cli audit`: Angular velocity spike or looping clip seam discontinuity. |
 | `I1000`–`I1002` | Audit Info | `backlot-cli audit`: Summary metrics, JSON report output, and 4-panel SVG contact sheet export status. |
+| `I1003` | Audit Info | `backlot-cli audit`: Minimum clearance (mm) the hand holding a corridor probe keeps in front of the opening's entry plane on the solved pose, and how many pairs had the probe depth capped for hand clearance. A negative clearance fails the pair ("hand holding the probe reaches … past the opening's entry plane"). |
 | `W0201` | Warning | Orphaned graph node unreachable from `entry_node` via `[[scenes.edges]]`. |
 | `W0202` | Warning | Non-standard `[blender]` convention (recommended: `coordinate_space = "z_up_rh"`, `forward_axis = "-Y"`). |
 | `W0205` | Warning | Override entry has an empty payload (no `clip_replacements`, `audio_cues`, `facial_expression`, or `camera_hint`). |
 | `W0206` | Warning | Bare `bone_mask` name collision across multiple loaded packs; qualify with `<pack.id>:<mask_name>`. |
+| `W0208` | Warning | A held prop (`grasp_archetype` socket with `prop_dimensions_m`) feeding a `corridor_align` contact is too short: even gripped as far toward its base as the prop allows, the hand would reach the opening before the contact's max depth, so the engine caps the depth at the free tip length minus a 15 mm standoff. Use a longer prop or a lower `max_depth_m`. |

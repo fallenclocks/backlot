@@ -133,6 +133,15 @@ mod win32_cycle {
         let _ = std::fs::remove_dir_all(&tmp_dir);
         std::fs::create_dir_all(&tmp_dir).unwrap();
 
+        // The core resolves its persistent data root from `LOCALAPPDATA`. Point it at this test's
+        // own directory before the DLL loads: otherwise each cycle boots against the developer's
+        // real `%LOCALAPPDATA%\Backlot`, appending to its log and rewriting its crash-loop
+        // sentinel (`user\safe_mode.toml`). This is the only test in this binary, and the build
+        // in `locate_built_core_dll` has already run, so nothing else reads the variable.
+        let private_local_app_data = tmp_dir.join("localappdata");
+        std::fs::create_dir_all(&private_local_app_data).unwrap();
+        std::env::set_var("LOCALAPPDATA", &private_local_app_data);
+
         let game_root = tmp_dir.to_string_lossy().into_owned();
         let exe_name = "RDR2.exe";
 
