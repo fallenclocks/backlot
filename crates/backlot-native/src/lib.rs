@@ -202,8 +202,8 @@ use backlot_bridge::{
     ProbeEntityKind, PropGeometry, ResourceStreamLedger, RetargetRigProfile, RigCalibration,
     SceneCommand, SceneInstanceId, SemanticLandmark, SkeletonMetrics, SpatialClearance,
     StampedCommand, StreamResourceKind, StreamResourceStatus, SurfaceHit, TickId, TransformPod,
-    VehicleCommand, VehicleSnapshot, WearableFlags, WorldFxCommand, WorldProbeHit, WorldProbeMask,
-    WorldProbeRequest, WorldProbeShape, WorldSnapshot, RIG_CALIBRATION_SCHEMA_VERSION,
+    VehicleCommand, VehicleSnapshot, WearableFlags, WorldFxCommand, WorldProbeCounts, WorldProbeHit,
+    WorldProbeMask, WorldProbeRequest, WorldProbeShape, WorldSnapshot, RIG_CALIBRATION_SCHEMA_VERSION,
 };
 use backlot_bridge::{BridgeOp, Capability, CapabilitySet, OpOutcome, OpReport};
 pub use backlot_scan::{AddressLib, AddressLibHeader, NativeCrossmap, SignatureChain};
@@ -983,6 +983,21 @@ pub trait Rage9NativeOps: Send + std::fmt::Debug + 'static {
             out.push(hit);
         }
         out
+    }
+
+    /// Legacy implementations can still supply geometry, but cannot attest
+    /// to completion of any particular probe.
+    fn probe_world_batch_into(
+        &self,
+        requests: &[WorldProbeRequest],
+        results: &mut [Option<WorldProbeHit>],
+        counts: &mut WorldProbeCounts,
+    ) {
+        let hits = self.probe_world_batch(requests);
+        for (i, slot) in results.iter_mut().enumerate() {
+            *slot = hits.get(i).copied().flatten();
+        }
+        counts.unknown += requests.len();
     }
 
     fn is_online_session_active(&mut self) -> bool {
@@ -10823,11 +10838,25 @@ impl Rage9NativeOps for Win32Rage9Ops {
         if self.mode == LiveBackendMode::StubFallback {
             return self.inner.probe_world_batch(requests);
         }
+        let mut results = vec![None; requests.len()];
+        self.probe_world_batch_into(requests, &mut results, &mut WorldProbeCounts::default());
+        results
+    }
+
+    fn probe_world_batch_into(
+        &self,
+        requests: &[WorldProbeRequest],
+        results: &mut [Option<WorldProbeHit>],
+        counts: &mut WorldProbeCounts,
+    ) {
+        if self.mode == LiveBackendMode::StubFallback {
+            return self.inner.probe_world_batch_into(requests, results, counts);
+        }
         use crate::rdr2_natives;
         use crate::scripthook_rdr2::{arg_bool, arg_f32, arg_i32, decode_vec3};
 
-        /// Hard per-tick native probe budget protecting RAGE's ~32-64 `CShapeTestManager` slots.
-        const MAX_NATIVE_PROBES_PER_TICK: usize = 16;
+        // This existing budget resets for each batch, including follow-up top probes.
+        const MAX_NATIVE_PROBES_PER_BATCH: usize = 16;
 
         let run_sync_los_ray = |start: [f32; 3], end: [f32; 3], flags: i32, ignore_ent: i32| -> i32 {
             self.call_native_readonly(
@@ -10876,15 +10905,16 @@ impl Rage9NativeOps for Win32Rage9Ops {
             ))
         };
 
-        let mut out = Vec::with_capacity(requests.len());
         let mut executed_probes = 0usize;
-        for req in requests {
-            if executed_probes >= MAX_NATIVE_PROBES_PER_TICK {
-                out.push(None);
+        results.fill(None);
+        counts.skipped += requests.len().saturating_sub(results.len());
+        for (req, slot) in requests.iter().zip(results) {
+            if executed_probes >= MAX_NATIVE_PROBES_PER_BATCH {
+                counts.skipped += 1;
                 continue;
             }
             if !req.start.iter().all(|v| v.is_finite()) || !req.end.iter().all(|v| v.is_finite()) {
-                out.push(None);
+                counts.failed += 1;
                 continue;
             }
             let seg_dx = req.end[0] - req.start[0];
@@ -10892,7 +10922,7 @@ impl Rage9NativeOps for Win32Rage9Ops {
             let seg_dz = req.end[2] - req.start[2];
             let seg_len = (seg_dx * seg_dx + seg_dy * seg_dy + seg_dz * seg_dz).sqrt();
             if !seg_len.is_finite() || seg_len <= 1e-6 {
-                out.push(None);
+                counts.failed += 1;
                 continue;
             }
 
@@ -10914,7 +10944,7 @@ impl Rage9NativeOps for Win32Rage9Ops {
                 WorldProbeShape::Ray => run_sync_los_ray(req.start, req.end, flags, ignore_ent),
                 WorldProbeShape::SweptSphere { radius_m } => {
                     if !radius_m.is_finite() || radius_m <= 0.0 {
-                        out.push(None);
+                        counts.failed += 1;
                         continue;
                     }
                     self.call_native_readonly(
@@ -10940,14 +10970,26 @@ impl Rage9NativeOps for Win32Rage9Ops {
             let Some((mut status, mut hit, mut hit_pos, mut raw_n, mut entity_hit)) =
                 poll_shape_test(sh_handle)
             else {
-                out.push(None);
+                // Only look up provider support on the failure path. A denied
+                // or faulted call to an available handler is still a failure.
+                let start = match req.shape {
+                    WorldProbeShape::Ray => rdr2_natives::START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE,
+                    WorldProbeShape::SweptSphere { .. } => rdr2_natives::START_SHAPE_TEST_SWEPT_SPHERE,
+                };
+                if self.native_resolvable(start) && self.native_resolvable(rdr2_natives::GET_SHAPE_TEST_RESULT) {
+                    counts.failed += 1;
+                } else {
+                    counts.unsupported += 1;
+                }
                 continue;
             };
 
+            let mut degraded = false;
             // RAGE's async `START_SHAPE_TEST_SWEPT_SPHERE` often returns `status == 1` (pending)
             // on the issuing tick; fall back to a synchronous LOS ray so world queries never
             // silently drop surface/terrain hits.
             if status == 1 && matches!(req.shape, WorldProbeShape::SweptSphere { .. }) {
+                degraded = true;
                 if let Some((s2, h2, p2, n2, e2)) =
                     poll_shape_test(run_sync_los_ray(req.start, req.end, flags, ignore_ent))
                 {
@@ -10959,8 +11001,16 @@ impl Rage9NativeOps for Win32Rage9Ops {
                 }
             }
 
-            if status != 2 || hit == 0 {
-                out.push(None);
+            if status != 2 {
+                counts.failed += 1;
+                continue;
+            }
+            if hit == 0 {
+                if degraded {
+                    counts.degraded += 1;
+                } else {
+                    counts.misses += 1;
+                }
                 continue;
             }
 
@@ -10972,6 +11022,8 @@ impl Rage9NativeOps for Win32Rage9Ops {
                     .iter()
                     .any(|&h| Self::resolve_entity_id(h) == entity_hit)
             {
+                // The continuation skips a segment and can narrow a sweep to a ray.
+                degraded = true;
                 let inv_len = 1.0 / seg_len;
                 let dir = [seg_dx * inv_len, seg_dy * inv_len, seg_dz * inv_len];
                 let adv = [
@@ -10993,26 +11045,30 @@ impl Rage9NativeOps for Win32Rage9Ops {
                         entity_hit = e2;
                     }
                 }
+                if status == 2 && hit == 0 {
+                    counts.degraded += 1;
+                    continue;
+                }
                 if status != 2
-                    || hit == 0
                     || (entity_hit != 0
                         && req
                             .ignore
                             .iter()
                             .any(|&h| Self::resolve_entity_id(h) == entity_hit))
                 {
-                    out.push(None);
+                    counts.failed += 1;
                     continue;
                 }
             }
             if !hit_pos.iter().all(|v| v.is_finite()) || !raw_n.iter().all(|v| v.is_finite()) {
-                out.push(None);
+                counts.failed += 1;
                 continue;
             }
             let n_len = (raw_n[0] * raw_n[0] + raw_n[1] * raw_n[1] + raw_n[2] * raw_n[2]).sqrt();
             let normal = if n_len.is_finite() && n_len > 1e-5 {
                 [raw_n[0] / n_len, raw_n[1] / n_len, raw_n[2] / n_len]
             } else {
+                degraded = true;
                 [0.0, 0.0, 1.0]
             };
             let dx = hit_pos[0] - req.start[0];
@@ -11020,7 +11076,7 @@ impl Rage9NativeOps for Win32Rage9Ops {
             let dz = hit_pos[2] - req.start[2];
             let hit_dist = (dx * dx + dy * dy + dz * dz).sqrt();
             if !hit_dist.is_finite() {
-                out.push(None);
+                counts.failed += 1;
                 continue;
             }
 
@@ -11075,7 +11131,12 @@ impl Rage9NativeOps for Win32Rage9Ops {
                 (Some(EntityHandle::new(entity_hit as u32, 1)), kind, tf)
             };
 
-            out.push(Some(WorldProbeHit {
+            if degraded {
+                counts.degraded += 1;
+            } else {
+                counts.hits += 1;
+            }
+            *slot = Some(WorldProbeHit {
                 position: hit_pos,
                 normal,
                 distance: hit_dist,
@@ -11083,9 +11144,8 @@ impl Rage9NativeOps for Win32Rage9Ops {
                 entity_kind,
                 entity_transform,
                 material_hash: 0,
-            }));
+            });
         }
-        out
     }
 
     fn stream_resource_status(
@@ -13412,12 +13472,16 @@ impl<'a, O: Rage9NativeOps> crate::world_perception::WorldProbeBackend for OpsPr
         requests: &[WorldProbeRequest],
         results: &mut [Option<WorldProbeHit>],
     ) {
-        let hits = self.0.probe_world_batch(requests);
-        let n = results.len().min(hits.len());
-        results[..n].clone_from_slice(&hits[..n]);
-        for slot in &mut results[n..] {
-            *slot = None;
-        }
+        self.0.probe_world_batch_into(requests, results, &mut WorldProbeCounts::default());
+    }
+
+    fn probe_batch_with_counts(
+        &mut self,
+        requests: &[WorldProbeRequest],
+        results: &mut [Option<WorldProbeHit>],
+        counts: &mut WorldProbeCounts,
+    ) {
+        self.0.probe_world_batch_into(requests, results, counts);
     }
 }
 
@@ -13572,6 +13636,20 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
             return vec![None; requests.len()];
         }
         self.ops.probe_world_batch(requests)
+    }
+
+    fn probe_world_batch_into(
+        &self,
+        requests: &[WorldProbeRequest],
+        results: &mut [Option<WorldProbeHit>],
+        counts: &mut WorldProbeCounts,
+    ) {
+        if !self.check_fiber_affinity() {
+            results.fill(None);
+            counts.failed += requests.len();
+            return;
+        }
+        self.ops.probe_world_batch_into(requests, results, counts);
     }
 
     fn check_spatial_clearance(
@@ -16468,6 +16546,45 @@ mod tests {
                 .collect();
             assert_eq!(flag_ids, vec![111, 222]);
         }
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn native_probe_counts_separate_unavailable_failed_and_downgraded_sweeps() {
+        unsafe extern "C" fn start_ray(ctx: *mut ScrNativeCallContext) {
+            (*ctx).set_result_u64(1);
+        }
+        unsafe extern "C" fn start_sweep(ctx: *mut ScrNativeCallContext) {
+            (*ctx).set_result_u64(2);
+        }
+        unsafe extern "C" fn result(ctx: *mut ScrNativeCallContext) {
+            let c = &mut *ctx;
+            // Pending sweep, ready ray with no hit.
+            c.set_result_u64(if c.arg_u64(0) == Some(2) { 1 } else { 2 });
+        }
+
+        let sweep = WorldProbeRequest {
+            start: [0.0; 3],
+            end: [1.0, 0.0, 0.0],
+            shape: WorldProbeShape::SweptSphere { radius_m: 0.25 },
+            mask: WorldProbeMask::WORLD,
+            ignore: Vec::new(),
+        };
+        let mut table = LiveNativeHandlerTable::new();
+        table.register(rdr2_natives::GET_SHAPE_TEST_RESULT, result);
+        let mut ops = Win32Rage9Ops::from_direct_natives(table, None, None, 0);
+        let mut counts = WorldProbeCounts::default();
+        ops.probe_world_batch_into(std::slice::from_ref(&sweep), &mut [None], &mut counts);
+        assert_eq!(counts.unsupported, 1);
+
+        ops.direct_natives.register(rdr2_natives::START_SHAPE_TEST_SWEPT_SPHERE, start_sweep);
+        ops.probe_world_batch_into(std::slice::from_ref(&sweep), &mut [None], &mut counts);
+        assert_eq!(counts.failed, 1);
+        ops.direct_natives.register(rdr2_natives::START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE, start_ray);
+        ops.probe_world_batch_into(&[sweep], &mut [None], &mut counts);
+        assert_eq!(counts, WorldProbeCounts {
+            unsupported: 1, failed: 1, degraded: 1, ..Default::default()
+        });
     }
 
     #[test]

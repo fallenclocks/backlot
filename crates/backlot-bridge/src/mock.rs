@@ -3308,6 +3308,7 @@ impl MockBridge {
         vehicles: impl Iterator<Item = &'a VehicleSnapshot>,
     ) {
         wp.obstacle_scan_tick = None;
+        wp.obstacle_scan_evidence = crate::ObstacleScanEvidence::Unknown;
         wp.obstacles.clear();
         wp.affordances.clear();
         wp.actor_dimensions.clear();
@@ -4194,6 +4195,7 @@ mod tests {
 
         let mut out = WorldPerceptionSnapshot {
             obstacle_scan_tick: Some(9),
+            obstacle_scan_evidence: crate::ObstacleScanEvidence::VerifiedFixedBoxes { expected: 1 },
             ..Default::default()
         };
         bridge.capture_world_perception(9, &snap.actors, &mut out);

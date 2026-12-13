@@ -26,10 +26,10 @@
 
 use backlot_bridge::{
     bones::{SKEL_L_CALF, SKEL_L_FOOT, SKEL_PELVIS, SKEL_R_CALF, SKEL_R_FOOT},
-    ActorSnapshot, ActorTerrainPerception, EntityHandle, GameBridge, ObstacleKind,
+    ActorSnapshot, ActorTerrainPerception, EntityHandle, GameBridge, ObstacleKind, ObstacleScanEvidence,
     PerceivedActorDimensions, PerceivedAffordance, ProbeEntityKind, TerrainContactSample, TickId,
     TransformPod, WearableFlags, WorldObstacle, WorldPerceptionProvider, WorldPerceptionSnapshot,
-    WorldProbeHit, WorldProbeMask, WorldProbeRequest, WorldProbeShape, WorldSnapshot,
+    WorldProbeCounts, WorldProbeHit, WorldProbeMask, WorldProbeRequest, WorldProbeShape, WorldSnapshot,
 };
 use glam::{Quat, Vec2, Vec3};
 
@@ -95,13 +95,24 @@ fn sanitize_up_normal(raw: [f32; 3]) -> Vec3 {
 
 /// Batched probe interface consumed by the scanner.
 ///
-/// `results.len() == requests.len()`; implementations must write every slot (`None` = miss).
+/// `results.len() == requests.len()`. A missing hit alone cannot establish a miss.
 pub trait WorldProbeBackend {
     fn probe_batch(
         &mut self,
         requests: &[WorldProbeRequest],
         results: &mut [Option<WorldProbeHit>],
     );
+
+    /// Add one outcome per request. Older backends supply best-effort geometry only.
+    fn probe_batch_with_counts(
+        &mut self,
+        requests: &[WorldProbeRequest],
+        results: &mut [Option<WorldProbeHit>],
+        counts: &mut WorldProbeCounts,
+    ) {
+        self.probe_batch(requests, results);
+        counts.unknown += requests.len();
+    }
 
     /// Measured model half-extents (`GET_MODEL_DIMENSIONS`) of a hit entity, when available.
     fn entity_half_extents(&mut self, _entity: EntityHandle) -> Option<[f32; 3]> {
@@ -120,6 +131,16 @@ impl WorldProbeBackend for NullProbeBackend {
         results: &mut [Option<WorldProbeHit>],
     ) {
         results.fill(None);
+    }
+
+    fn probe_batch_with_counts(
+        &mut self,
+        requests: &[WorldProbeRequest],
+        results: &mut [Option<WorldProbeHit>],
+        counts: &mut WorldProbeCounts,
+    ) {
+        results.fill(None);
+        counts.unsupported += requests.len();
     }
 }
 
@@ -141,10 +162,16 @@ impl<B: GameBridge + ?Sized> WorldProbeBackend for BridgeProbeBackend<'_, B> {
         requests: &[WorldProbeRequest],
         results: &mut [Option<WorldProbeHit>],
     ) {
-        let hits = self.bridge.probe_world_batch(requests);
-        for (i, slot) in results.iter_mut().enumerate() {
-            *slot = hits.get(i).copied().flatten();
-        }
+        self.bridge.probe_world_batch_into(requests, results, &mut WorldProbeCounts::default());
+    }
+
+    fn probe_batch_with_counts(
+        &mut self,
+        requests: &[WorldProbeRequest],
+        results: &mut [Option<WorldProbeHit>],
+        counts: &mut WorldProbeCounts,
+    ) {
+        self.bridge.probe_world_batch_into(requests, results, counts);
     }
 }
 
@@ -233,7 +260,10 @@ struct ScanState {
     contacts: [[Vec3; TERRAIN_RAYS_PER_ACTOR]; MAX_SCENE_ACTORS],
     ignore: Vec<EntityHandle>,
     has_scanned: bool,
+    last_sample_tick: TickId,
     last_scan_tick: TickId,
+    spatial_probes: WorldProbeCounts,
+    truncated: bool,
     scan_count: u64,
 }
 
@@ -566,7 +596,10 @@ impl ScanState {
             contacts: [[Vec3::ZERO; TERRAIN_RAYS_PER_ACTOR]; MAX_SCENE_ACTORS],
             ignore: Vec::with_capacity(2 * MAX_SCENE_ACTORS),
             has_scanned: false,
+            last_sample_tick: 0,
             last_scan_tick: 0,
+            spatial_probes: WorldProbeCounts::default(),
+            truncated: false,
             scan_count: 0,
         }
     }
@@ -610,6 +643,15 @@ impl ScanState {
         actors: &[ActorSnapshot],
         out: &mut WorldPerceptionSnapshot,
     ) {
+        // A rollback can land exactly on the old scan tick. Never reuse a
+        // previous timeline's boxes, even when there are no actors to rescan.
+        if tick < self.last_sample_tick {
+            self.has_scanned = false;
+            self.obstacles.clear();
+            self.affordances.clear();
+        }
+        self.last_sample_tick = tick;
+        let actors_truncated = actors.len() > MAX_SCENE_ACTORS;
         let actors = &actors[..actors.len().min(MAX_SCENE_ACTORS)];
         out.tick = tick;
         out.actor_terrain.clear();
@@ -619,12 +661,22 @@ impl ScanState {
 
         self.terrain_pass(probe, actors, out);
         if self.needs_spatial_scan(tick, actors) {
+            self.spatial_probes = WorldProbeCounts::default();
+            self.truncated = actors_truncated;
             self.spatial_scan(probe, tick, actors, out);
         }
 
         // Spatial scans require at least one actor and submit SCAN_AZIMUTHS sweeps
         // per actor. A cached result keeps its original attempt tick.
         out.obstacle_scan_tick = self.has_scanned.then_some(self.last_scan_tick);
+        out.obstacle_scan_evidence = if self.has_scanned {
+            ObstacleScanEvidence::Spatial {
+                probes: self.spatial_probes,
+                truncated: self.truncated,
+            }
+        } else {
+            ObstacleScanEvidence::Unknown
+        };
         out.obstacles.extend_from_slice(&self.obstacles);
         for a in &self.affordances {
             out.affordances.push(PerceivedAffordance {
@@ -815,7 +867,11 @@ impl ScanState {
             let Some((ci, dist, closest, normal)) = best else {
                 continue;
             };
-            if dist > NEARBY_ENTITY_RADIUS_M || self.obstacles.len() >= MAX_OBSTACLES {
+            if dist > NEARBY_ENTITY_RADIUS_M {
+                continue;
+            }
+            if self.obstacles.len() >= MAX_OBSTACLES {
+                self.truncated = true;
                 continue;
             }
             let origin = self.ctxs[ci].sweep_origin;
@@ -847,9 +903,7 @@ impl ScanState {
         // Non-scene peds.
         for pi in 0..self.peds.len() {
             let ped = self.peds[pi];
-            if self.ctxs.iter().any(|c| c.handle == ped.handle)
-                || self.obstacles.len() >= MAX_OBSTACLES
-            {
+            if self.ctxs.iter().any(|c| c.handle == ped.handle) {
                 continue;
             }
             let half_h = 0.5 * ped.height_m.max(0.5);
@@ -859,6 +913,10 @@ impl ScanState {
                 continue;
             };
             if dist > NEARBY_ENTITY_RADIUS_M {
+                continue;
+            }
+            if self.obstacles.len() >= MAX_OBSTACLES {
+                self.truncated = true;
                 continue;
             }
             let (closest, normal) = obb_closest(center, Quat::IDENTITY, half, self.ctxs[ci].sweep_origin);
@@ -912,6 +970,16 @@ impl ScanState {
         });
     }
 
+    fn run_spatial_batch<B: WorldProbeBackend + ?Sized>(&mut self, probe: &mut B) {
+        self.results.clear();
+        self.results.resize(self.req_len, None);
+        probe.probe_batch_with_counts(
+            &self.requests[..self.req_len],
+            &mut self.results,
+            &mut self.spatial_probes,
+        );
+    }
+
     fn sweep_stage<B: WorldProbeBackend + ?Sized>(&mut self, probe: &mut B) {
         self.req_len = 0;
         let mask = WorldProbeMask::WORLD
@@ -936,7 +1004,7 @@ impl ScanState {
                 );
             }
         }
-        run_batch(probe, &self.requests[..self.req_len], &mut self.results);
+        self.run_spatial_batch(probe);
 
         for idx in 0..self.req_len {
             let Some(hit) = self.results[idx] else {
@@ -1010,6 +1078,8 @@ impl ScanState {
                 top_z: None,
                 depth_m: 0.0,
             });
+        } else {
+            self.truncated = true;
         }
     }
 
@@ -1035,7 +1105,7 @@ impl ScanState {
                 );
             }
         }
-        run_batch(probe, &self.requests[..self.req_len], &mut self.results);
+        self.run_spatial_batch(probe);
 
         for ri in 0..self.raws.len() {
             let raw = self.raws[ri];
@@ -1083,6 +1153,7 @@ impl ScanState {
     fn finish_raw_obstacles<B: WorldProbeBackend + ?Sized>(&mut self, probe: &mut B) {
         for ri in 0..self.raws.len() {
             if self.obstacles.len() >= MAX_OBSTACLES {
+                self.truncated = true;
                 break;
             }
             let raw = self.raws[ri];
@@ -1393,6 +1464,18 @@ mod tests {
             }
         }
 
+        fn probe_batch_with_counts(
+            &mut self,
+            requests: &[WorldProbeRequest],
+            results: &mut [Option<WorldProbeHit>],
+            counts: &mut WorldProbeCounts,
+        ) {
+            self.probe_batch(requests, results);
+            let hits = results.iter().flatten().count();
+            counts.hits += hits;
+            counts.misses += requests.len() - hits;
+        }
+
         fn entity_half_extents(&mut self, entity: EntityHandle) -> Option<[f32; 3]> {
             self.boxes
                 .iter()
@@ -1701,6 +1784,78 @@ mod tests {
     }
 
     #[test]
+    #[allow(unsafe_code)]
+    fn native_budget_skips_the_third_actors_sweeps_without_creating_misses() {
+        use crate::{rdr2_natives, LiveNativeHandlerTable, OpsProbeBackend, ScrNativeCallContext, Win32Rage9Ops};
+
+        unsafe extern "C" fn start(ctx: *mut ScrNativeCallContext) {
+            (*ctx).set_result_u64(1);
+        }
+        unsafe extern "C" fn miss(ctx: *mut ScrNativeCallContext) {
+            // Ready, with the hit slot left at zero.
+            (*ctx).set_result_u64(2);
+        }
+        let mut table = LiveNativeHandlerTable::new();
+        table.register(rdr2_natives::START_SHAPE_TEST_SWEPT_SPHERE, start);
+        table.register(rdr2_natives::START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE, start);
+        table.register(rdr2_natives::GET_SHAPE_TEST_RESULT, miss);
+        let ops = Win32Rage9Ops::from_direct_natives(table, None, None, 0);
+        let mut backend = OpsProbeBackend(&ops);
+        let mut scanner = Rage8WorldPerceptionScanner::new();
+        let actors = [1, 2, 3].map(|id| actor_at(id, Vec3::ZERO));
+        let mut out = WorldPerceptionSnapshot::default();
+        scanner.sample_with_backend(&mut backend, 0, &actors, &mut out);
+        assert_eq!(out.obstacle_scan_tick, Some(0));
+        assert_eq!(out.obstacle_scan_evidence, ObstacleScanEvidence::Spatial {
+            probes: WorldProbeCounts { misses: 16, skipped: 8, ..Default::default() },
+            truncated: false,
+        });
+        assert!(out.strict_obstacles_at(0).is_none());
+        let evidence = out.obstacle_scan_evidence;
+        scanner.sample_with_backend(&mut backend, 1, &actors, &mut out);
+        assert_eq!(out.obstacle_scan_evidence, evidence);
+        assert_eq!(out.obstacle_scan_tick, Some(0));
+        assert!(out.strict_obstacles_at(1).is_none());
+    }
+
+    #[test]
+    fn cached_truncation_describes_the_original_actor_list() {
+        let mut scanner = Rage8WorldPerceptionScanner::new();
+        let actors = [1, 2, 3, 4, 5].map(|id| actor_at(id, Vec3::ZERO));
+        let mut out = WorldPerceptionSnapshot::default();
+        scanner.sample_perception(10, &actors[..4], &mut out);
+        let original = out.obstacle_scan_evidence;
+        for (tick, count) in [(11, 5), (12, 4)] {
+            scanner.sample_perception(tick, &actors[..count], &mut out);
+            assert_eq!(out.obstacle_scan_tick, Some(10));
+            assert_eq!(out.obstacle_scan_evidence, original);
+        }
+    }
+
+    #[test]
+    fn unsupported_scans_and_dropped_boxes_are_explicit() {
+        let mut scanner = Rage8WorldPerceptionScanner::new();
+        let actors = [actor_at(1, Vec3::ZERO)];
+        let mut out = WorldPerceptionSnapshot::default();
+        let mut snapshot = WorldSnapshot::default();
+        for i in 0..=MAX_OBSTACLES {
+            snapshot.actors.push(actor_at(i as u32 + 2, Vec3::X));
+        }
+        for truncated in [true, false] {
+            scanner.observe_world(&snapshot);
+            scanner.force_spatial_scan();
+            scanner.sample_perception(8, &actors, &mut out);
+            assert_eq!(out.obstacles.len(), MAX_OBSTACLES);
+            assert_eq!(out.obstacle_scan_evidence, ObstacleScanEvidence::Spatial {
+                probes: WorldProbeCounts { unsupported: SCAN_AZIMUTHS, ..Default::default() },
+                truncated,
+            });
+            assert!(out.strict_obstacles_at(8).is_none());
+            snapshot.actors.pop();
+        }
+    }
+
+    #[test]
     fn obstacle_scan_requires_an_actor_and_tracks_tick_rollback() {
         let mut scanner = Rage8WorldPerceptionScanner::new();
         let mut world = wall_world(1.5);
@@ -1711,13 +1866,21 @@ mod tests {
         };
         sample(&mut scanner, &mut world, 10, &[], &mut out);
         assert_eq!(out.obstacle_scan_tick, None);
+        assert_eq!(out.obstacle_scan_evidence, ObstacleScanEvidence::Unknown);
         sample(&mut scanner, &mut world, 11, &actors, &mut out);
         assert_eq!(out.obstacle_scan_tick, Some(11));
         sample(&mut scanner, &mut world, 12, &[], &mut out);
         assert_eq!(out.obstacle_scan_tick, Some(11));
+        assert!(out.strict_obstacles_at(12).is_none());
+        sample(&mut scanner, &mut world, 11, &actors, &mut out);
+        assert_eq!(scanner.spatial_scan_count(), 2);
+        sample(&mut scanner, &mut world, 0, &[], &mut out);
+        assert_eq!(out.obstacle_scan_tick, None);
+        assert_eq!(out.obstacle_scan_evidence, ObstacleScanEvidence::Unknown);
+        assert!(out.obstacles.is_empty());
         sample(&mut scanner, &mut world, 0, &actors, &mut out);
         assert_eq!(out.obstacle_scan_tick, Some(0));
-        assert_eq!(scanner.spatial_scan_count(), 2);
+        assert_eq!(scanner.spatial_scan_count(), 3);
     }
 
     #[test]
@@ -1732,11 +1895,20 @@ mod tests {
         sample(&mut scanner, &mut world, 100, std::slice::from_ref(&actor), &mut out);
         assert_eq!(scanner.spatial_scan_count(), 1);
         let first_obstacles = out.obstacles.clone();
+        let evidence = out.obstacle_scan_evidence;
+        let ObstacleScanEvidence::Spatial { probes, truncated: false } = evidence else {
+            panic!("expected a spatial scan");
+        };
+        assert!(probes.hits > 0);
+        assert_eq!(probes.hits + probes.misses, SCAN_AZIMUTHS + TOP_PROBES_PER_OBSTACLE);
+        assert!(out.strict_obstacles_at(100).is_none());
         for tick in 101..106 {
             sample(&mut scanner, &mut world, tick, std::slice::from_ref(&actor), &mut out);
             assert_eq!(scanner.spatial_scan_count(), 1, "tick {tick}");
             assert_eq!(out.tick, tick);
             assert_eq!(out.obstacle_scan_tick, Some(100));
+            assert_eq!(out.obstacle_scan_evidence, evidence);
+            assert!(out.strict_obstacles_at(tick).is_none());
             // Cached obstacles are re-emitted every tick.
             assert_eq!(out.obstacles, first_obstacles);
             assert!(!out.affordances.is_empty());
@@ -1786,6 +1958,10 @@ mod tests {
         assert_eq!(rec.ray_counts[0], MAX_SCENE_ACTORS * TERRAIN_RAYS_PER_ACTOR);
         assert_eq!(out.actor_terrain.len(), MAX_SCENE_ACTORS);
         assert_eq!(out.actor_dimensions.len(), MAX_SCENE_ACTORS);
+        assert_eq!(out.obstacle_scan_evidence, ObstacleScanEvidence::Spatial {
+            probes: WorldProbeCounts { unknown: MAX_SCENE_ACTORS * SCAN_AZIMUTHS, ..Default::default() },
+            truncated: true,
+        });
         assert!(out.actor_terrain.iter().all(|t| !t.pelvis.valid && t.slope_deg == 0.0));
         // Second tick (no scan due): only the terrain batch.
         let before = rec.ray_counts.len();
@@ -1895,6 +2071,10 @@ mod tests {
         assert!(t.slope_deg < 0.01);
         // Horizontal sweeps fall back to ray semantics in the default bridge impl and hit nothing.
         assert!(out.obstacles.is_empty());
+        assert_eq!(out.obstacle_scan_evidence, ObstacleScanEvidence::Spatial {
+            probes: WorldProbeCounts { unknown: SCAN_AZIMUTHS, ..Default::default() },
+            truncated: false,
+        });
     }
 
     #[test]

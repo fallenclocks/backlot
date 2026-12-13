@@ -127,16 +127,47 @@ pub struct PerceivedActorDimensions {
     pub wearables: WearableFlags,
 }
 
+/// Mutually exclusive outcomes for a batch of spatial queries. Providers add one
+/// count per request. A fallback may still yield useful best-effort geometry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorldProbeCounts {
+    pub hits: usize,
+    pub misses: usize,
+    pub failed: usize,
+    pub degraded: usize,
+    pub unsupported: usize,
+    pub skipped: usize,
+    pub unknown: usize,
+}
+
+/// Evidence belongs to the original scan, even when its boxes are cached.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObstacleScanEvidence {
+    #[default]
+    Unknown,
+    /// Directional sweeps and follow-up top probes cannot establish exhaustive
+    /// coverage, even if every query returned a definitive hit or miss.
+    Spatial {
+        probes: WorldProbeCounts,
+        truncated: bool,
+    },
+    /// An independent provider verified every forbidden box against a known
+    /// fixed set, after exclusions. The expected count comes from that set.
+    VerifiedFixedBoxes { expected: usize },
+}
+
 /// Engine-agnostic live world perception snapshot shared across `backlot-bridge`, `backlot-stage`,
 /// and native adapters (`RAGE 8`, `RAGE 9`, `MockBridge`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WorldPerceptionSnapshot {
     pub tick: TickId,
     /// Tick of the spatial scan that produced the cached obstacles. None if unknown.
-    /// This dates a scan attempt only. Providers can return misses for unsupported,
-    /// failed or budget-limited probes, and the obstacle list can be truncated.
+    /// This dates the attempt only. See the accompanying evidence for coverage.
     #[serde(default)]
     pub obstacle_scan_tick: Option<TickId>,
+    #[serde(default)]
+    pub obstacle_scan_evidence: ObstacleScanEvidence,
     #[serde(default)]
     pub actor_terrain: Vec<ActorTerrainPerception>,
     #[serde(default)]
@@ -154,6 +185,7 @@ impl WorldPerceptionSnapshot {
         Self {
             tick: 0,
             obstacle_scan_tick: None,
+            obstacle_scan_evidence: ObstacleScanEvidence::Unknown,
             actor_terrain: Vec::with_capacity(actors),
             obstacles: Vec::with_capacity(obstacles),
             affordances: Vec::with_capacity(affordances),
@@ -165,11 +197,42 @@ impl WorldPerceptionSnapshot {
     pub fn clear_in_place(&mut self) {
         self.tick = 0;
         self.obstacle_scan_tick = None;
+        self.obstacle_scan_evidence = ObstacleScanEvidence::Unknown;
         self.actor_terrain.clear();
         self.obstacles.clear();
         self.affordances.clear();
         self.actor_dimensions.clear();
         self.prop_geometries.clear();
+    }
+
+    /// Strict capture requires a same-tick, complete fixed set. The producer
+    /// remains responsible for box identities, exclusions and the pose join.
+    pub fn strict_obstacles_at(&self, tick: TickId) -> Option<&[WorldObstacle]> {
+        let ObstacleScanEvidence::VerifiedFixedBoxes { expected } = self.obstacle_scan_evidence
+        else {
+            return None;
+        };
+        if self.tick != tick
+            || self.obstacle_scan_tick != Some(tick)
+            || !(1..=32).contains(&expected)
+            || self.obstacles.len() != expected
+        {
+            return None;
+        }
+        for b in &self.obstacles {
+            let norm = glam::DQuat::from_array(b.rotation.map(f64::from)).length();
+            if matches!(
+                b.kind,
+                ObstacleKind::Ped | ObstacleKind::Vehicle | ObstacleKind::Unknown
+            ) || !b.center_world.iter().all(|v| v.is_finite())
+                || !b.half_extents.iter().all(|&v| v.is_finite() && v > 0.0)
+                || !norm.is_finite()
+                || (norm - 1.0).abs() > 1e-3 + f64::EPSILON
+            {
+                return None;
+            }
+        }
+        Some(&self.obstacles)
     }
 
     pub fn terrain_for(&self, actor: EntityHandle) -> Option<&ActorTerrainPerception> {
@@ -205,14 +268,84 @@ mod tests {
     fn obstacle_scan_tick_is_unknown_for_legacy_or_cleared_snapshots() {
         let legacy: WorldPerceptionSnapshot = serde_json::from_str(r#"{"tick":42}"#).unwrap();
         assert_eq!(legacy.obstacle_scan_tick, None);
+        assert_eq!(legacy.obstacle_scan_evidence, ObstacleScanEvidence::Unknown);
 
         let mut out = WorldPerceptionSnapshot::with_capacity(1, 1, 1);
         assert_eq!(out.obstacle_scan_tick, None);
         out.obstacle_scan_tick = Some(0);
+        out.obstacle_scan_evidence = ObstacleScanEvidence::VerifiedFixedBoxes { expected: 1 };
+        out.obstacles.push(WorldObstacle {
+            kind: ObstacleKind::StaticWorld,
+            ..Default::default()
+        });
         let encoded = serde_json::to_string(&out).unwrap();
         let decoded: WorldPerceptionSnapshot = serde_json::from_str(&encoded).unwrap();
-        assert_eq!(decoded.obstacle_scan_tick, Some(0));
+        assert_eq!(
+            decoded.strict_obstacles_at(0),
+            Some(out.obstacles.as_slice())
+        );
+        assert!(decoded.strict_obstacles_at(1).is_none());
+        out.tick = 1;
+        assert!(out.strict_obstacles_at(0).is_none());
+        assert!(out.strict_obstacles_at(1).is_none());
         out.clear_in_place();
         assert_eq!(out.obstacle_scan_tick, None);
+        assert_eq!(out.obstacle_scan_evidence, ObstacleScanEvidence::Unknown);
+    }
+
+    #[test]
+    fn strict_obstacles_require_a_verified_nonempty_intact_fixed_set() {
+        let wall = WorldObstacle {
+            kind: ObstacleKind::Wall,
+            center_world: [1.2, 0.0, 1.0],
+            half_extents: [0.1, 2.0, 1.0],
+            ..Default::default()
+        };
+        let mut out = WorldPerceptionSnapshot {
+            tick: 5,
+            obstacle_scan_tick: Some(5),
+            obstacles: vec![wall],
+            ..Default::default()
+        };
+        assert!(out.strict_obstacles_at(5).is_none());
+        out.obstacle_scan_evidence = ObstacleScanEvidence::Spatial {
+            probes: WorldProbeCounts {
+                hits: 1,
+                misses: 7,
+                ..Default::default()
+            },
+            truncated: false,
+        };
+        assert!(out.strict_obstacles_at(5).is_none());
+        out.obstacle_scan_evidence = ObstacleScanEvidence::VerifiedFixedBoxes { expected: 2 };
+        assert!(out.strict_obstacles_at(5).is_none());
+        out.obstacle_scan_evidence = ObstacleScanEvidence::VerifiedFixedBoxes { expected: 1 };
+        assert_eq!(out.strict_obstacles_at(5), Some([wall].as_slice()));
+        for invalid in [
+            WorldObstacle {
+                center_world: [f32::NAN; 3],
+                ..wall
+            },
+            WorldObstacle {
+                half_extents: [0.0; 3],
+                ..wall
+            },
+            WorldObstacle {
+                rotation: [0.0; 4],
+                ..wall
+            },
+            WorldObstacle {
+                kind: ObstacleKind::Ped,
+                ..wall
+            },
+        ] {
+            out.obstacles[0] = invalid;
+            assert!(out.strict_obstacles_at(5).is_none());
+        }
+        for expected in [0, 33] {
+            out.obstacles = vec![wall; expected];
+            out.obstacle_scan_evidence = ObstacleScanEvidence::VerifiedFixedBoxes { expected };
+            assert!(out.strict_obstacles_at(5).is_none());
+        }
     }
 }
