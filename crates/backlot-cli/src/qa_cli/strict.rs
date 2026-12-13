@@ -1,5 +1,5 @@
 //! Evidence contract for new tonic-care reports. Legacy reports remain readable.
-mod clearance;
+pub(super) mod clearance;
 mod replay;
 
 use super::{
@@ -9,7 +9,7 @@ use super::{
 use serde_json::Value;
 
 pub(super) const SCENE: &str = "backlot.poc.tonic-care:tonic_care_feed";
-const MIN_CONTACTS: usize = 11;
+pub(super) const MIN_CONTACTS: usize = 11;
 const ROUNDING: f64 = 0.005_001;
 
 fn check_summary(root: &Value, key: &str, measured: f64) -> Result<(), String> {
@@ -131,6 +131,9 @@ fn active_bone_count(sample: &Value) -> Option<u64> {
 }
 
 pub(super) fn validate(root: &Value) -> Result<(), String> {
+    if let Some(error) = root.get("collection_error") {
+        return Err(format!("Incomplete collection: {error}"));
+    }
     validate_context(root)?;
     let samples = root["probe_samples"]
         .as_array()

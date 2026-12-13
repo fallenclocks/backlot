@@ -1,3 +1,4 @@
+mod collect;
 mod strict;
 
 use std::{fs, path::Path, process::ExitCode};
@@ -831,9 +832,16 @@ fn evaluate_with_options(root: &Value, options: &QaOptions<'_>) -> DiagnosticRep
 }
 
 pub fn cmd_qa(args: &[String], format: OutputFormat) -> ExitCode {
-    let report = match parse_options(args) {
-        Ok(options) => evaluate_live_report_file(&options),
-        Err(message) => error_report("E0002", message, None),
+    let report = if args.first().is_some_and(|s| s == "collect-tonic-care") {
+        let mut report =
+            collect::run(args).unwrap_or_else(|message| error_report("E1213", message, None));
+        report.command = "qa collect-tonic-care".into();
+        report
+    } else {
+        match parse_options(args) {
+            Ok(options) => evaluate_live_report_file(&options),
+            Err(message) => error_report("E0002", message, None),
+        }
     };
     println!("{}", report.render(format));
     if report.ok {

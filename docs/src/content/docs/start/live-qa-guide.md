@@ -196,7 +196,7 @@ Use the world frame in meters. Supply a top-level `geometry` object with a nonbl
 - Record each probe's `axis_world_m` as two ordered capsule centerline endpoints. Keep the nonzero length constant within 0.5 mm. Set `pose_tick` and `obstacle_scan_tick` to their actual observation ticks. They must both match the probe tick. Require explicit `coverage_complete` from a provider able to verify the entire set.
 - Record `obstacle_clearance_mm` as the minimum signed distance along the axis to any box surface, less the radius, converted to millimeters. The evaluator recomputes it and checks agreement within 0.005001 mm. It rejects contact with a forbidden box, including tangency, and unresolved sweeps. Each interval assumes linear motion of corresponding endpoints and constant radius. Curved motion, rotating rigid-body arcs and rendered mesh clearance require separate evidence.
 
-The current collector cannot produce this report. A scan timestamp dates an attempt. The evaluator checks internal consistency. It cannot authenticate a recording, verify unobserved frames outside its window or certify that a proxy represents the visible mesh.
+The legacy PowerShell collector cannot produce this report. A scan timestamp dates an attempt. The evaluator checks internal consistency. It cannot authenticate a recording, verify unobserved frames outside its window or certify that a proxy represents the visible mesh.
 
 **Obstacle observations** · The native scanner is **wired-but-unverified**. `WorldPerceptionSnapshot.obstacle_scan_evidence` keeps the original sweep and top-probe counts alongside `obstacle_scan_tick` when boxes are cached. The counts distinguish hits, confirmed misses, failures, degraded queries such as a ray substituted for a sweep, unsupported requests, budget skips and unknown outcomes. Truncation records omitted actors or obstacle candidates. Per-tick terrain probes are separate.
 
@@ -217,6 +217,29 @@ The opt-in IPC provider is **wired-but-unverified**. Its tests are **offline-onl
 
 Each `after_commands` event has a dedicated `trace_seq`. The solver's `solver_contact` describes the selected contact on that tick. The native reader checks the registered attachment, model and actual parent, reads the object frame and both reference bone positions, then transforms the calibrated endpoints into `axis_world_m`. A bone position alone cannot establish surface contact. The provider re-reads each fixed object's identity, orientation and model bounds every tick. The shared `boxes` retain the first complete observation and its original tick. Subsequent successful attempts require unchanged geometry and carry their own `obstacle_scan_tick`.
 
-Reject a recording if any attempt has a failure, lacks `coverage_complete`, or has mismatched ticks. Check `failed`, `stale`, `gaps` and `dropped` across the entire window. Gaps reserve sequence numbers and count toward drops. Overwriting the oldest of 512 retained attempts also counts as a drop. Losing single-player confirmation stops the window with `safety`. A tick rollback invalidates it. These events supply inputs for a future collector. A strict v2 report still needs measured rig and fault telemetry, replayed clearances and retail teardown evidence.
+Reject a recording if any attempt has a failure, lacks `coverage_complete`, or has mismatched ticks. Check `failed`, `stale`, `gaps` and `dropped` across the entire window. Gaps reserve sequence numbers and count toward drops. Overwriting the oldest of 512 retained attempts also counts as a drop. Losing single-player confirmation stops the window with `safety`. A tick rollback invalidates it.
+
+### Collect and replay a tonic-care v2 report
+
+The CLI and native reader are **wired-but-unverified**. Fixtures and replay checks are **offline-only**.
+
+1. Save just the inner `plan` object from the example above as UTF-8 JSON. Use a unique session ID, the live scene and actor generations, and the complete fixed-box survey. For the stock `tonic_feed_loop` use contact 0, `tonic_vial_tip`, `mouth_entry` and `p_bottlemedicine01x`. Calibrate the capsule from base to tip in model-local meters. Choose `max_ticks` from 13 to 512 to fit the retained history.
+2. In confirmed Story Mode, let the player stand idle on the ground for footwear calibration before starting the scene. Leave the IPC slot free. The command starts its own capture during playback. Allow for the initial blend, when the bottle can be attached before the right-arm solver engages. Cover approach, at least 11 contact ticks and release with the bottle attached and the Stage 1 right-arm layer active throughout. Both the first and last probes must have depth below −5 mm. The collector waits for the planned tick limit.
+3. Supply the executable version from the tested installation. IPC identifies the adapter and core generation. The operator supplies the build string. Choose a new report path in an existing directory. The default port is 7879 and the default polling timeout is 30,000 ms.
+
+```powershell
+$exe = 'C:\Program Files (x86)\Steam\steamapps\common\Red Dead Redemption 2\RDR2.exe'
+$build = (Get-Item -LiteralPath $exe).VersionInfo.FileVersion
+backlot-cli qa collect-tonic-care plan.json --game-build "$build" --out run-01.json --port 7879 --timeout-ms 30000 --format json
+backlot-cli qa evaluate-live-report run-01.json --scenario tonic-care --strict --format json
+```
+
+The collector runs strict evaluation on the saved file. The second command repeats that evaluation independently. Check each exit code and JSON `ok`. A failed start can leave a diagnostic file. A failed recording keeps the attempts received under `probe_samples[].observation`. Any `collection_error` invalidates the report. On timeout the collector tries to stop and drain only its own window, checking the core identity, capture ID and plan. If the connection is lost, verify the capture state before starting again.
+
+**Interpreting the measurements**
+
+- The lip midpoint defines the mouth surface. Project the tip relative to that midpoint onto the ordered capsule axis for depth. Contact requires an axis pointing into the hemisphere toward the head. Tip error measures distance from the tip to the allowed 0–65 mm segment along that axis from the mouth. Grip error measures the distance from `PH_R_Hand` to the capsule centerline segment, less the radius, floored at zero. These are proxy measurements.
+- Wrist clamp activity comes from the selected Stage 1 right-arm solve before blending. Elbow twist uses the observed forearm local rotation relative to neutral. Finger counts measure active layer writes. Facial scale measures the largest deviation from unity on resolved target facial bones. Terrain error takes the larger absolute difference between the player's ankle-to-ground distances and calibrated heel height.
+- Trace flags use differences in traced native failures, skeleton hook errors and caught structured exceptions across probes. Missing measurements, regressing counters, changes in rig identity and incomplete windows cannot pass. Keep the original survey and calibration with any dated retail evidence.
 
 Run `cargo test -p backlot-native -p backlot-runtime --lib pose_capture` for capture fixtures and `cargo test -p backlot-cli qa_cli::` for replay regressions. Keep the [live capture task](https://github.com/fallenclocks/backlot/issues/42) open until a fresh Story Mode recording, normal exit and cancellation have been verified.

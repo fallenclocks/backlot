@@ -407,6 +407,25 @@ fn process_request(req: StudioIpcRequest, state: &Arc<Mutex<LiveIpcState>>) -> S
             guard.reconcile_capture();
             crate::pose_capture::CaptureWindow::page(&mut guard.pose_capture, capture_id, 0, true)
         }
+        StudioIpcRequest::CancelPoseCapture {
+            capture_id,
+            plan,
+            core_generation,
+            core_loaded_unix_ms,
+        } => {
+            // Check ownership and transition under the same lock. A restart
+            // can assign a different collector the same small capture ID.
+            if core_generation != guard.status.core_generation
+                || core_loaded_unix_ms != guard.status.core_loaded_unix_ms
+                || guard.pose_capture.as_ref().and_then(|w| w.active_plan()).as_deref() != Some(&plan)
+            {
+                return StudioIpcResponse::Error {
+                    message: "pose capture ownership changed".into(),
+                };
+            }
+            guard.reconcile_capture();
+            crate::pose_capture::CaptureWindow::page(&mut guard.pose_capture, capture_id, 0, true)
+        }
         StudioIpcRequest::GetProfilerStats => StudioIpcResponse::ProfilerStats {
             entries: guard.profiler.clone(),
         },

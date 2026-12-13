@@ -167,6 +167,110 @@ pub enum CaptureFailure {
     BoxMismatch,
     BoxMoved,
     IncompleteCoverage,
+    RigChanged,
+}
+
+/// Bound live binding names without allocating on the fiber. Only the IPC
+/// thread converts this representation into a list of strings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoneNames {
+    data: [u8; 1536],
+    used: usize,
+}
+
+impl Default for BoneNames {
+    fn default() -> Self {
+        Self {
+            data: [0; 1536],
+            used: 0,
+        }
+    }
+}
+
+impl BoneNames {
+    pub fn iter(&self) -> impl Iterator<Item = &str> {
+        std::str::from_utf8(&self.data[..self.used])
+            .expect("only complete UTF-8 names are stored")
+            .split_terminator('\0')
+    }
+
+    pub fn push(&mut self, name: &str) -> Option<()> {
+        if name.trim().is_empty() || name.chars().any(char::is_control) {
+            return None;
+        }
+        if self.iter().any(|n| n == name) {
+            return Some(());
+        }
+        let end = self.used.checked_add(name.len())?;
+        if end >= self.data.len() {
+            return None;
+        }
+        self.data[self.used..end].copy_from_slice(name.as_bytes());
+        self.used = end + 1;
+        Some(())
+    }
+}
+
+impl Serialize for BoneNames {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(self.iter())
+    }
+}
+
+impl<'de> Deserialize<'de> for BoneNames {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let mut names = Self::default();
+        for name in Vec::<String>::deserialize(d)? {
+            names
+                .push(&name)
+                .ok_or_else(|| serde::de::Error::custom("invalid facial binding list"))?;
+        }
+        Ok(names)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RigBindings {
+    pub player: BoneNames,
+    pub target: BoneNames,
+    pub has_forearm_roll_helper: bool,
+    pub player_signature: u64,
+    pub target_signature: u64,
+}
+
+/// Native observations. The mask indexes RAGE9_BIPED_V1_FINGER_BONES in
+/// order and measures active layer writes, not anatomical finger curl.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RigSample {
+    pub tick: TickId,
+    pub lip_upper_world_m: [f32; 3],
+    pub lip_lower_world_m: [f32; 3],
+    pub active_finger_mask: u64,
+    pub facial_max_scale_deviation: f32,
+    pub terrain_clearance_error_mm: f32,
+    pub observed_elbow_twist_deg: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ArmSolve {
+    pub tick: TickId,
+    pub wrist_clamped: bool,
+    pub elbow_twist_deg: f32,
+}
+
+/// Monotonic diagnostics around a guarded simulation tick and its reads.
+/// Hook errors can include exceptions already counted in caught_seh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeCounters {
+    pub native_failures: u64,
+    pub hook_errors: u64,
+    pub caught_seh: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeInterval {
+    pub before: ProbeCounters,
+    pub after: ProbeCounters,
 }
 
 /// Contact estimates from the scene solver, distinct from post-command
@@ -183,6 +287,12 @@ pub struct SolverContact {
 /// independently of the free-form live diagnostics ring.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PoseAttempt {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rig: Option<RigSample>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arm: Option<ArmSolve>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub faults: Option<ProbeInterval>,
     pub trace_seq: u64,
     pub tick: TickId,
     pub solver_contact: Option<SolverContact>,
@@ -212,6 +322,8 @@ pub enum CapturePhase {
 /// overwritten events and read failures invalidate a continuous recording.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PoseCapturePage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rig_bindings: Option<Box<RigBindings>>,
     pub capture_id: u64,
     pub plan: PoseCapturePlan,
     pub phase: CapturePhase,

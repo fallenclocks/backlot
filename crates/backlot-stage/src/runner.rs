@@ -1071,6 +1071,7 @@ pub struct ActiveScene {
     /// Overrides of the last `PRE_EXPR_IK` layer emitted per actor (empty = none live). The
     /// buffers are reused tick to tick so remembering them never allocates in steady state.
     last_emitted_ik_overrides: BTreeMap<EntityHandle, Vec<BonePoseOverride>>,
+    player_arm_solve: Option<(u64, EntityHandle, bool, f32)>,
     last_emitted_foot_pins: EmittedFootPinMap,
     last_emitted_pelvis_offsets: BTreeMap<EntityHandle, ([f32; 3], f32)>,
     active_auto_transition: Option<ActiveAutoTransition>,
@@ -2360,6 +2361,18 @@ impl SceneRunner {
         self.active.get(&id)
     }
 
+    /// Wrist clamp and absolute elbow twist (degrees) of the player's emitted
+    /// Stage 1 right-arm solution. This does not establish live application.
+    pub fn solved_right_arm(
+        &self,
+        scene_id: SceneInstanceId,
+        actor: EntityHandle,
+        tick: u64,
+    ) -> Option<(bool, f32)> {
+        let (stamp, player, clamped, twist) = self.active.get(&scene_id)?.player_arm_solve?;
+        (actor == player && tick == stamp).then_some((clamped, twist))
+    }
+
     /// Lookup by anchor index so contacts sharing a target name cannot alias.
     pub fn solved_prop_contact(
         &self,
@@ -3265,6 +3278,7 @@ impl SceneRunner {
                 last_emitted_bclips: BTreeMap::new(),
                 outgoing_bclip_crossfade: None,
                 last_emitted_ik_overrides: BTreeMap::new(),
+                player_arm_solve: None,
                 last_emitted_foot_pins: BTreeMap::new(),
                 last_emitted_pelvis_offsets: BTreeMap::new(),
                 active_auto_transition: None,
@@ -3728,6 +3742,7 @@ impl SceneRunner {
         let local_sdfs = self.local_sdfs.as_deref();
 
         for (&id, scene) in active.iter_mut() {
+            scene.player_arm_solve = None;
             if manager.is_generation_expired(scene.snapshot.generation) {
                 finished.push((id, true));
                 continue;
@@ -5157,7 +5172,7 @@ impl SceneRunner {
             // evaluates `.yed` expressions (`0.000 deg` forearm twist, pronation on `SKEL_*_Hand.rx`,
             // ergonomic outward/downward elbow pole with torso/partner/OBB clearance) and emits a
             // single Stage-1 `PRE_EXPR_IK_CLIP_HASH` layer per solved actor.
-            Self::emit_pre_expression_island_ik(
+            scene.player_arm_solve = Self::emit_pre_expression_island_ik(
                 canonical,
                 &scene.role_bindings,
                 &scene.last_emitted_bclips,
@@ -7435,7 +7450,8 @@ impl SceneRunner {
         active_bclips: &mut Vec<(EntityHandle, InternedId, InternedId)>,
         last_emitted_ik_overrides: &mut BTreeMap<EntityHandle, Vec<BonePoseOverride>>,
         out_cmds: &mut Vec<SceneCommand>,
-    ) {
+    ) -> Option<(u64, EntityHandle, bool, f32)> {
+        let mut player_arm_solve = None;
         let mut bound_set: BTreeSet<EntityHandle> = BTreeSet::new();
         for &h in roles.values() {
             if h.is_valid() {
@@ -7444,7 +7460,7 @@ impl SceneRunner {
         }
         if bound_set.is_empty() || world.actors.is_empty() {
             island_cache.clear();
-            return;
+            return None;
         }
 
         let mut arm_6dof: BTreeMap<(EntityHandle, bool), IslandLimbGoal> = BTreeMap::new();
@@ -7627,6 +7643,11 @@ impl SceneRunner {
                 let remembered = last_emitted_ik_overrides.entry(sol.actor).or_default();
                 remembered.clear();
                 remembered.extend_from_slice(&sol.overrides);
+                if sol.actor == world.player_handle && sol.actor.is_valid() && sol.actor.gen != 0 {
+                    player_arm_solve = sol.solved_right_arm.map(|(clamped, twist)| {
+                        (world.tick, sol.actor, clamped, twist)
+                    });
+                }
                 out_cmds.push(SceneCommand::ApplyBonePoseOverrides {
                     actor: sol.actor,
                     clip_hash: PRE_EXPR_IK_CLIP_HASH,
@@ -7663,6 +7684,7 @@ impl SceneRunner {
                 true
             }
         });
+        player_arm_solve
     }
 
     /// The non-additive open-loop `.bclip` layer the island solver treats as `actor`'s base pose.
@@ -15090,10 +15112,21 @@ posture_out = "standing"
             matches!(live.as_slice(), [(w, n)] if *w > 0.99 && *n > 0),
             "expected exactly one live PRE_EXPR_IK apply per Playing tick, got {live:?}"
         );
+        let (_, twist) = runner.solved_right_arm(sid, actor, 12).expect("right-arm layer");
+        assert!(twist.abs() < 0.01);
+        assert!(runner.solved_right_arm(sid, actor, 11).is_none());
+        assert!(runner.solved_right_arm(sid + 1, actor, 12).is_none());
+        for other in [
+            EntityHandle::new(actor.raw, actor.gen + 1),
+            EntityHandle::new(actor.raw + 1, actor.gen),
+        ] {
+            assert!(runner.solved_right_arm(sid, other, 12).is_none());
+        }
         assert!(base_weight(&cmds, actor).is_some_and(|w| (w - 1.0).abs() < 1e-5));
 
         cmds.clear();
         assert!(runner.stop_scene_graceful(&mut manager, sid, Some(&world), &mut cmds));
+        assert!(runner.solved_right_arm(sid, actor, 12).is_none());
         let stop_ik = pre_expr_ik_applies(&cmds, actor);
         assert!(
             stop_ik.iter().all(|(w, _)| *w > 1e-4),
