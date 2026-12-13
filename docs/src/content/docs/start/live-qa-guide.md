@@ -166,3 +166,19 @@ A change is not `live-verified` because someone watched it work. Follow the prom
 - In `CHANGELOG.md`, end the entry with what ran (`"Offline tests only"`, or `"seen in one live session on <date>"` with exact trace quotes).
 - To promote a roadmap row to **`live-verified`**, commit dated evidence (trimmed report, trace, or screenshot) under `docs-internal/evidence/` and cite it on the row.
 - Keep GitHub issues requiring in-game checks open until that evidence is committed. Never commit `.cache/` or `target/`.
+
+## Tonic-care evidence contract
+
+Use `backlot-cli qa evaluate-live-report report.json --scenario tonic-care --strict --format json` for version 1 evidence. The path is mandatory. Tonic-care is the only supported strict profile. Supplying `--scenario tonic-care` alone checks the scene identity and retains legacy metric requirements. Unknown or duplicated profile flags are errors.
+
+Strict mode checks evidence **before** evaluating the original ten thresholds. Missing or contradictory evidence returns E1212 with a nonzero exit. Parse the JSON `ok` field and the exit code. Treat an invalid command (E0002) as a harness failure.
+
+| Input | Required evidence |
+| --- | --- |
+| Header | Top-level `evidence_version` equal to integer 1 and `scenario` equal to `backlot.poc.tonic-care:tonic_care_feed`. |
+| Native trace | Nonempty `native_trace` array or `native_trace.entries`. Each entry needs unsigned `seq` and `tick`, nonempty `op`, true `ok` and no indicated fault. Retain the relevant session window. |
+| Probes | Every item in `probe_samples` must have true `ok`, the same positive `target_raw`, finite `prop_axial_depth_mm`, signed minimum `obstacle_clearance_mm`, and finite nonnegative `prop_tip_to_mouth_error_mm` and `prop_grip_to_ph_hand_error_mm`. Negative clearance is forbidden overlap. Measure against scene obstacles, excluding intended support patches, and document the geometry source with the run. |
+| Coverage | At least ten contacts with axial depth at least −5 mm. Include unsuccessful probes in the report so the evaluator can reject incomplete observations. Do not filter them before export. |
+| Metrics | All original gates including `wrist_clamped_frames` and `max_elbow_twist_deg`. `contact_sample_count` counts contacts. `obstacle_clip_count` counts negative clearances across all probes. Contact tip error, mean, nearest-rank p95, maximum and mean grip error must agree with recomputation within 0.005001 mm to allow rounding. |
+
+The December 8 Gen 21 summary and the original PowerShell collector are legacy inputs. Run `backlot-cli qa evaluate-live-report report.json --format json` to review them. They cannot establish strict evidence. The collector currently supplies a constant obstacle count. Capture real clearances and trace data before enabling the new profile for a retail run. Never pad a trace or fill unknown measurements with zero. The validator checks consistency of the supplied data. It cannot prove surface accuracy, independent sampling or collection provenance by itself.

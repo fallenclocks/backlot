@@ -1,3 +1,5 @@
+mod strict;
+
 use std::{fs, path::Path, process::ExitCode};
 
 use serde_json::Value;
@@ -26,7 +28,9 @@ fn lookup_non_null<'a>(root: &'a Value, key: &str) -> Option<&'a Value> {
 
 fn parse_finite_f64_value(val: &Value, key: &str) -> Result<f64, String> {
     let Some(n) = val.as_f64() else {
-        return Err(format!("metric `{key}` must be a finite number (got {val})"));
+        return Err(format!(
+            "metric `{key}` must be a finite number (got {val})"
+        ));
     };
     if !n.is_finite() {
         return Err(format!("metric `{key}` is non-finite ({n})"));
@@ -184,7 +188,9 @@ fn count_trace_seh_faults(root: &Value) -> u64 {
     entries
         .iter()
         .filter(|e| {
-            e.get("seh_fault").and_then(|v| v.as_bool()).unwrap_or(false)
+            e.get("seh_fault")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
                 || e.get("fault").and_then(|v| v.as_bool()).unwrap_or(false)
         })
         .count() as u64
@@ -290,7 +296,9 @@ pub fn evaluate_live_report_value(root: &Value, path_label: Option<&str>) -> Dia
                 path: path.clone(),
                 field: Some("prop_tip_to_mouth_error_mm".into()),
                 message: format!("FAIL: {err}"),
-                hint: Some("Emit finite `prop_tip_to_mouth_error_mm` in the live QA report.".into()),
+                hint: Some(
+                    "Emit finite `prop_tip_to_mouth_error_mm` in the live QA report.".into(),
+                ),
             });
         }
     }
@@ -329,7 +337,9 @@ pub fn evaluate_live_report_value(root: &Value, path_label: Option<&str>) -> Dia
                 path: path.clone(),
                 field: Some("prop_grip_to_ph_hand_error_mm".into()),
                 message: format!("FAIL: {err}"),
-                hint: Some("Emit finite `prop_grip_to_ph_hand_error_mm` in the live QA report.".into()),
+                hint: Some(
+                    "Emit finite `prop_grip_to_ph_hand_error_mm` in the live QA report.".into(),
+                ),
             });
         }
     }
@@ -383,7 +393,9 @@ pub fn evaluate_live_report_value(root: &Value, path_label: Option<&str>) -> Dia
                 severity: Severity::Info,
                 path: path.clone(),
                 field: Some("invalid_facial_bindings".into()),
-                message: "PASS: invalid_facial_bindings = 0 (no forbidden Eye/Brow/Lid/Skin bindings)".into(),
+                message:
+                    "PASS: invalid_facial_bindings = 0 (no forbidden Eye/Brow/Lid/Skin bindings)"
+                        .into(),
                 hint: None,
             });
         }
@@ -420,7 +432,9 @@ pub fn evaluate_live_report_value(root: &Value, path_label: Option<&str>) -> Dia
                 severity: Severity::Info,
                 path: path.clone(),
                 field: Some("facial_max_scale_deviation".into()),
-                message: "PASS: facial_max_scale_deviation = 0.0 (unity facial bone scale preserved)".into(),
+                message:
+                    "PASS: facial_max_scale_deviation = 0.0 (unity facial bone scale preserved)"
+                        .into(),
                 hint: None,
             });
         }
@@ -443,7 +457,9 @@ pub fn evaluate_live_report_value(root: &Value, path_label: Option<&str>) -> Dia
                 path: path.clone(),
                 field: Some("facial_max_scale_deviation".into()),
                 message: format!("FAIL: {err}"),
-                hint: Some("Emit finite `facial_max_scale_deviation` in the live QA report.".into()),
+                hint: Some(
+                    "Emit finite `facial_max_scale_deviation` in the live QA report.".into(),
+                ),
             });
         }
     }
@@ -482,7 +498,9 @@ pub fn evaluate_live_report_value(root: &Value, path_label: Option<&str>) -> Dia
                 path: path.clone(),
                 field: Some("max_terrain_clearance_error_mm".into()),
                 message: format!("FAIL: {err}"),
-                hint: Some("Emit finite `max_terrain_clearance_error_mm` in the live QA report.".into()),
+                hint: Some(
+                    "Emit finite `max_terrain_clearance_error_mm` in the live QA report.".into(),
+                ),
             });
         }
     }
@@ -507,7 +525,9 @@ pub fn evaluate_live_report_value(root: &Value, path_label: Option<&str>) -> Dia
                 path: path.clone(),
                 field: Some("obstacle_clip_count".into()),
                 message: format!("FAIL: obstacle_clip_count = {v} (must be 0)"),
-                hint: Some("Verify paired staging obstacle clearance solver before scene entry.".into()),
+                hint: Some(
+                    "Verify paired staging obstacle clearance solver before scene entry.".into(),
+                ),
             });
         }
         Err(err) => {
@@ -545,7 +565,10 @@ pub fn evaluate_live_report_value(root: &Value, path_label: Option<&str>) -> Dia
                 message: format!(
                     "FAIL: seh_fault_count = {v}, native_trace_faults = {trace_faults} (must be 0)"
                 ),
-                hint: Some("Inspect native_trace for SEH / access-violation faults during live capture.".into()),
+                hint: Some(
+                    "Inspect native_trace for SEH / access-violation faults during live capture."
+                        .into(),
+                ),
             });
         }
         Err(err) => {
@@ -694,7 +717,8 @@ pub fn evaluate_live_report_value(root: &Value, path_label: Option<&str>) -> Dia
     report
 }
 
-pub fn evaluate_live_report_file(path: &Path) -> DiagnosticReport {
+fn evaluate_live_report_file(options: &QaOptions<'_>) -> DiagnosticReport {
+    let path = options.path;
     let path_str = path.display().to_string();
     let raw = match fs::read_to_string(path) {
         Ok(s) => s,
@@ -728,62 +752,94 @@ pub fn evaluate_live_report_file(path: &Path) -> DiagnosticReport {
         }
     };
 
-    evaluate_live_report_value(&parsed, Some(&path_str))
+    evaluate_with_options(&parsed, options)
+}
+
+const USAGE: &str = "backlot-cli qa evaluate-live-report <report.json> [--scenario tonic-care] [--strict] [--format human|json]";
+
+#[derive(Debug, PartialEq)]
+struct QaOptions<'a> {
+    path: &'a Path,
+    scenario: bool,
+    strict: bool,
+}
+
+fn parse_options(args: &[String]) -> Result<QaOptions<'_>, String> {
+    let mut args = args.iter().map(String::as_str);
+    if args.next() != Some("evaluate-live-report") {
+        return Err(USAGE.into());
+    }
+    let mut scenario = false;
+    let mut strict = false;
+    let mut format_seen = false;
+    let mut path = None;
+    while let Some(arg) = args.next() {
+        match arg {
+            "--strict" if !strict => strict = true,
+            "--scenario" if !scenario => {
+                if args.next() != Some("tonic-care") {
+                    return Err("Expected --scenario tonic-care".into());
+                }
+                scenario = true;
+            }
+            "--format" if !format_seen => {
+                if !matches!(args.next(), Some("json" | "human")) {
+                    return Err("Expected --format human|json".into());
+                }
+                format_seen = true;
+            }
+            name if !name.starts_with('-') && !name.is_empty() && path.is_none() => {
+                path = Some(Path::new(name))
+            }
+            _ => return Err(format!("Unexpected argument {arg}. Usage: {USAGE}")),
+        }
+    }
+    Ok(QaOptions {
+        path: path.ok_or(USAGE)?,
+        scenario,
+        strict,
+    })
+}
+
+fn error_report(code: &str, message: String, path: Option<String>) -> DiagnosticReport {
+    let mut report = DiagnosticReport::new("qa evaluate-live-report");
+    report.push(Diagnostic {
+        code: code.into(),
+        severity: Severity::Error,
+        path,
+        field: None,
+        message,
+        hint: None,
+    });
+    report
+}
+
+fn evaluate_with_options(root: &Value, options: &QaOptions<'_>) -> DiagnosticReport {
+    let path = options.path.display().to_string();
+    if options.strict {
+        if let Err(message) = strict::validate(root) {
+            return error_report("E1212", message, Some(path));
+        }
+    } else if options.scenario && root["scenario"].as_str() != Some(strict::SCENE) {
+        return error_report(
+            "E1212",
+            format!("Expected scenario {}", strict::SCENE),
+            Some(path),
+        );
+    }
+    evaluate_live_report_value(root, Some(&path))
 }
 
 pub fn cmd_qa(args: &[String], format: OutputFormat) -> ExitCode {
-    let positional: Vec<&str> = {
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i < args.len() {
-            if args[i] == "--format" {
-                i += 2;
-                continue;
-            }
-            if !args[i].starts_with("--") {
-                out.push(args[i].as_str());
-            }
-            i += 1;
-        }
-        out
+    let report = match parse_options(args) {
+        Ok(options) => evaluate_live_report_file(&options),
+        Err(message) => error_report("E0002", message, None),
     };
-
-    match positional.first().copied() {
-        Some("evaluate-live-report") => {
-            let Some(report_path) = positional.get(1) else {
-                let mut report = DiagnosticReport::new("qa evaluate-live-report");
-                report.push(Diagnostic {
-                    code: "E0002".into(),
-                    severity: Severity::Error,
-                    path: None,
-                    field: None,
-                    message: "usage: backlot-cli qa evaluate-live-report <report.json> [--format human|json]".into(),
-                    hint: Some("Provide a path to a live QA report JSON file.".into()),
-                });
-                println!("{}", report.render(format));
-                return ExitCode::FAILURE;
-            };
-            let report = evaluate_live_report_file(Path::new(report_path));
-            println!("{}", report.render(format));
-            if report.ok {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            }
-        }
-        _ => {
-            let mut report = DiagnosticReport::new("qa");
-            report.push(Diagnostic {
-                code: "E0002".into(),
-                severity: Severity::Error,
-                path: None,
-                field: None,
-                message: "usage: backlot-cli qa evaluate-live-report <report.json> [--format human|json]".into(),
-                hint: Some("Supported `qa` subcommand: `evaluate-live-report`.".into()),
-            });
-            println!("{}", report.render(format));
-            ExitCode::FAILURE
-        }
+    println!("{}", report.render(format));
+    if report.ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 
@@ -947,7 +1003,11 @@ mod tests {
         ]);
 
         let rep = evaluate_live_report_value(&v, Some("aligned.json"));
-        assert!(rep.ok, "aligned multi-sample report must pass: {:?}", rep.diagnostics);
+        assert!(
+            rep.ok,
+            "aligned multi-sample report must pass: {:?}",
+            rep.diagnostics
+        );
         assert!(rep.diagnostics.iter().any(|d| d.code == "I1201"));
         assert!(rep.diagnostics.iter().any(|d| d.code == "I1209"));
         assert!(rep.diagnostics.iter().any(|d| d.code == "I1210"));
@@ -965,5 +1025,130 @@ mod tests {
         let rep_e = evaluate_live_report_value(&bad_elbow, None);
         assert!(!rep_e.ok);
         assert!(rep_e.diagnostics.iter().any(|d| d.code == "E1210"));
+    }
+    fn strict_fixture() -> Value {
+        let mut v = passing_report();
+        v["scenario"] = json!(strict::SCENE);
+        v["evidence_version"] = json!(1);
+        v["native_trace"] = json!({"entries": [{"seq": 2, "tick": 25, "op":"sample", "ok": true}]});
+        v["metrics"]["contact_sample_count"] = json!(10);
+        v["metrics"]["wrist_clamped_frames"] = json!(0);
+        v["metrics"]["max_elbow_twist_deg"] = json!(12.0);
+        for field in [
+            "prop_tip_to_mouth_mean_mm",
+            "prop_tip_to_mouth_p95_mm",
+            "prop_tip_to_mouth_max_mm",
+        ] {
+            v["metrics"][field] = json!(6.4);
+        }
+        let sample = json!({"ok": true, "target_raw": 5, "prop_axial_depth_mm": 1.0, "prop_tip_to_mouth_error_mm": 6.4, "prop_grip_to_ph_hand_error_mm": 3.2, "obstacle_clearance_mm": 4.0});
+        v["probe_samples"] = json!(vec![sample; 10]);
+        v
+    }
+
+    fn strict_report(v: &Value) -> DiagnosticReport {
+        evaluate_with_options(
+            v,
+            &QaOptions {
+                path: Path::new("sample.json"),
+                strict: true,
+                scenario: true,
+            },
+        )
+    }
+
+    #[test]
+    fn strict_requires_observations_and_all_ten_gates() {
+        let v = strict_fixture();
+        let report = strict_report(&v);
+        assert!(report.ok, "{:?}", report.diagnostics);
+        assert!(report
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("10/10")));
+        for path in [
+            "/scenario",
+            "/evidence_version",
+            "/metrics/wrist_clamped_frames",
+            "/metrics/max_elbow_twist_deg",
+            "/metrics/prop_tip_to_mouth_p95_mm",
+            "/native_trace",
+            "/native_trace/entries/0/ok",
+            "/probe_samples",
+            "/probe_samples/0/obstacle_clearance_mm",
+            "/probe_samples/0/prop_axial_depth_mm",
+        ] {
+            let mut bad = v.clone();
+            *bad.pointer_mut(path).unwrap() = Value::Null;
+            assert!(!strict_report(&bad).ok, "accepted missing {path}");
+        }
+    }
+
+    #[test]
+    fn strict_prevents_cherry_picking_and_summary_drift() {
+        for (path, value) in [
+            ("/native_trace/entries", json!([])),
+            ("/native_trace/entries/0/ok", json!(false)),
+            ("/probe_samples/0/ok", json!(false)),
+            ("/probe_samples/0/target_raw", json!(99)),
+            ("/probe_samples/0/prop_axial_depth_mm", json!(-20.0)),
+            ("/probe_samples/0/prop_tip_to_mouth_error_mm", json!(-0.01)),
+            ("/probe_samples/0/obstacle_clearance_mm", json!(-1.0)),
+            ("/metrics/contact_sample_count", json!(20)),
+            ("/metrics/prop_tip_to_mouth_max_mm", json!(1.0)),
+            ("/metrics/prop_grip_to_ph_hand_error_mm", json!(2.0)),
+            ("/metrics/max_elbow_twist_deg", json!(40.0)),
+            ("/metrics/wrist_clamped_frames", json!(1)),
+            ("/scenario", json!("other")),
+        ] {
+            let mut bad = strict_fixture();
+            *bad.pointer_mut(path).unwrap() = value;
+            assert!(!strict_report(&bad).ok, "accepted {path}");
+        }
+        let mut no_contact = strict_fixture();
+        for sample in no_contact["probe_samples"].as_array_mut().unwrap() {
+            sample["prop_axial_depth_mm"] = json!(-100);
+        }
+        assert!(!strict_report(&no_contact).ok);
+    }
+
+    #[test]
+    fn parse_flags_on_either_side_of_path_and_reject_typos() {
+        for line in [
+            "evaluate-live-report --scenario tonic-care a.json --strict --format json",
+            "evaluate-live-report a.json --strict --scenario tonic-care",
+        ] {
+            let args: Vec<_> = line.split_whitespace().map(str::to_string).collect();
+            assert_eq!(
+                parse_options(&args).unwrap(),
+                QaOptions {
+                    path: Path::new("a.json"),
+                    strict: true,
+                    scenario: true
+                }
+            );
+        }
+        for line in [
+            "evaluate-live-report --strict",
+            "evaluate-live-report a --strict --strict",
+            "evaluate-live-report a --scenario fake",
+            "evaluate-live-report a --strcit",
+            "evaluate-live-report a b",
+            "evaluate-live-report a --format",
+            "evaluate-live-report a --scenario",
+        ] {
+            let args: Vec<_> = line.split_whitespace().map(str::to_string).collect();
+            assert!(parse_options(&args).is_err(), "{line}");
+        }
+    }
+
+    #[test]
+    fn archived_summary_is_legacy_evidence_only() {
+        let v: Value = serde_json::from_str(include_str!(
+            "../../../docs-internal/evidence/2026-12-08-epic34-phase3-phase4/gen21_qa_summary.json"
+        ))
+        .unwrap();
+        assert!(evaluate_live_report_value(&v, None).ok);
+        assert!(!strict_report(&v).ok);
     }
 }
