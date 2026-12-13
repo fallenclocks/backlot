@@ -513,3 +513,29 @@ fn collector_saves_real_wire_pages_replays_output_and_preserves_prior_file() {
     fs::remove_file(out).unwrap();
     fs::remove_dir(root).unwrap();
 }
+
+#[test]
+fn batches_live_reads_and_drains_stopped_pages_without_delay() {
+    let mut r = recording();
+    let budget = Duration::from_secs(30);
+    r.plan.max_ticks = 512;
+    let page = r.page.as_mut().unwrap();
+    page.stopped = None;
+    assert_eq!(r.read_delay(budget), Duration::from_secs(1));
+    assert_eq!(
+        r.read_delay(Duration::from_millis(8)),
+        Duration::from_millis(4)
+    );
+    r.page.as_mut().unwrap().latest_seq = 510;
+    assert_eq!(r.read_delay(budget), Duration::from_millis(32));
+    for stop in [
+        CaptureStop::Limit,
+        CaptureStop::Safety,
+        CaptureStop::Requested,
+    ] {
+        r.page.as_mut().unwrap().stopped = Some(stop);
+        assert_eq!(r.read_delay(budget), Duration::ZERO);
+    }
+    r.page = None;
+    assert_eq!(r.read_delay(budget), Duration::ZERO);
+}
