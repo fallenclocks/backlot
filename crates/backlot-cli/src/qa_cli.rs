@@ -1029,9 +1029,25 @@ mod tests {
     fn strict_fixture() -> Value {
         let mut v = passing_report();
         v["scenario"] = json!(strict::SCENE);
-        v["evidence_version"] = json!(1);
-        v["native_trace"] = json!({"entries": [{"seq": 2, "tick": 25, "op":"sample", "ok": true}]});
-        v["metrics"]["contact_sample_count"] = json!(10);
+        v["evidence_version"] = json!(2);
+        v["game_build"] = json!("unit-test");
+        // Synthetic fixed obstacle. The shaft has 4 mm of free space at x = ±34 mm.
+        v["geometry"] = json!({
+            "source": "synthetic", "frame":"world_m", "radius_m": 0.01,
+            "player_raw": 1, "player_generation": 2, "prop_raw": 9, "attachment_seq": 7,
+            "obstacles": [{"id": 4, "center_world": [0,0,0],
+                "half_extents": [0.02,0.02,0.02], "rotation": [0,0,0,1]}]
+        });
+        v["session_id"] = json!("synthetic");
+        v["scene_id"] = json!(1);
+        v["target_raw"] = json!(5);
+        v["target_generation"] = json!(3);
+        v["sample_count"] = json!(11);
+        v["dropped_samples"] = json!(0);
+        v["stale_samples"] = json!(0);
+        v["skeleton_player"] = json!({"has_forearm_roll_helper":true, "facial_roles":[]});
+        v["metrics"]["active_curled_fingers"] = json!(19);
+        v["metrics"]["contact_sample_count"] = json!(11);
         v["metrics"]["wrist_clamped_frames"] = json!(0);
         v["metrics"]["max_elbow_twist_deg"] = json!(12.0);
         for field in [
@@ -1041,8 +1057,66 @@ mod tests {
         ] {
             v["metrics"][field] = json!(6.4);
         }
-        let sample = json!({"ok": true, "target_raw": 5, "prop_axial_depth_mm": 1.0, "prop_tip_to_mouth_error_mm": 6.4, "prop_grip_to_ph_hand_error_mm": 3.2, "obstacle_clearance_mm": 4.0});
-        v["probe_samples"] = json!(vec![sample; 10]);
+        let mut entries = Vec::new();
+        let mut samples = Vec::new();
+        for seq in 2..=12 {
+            let mut sample = json!({
+                "ok": true, "session_id": "synthetic", "scene_id": 1,
+                "target_raw": 5, "target_generation": 3, "tick": seq+23
+            });
+            let mut entry = sample.clone();
+            entry["seq"] = json!(seq);
+            entry["op"] = json!("tonic_probe");
+            entry["fault"] = json!(false);
+            entry["seh_fault"] = json!(false);
+            entries.push(entry);
+            sample["trace_seq"] = json!(seq);
+            sample["pose_tick"] = json!(seq + 23);
+            sample["obstacle_scan_tick"] = json!(seq + 23);
+            sample["coverage_complete"] = json!(true);
+            sample["axis_world_m"] = json!([[0.034, 0, -0.1], [0.034, 0, 0.1]]);
+            for key in [
+                "player_raw",
+                "player_generation",
+                "prop_raw",
+                "attachment_seq",
+            ] {
+                sample[key] = v["geometry"][key].clone();
+            }
+            sample["prop_axial_depth_mm"] = json!(1.0);
+            sample["prop_tip_to_mouth_error_mm"] = json!(6.4);
+            sample["prop_grip_to_ph_hand_error_mm"] = json!(3.2);
+            sample["obstacle_clearance_mm"] = json!(4.0);
+            sample["wrist_clamped"] = json!(false);
+            sample["active_finger_bones"] = json!([
+                "SKEL_R_Finger00",
+                "SKEL_R_Finger01",
+                "SKEL_R_Finger02",
+                "SKEL_R_Finger10",
+                "SKEL_R_Finger11",
+                "SKEL_R_Finger12",
+                "SKEL_R_Finger20",
+                "SKEL_R_Finger21",
+                "SKEL_R_Finger22",
+                "SKEL_R_Finger30",
+                "SKEL_R_Finger31",
+                "SKEL_R_Finger32",
+                "SKEL_R_Finger40",
+                "SKEL_R_Finger41",
+                "SKEL_R_Finger42",
+                "SKEL_L_Finger00",
+                "SKEL_L_Finger01",
+                "SKEL_L_Finger02",
+                "SKEL_L_Finger10"
+            ]);
+            sample["active_curled_fingers"] = json!(19);
+            sample["elbow_twist_deg"] = json!(-12.0);
+            sample["terrain_clearance_error_mm"] = json!(-8.5);
+            sample["facial_max_scale_deviation"] = json!(0.0);
+            samples.push(sample);
+        }
+        v["native_trace"] = json!({"start_seq":2,"end_seq":12,"entries":entries});
+        v["probe_samples"] = json!(samples);
         v
     }
 
@@ -1110,6 +1184,199 @@ mod tests {
             sample["prop_axial_depth_mm"] = json!(-100);
         }
         assert!(!strict_report(&no_contact).ok);
+    }
+
+    #[test]
+    fn strict_counts_bones_across_hands_only_during_contact() {
+        let mut v = strict_fixture();
+        assert_eq!(v["metrics"]["active_curled_fingers"], 19);
+        assert!(strict_report(&v).ok);
+        for name in [
+            "skel_r_finger01",
+            "SKEL_R_Finger",
+            "SKEL_L_Finger0a",
+            "SKEL_X_Finger01",
+        ] {
+            let mut bad = v.clone();
+            bad["probe_samples"][0]["active_finger_bones"][0] = json!(name);
+            assert!(!strict_report(&bad).ok, "accepted {name}");
+        }
+        let mut relaxed = v["probe_samples"][10].clone();
+        relaxed["active_curled_fingers"] = json!(0);
+        relaxed["active_finger_bones"] = json!([]);
+        relaxed["prop_axial_depth_mm"] = json!(-6);
+        relaxed["trace_seq"] = json!(13);
+        for field in ["tick", "pose_tick", "obstacle_scan_tick"] {
+            relaxed[field] = json!(36);
+        }
+        let mut entry = v["native_trace"]["entries"][10].clone();
+        entry["seq"] = json!(13);
+        entry["tick"] = json!(36);
+        v["native_trace"]["entries"]
+            .as_array_mut()
+            .unwrap()
+            .push(entry);
+        v["native_trace"]["end_seq"] = json!(13);
+        v["probe_samples"].as_array_mut().unwrap().push(relaxed);
+        v["sample_count"] = json!(12);
+        assert!(strict_report(&v).ok);
+        v["probe_samples"][11]["prop_axial_depth_mm"] = json!(1);
+        v["metrics"]["contact_sample_count"] = json!(12);
+        assert!(!strict_report(&v).ok);
+    }
+
+    #[test]
+    fn strict_rejects_incomplete_or_unrelated_capture() {
+        for (path, value) in [
+            ("/evidence_version", json!(1)),
+            ("/game_build", json!(" ")),
+            ("/session_id", Value::Null),
+            ("/scene_id", json!(0)),
+            ("/target_generation", json!(0)),
+            ("/target_raw", json!(0)),
+            ("/sample_count", json!(12)),
+            ("/stale_samples", json!(1)),
+            ("/dropped_samples", json!(1)),
+            ("/native_trace/start_seq", json!(1)),
+            ("/native_trace/end_seq", json!(13)),
+            ("/native_trace/entries/1/seq", json!(4)),
+            ("/native_trace/entries/1/tick", json!(24)),
+            ("/native_trace/entries/0/session_id", json!("other")),
+            ("/native_trace/entries/0/op", json!("unrelated")),
+            ("/native_trace/entries/0/fault", Value::Null),
+            ("/native_trace/entries/0/seh_fault", json!(true)),
+            ("/probe_samples/0/trace_seq", json!(3)),
+            ("/probe_samples/0/tick", json!(26)),
+            ("/probe_samples/0/target_generation", json!(1)),
+            ("/probe_samples/0/scene_id", json!(3)),
+            ("/probe_samples/0/wrist_clamped", json!(true)),
+            ("/probe_samples/0/active_curled_fingers", json!(16)),
+            ("/probe_samples/0/active_curled_fingers", json!(13)),
+            ("/probe_samples/0/elbow_twist_deg", json!(-13)),
+            ("/probe_samples/0/terrain_clearance_error_mm", json!(9)),
+            ("/probe_samples/0/facial_max_scale_deviation", json!(0.001)),
+            ("/skeleton_player/has_forearm_roll_helper", Value::Null),
+            ("/skeleton_player/facial_roles", Value::Null),
+            ("/skeleton_player/facial_roles", json!(["FB_Eye"])),
+            ("/skeleton_target/facial_roles", json!(["FB_Skin"])),
+            ("/skeleton_target/facial_roles", json!([])),
+            ("/skeleton_target/facial_roles", json!([" "])),
+        ] {
+            let mut bad = strict_fixture();
+            *bad.pointer_mut(path).unwrap() = value;
+            assert!(!strict_report(&bad).ok, "accepted {path}");
+        }
+        let mut duplicate = strict_fixture();
+        duplicate["native_trace"]["entries"][1]["tick"] = json!(25);
+        duplicate["probe_samples"][1]["tick"] = json!(25);
+        assert!(!strict_report(&duplicate).ok);
+
+        let mut missing = strict_fixture();
+        missing["probe_samples"].as_array_mut().unwrap().pop();
+        missing["sample_count"] = json!(10);
+        missing["metrics"]["contact_sample_count"] = json!(10);
+        assert!(strict::validate(&missing)
+            .unwrap_err()
+            .contains("Missing sample"));
+        missing["native_trace"]["entries"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        missing["native_trace"]["end_seq"] = json!(11);
+        assert!(!strict_report(&missing).ok);
+    }
+
+    #[test]
+    fn strict_checks_unrounded_measurements_and_helper_provenance() {
+        for (sample_key, measured, summary_key, reported) in [
+            (
+                "prop_grip_to_ph_hand_error_mm",
+                10.0,
+                "prop_grip_to_ph_hand_error_mm",
+                9.999,
+            ),
+            ("elbow_twist_deg", -35.001, "max_elbow_twist_deg", 35.0),
+            (
+                "terrain_clearance_error_mm",
+                -15.001,
+                "max_terrain_clearance_error_mm",
+                15.0,
+            ),
+        ] {
+            let mut bad = strict_fixture();
+            for sample in bad["probe_samples"].as_array_mut().unwrap() {
+                sample[sample_key] = json!(measured);
+            }
+            bad["metrics"][summary_key] = json!(reported);
+            assert!(!strict_report(&bad).ok, "accepted {sample_key}");
+        }
+        let mut v = strict_fixture();
+        v["metrics"]["max_elbow_twist_deg"] = json!(75);
+        v["probe_samples"][0]["elbow_twist_deg"] = json!(-75);
+        v["metrics"]["has_forearm_roll_helper"] = json!(false);
+        assert!(!strict_report(&v).ok);
+        v["skeleton_player"]["has_forearm_roll_helper"] = json!(false);
+        assert!(strict_report(&v).ok);
+    }
+
+    #[test]
+    fn strict_rejects_stale_or_inconsistent_proxy_geometry() {
+        for (path, value) in [
+            ("/geometry/source", json!(" ")),
+            ("/geometry/frame", json!("local")),
+            ("/geometry/radius_m", json!(0)),
+            ("/geometry/obstacles", json!([])),
+            ("/geometry/obstacles/0/rotation", json!([0, 0, 0, 0])),
+            ("/geometry/obstacles/0/half_extents/1", json!(-0.1)),
+            ("/probe_samples/2/pose_tick", json!(26)),
+            ("/probe_samples/2/obstacle_scan_tick", json!(26)),
+            ("/probe_samples/2/coverage_complete", json!(false)),
+            ("/probe_samples/2/attachment_seq", json!(6)),
+            ("/probe_samples/2/player_generation", json!(3)),
+            ("/probe_samples/2/prop_raw", json!(8)),
+            ("/probe_samples/2/axis_world_m/0/2", json!(-0.101)),
+            ("/probe_samples/2/obstacle_clearance_mm", json!(4.01)),
+        ] {
+            let mut bad = strict_fixture();
+            *bad.pointer_mut(path).unwrap() = value;
+            assert!(!strict_report(&bad).ok, "accepted {path}");
+        }
+
+        let mut gap = strict_fixture();
+        gap["native_trace"]["entries"][10]["tick"] = json!(36);
+        for key in ["tick", "pose_tick", "obstacle_scan_tick"] {
+            gap["probe_samples"][10][key] = json!(36);
+        }
+        assert!(strict::validate(&gap).unwrap_err().contains("consecutive"));
+    }
+
+    #[test]
+    fn strict_checks_all_obstacles_and_between_frame_motion() {
+        let mut v = strict_fixture();
+        let other = json!({"id": 8, "center_world": [0.2,0,0],
+            "half_extents": [0.01,0.02,0.02], "rotation": [0,0,0,1]});
+        v["geometry"]["obstacles"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, other);
+        assert!(strict_report(&v).ok);
+
+        let mut overlap = v.clone();
+        overlap["geometry"]["obstacles"][1]["center_world"][0] = json!(0.004001);
+        // 0.001 mm of overlap would round to a reported zero.
+        for sample in overlap["probe_samples"].as_array_mut().unwrap() {
+            sample["obstacle_clearance_mm"] = json!(0);
+        }
+        assert!(strict::validate(&overlap)
+            .unwrap_err()
+            .contains("overlaps obstacle 4"));
+
+        // At x = -34 mm both the shaft and the end caps are clear again.
+        // Only the middle of the moving shaft intersects the small box.
+        v["probe_samples"][4]["axis_world_m"] = json!([[-0.034, 0, -0.1], [-0.034, 0, 0.1]]);
+        assert!(strict::validate(&v)
+            .unwrap_err()
+            .contains("sweep into samples[4]"));
     }
 
     #[test]

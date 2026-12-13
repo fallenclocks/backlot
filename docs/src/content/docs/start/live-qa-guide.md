@@ -169,16 +169,33 @@ A change is not `live-verified` because someone watched it work. Follow the prom
 
 ## Tonic-care evidence contract
 
-Use `backlot-cli qa evaluate-live-report report.json --scenario tonic-care --strict --format json` for version 1 evidence. The path is mandatory. Tonic-care is the only supported strict profile. Supplying `--scenario tonic-care` alone checks the scene identity and retains legacy metric requirements. Unknown or duplicated profile flags are errors.
+**Offline-only.** Run `backlot-cli qa evaluate-live-report report.json --scenario tonic-care --strict --format json` for evidence version 2. Check the exit code and the JSON `ok` field. E0002 indicates bad arguments. E1212 means the observations cannot support a pass. The original ten gates still apply.
 
-Strict mode checks evidence **before** evaluating the original ten thresholds. Missing or contradictory evidence returns E1212 with a nonzero exit. Parse the JSON `ok` field and the exit code. Treat an invalid command (E0002) as a harness failure.
+The December 8 Gen 21 summary, the old PowerShell collector and preliminary v1 reports are legacy inputs. Use `backlot-cli qa evaluate-live-report report.json --format json` to inspect them. Adding only `--scenario tonic-care` checks the scene name while retaining legacy evaluation. Never upgrade old reports by padding traces, duplicating measurements or filling unknowns with zero.
+
+### Capture one uninterrupted window
+
+Record all attempts, including failures. This profile covers a fixed environment, one attached tonic prop, a giver and a recipient. Begin before contact and continue through release. Preserve both end markers of the original trace window. Use observed poses from the same simulation phase throughout. Do not use a command submitted in the same tick as proof that the pose was applied.
 
 | Input | Required evidence |
 | --- | --- |
-| Header | Top-level `evidence_version` equal to integer 1 and `scenario` equal to `backlot.poc.tonic-care:tonic_care_feed`. |
-| Native trace | Nonempty `native_trace` array or `native_trace.entries`. Each entry needs unsigned `seq` and `tick`, nonempty `op`, true `ok` and no indicated fault. Retain the relevant session window. |
-| Probes | Every item in `probe_samples` must have true `ok`, the same positive `target_raw`, finite `prop_axial_depth_mm`, signed minimum `obstacle_clearance_mm`, and finite nonnegative `prop_tip_to_mouth_error_mm` and `prop_grip_to_ph_hand_error_mm`. Negative clearance is forbidden overlap. Measure against scene obstacles, excluding intended support patches, and document the geometry source with the run. |
-| Coverage | At least ten contacts with axial depth at least −5 mm. Include unsuccessful probes in the report so the evaluator can reject incomplete observations. Do not filter them before export. |
-| Metrics | All original gates including `wrist_clamped_frames` and `max_elbow_twist_deg`. `contact_sample_count` counts contacts. `obstacle_clip_count` counts negative clearances across all probes. Contact tip error, mean, nearest-rank p95, maximum and mean grip error must agree with recomputation within 0.005001 mm to allow rounding. |
+| Header | Integer `evidence_version` of 2, `scenario` equal to `backlot.poc.tonic-care:tonic_care_feed`, nonblank `session_id` and `game_build` strings, positive integer `scene_id`, `target_raw` and `target_generation`. |
+| Attempts | Top-level `sample_count` equals the length of `probe_samples`. Both `dropped_samples` and `stale_samples` must be zero. Require consecutive ticks with at least 11 contacts. Contact means `prop_axial_depth_mm` is at least −5 mm. |
+| Trace | `native_trace` has inclusive `start_seq`, `end_seq` and an ordered `entries` array. Require contiguous unsigned `seq`, nondecreasing unsigned `tick`, nonblank trimmed `op`, true `ok`, false `fault` and false `seh_fault`. |
+| Join | One `tonic_probe` trace event per attempt, in order. Match the probe's `trace_seq` to the event's `seq`. Both records share `tick`, true `ok` and the header's session, scene, target and generation fields. |
+| Rig | Record boolean `skeleton_player.has_forearm_roll_helper` and consistent copies if supplied. List resolved bone names in both skeletons' `facial_roles` arrays. The target requires at least one binding. |
+| Each probe | Record finite axial depth, nonnegative `prop_tip_to_mouth_error_mm` and `prop_grip_to_ph_hand_error_mm`, boolean `wrist_clamped`, `elbow_twist_deg`, `terrain_clearance_error_mm` and `facial_max_scale_deviation`. Count distinct active finger bones from both hands in `active_curled_fingers` and list them in `active_finger_bones` (e.g. `SKEL_L_Finger22`). This measures layer activity. Verifying actual curl requires pose data. |
 
-The December 8 Gen 21 summary and the original PowerShell collector are legacy inputs. Run `backlot-cli qa evaluate-live-report report.json --format json` to review them. They cannot establish strict evidence. The collector currently supplies a constant obstacle count. Capture real clearances and trace data before enabling the new profile for a retail run. Never pad a trace or fill unknown measurements with zero. The validator checks consistency of the supplied data. It cannot prove surface accuracy, independent sampling or collection provenance by itself.
+Keep `metrics` for all ten gates. Compute `contact_sample_count`, minimum active finger count, mean grip error, and tip error (mean), mean, nearest-rank p95 and maximum over contacts. Over **all** probes count wrist clamps and negative clearances, and take maximum absolute elbow twist, terrain error and facial scale deviation. Rounding tolerance of 0.005001 in the reported units applies only to summary agreement. The measurements must independently meet the limits.
+
+### Replay a capsule against fixed boxes
+
+Use the world frame in meters. Supply a top-level `geometry` object with a nonblank calibration `source`, `frame` set to `world_m`, positive `radius_m` and 1–32 static `obstacles`. Each box needs a unique positive `id`, three-component `center_world`, positive `half_extents` and a unit `rotation` quaternion in xyzw order (local to world). Keep the player, recipient and attached prop out of the obstacle set. Include every forbidden region. Document the intended support patches and any exclusions with the capture. Moving supports and changing obstacle sets are outside this profile.
+
+- In both geometry and every probe, repeat positive integer `player_raw`, `player_generation`, `prop_raw` and `attachment_seq`. The three raw handles must differ.
+- Record each probe's `axis_world_m` as two ordered capsule centerline endpoints. Keep the nonzero length constant within 0.5 mm. Set `pose_tick` and `obstacle_scan_tick` to their actual observation ticks. They must both match the probe tick. Require explicit `coverage_complete` from a provider able to verify the entire set.
+- Record `obstacle_clearance_mm` as the minimum signed distance along the axis to any box surface, less the radius, converted to millimeters. The evaluator recomputes it and checks agreement within 0.005001 mm. It rejects contact with a forbidden box, including tangency, and unresolved sweeps. Each interval assumes linear motion of corresponding endpoints and constant radius. Curved motion, rotating rigid-body arcs and rendered mesh clearance require separate evidence.
+
+The current collector cannot produce this report. A scan timestamp dates an attempt. Cached boxes, incomplete probes, unsupported providers and an empty scan cannot establish coverage. The evaluator checks internal consistency. It cannot authenticate a recording, verify unobserved frames outside its window or certify that a proxy represents the visible mesh.
+
+Run `cargo test -p backlot-cli qa_cli::` for the synthetic fixture and regression tests. Keep the [live capture task](https://github.com/fallenclocks/backlot/issues/42) open until a fresh Story Mode recording, normal exit and cancellation have been verified.
