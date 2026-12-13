@@ -140,6 +140,21 @@ pub trait GameBridge: Send + 'static {
         results
     }
 
+    /// Fill one slot per request and accumulate query outcomes. A legacy
+    /// provider cannot distinguish a miss from a failed or downgraded query.
+    fn probe_world_batch_into(
+        &self,
+        requests: &[WorldProbeRequest],
+        results: &mut [Option<WorldProbeHit>],
+        counts: &mut crate::WorldProbeCounts,
+    ) {
+        let hits = self.probe_world_batch(requests);
+        for (i, slot) in results.iter_mut().enumerate() {
+            *slot = hits.get(i).copied().flatten();
+        }
+        counts.unknown += requests.len();
+    }
+
     /// Returns `true` when an online / multiplayer network session is active.
     ///
     /// `false` only means "not seen". The safety gate must use [`GameBridge::probe_session`],

@@ -51,8 +51,9 @@ pub use calibration::{
     SemanticLandmark, RIG_CALIBRATION_SCHEMA_VERSION,
 };
 pub use perception::{
-    ActorTerrainPerception, ObstacleKind, PerceivedActorDimensions, PerceivedAffordance,
-    TerrainContactSample, WorldObstacle, WorldPerceptionProvider, WorldPerceptionSnapshot,
+    ActorTerrainPerception, ObstacleKind, ObstacleScanEvidence, PerceivedActorDimensions,
+    PerceivedAffordance, TerrainContactSample, WorldObstacle, WorldPerceptionProvider,
+    WorldPerceptionSnapshot, WorldProbeCounts,
 };
 pub use command_queue::{
     command_queue_pair, CommandChannel, CommandConsumer, CommandProducer, CommandQueueError,
