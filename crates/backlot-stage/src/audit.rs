@@ -287,6 +287,10 @@ pub struct AuditSceneResult {
     /// Evaluated with [`AuditConfig::stage1_ik_layer`] on.
     #[serde(default)]
     pub stage1_ik_layer: bool,
+    /// Opt in to canonical posture and clip translation for Stage 1 leg pins.
+    /// This models offline layer composition only.
+    #[serde(default)]
+    pub canonical_pelvis: bool,
 }
 
 /// Top-level biomechanical & collision audit report across a pack set.
@@ -303,6 +307,10 @@ pub struct AuditReport {
     /// Evaluated with [`AuditConfig::stage1_ik_layer`] on.
     #[serde(default)]
     pub stage1_ik_layer: bool,
+    /// Opt in to canonical posture and clip translation for Stage 1 leg pins.
+    /// This models offline layer composition only.
+    #[serde(default)]
+    pub canonical_pelvis: bool,
 }
 
 /// Configuration for [`audit_scene`] and [`audit_pack_set`].
@@ -330,6 +338,10 @@ pub struct AuditConfig {
     /// orientation and angular velocity during blend-in are unreliable in this mode; positions at
     /// full weight are not affected.
     pub stage1_ik_layer: bool,
+    /// Opt in to canonical posture and clip translation for Stage 1 leg pins.
+    /// This models offline layer composition only.
+    #[serde(default)]
+    pub canonical_pelvis: bool,
 }
 
 impl Default for AuditConfig {
@@ -345,6 +357,7 @@ impl Default for AuditConfig {
             sample_stride_ticks: 20,
             pack_base_dirs: BTreeMap::new(),
             stage1_ik_layer: false,
+            canonical_pelvis: false,
         }
     }
 }
@@ -1053,6 +1066,7 @@ fn audit_single_pair(
     let mut manager = ManifestManager::new(packs, &mut init_cmds);
     let snapshot = manager.current();
     let mut runner = SceneRunner::default();
+    runner.set_canonical_pelvis(config.stage1_ik_layer && config.canonical_pelvis);
     let ctx = AuditActorContext;
 
     let scene_full_id = format!("{pack_id}:{}", scene.id);
@@ -1361,21 +1375,9 @@ fn audit_single_pair(
                 continue;
             };
             let skel = *role_skels.get(&actor_h).unwrap_or(&actor_snap.skeleton);
-            let posture = if let Some(n) = node_spec {
-                if let Some(rp) = n.role_posture_spec(role_name) {
-                    rp.posture
-                } else {
-                    let p_in = n.posture_in.unwrap_or(PostureState::Standing);
-                    let p_out = n.posture_out.unwrap_or(p_in);
-                    if node_elapsed >= n.duration_sec * 0.5 {
-                        p_out
-                    } else {
-                        p_in
-                    }
-                }
-            } else {
-                PostureState::Standing
-            };
+            let posture = node_spec.map_or(PostureState::Standing, |node| {
+                crate::runner::canonical_posture(node, role_name, node_elapsed)
+            });
             // Stage-1 mode uses the live order: non-additive base / partial layers, then
             // `PRE_EXPR_IK`, then additive layers (`backlot-native` priorities 10 / 15, 18, 20).
             // Default mode keeps the historical clip-hash order with no `PRE_EXPR_IK` layer.
@@ -2003,6 +2005,7 @@ pub fn audit_scene(
             .reduce(f32::min),
         pairs,
         stage1_ik_layer: config.stage1_ik_layer,
+        canonical_pelvis: config.stage1_ik_layer && config.canonical_pelvis,
     }
 }
 
@@ -2369,6 +2372,7 @@ pub fn audit_pack_set(
         failed_pairs,
         scenes,
         stage1_ik_layer: config.stage1_ik_layer,
+        canonical_pelvis: config.stage1_ik_layer && config.canonical_pelvis,
     }
 }
 

@@ -101,7 +101,7 @@ use crate::{
     inertialize::ActorInertializer,
     interaction_mesh::refine_limb_pin_with_interaction_mesh,
     island_solver::{
-        eval_open_loop_bone_world_cached, solve_scene_island_pre_expression, IslandActorInput,
+        eval_open_loop_bone_world_cached, solve_scene_island_with_pelvis, IslandActorInput,
         IslandLimbGoal, IslandTemporalCache,
     },
     lease::EntityLeaseRegistry,
@@ -1194,6 +1194,7 @@ struct FirstPersonRunnerState {
 /// Synchronous main-tick runner managing 1–10 high-fidelity concurrent N-actor scenes.
 #[derive(Debug)]
 pub struct SceneRunner {
+    canonical_pelvis: bool,
     next_instance_id: SceneInstanceId,
     max_concurrent: usize,
     active: BTreeMap<SceneInstanceId, ActiveScene>,
@@ -1907,9 +1908,79 @@ fn compute_bone_to_bone_pelvis_delta(
     )
 }
 
+/// Posture used by the canonical evaluator before applying authored clip layers.
+pub(crate) fn canonical_posture(node: &NodeSpec, role: &str, elapsed: f32) -> PostureState {
+    if let Some(spec) = node.role_posture_spec(role) {
+        return spec.posture;
+    }
+    let start = node.posture_in.unwrap_or(PostureState::Standing);
+    if elapsed >= node.duration_sec * 0.5 {
+        node.posture_out.unwrap_or(start)
+    } else {
+        start
+    }
+}
+
+struct CanonicalClips<'a> {
+    node: &'a NodeSpec,
+    elapsed: f32,
+    commands: std::ops::Range<usize>,
+}
+
+impl CanonicalClips<'_> {
+    fn pelvis(
+        &self,
+        input: &IslandActorInput<'_>,
+        roles: &BTreeMap<String, EntityHandle>,
+        commands: &[SceneCommand],
+    ) -> Option<Vec3> {
+        let handle = input.actor.handle;
+        let mut matches = roles.iter().filter(|(_, h)| **h == handle);
+        let (role, _) = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+
+        // Use this tick's emitted poses, including outgoing crossfades. The cached
+        // layer selected for rotations may omit an outgoing translation writer.
+        let mut writer = None;
+        for cmd in &commands[self.commands.clone()] {
+            let SceneCommand::ApplyBonePoseOverrides {
+                actor, weight, additive, overrides, ..
+            } = cmd else {
+                continue;
+            };
+            if *actor != handle || *weight <= 1e-4 || !overrides.iter().any(|ov| {
+                ov.bone_id == SKEL_PELVIS || ov.bone_id == backlot_bridge::bones::SKEL_ROOT
+            }) {
+                continue;
+            }
+            if *additive || writer.is_some() {
+                return None;
+            }
+            writer = Some((overrides, *weight));
+        }
+        let (bones, weight) = writer?;
+        crate::pose_eval::canonical_clip_pelvis(
+            input.actor.skeleton,
+            canonical_posture(self.node, role, self.elapsed),
+            bones,
+            weight,
+        )
+    }
+}
+
 impl SceneRunner {
+    /// Only canonical, offline callers know the pre-clip posture. Native game
+    /// playback keeps the measured anchor until the adapter provides its pose.
+    #[cfg(any(test, feature = "mock"))]
+    pub(crate) fn set_canonical_pelvis(&mut self, enabled: bool) {
+        self.canonical_pelvis = enabled;
+    }
+
     pub fn new(max_concurrent: usize) -> Self {
         Self {
+            canonical_pelvis: false,
             next_instance_id: 1,
             max_concurrent,
             active: BTreeMap::new(),
@@ -4491,6 +4562,7 @@ impl SceneRunner {
                 &mut scene.last_composite_wearables,
                 out_cmds,
             );
+            let clip_start = out_cmds.len();
             if let Some(clip_lib) = clips {
                 let has_outgoing_edge = spec.edges.iter().any(|e| e.from == node.id);
                 Self::emit_node_bclip_overrides(
@@ -4520,6 +4592,11 @@ impl SceneRunner {
                     out_cmds,
                 );
             }
+            let canonical = self.canonical_pelvis.then_some(CanonicalClips {
+                node,
+                elapsed: scene.node_elapsed_sec,
+                commands: clip_start..out_cmds.len(),
+            });
             let contact_rules =
                 resolve_node_contact_rules(node, &snapshot.contact_profiles, pack_id);
             let warp_active = scene.warp_duration_sec > 1e-4
@@ -5046,6 +5123,7 @@ impl SceneRunner {
             // ergonomic outward/downward elbow pole with torso/partner/OBB clearance) and emits a
             // single Stage-1 `PRE_EXPR_IK_CLIP_HASH` layer per solved actor.
             Self::emit_pre_expression_island_ik(
+                canonical,
                 &scene.role_bindings,
                 &scene.last_emitted_bclips,
                 world,
@@ -7308,11 +7386,12 @@ impl SceneRunner {
 
     /// Epic #34 Phase 2: Collect all active arm/leg/pelvis IK goals emitted for the current scene
     /// tick, solve the coupled multi-actor island pre-expression via
-    /// [`solve_scene_island_pre_expression`], and emit a single `PRE_EXPR_IK_CLIP_HASH` Stage-1
+    /// [`solve_scene_island_with_pelvis`], and emit a single `PRE_EXPR_IK_CLIP_HASH` Stage-1
     /// `ApplyBonePoseOverrides` layer per solved actor (zero forearm axial twist, `.yed`-native
     /// pronation on `SKEL_*_Hand.rx`, ergonomic outward/downward elbow pole with torso/OBB clearance).
     #[allow(clippy::too_many_arguments)]
     fn emit_pre_expression_island_ik(
+        canonical: Option<CanonicalClips<'_>>,
         roles: &BTreeMap<String, EntityHandle>,
         last_emitted_bclips: &BTreeMap<(EntityHandle, InternedId), EmittedBclipLayer>,
         world: &WorldSnapshot,
@@ -7493,12 +7572,13 @@ impl SceneRunner {
             } else {
                 1.0 / 60.0
             };
-            let solutions = solve_scene_island_pre_expression(
+            let solutions = solve_scene_island_with_pelvis(
                 &actor_inputs,
                 &goals,
                 &world.world_perception.obstacles,
                 island_cache,
                 island_dt_sec,
+                |input| canonical.as_ref()?.pelvis(input, roles, out_cmds),
             );
             for sol in solutions {
                 if sol.overrides.is_empty() {

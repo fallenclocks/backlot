@@ -676,6 +676,80 @@ pub fn evaluate_actor_rig_pose_with_layers(
     )
 }
 
+fn canonical_pelvis_metrics(skel: SkeletonMetrics) -> (f32, f32) {
+    let rest_pelvis_z = skel.pelvis_height_mm as f32 / 1000.0;
+    let avg_pelvis_z =
+        (SkeletonMetrics::preset_average().pelvis_height_mm as f32 / 1000.0).max(0.001);
+    let pelvis_scale = (rest_pelvis_z / avg_pelvis_z).clamp(0.5, 1.8);
+    (rest_pelvis_z, pelvis_scale)
+}
+
+// Canonical clips use rest-relative displacements in this interval. Legacy
+// absolute heights and out-of-range inputs pass through the evaluator unchanged.
+fn normalize_pelvis_translation(t: [f32; 3], rest_z: f32, scale: f32) -> [f32; 3] {
+    if t[2] > -1.20 && t[2] < 0.45 {
+        [t[0] * scale, t[1] * scale, rest_z + t[2] * scale]
+    } else {
+        t
+    }
+}
+
+/// Actor-local pelvis for offline canonical playback of one override layer.
+/// A native animation underlay cannot be inferred from the declared posture.
+pub(crate) fn canonical_clip_pelvis(
+    skel: SkeletonMetrics,
+    posture: PostureState,
+    overrides: &[BonePoseOverride],
+    layer_weight: f32,
+) -> Option<Vec3> {
+    if skel.pelvis_height_mm == 0 || !layer_weight.is_finite() || layer_weight <= 0.0 {
+        return None;
+    }
+    let mut channel = None;
+    for ov in overrides {
+        if !matches!(ov.bone_id, SKEL_ROOT | SKEL_PELVIS) {
+            continue;
+        }
+        if !ov.weight.is_finite() || ov.local_scale.is_some_and(|s| s != [1.0; 3]) {
+            return None;
+        }
+        if let Some(q) = ov.local_rotation.map(Quat::from_array) {
+            let norm = q.length_squared();
+            if !norm.is_finite() || norm <= 1e-8
+                || (ov.bone_id == SKEL_ROOT && q.xyz() != Vec3::ZERO)
+            {
+                return None;
+            }
+        }
+        if let Some(t) = ov.local_translation {
+            if ov.bone_id == SKEL_ROOT {
+                if t != [0.0; 3] {
+                    return None;
+                }
+            } else if channel.replace((t, ov.weight)).is_some() {
+                return None;
+            }
+        }
+    }
+    let (t, weight) = channel?;
+    let w = (layer_weight.clamp(0.0, 1.0) * weight).clamp(0.0, 1.0);
+    if w <= 0.0 || !Vec3::from_array(t).is_finite() || t[2] <= -1.20 {
+        return None;
+    }
+    let (rest_z, scale) = canonical_pelvis_metrics(skel);
+    let base = posture_base_pose_overrides(skel, posture);
+    // Elevated postures translate the root, outside this single-channel model.
+    if base.iter().any(|ov| ov.bone_id == SKEL_ROOT) {
+        return None;
+    }
+    let underlay = base.iter().find(|ov| ov.bone_id == SKEL_PELVIS)
+        .and_then(|ov| ov.local_translation)
+        .map_or(Vec3::Z * rest_z, Vec3::from_array);
+    let target = Vec3::from_array(normalize_pelvis_translation(t, rest_z, scale));
+    let blended = underlay.lerp(target, w);
+    blended.is_finite().then_some(blended)
+}
+
 fn normalize_layers_into(
     out_layers: &mut Vec<PoseOverrideLayer>,
     sources: &[&[PoseOverrideLayer]],
@@ -700,24 +774,13 @@ fn normalize_layers_into(
             dst.weight = layer.weight;
             dst.overrides.clear();
             for ov in &layer.overrides {
+                let mut adj = *ov;
                 if !layer.additive && ov.bone_id == SKEL_PELVIS {
-                    if let Some(t) = ov.local_translation {
-                        // Negative Z deltas (e.g. kneeling `-0.48 m`, prone `-0.82 m`) and small
-                        // positive deltas (`< 0.45 m`) are canonical rest-relative pelvis offsets;
-                        // only values `>= 0.45 m` are legacy absolute ground-relative heights.
-                        if t[2].is_finite() && t[2] < 0.45 && t[2] > -1.20 {
-                            let mut adj = *ov;
-                            adj.local_translation = Some([
-                                t[0] * pelvis_scale,
-                                t[1] * pelvis_scale,
-                                rest_pelvis_z + t[2] * pelvis_scale,
-                            ]);
-                            dst.overrides.push(adj);
-                            continue;
-                        }
-                    }
+                    adj.local_translation = ov.local_translation.map(|t| {
+                        normalize_pelvis_translation(t, rest_pelvis_z, pelvis_scale)
+                    });
                 }
-                dst.overrides.push(*ov);
+                dst.overrides.push(adj);
             }
             dst_idx += 1;
         }
@@ -806,10 +869,7 @@ pub fn evaluate_pose_layer_stack_into(
     let posture = input.posture;
 
     // Stages 1 & 2: normalize rest-relative SKEL_Pelvis deltas scaled proportionally to leg length.
-    let rest_pelvis_z = skel.pelvis_height_mm as f32 / 1000.0;
-    let avg_pelvis_z =
-        (SkeletonMetrics::preset_average().pelvis_height_mm as f32 / 1000.0).max(0.001);
-    let pelvis_scale = (rest_pelvis_z / avg_pelvis_z).clamp(0.5, 1.8);
+    let (rest_pelvis_z, pelvis_scale) = canonical_pelvis_metrics(skel);
     let base_overrides = posture_base_pose_overrides(skel, posture);
     // Live composition order: base / partial overrides, then `PRE_EXPR_IK`, then additive.
     let pre_expr_slice: &[PoseOverrideLayer] = input
@@ -1092,6 +1152,77 @@ mod tests {
             .unwrap()
             .1
             .position_vec3()
+    }
+
+    #[test]
+    fn canonical_clip_pelvis_matches_composed_posture_and_clip() {
+        for skel in [SkeletonMetrics::preset_5ft0(), SkeletonMetrics::preset_6ft5()] {
+            for posture in [
+                PostureState::Standing,
+                PostureState::Seated,
+                PostureState::Kneeling,
+                PostureState::Prone,
+            ] {
+                for (z, weight, layer_weight) in [
+                    (-0.48, 1.0, 1.0),
+                    (-0.16, 0.6, 0.4),
+                    (0.45, 0.5, 1.5),
+                    (0.83, 1.5, 0.5),
+                ] {
+                    let layer = PoseOverrideLayer {
+                        additive: false,
+                        weight: layer_weight,
+                        overrides: vec![BonePoseOverride {
+                            local_translation: Some([0.06, -0.03, z]),
+                            weight,
+                            ..rot_override(SKEL_PELVIS, Quat::IDENTITY)
+                        }],
+                    };
+                    let local = canonical_clip_pelvis(skel, posture, &layer.overrides, layer_weight)
+                        .expect("valid canonical pelvis track");
+                    let pose = evaluate_actor_rig_pose_with_layers(
+                        "initiator",
+                        EntityHandle::new(1, 1),
+                        TransformPod::IDENTITY,
+                        skel,
+                        posture,
+                        &[layer],
+                        [0.0; 3],
+                        &[],
+                    );
+                    assert!(local.distance(get_pos(&pose, SKEL_PELVIS)) < 1e-6,
+                        "posture {posture:?}, z {z}, weights {weight} x {layer_weight}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn canonical_clip_pelvis_declines_ambiguous_or_invalid_tracks() {
+        let skel = SkeletonMetrics::preset_average();
+        let track = BonePoseOverride {
+            local_translation: Some([0.0, 0.0, -0.1]),
+            ..rot_override(SKEL_PELVIS, Quat::IDENTITY)
+        };
+        let resolve = |ovs: &[BonePoseOverride], w| {
+            canonical_clip_pelvis(skel, PostureState::Standing, ovs, w)
+        };
+        assert!(resolve(&[], 1.0).is_none());
+        assert!(resolve(&[track, track], 1.0).is_none());
+        assert!(resolve(&[track, rot_override(SKEL_ROOT, Quat::from_rotation_z(0.1))], 1.0).is_none());
+        assert!(canonical_clip_pelvis(skel, PostureState::Elevated, &[track], 1.0).is_none());
+        for w in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert!(resolve(&[track], w).is_none());
+            assert!(resolve(&[BonePoseOverride { weight: w, ..track }], 1.0).is_none());
+        }
+        for bad in [
+            BonePoseOverride { local_translation: None, ..track },
+            BonePoseOverride { local_translation: Some([f32::NAN, 0.0, 0.0]), ..track },
+            BonePoseOverride { local_rotation: Some([0.0; 4]), ..track },
+            BonePoseOverride { local_scale: Some([2.0; 3]), ..track },
+        ] {
+            assert!(resolve(&[bad], 1.0).is_none());
+        }
     }
 
     #[test]

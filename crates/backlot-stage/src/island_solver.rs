@@ -1587,9 +1587,29 @@ fn solve_arm_pre_expression(
     (forearm_twist_rad.abs().to_degrees(), tip_err_mm)
 }
 
+// Both pelvis anchors include the same world-space compensation. Keep this
+// translation local to the leg solve so arm and torso anchors remain live.
+fn leg_anchor_shift(
+    root: TransformPod,
+    local: Vec3,
+    compensation: Vec3,
+    live_compensated: Vec3,
+) -> Option<Vec3> {
+    let position = root.position_vec3();
+    let rotation = Quat::from_array(root.rotation);
+    let norm_sq = rotation.length_squared();
+    if !local.is_finite() || !position.is_finite() || !norm_sq.is_finite() || norm_sq <= 1e-6 {
+        return None;
+    }
+    let current = position + rotation.normalize() * local + compensation;
+    let shift = current - live_compensated;
+    shift.is_finite().then_some(shift)
+}
+
 /// Solve one leg (`Thigh -> Calf -> Foot`) with strict 1-DoF knee flexion hinge (`0.000°` shin twist).
 fn solve_leg_pre_expression(
     rig: &mut SolvedRig,
+    leg_shift: Vec3,
     is_left: bool,
     target_world: Vec3,
     pole_hint_world: Option<Vec3>,
@@ -1608,7 +1628,7 @@ fn solve_leg_pre_expression(
     let ci = calf as usize;
     let fi = foot as usize;
 
-    let hip_pos = rig.pos[ti];
+    let hip_pos = rig.pos[ti] + leg_shift;
     let l1 = rig.parent_local_offset[ci].length().max(0.15);
     let l2 = rig.parent_local_offset[fi].length().max(0.15);
     let base_f = rig.rot[fi];
@@ -1658,7 +1678,7 @@ fn solve_leg_pre_expression(
     rig.bone_weight[fi] = rig.bone_weight[fi].max(w);
     rig.enforce_fk_from_world_rots();
 
-    (rig.pos[fi] - target_world).length() * 1000.0
+    (rig.pos[fi] + leg_shift - target_world).length() * 1000.0
 }
 
 /// Solve all coupled pre-expression IK goals for an active N-actor scene island and emit clean
@@ -1673,6 +1693,21 @@ pub fn solve_scene_island_pre_expression(
     obstacles: &[WorldObstacle],
     cache: &mut IslandTemporalCache,
     dt_sec: f32,
+) -> Vec<IslandActorSolution> {
+    solve_scene_island_with_pelvis(actor_inputs, goals, obstacles, cache, dt_sec, |_| None)
+}
+
+/// Like [`solve_scene_island_pre_expression`], with a current leg anchor for each
+/// pinned leg. Supply the fully blended actor-local pelvis translation in meters
+/// before world-space pelvis compensation. Missing or invalid values retain the
+/// live anchor. The callback may be evaluated twice for actors with two pins.
+pub fn solve_scene_island_with_pelvis(
+    actor_inputs: &[IslandActorInput<'_>],
+    goals: &[IslandLimbGoal],
+    obstacles: &[WorldObstacle],
+    cache: &mut IslandTemporalCache,
+    dt_sec: f32,
+    pelvis_local: impl Fn(&IslandActorInput<'_>) -> Option<Vec3>,
 ) -> Vec<IslandActorSolution> {
     let tick_scale = island_tick_scale(dt_sec);
     if actor_inputs.is_empty() || goals.is_empty() {
@@ -1843,8 +1878,20 @@ pub fn solve_scene_island_pre_expression(
                     continue;
                 }
                 if let Some(idx) = rigs.iter().position(|r| r.actor == actor) {
+                    let input = &actor_inputs[idx];
+                    let leg_shift = pelvis_local(input)
+                        .and_then(|local| {
+                            leg_anchor_shift(
+                                input.actor.root,
+                                local,
+                                pelvis_offsets.get(&actor).copied().unwrap_or(Vec3::ZERO),
+                                rigs[idx].pos[RigBone::Pelvis as usize],
+                            )
+                        })
+                        .unwrap_or(Vec3::ZERO);
                     let err_mm = solve_leg_pre_expression(
                         &mut rigs[idx],
+                        leg_shift,
                         is_left,
                         target_world,
                         pole_hint_world,
@@ -2280,6 +2327,125 @@ mod tests {
             local_rotation: Some(q.to_array()),
             local_scale: None,
             weight: 1.0,
+        }
+    }
+
+    #[test]
+    fn resolved_pelvis_keeps_recomposed_foot_on_world_pin() {
+        use backlot_bridge::solve_fk_world_bones_layered;
+
+        let skel = SkeletonMetrics::preset_average();
+        let actor = make_actor(1, [1.0, -2.0, 0.0], 0.7, skel);
+        let rest = skel.pelvis_height_mm as f32 / 1000.0;
+        let pin = actor.root.position_vec3()
+            + actor.root.rotation_quat() * Vec3::new(0.14, -0.04, 0.12);
+        let translation = |bone_id, local: Vec3| BonePoseOverride {
+            local_translation: Some(local.to_array()),
+            ..rot_override(bone_id, Quat::IDENTITY)
+        };
+        let blend = [(rest - 0.16, 0.625), (rest - 0.16, 0.75)];
+        let offset = Vec3::new(0.012, -0.008, 0.005);
+        for (case, underlay_z, frames, compensation) in [
+            ("full", rest, [(0.86, 1.0), (0.84, 1.0)], Vec3::ZERO),
+            ("standing", rest, blend, Vec3::ZERO),
+            ("lowered", rest - 0.10, blend, Vec3::ZERO),
+            ("compensated", rest, blend, offset),
+        ] {
+            let underlay = Vec3::Z * underlay_z;
+            // Straight bind axes isolate pelvis timing from calf/ankle bind offsets.
+            let bind = [
+                translation(SKEL_PELVIS, underlay),
+                translation(SKEL_L_CALF, Vec3::NEG_Z * 0.43),
+                translation(SKEL_L_FOOT, Vec3::NEG_Z * 0.43),
+            ];
+            let mut goals = vec![IslandLimbGoal::LegPin {
+                actor: actor.handle,
+                is_left: true,
+                target_world: pin,
+                pole_hint_world: None,
+                weight: 1.0,
+            }];
+            if compensation != Vec3::ZERO {
+                goals.push(IslandLimbGoal::PelvisOffset {
+                    actor: actor.handle,
+                    delta_world: compensation,
+                    weight: 1.0,
+                });
+            }
+            let mut cache = IslandTemporalCache::default();
+            let mut live = solve_fk_world_bones_layered(actor.root, skel, &[(&bind, false, 1.0)]);
+            for (height, weight) in frames {
+                // A horizontal component also exercises the actor's yaw.
+                let local = Vec3::new(0.01, -0.015, height);
+                let base = [translation(SKEL_PELVIS, local)];
+                let current_local_pelvis = underlay.lerp(local, weight);
+                let inputs = [IslandActorInput {
+                    actor: &actor,
+                    base_local_overrides: &base,
+                    base_weight: weight,
+                    live_bones: &live,
+                }];
+                let solved = solve_scene_island_with_pelvis(
+                    &inputs, &goals, &[], &mut cache, REF_DT, |_| Some(current_local_pelvis),
+                );
+                assert_eq!(solved.len(), 1);
+                // Recompose independently from the source layers, then apply the
+                // world-space compensation once, just as the pose evaluator does.
+                live = solve_fk_world_bones_layered(
+                    actor.root,
+                    skel,
+                    &[
+                        (&bind, false, 1.0),
+                        (&base, false, weight),
+                        (&solved[0].overrides, false, 1.0),
+                    ],
+                );
+                for (id, tf) in &mut live {
+                    if *id != backlot_bridge::bones::SKEL_ROOT {
+                        *tf = TransformPod::from_glam(
+                            tf.position_vec3() + compensation,
+                            tf.rotation_quat(),
+                        );
+                    }
+                }
+                let foot = live.iter().find(|(id, _)| *id == SKEL_L_FOOT).unwrap().1;
+                let error_mm = foot.position_vec3().distance(pin) * 1000.0;
+                assert!(error_mm < 1.0, "{case}: z={height}, w={weight}, pin error {error_mm} mm");
+            }
+        }
+    }
+
+    #[test]
+    fn missing_or_invalid_pelvis_preserves_live_leg_solution() {
+        let skel = SkeletonMetrics::preset_average();
+        let actor = make_actor(1, [0.0; 3], 0.0, skel);
+        let live = backlot_bridge::solve_fk_world_bones_layered(actor.root, skel, &[]);
+        let inputs = [IslandActorInput {
+            actor: &actor,
+            base_local_overrides: &[],
+            base_weight: 1.0,
+            live_bones: &live,
+        }];
+        let goals = [IslandLimbGoal::LegPin {
+            actor: actor.handle,
+            is_left: true,
+            target_world: Vec3::new(0.14, -0.04, 0.12),
+            pole_hint_world: None,
+            weight: 1.0,
+        }];
+        let baseline = solve_scene_island_pre_expression(
+            &inputs, &goals, &[], &mut IslandTemporalCache::default(), REF_DT,
+        );
+        assert_eq!(baseline.len(), 1);
+        assert!(!baseline[0].overrides.is_empty());
+        for local in [None, Some(Vec3::splat(f32::NAN)), Some(Vec3::splat(f32::INFINITY))] {
+            let actual = solve_scene_island_with_pelvis(
+                &inputs, &goals, &[], &mut IslandTemporalCache::default(), REF_DT, |_| local,
+            );
+            assert_eq!(actual.len(), 1);
+            assert_eq!(actual[0].overrides, baseline[0].overrides);
+            assert_eq!(actual[0].max_tip_error_mm, baseline[0].max_tip_error_mm);
+            assert_eq!(actual[0].solved_limbs_mask, baseline[0].solved_limbs_mask);
         }
     }
 
