@@ -198,6 +198,7 @@ fn real_tonic_scene_joins_only_observed_pose_and_same_tick_boxes() {
         if let Some(arm) = sample.arm {
             assert_eq!(arm.tick, tick);
             assert!(arm.elbow_twist_deg.is_finite());
+            assert!(!arm.wrist_clamped, "stock reach clamped at tick {tick}");
             solved_ticks += 1;
         }
         if sample.solver_contact.unwrap().entry_contact {
@@ -209,7 +210,7 @@ fn real_tonic_scene_joins_only_observed_pose_and_same_tick_boxes() {
     let mut slot = None;
     CaptureWindow::start(&mut slot, p.clone(), tick - 1);
     let window = slot.as_mut().unwrap();
-    let active = window.active_plan().unwrap();
+    let active = window.plan_for_tick(tick).unwrap();
     let first = scratch.observe(&p, tick, &host, true);
     assert_eq!(first.failure, None);
     assert_eq!(
@@ -346,6 +347,29 @@ fn capture_rejects_incomplete_inventories_and_invalid_calibration() {
 }
 
 #[test]
+fn mid_tick_start_waits_for_plan_snapshot_and_keeps_first_failed_attempt() {
+    let mut slot = None;
+    let mut p = plan();
+    p.max_ticks = 1;
+    // Tick 11 already took its snapshot without a capture. IPC starts one
+    // before the fiber reaches the publication lock.
+    CaptureWindow::start(&mut slot, p, 10);
+    let w = slot.as_mut().unwrap();
+    w.missed_through(11);
+    assert_eq!((w.seq, w.gaps, w.dropped, w.stopped), (0, 0, 0, None));
+
+    let active = w.plan_for_tick(12).unwrap();
+    let host = RuntimeHost::new(Fixture::default(), &[]);
+    let sample = CaptureScratch::default().observe(&active, 12, &host, false);
+    w.publish(12, &active, sample, &[], None);
+    assert_eq!((w.seq, w.gaps, w.dropped, w.failed), (1, 0, 0, 1));
+    assert_eq!(w.stopped, Some(CaptureStop::Limit));
+    let first = &w.history[0];
+    assert_eq!((first.trace_seq, first.tick), (1, 12));
+    assert_eq!(first.failure, Some(CaptureFailure::TickFailed));
+}
+
+#[test]
 fn bounded_ipc_pages_preserve_failed_attempts_gaps_and_window_identity() {
     let state = Arc::new(Mutex::new(LiveIpcState::default()));
     let start = StudioIpcRequest::StartPoseCapture {
@@ -384,7 +408,7 @@ fn bounded_ipc_pages_preserve_failed_attempts_gaps_and_window_identity() {
     let old_plan = {
         let mut s = state.lock().unwrap();
         let w = s.pose_capture.as_mut().unwrap();
-        let p = w.active_plan().unwrap();
+        let p = w.plan_for_tick(1).unwrap();
         let cap = w.history.capacity();
         for tick in 2..=HISTORY as u64 + 2 {
             sample.tick = tick;
@@ -442,10 +466,11 @@ fn bounded_ipc_pages_preserve_failed_attempts_gaps_and_window_identity() {
     let w = s.pose_capture.as_mut().unwrap();
     w.publish(1, &old_plan, sample, &[], None);
     w.missed_through(1);
-    let p = w.active_plan().unwrap();
+    assert_eq!((w.seq, w.gaps, w.history.len()), (0, 0, 0));
+    let p = w.plan_for_tick(2).unwrap();
     w.stop(CaptureStop::Safety);
     w.publish(2, &p, sample, &[], None);
-    assert_eq!((w.seq, w.gaps, w.history.len()), (1, 1, 0));
+    assert_eq!((w.seq, w.gaps, w.history.len()), (0, 0, 0));
 }
 
 #[test]
@@ -467,7 +492,7 @@ fn full_inventory_round_trips_with_measured_poses_and_frozen_box_ticks() {
         let mut s = state.lock().unwrap();
         CaptureWindow::start(&mut s.pose_capture, p, 0);
         let w = s.pose_capture.as_mut().unwrap();
-        let active = w.active_plan().unwrap();
+        let active = w.plan_for_tick(1).unwrap();
         for tick in 1..=u64::from(active.max_ticks) {
             fixture.tick = tick;
             let query = PoseQuery {
@@ -588,7 +613,12 @@ fn stop_accounts_for_unpublished_ticks_and_advances_past_trailing_gaps() {
             request(&state, start),
             StudioIpcResponse::PoseCaptureStarted { capture_id: id }
         );
-        missed.store(10 + 2 * id, std::sync::atomic::Ordering::Release);
+        let end = 10 + 2 * id;
+        let mut s = state.lock().unwrap();
+        let window = s.pose_capture.as_mut().unwrap();
+        window.plan_for_tick(end - 1).unwrap();
+        drop(s);
+        missed.store(end, std::sync::atomic::Ordering::Release);
         let StudioIpcResponse::PoseCapturePage(page) =
             request(&state, StudioIpcRequest::StopPoseCapture { capture_id: id })
         else {

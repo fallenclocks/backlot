@@ -13230,7 +13230,7 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
         if let Some(server) = &self.ipc {
             let pending_nudges = server.state().try_lock().ok().map(|mut guard| {
                 guard.reconcile_capture();
-                capture_plan = guard.pose_capture.as_ref().and_then(|c| c.active_plan());
+                capture_plan = guard.pose_capture.as_mut().and_then(|c| c.plan_for_tick(self.tick));
                 if self.host.main_snapshot.actors.is_empty() {
                     return BTreeMap::new();
                 }
@@ -13376,8 +13376,8 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                                 Some(&self.capture_scratch.bindings),
                             );
                         }
-                        // Includes a stop/start between locks. Publishing to
-                        // the matching window has already advanced its tick.
+                        // Count missed snapshots only after arming. A new
+                        // window between locks waits for its first snapshot.
                         window.missed_through(self.tick);
                     }
                 }

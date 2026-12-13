@@ -1,8 +1,8 @@
 //! Synchronized rig evidence for the Stage 1 right-hand tonic scene.
-use super::{entity_arg, n, LiveBackendMode, Win32Rage9Ops};
+use super::{arg_f32, entity_arg, n, LiveBackendMode, ScrVector3, Win32Rage9Ops};
 use crate::cr_skeleton::{CrSkeletonPassOrder, LiveRestBone, RageTransformV};
 use crate::facial_map::ALL_FACIAL_SEMANTIC_ROLES as ROLES;
-use crate::{CachedLiveSkeleton, Rage9NativeOps};
+use crate::CachedLiveSkeleton;
 use backlot_bridge::bones::{
     RAGE9_BIPED_V1_FINGER_BONES, SKEL_L_FOOT, SKEL_R_FOOT, SKEL_R_FOREARM, SKEL_R_HAND,
 };
@@ -159,25 +159,57 @@ impl Win32Rage9Ops {
         (v != [0.0; 3] && v.iter().all(|x| x.is_finite())).then_some(v)
     }
 
+    fn terrain_z(&self, origin: [f32; 3], actors: [u32; 2]) -> Option<f32> {
+        let [x, y, z] = origin;
+        if !Vec3::from_array(origin).is_finite() {
+            return None;
+        }
+        let handle =
+            self.start_surface_ray(origin, [x, y, z - 2.0], entity_arg(actors[0])? as i32)?;
+        let ground = if handle == 0 {
+            // Retail 1491.50 can return zero before a result exists. Query
+            // the same XY synchronously. Unwritten outputs are never evidence.
+            let mut height = arg_f32(f32::NAN);
+            let mut normal = ScrVector3::from_array([f32::NAN; 3]);
+            let result = self.call_native_readonly(
+                n::GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD,
+                &[
+                    arg_f32(x),
+                    arg_f32(y),
+                    arg_f32(z),
+                    (&raw mut height) as usize as u64,
+                    (&raw mut normal) as usize as u64,
+                ],
+            )?;
+            let normal = Vec3::from_array(normal.to_array()).try_normalize()?;
+            if result[0] as u32 != 1 || normal.z <= 0.0 {
+                return None;
+            }
+            f32::from_bits(height as u32)
+        } else {
+            // Do not mask a pending, missed, invalid or actor hit with a
+            // second query. Only the first actor is excluded by the native.
+            let hit = self.finish_surface_ray(handle, origin, None)?;
+            if hit.hit_entity.is_some_and(|h| actors.contains(&h.raw))
+                || hit.normal[2] <= 0.0
+                || (x - hit.position[0]).abs() > 0.001
+                || (y - hit.position[1]).abs() > 0.001
+            {
+                return None;
+            }
+            hit.position[2]
+        };
+        (0.0..=2.0).contains(&(z - ground)).then_some(ground)
+    }
+
     fn terrain_error_mm(&self, q: &PoseQuery, heel_mm: u16) -> Option<f32> {
-        let ignored = [q.player, q.target];
+        let actors = [q.player.raw, q.target.raw];
         let mut worst = 0.0_f32;
         for id in [SKEL_L_FOOT, SKEL_R_FOOT] {
             let ankle = self.capture_bone(entity_arg(q.player.raw)?, id)?;
             let origin = [ankle[0], ankle[1], ankle[2] + 0.25];
-            let hit = self.raycast_surface(origin, [0.0, 0.0, -1.0], 2.0, &ignored)?;
-            // The native query excludes only its first ignore handle.
-            if hit
-                .hit_entity
-                .is_some_and(|h| ignored.iter().any(|a| a.raw == h.raw))
-                || hit.normal[2] <= 0.0
-                || !(0.0..=2.0).contains(&(origin[2] - hit.position[2]))
-                || (origin[0] - hit.position[0]).abs() > 0.001
-                || (origin[1] - hit.position[1]).abs() > 0.001
-            {
-                return None;
-            }
-            let error = (ankle[2] - hit.position[2]) * 1000.0 - f32::from(heel_mm);
+            let ground = self.terrain_z(origin, actors)?;
+            let error = (ankle[2] - ground) * 1000.0 - f32::from(heel_mm);
             worst = worst.max(error.abs());
         }
         Some(worst)
@@ -326,6 +358,82 @@ impl Win32Rage9Ops {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn terrain_only_uses_measured_ground_for_a_zero_handle() {
+        use crate::{LiveNativeHandlerTable, ScrNativeCallContext};
+
+        // Select fixtures by X so no shared state crosses tests or ticks.
+        unsafe extern "C" fn start(ctx: *mut ScrNativeCallContext) {
+            let c = &mut *ctx;
+            let x = f32::from_bits(c.arg_u64(0).unwrap() as u32);
+            c.set_result_u64(if x < 10.0 { 0 } else { x as u64 });
+        }
+        unsafe extern "C" fn ground(ctx: *mut ScrNativeCallContext) {
+            let c = &mut *ctx;
+            let x = f32::from_bits(c.arg_u64(0).unwrap() as u32);
+            if c.arg_u64(1) != Some(arg_f32(5.0)) || c.arg_u64(2) != Some(arg_f32(4.0)) {
+                return;
+            }
+            let height = c.arg_u64(3).unwrap() as *mut f32;
+            let normal = c.arg_u64(4).unwrap() as *mut ScrVector3;
+            if x != 2.0 {
+                *height = match x as i32 {
+                    3 => 4.01,
+                    4 => 1.99,
+                    5 => f32::INFINITY,
+                    _ => 3.75,
+                };
+            }
+            if x != 6.0 {
+                *normal = ScrVector3::from_array(match x as i32 {
+                    7 => [0.0, 0.0, -1.0],
+                    8 => [f32::NAN, 0.0, 1.0],
+                    9 => [0.0; 3],
+                    _ => [0.6, 0.0, 0.8],
+                });
+            }
+            c.set_result_u64(u64::from(x != 1.0));
+        }
+        unsafe extern "C" fn result(ctx: *mut ScrNativeCallContext) {
+            let c = &mut *ctx;
+            let handle = c.arg_u64(0).unwrap();
+            let x = if handle == 15 { 15.1 } else { handle as f32 };
+            *(c.arg_u64(1).unwrap() as *mut u64) = u64::from(handle != 11);
+            *(c.arg_u64(2).unwrap() as *mut ScrVector3) = ScrVector3::from_array([x, 5.0, 3.5]);
+            if handle != 12 {
+                *(c.arg_u64(3).unwrap() as *mut ScrVector3) =
+                    ScrVector3::from_array([0.0, 0.0, 1.0]);
+            }
+            if handle != 17 {
+                *(c.arg_u64(4).unwrap() as *mut u64) =
+                    if matches!(handle, 13 | 14) { handle } else { 0 };
+            }
+            c.set_result_u64(if handle == 10 { 1 } else { 2 });
+        }
+        let mut table = LiveNativeHandlerTable::new();
+        table.register(n::GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD, ground);
+        let mut ops = Win32Rage9Ops::from_direct_natives(table, None, None, 0);
+        let actors = [13, 14];
+        // Failure to dispatch is different from a returned zero handle.
+        assert_eq!(ops.terrain_z([0.0, 5.0, 4.0], actors), None);
+        ops.direct_natives
+            .register(n::START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE, start);
+        ops.direct_natives
+            .register(n::GET_SHAPE_TEST_RESULT, result);
+        assert_eq!(ops.terrain_z([0.0, 5.0, 4.0], actors), Some(3.75));
+        for x in 1..=15 {
+            assert_eq!(
+                ops.terrain_z([x as f32, 5.0, 4.0], actors),
+                None,
+                "fixture {x}"
+            );
+        }
+        assert_eq!(ops.terrain_z([16.0, 5.0, 4.0], actors), Some(3.5));
+        assert_eq!(ops.terrain_z([17.0, 5.0, 4.0], actors), None);
+        assert_eq!(ops.terrain_z([f32::NAN, 5.0, 4.0], actors), None);
+    }
 
     #[test]
     fn elbow_is_neutral_relative_and_fails_on_missing_axis() {

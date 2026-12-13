@@ -22,6 +22,7 @@ pub(crate) struct CaptureWindow {
     bindings: Option<RigBindings>,
     attachment: Option<(u32, u64, u16)>,
     history: VecDeque<PoseAttempt>,
+    armed: bool,
     last_tick: u64,
     seq: u64,
     dropped: u64,
@@ -57,6 +58,7 @@ impl CaptureWindow {
             bindings: None,
             attachment: None,
             history: VecDeque::with_capacity(HISTORY),
+            armed: false,
             last_tick: tick,
             seq: 0,
             dropped: 0,
@@ -70,6 +72,22 @@ impl CaptureWindow {
 
     pub(crate) fn active_plan(&self) -> Option<Arc<PoseCapturePlan>> {
         self.stopped.is_none().then(|| Arc::clone(&self.plan))
+    }
+
+    /// Only the pre-command snapshot arms a window. A start between the
+    /// two IPC locks cannot observe the current tick's full probe interval.
+    /// Arm before sampling so even a lost first publication counts as a gap.
+    pub(crate) fn plan_for_tick(&mut self, tick: TickId) -> Option<Arc<PoseCapturePlan>> {
+        let plan = self.active_plan()?;
+        if !self.armed {
+            if tick <= self.last_tick {
+                self.stop(CaptureStop::Rollback);
+                return None;
+            }
+            self.last_tick = tick - 1;
+            self.armed = true;
+        }
+        Some(plan)
     }
 
     pub(crate) fn stop(&mut self, reason: CaptureStop) {
@@ -117,7 +135,7 @@ impl CaptureWindow {
     }
 
     pub(crate) fn missed_through(&mut self, tick: TickId) {
-        if self.stopped.is_some() || tick <= self.last_tick {
+        if !self.armed || self.stopped.is_some() || tick <= self.last_tick {
             return;
         }
         let remaining = u64::from(self.plan.max_ticks) - self.seq;
@@ -141,7 +159,7 @@ impl CaptureWindow {
         boxes: &[ObservedBox],
         bindings: Option<&RigBindings>,
     ) {
-        if self.stopped.is_some() || !Arc::ptr_eq(plan, &self.plan) {
+        if !self.armed || self.stopped.is_some() || !Arc::ptr_eq(plan, &self.plan) {
             return;
         }
         if tick <= self.last_tick {
