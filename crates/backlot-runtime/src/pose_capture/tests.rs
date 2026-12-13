@@ -65,6 +65,9 @@ impl GameBridge for Fixture {
     fn capabilities(&self) -> BridgeCapabilities {
         self.inner.capabilities()
     }
+    fn register_tpose_clip(&mut self, clip_hash: u64) {
+        self.inner.register_tpose_clip(clip_hash);
+    }
     fn capture_snapshot(&mut self, tick: TickId, world: &mut WorldSnapshot) {
         self.inner.capture_snapshot(tick, world);
     }
@@ -99,6 +102,21 @@ impl GameBridge for Fixture {
             },
             socket_world_m: [2.0, 3.0, 4.1],
             target_world_m: [1.8, 3.0, 4.0],
+        })
+    }
+    fn observe_capture_rig(&self, q: &PoseQuery, out: &mut RigBindings) -> Option<RigSample> {
+        out.player_signature = 33;
+        out.target_signature = 44;
+        out.target.push("FB_LowerLip_000")?;
+        out.target.push("FB_UpperLip_000")?;
+        Some(RigSample {
+            tick: q.tick,
+            lip_upper_world_m: [1.875, 3., 4.01],
+            lip_lower_world_m: [1.875, 3., 3.99],
+            active_finger_mask: 1023,
+            facial_max_scale_deviation: 0.,
+            terrain_clearance_error_mm: 2.5,
+            observed_elbow_twist_deg: 12.,
         })
     }
     fn observe_fixed_box(&self, raw: u32) -> Option<ObservedBox> {
@@ -145,7 +163,12 @@ fn real_tonic_scene_joins_only_observed_pose_and_same_tick_boxes() {
         "../../../../showcase/phase1-pocs/tonic-care/packs/backlot.poc.tonic-care/manifest.toml"
     ))
     .unwrap();
-    let mut host = RuntimeHost::new(f, &[pack]);
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../showcase/phase1-pocs/tonic-care/packs/backlot.poc.tonic-care");
+    let dirs = BTreeMap::from([(pack.pack.id.clone(), dir)]);
+    let mut host = RuntimeHost::new(f, &[]);
+    host.apply_loaded_packs_with_dirs(&[pack], &dirs, 0);
+    assert_eq!(host.bclip_library.len(), 2);
     let roles = BTreeMap::from([("initiator".into(), p.player), ("target".into(), p.target)]);
     p.scene_id = host
         .start_scene(hash_canonical_str(&p.scenario), roles, None)
@@ -160,6 +183,29 @@ fn real_tonic_scene_joins_only_observed_pose_and_same_tick_boxes() {
             break;
         }
     }
+    // Attachment precedes arm engagement. The initial inactive solve must
+    // remain unknown. Exercise the authored loop, including the contact phase.
+    let attached = scratch.observe(&p, tick, &host, true);
+    assert!(attached.pose.is_some());
+    assert!(attached.arm.is_none());
+    let mut solved_ticks = 0;
+    let mut contact_ticks = 0;
+    for _ in 0..240 {
+        tick += 1;
+        assert!(host.guarded_tick(tick));
+        let sample = scratch.observe(&p, tick, &host, true);
+        assert_eq!(sample.failure, None);
+        if let Some(arm) = sample.arm {
+            assert_eq!(arm.tick, tick);
+            assert!(arm.elbow_twist_deg.is_finite());
+            solved_ticks += 1;
+        }
+        if sample.solver_contact.unwrap().entry_contact {
+            assert!(sample.arm.is_some());
+            contact_ticks += 1;
+        }
+    }
+    assert!(solved_ticks >= 13 && contact_ticks >= 11);
     let mut slot = None;
     CaptureWindow::start(&mut slot, p.clone(), tick - 1);
     let window = slot.as_mut().unwrap();
@@ -172,6 +218,8 @@ fn real_tonic_scene_joins_only_observed_pose_and_same_tick_boxes() {
     );
     assert_eq!(first.obstacle_scan_tick, Some(tick));
     assert_eq!(first.pose.unwrap().query.tick, tick);
+    assert_eq!(first.rig.unwrap().tick, tick);
+    assert_eq!(first.rig.unwrap().observed_elbow_twist_deg, 12.);
     let mut bad = first.pose.unwrap();
     for rotation in [[0.0; 4], [0.0, 0.0, 0.0, 2.0], [f32::NAN; 4]] {
         bad.world_from_prop.rotation = rotation;
@@ -181,7 +229,13 @@ fn real_tonic_scene_joins_only_observed_pose_and_same_tick_boxes() {
     overlapping.objects[0].raw = first.pose.unwrap().prop_raw;
     assert_eq!(p.world_axis(&first.pose.unwrap()), first.axis_world_m);
     assert_eq!(overlapping.world_axis(&first.pose.unwrap()), None);
-    window.publish(tick, &active, first, &scratch.boxes);
+    window.publish(
+        tick,
+        &active,
+        first,
+        &scratch.boxes,
+        Some(&scratch.bindings),
+    );
     assert!(window.history[0].coverage_complete);
     assert_eq!(window.history[0].solver_contact.unwrap().tick, tick);
 
@@ -210,6 +264,7 @@ fn real_tonic_scene_joins_only_observed_pose_and_same_tick_boxes() {
         Stale,
         BoxUnavailable,
         BoxMoved,
+        RigChanged,
         AttachmentChanged,
     ] {
         tick += 1;
@@ -222,21 +277,30 @@ fn real_tonic_scene_joins_only_observed_pose_and_same_tick_boxes() {
             host.bridge.attachment_seq += 1;
         }
         let attempt = scratch.observe(&p, tick, &host, true);
-        window.publish(tick, &active, attempt, &scratch.boxes);
+        if failure == RigChanged {
+            scratch.bindings.target_signature += 1;
+        }
+        window.publish(
+            tick,
+            &active,
+            attempt,
+            &scratch.boxes,
+            Some(&scratch.bindings),
+        );
         assert_eq!(window.history.back().unwrap().failure, Some(failure));
         assert!(!window.history.back().unwrap().coverage_complete);
     }
-    assert_eq!((window.seq, window.failed, window.stale), (6, 5, 1));
+    assert_eq!((window.seq, window.failed, window.stale), (7, 6, 1));
     assert_eq!(window.boxes.len(), 2);
     assert!(window.history[1].pose.is_none());
     assert!(window.history[2].obstacle_scan_tick.is_none());
     let mut stale_after_reattach = scratch.observe(&p, tick, &host, true);
     stale_after_reattach.failure = Some(Stale);
-    window.publish(tick + 1, &active, stale_after_reattach, &[]);
+    window.publish(tick + 1, &active, stale_after_reattach, &[], None);
     assert_eq!(window.stale, 2);
-    window.publish(tick + 1, &active, first, &[]);
+    window.publish(tick + 1, &active, first, &[], None);
     assert_eq!(window.stopped, Some(CaptureStop::Rollback));
-    assert_eq!(window.seq, 7);
+    assert_eq!(window.seq, 8);
     assert!(host.abort_scene(p.scene_id));
     assert_eq!(
         scratch.observe(&p, tick, &host, true).failure,
@@ -305,6 +369,9 @@ fn bounded_ipc_pages_preserve_failed_attempts_gaps_and_window_identity() {
         StudioIpcResponse::Error { .. }
     ));
     let mut sample = PoseAttempt {
+        arm: None,
+        rig: None,
+        faults: None,
         trace_seq: 0,
         tick: 0,
         solver_contact: None,
@@ -321,7 +388,7 @@ fn bounded_ipc_pages_preserve_failed_attempts_gaps_and_window_identity() {
         let cap = w.history.capacity();
         for tick in 2..=HISTORY as u64 + 2 {
             sample.tick = tick;
-            w.publish(tick, &p, sample, &[]);
+            w.publish(tick, &p, sample, &[], None);
         }
         assert_eq!(w.history.capacity(), cap);
         p
@@ -373,11 +440,11 @@ fn bounded_ipc_pages_preserve_failed_attempts_gaps_and_window_identity() {
     ));
     let mut s = state.lock().unwrap();
     let w = s.pose_capture.as_mut().unwrap();
-    w.publish(1, &old_plan, sample, &[]);
+    w.publish(1, &old_plan, sample, &[], None);
     w.missed_through(1);
     let p = w.active_plan().unwrap();
     w.stop(CaptureStop::Safety);
-    w.publish(2, &p, sample, &[]);
+    w.publish(2, &p, sample, &[], None);
     assert_eq!((w.seq, w.gaps, w.history.len()), (1, 1, 0));
 }
 
@@ -413,6 +480,9 @@ fn full_inventory_round_trips_with_measured_poses_and_frozen_box_ticks() {
                 target_bone: backlot_bridge::bones::SKEL_HEAD,
             };
             let mut sample = PoseAttempt {
+                arm: None,
+                rig: None,
+                faults: None,
                 trace_seq: 0,
                 tick,
                 pose: None,
@@ -430,7 +500,7 @@ fn full_inventory_round_trips_with_measured_poses_and_frozen_box_ticks() {
             scratch
                 .measure(&active, query, &fixture, &mut sample)
                 .unwrap();
-            w.publish(tick, &active, sample, &scratch.boxes);
+            w.publish(tick, &active, sample, &scratch.boxes, None);
         }
     }
     let mut cursor = 0;
@@ -458,6 +528,43 @@ fn full_inventory_round_trips_with_measured_poses_and_frozen_box_ticks() {
         assert_eq!(page.next_cursor, cursor);
     }
     assert_eq!(cursor, PAGE as u64 + 1);
+}
+
+#[test]
+fn guarded_cancellation_rejects_reused_id_or_changed_plan() {
+    let state = Arc::new(Mutex::new(LiveIpcState::default()));
+    {
+        let mut s = state.lock().unwrap();
+        s.status.attached = true;
+        s.status.single_player_safe = true;
+        s.status.core_generation = 2;
+        s.status.core_loaded_unix_ms = 500;
+        CaptureWindow::start(&mut s.pose_capture, plan(), 0);
+    }
+    let stop = |generation, loaded, p| {
+        request(
+            &state,
+            StudioIpcRequest::CancelPoseCapture {
+                capture_id: 1,
+                plan: Box::new(p),
+                core_generation: generation,
+                core_loaded_unix_ms: loaded,
+            },
+        )
+    };
+    let mut other = plan();
+    other.session_id.push('x');
+    for response in [
+        stop(1, 500, plan()),
+        stop(2, 400, plan()),
+        stop(2, 500, other),
+    ] {
+        assert!(matches!(response, StudioIpcResponse::Error { .. }));
+    }
+    let StudioIpcResponse::PoseCapturePage(page) = stop(2, 500, plan()) else {
+        panic!()
+    };
+    assert_eq!(page.stopped, Some(CaptureStop::Requested));
 }
 
 #[test]

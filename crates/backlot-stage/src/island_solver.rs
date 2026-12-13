@@ -184,6 +184,9 @@ pub struct IslandActorSolution {
     pub solved_limbs_mask: u8,
     /// Diagnostic maximum axial twist angle on any solved forearm (guaranteed `<= 0.01°`).
     pub max_forearm_twist_deg: f32,
+    /// Winning right-arm solve (wrist clamped, absolute forearm twist in degrees).
+    /// A solver diagnostic, before engine blending and expression evaluation.
+    pub solved_right_arm: Option<(bool, f32)>,
     /// Diagnostic maximum tip error across solved arms/legs (mm).
     pub max_tip_error_mm: f32,
 }
@@ -382,6 +385,7 @@ struct SolvedRig {
     /// whenever Stage-1 `PRE_EXPR_IK` solves a hand carrying a non-zero prop lever-arm so
     /// attached props track `SKEL_*_Hand` to `0.000°` instead of drifting with native idle socket roll.
     zero_prop_hand_socket: [f32; 2],
+    solved_right_arm: Option<(bool, f32)>,
     torso: TorsoEllipsoid,
     /// Clean open-loop `(sp2_loc, sp3_loc, sp2_off, sp3_off)` to persist into
     /// [`IslandTemporalCache::prev_spine_locals`] for the next tick: the live measurement while
@@ -538,6 +542,7 @@ impl SolvedRig {
             touched: [false; RIG_BONE_COUNT],
             bone_weight: [0.0; RIG_BONE_COUNT],
             zero_prop_hand_socket: [0.0; 2],
+            solved_right_arm: None,
             torso: TorsoEllipsoid {
                 actor: input.actor.handle,
                 p0: pelvis_pos,
@@ -1336,7 +1341,7 @@ fn solve_arm_pre_expression(
     let polish_scale = tick_scale.max(1.0);
 
     let solve_at_wrist =
-        |wrist_tgt: Vec3| -> (Quat, Vec3, Quat, Vec3, Quat, Vec3) {
+        |wrist_tgt: Vec3| {
             let to_wrist = wrist_tgt - shoulder_pos;
             let max_reach = (l1 + l2) * 0.998;
             let min_reach = (l1 - l2).abs() + 0.04;
@@ -1365,7 +1370,7 @@ fn solve_arm_pre_expression(
                         .unwrap_or(Vec3::NEG_Z)
                 });
 
-            let eval_psi = |psi_rad: f32| -> (f32, Quat, Vec3, Quat, Vec3, Quat, Vec3) {
+            let eval_psi = |psi_rad: f32| {
                 let pole = (Quat::from_axis_angle(dir, psi_rad) * base_pole).normalize();
                 let u_dir = (dir * alpha.cos() + pole * alpha.sin()).normalize();
                 let f_dir = ((dir * dist - u_dir * l1) / l2).normalize_or(dir);
@@ -1447,7 +1452,7 @@ fn solve_arm_pre_expression(
                     .map_or(0.0, |pp| pole_temp_w * (1.0 - pole.dot(pp).clamp(-1.0, 1.0)));
 
                 let total_cost = col_cost + anatomy_cost + wrist_cost + comfort_cost + temp_cost;
-                (total_cost, u_rot, e_pos, f_rot, w_pos, h_rot, pole)
+                (total_cost, u_rot, e_pos, f_rot, w_pos, h_rot, pole, clamp_excess)
             };
 
             // Continuous physiological trust-region search when `prev_pole` exists (`<= 510°/s`,
@@ -1513,7 +1518,8 @@ fn solve_arm_pre_expression(
                     }
                 }
             }
-            (best.1, best.2, best.3, best.4, best.5, best.6)
+            // Keep the clamp paired with the pose through lever-arm refinement.
+            (best.1, best.2, best.3, best.4, best.5, best.6, best.7)
         };
 
     // Fixed-point lever-arm convergence (damped up to 6 micro-steps) so `source_offset_local`
@@ -1554,7 +1560,7 @@ fn solve_arm_pre_expression(
         }
     }
 
-    let (u_solved, _, f_solved, _, h_solved, best_pole) = solved;
+    let (u_solved, _, f_solved, _, h_solved, best_pole, clamp_excess) = solved;
     cache.prev_arm_poles.insert((rig.actor, is_left), best_pole);
     cache
         .prev_arm_hand_rots
@@ -1584,7 +1590,23 @@ fn solve_arm_pre_expression(
         decompose_swing_twist(u_solved.conjugate() * f_solved, Vec3::new(sign, 0.0, 0.0));
     let tip_pos = rig.pos[hi] + rig.rot[hi] * source_offset_local;
     let tip_err_mm = (tip_pos - target_world).length() * 1000.0;
-    (forearm_twist_rad.abs().to_degrees(), tip_err_mm)
+    let twist_deg = forearm_twist_rad.abs().to_degrees();
+    if !is_left {
+        rig.solved_right_arm = (pos_w > 1e-4
+            && pos_weight.is_finite()
+            && ori_weight.is_finite()
+            && source_rot_local.is_normalized()
+            && (ori_w <= 1e-4 || align_mode == EffectorAlignMode::PositionOnly
+                || target_rot_world.is_some_and(|q| q.is_normalized()))
+            && u_solved.is_normalized()
+            && f_solved.is_normalized()
+            && h_solved.is_normalized()
+            && tip_err_mm.is_finite()
+            && twist_deg.is_finite()
+            && clamp_excess.is_finite())
+            .then_some((clamp_excess > 0.0, twist_deg));
+    }
+    (twist_deg, tip_err_mm)
 }
 
 // Both pelvis anchors include the same world-space compensation. Keep this
@@ -1985,12 +2007,18 @@ pub fn solve_scene_island_with_pelvis(
             }
         }
         if !overrides.is_empty() {
+            let solved_right_arm = rig.solved_right_arm.filter(|_| {
+                [RigBone::RUpperArm, RigBone::RForearm, RigBone::RHand]
+                    .iter()
+                    .all(|bone| solved_set.contains(&bone.canonical_id()))
+            });
             cache.prev_solved_bones.insert(rig.actor, solved_set);
             solutions.push(IslandActorSolution {
                 actor: rig.actor,
                 overrides,
                 solved_limbs_mask: solved_masks[idx],
                 max_forearm_twist_deg: max_twists[idx],
+                solved_right_arm,
                 max_tip_error_mm: max_errs[idx],
             });
         }
@@ -2931,6 +2959,44 @@ mod tests {
                     }
                     prev = Some((desired, q_out, excess));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn right_arm_reports_winning_clamp_and_requires_an_emitted_forearm() {
+        let actor = make_actor(1, [0.0; 3], 0.0, SkeletonMetrics::preset_average());
+        let input = IslandActorInput {
+            actor: &actor,
+            base_local_overrides: &[],
+            base_weight: 1.0,
+            live_bones: &[],
+        };
+        for position_weight in [1.0, 0.0] {
+            // Reach straight forward while requesting that the hand point backward.
+            let goal = IslandLimbGoal::Arm6DoF {
+                actor: actor.handle,
+                is_left: false,
+                source_offset_local: Vec3::ZERO,
+                source_rot_local: Quat::IDENTITY,
+                target_world: Vec3::new(-0.2, -2.0, 1.4),
+                target_rot_world: Some(Quat::from_rotation_z(-std::f32::consts::FRAC_PI_2)),
+                align_mode: EffectorAlignMode::Full6DoF,
+                position_weight,
+                orientation_weight: 1.0,
+            };
+            let solutions = solve_scene_island_pre_expression(
+                std::slice::from_ref(&input),
+                &[goal],
+                &[],
+                &mut IslandTemporalCache::default(),
+                REF_DT,
+            );
+            let arm = solutions[0].solved_right_arm;
+            if position_weight > 0.0 {
+                assert!(matches!(arm, Some((true, twist)) if twist.abs() < 0.01));
+            } else {
+                assert!(arm.is_none());
             }
         }
     }

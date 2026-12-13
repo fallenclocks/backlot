@@ -208,6 +208,19 @@ pub trait GameBridge: Send + 'static {
         None
     }
 
+    /// Optional, post-command measurements for the strict tonic-care profile.
+    fn observe_capture_rig(
+        &self,
+        _query: &crate::pose_capture::PoseQuery,
+        _bindings: &mut crate::pose_capture::RigBindings,
+    ) -> Option<crate::pose_capture::RigSample> {
+        None
+    }
+
+    fn capture_fault_counters(&self) -> Option<crate::pose_capture::ProbeCounters> {
+        None
+    }
+
     /// Query one member of the independent fixed set in the same phase.
     fn observe_fixed_box(&self, _raw: u32) -> Option<crate::pose_capture::ObservedBox> {
         None

@@ -1,4 +1,5 @@
 //! Opt-in post-command reads. All game calls use the gated SEH path.
+mod rig;
 use super::{CanonicalBoneId, LiveBackendMode, ScrVector3, Win32Rage9Ops};
 use crate::rdr2_natives as n;
 use crate::scripthook_rdr2::{arg_f32, decode_vec3};

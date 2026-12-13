@@ -19,6 +19,7 @@ pub(crate) struct CaptureWindow {
     id: u64,
     plan: Arc<PoseCapturePlan>,
     boxes: Vec<ObservedBox>,
+    bindings: Option<RigBindings>,
     attachment: Option<(u32, u64, u16)>,
     history: VecDeque<PoseAttempt>,
     last_tick: u64,
@@ -53,6 +54,7 @@ impl CaptureWindow {
             id,
             plan: Arc::new(plan),
             boxes: Vec::with_capacity(MAX_FIXED_BOXES),
+            bindings: None,
             attachment: None,
             history: VecDeque::with_capacity(HISTORY),
             last_tick: tick,
@@ -97,6 +99,7 @@ impl CaptureWindow {
             .copied()
             .collect();
         StudioIpcResponse::PoseCapturePage(Box::new(PoseCapturePage {
+            rig_bindings: c.bindings.clone().map(Box::new),
             capture_id: id,
             plan: (*c.plan).clone(),
             phase: CapturePhase::AfterCommands,
@@ -136,6 +139,7 @@ impl CaptureWindow {
         plan: &Arc<PoseCapturePlan>,
         mut attempt: PoseAttempt,
         boxes: &[ObservedBox],
+        bindings: Option<&RigBindings>,
     ) {
         if self.stopped.is_some() || !Arc::ptr_eq(plan, &self.plan) {
             return;
@@ -151,6 +155,17 @@ impl CaptureWindow {
         self.last_tick = tick;
         self.seq += 1;
         attempt.trace_seq = self.seq;
+        if let Some(rig) = attempt.rig {
+            if rig.tick != tick {
+                attempt.failure = Some(CaptureFailure::Stale);
+            } else if let Some(current) = bindings {
+                if self.bindings.get_or_insert_with(|| current.clone()) != current {
+                    attempt.failure.get_or_insert(CaptureFailure::RigChanged);
+                }
+            } else {
+                attempt.failure.get_or_insert(CaptureFailure::RigChanged);
+            }
+        }
         if let Some(p) = attempt.pose {
             let identity = (p.prop_raw, p.attachment_seq, p.socket_bone);
             if *self.attachment.get_or_insert(identity) != identity {
@@ -203,6 +218,7 @@ impl CaptureWindow {
 #[derive(Debug)]
 pub(crate) struct CaptureScratch {
     perception: WorldPerceptionSnapshot,
+    pub(crate) bindings: RigBindings,
     pub(crate) boxes: Vec<ObservedBox>,
 }
 
@@ -210,6 +226,7 @@ impl Default for CaptureScratch {
     fn default() -> Self {
         Self {
             perception: WorldPerceptionSnapshot::with_capacity(0, MAX_FIXED_BOXES, 0),
+            bindings: RigBindings::default(),
             boxes: Vec::with_capacity(MAX_FIXED_BOXES),
         }
     }
@@ -308,6 +325,9 @@ impl CaptureScratch {
         tick_ok: bool,
     ) -> PoseAttempt {
         let mut attempt = PoseAttempt {
+            arm: None,
+            rig: None,
+            faults: None,
             trace_seq: 0,
             tick,
             solver_contact: None,
@@ -320,7 +340,20 @@ impl CaptureScratch {
         let result = if tick_ok {
             resolve_query(plan, tick, &host.runner, &host.main_snapshot).and_then(|(q, contact)| {
                 attempt.solver_contact = Some(contact);
-                self.measure(plan, q, &host.bridge, &mut attempt)
+                let result = self.measure(plan, q, &host.bridge, &mut attempt);
+                if attempt.pose.is_some() {
+                    attempt.arm = host
+                        .runner
+                        .solved_right_arm(q.scene_id, q.player, tick)
+                        .map(|(wrist_clamped, elbow_twist_deg)| ArmSolve {
+                            tick,
+                            wrist_clamped,
+                            elbow_twist_deg,
+                        });
+                    self.bindings = RigBindings::default();
+                    attempt.rig = host.bridge.observe_capture_rig(&q, &mut self.bindings);
+                }
+                result
             })
         } else {
             Err(CaptureFailure::TickFailed)

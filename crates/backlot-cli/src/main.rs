@@ -1807,9 +1807,9 @@ The key spacing is detected from the clip when `--key-stride` is omitted. `--out
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Evaluate live geometric and visual QA reports against Epic #17 pass/fail gates.
+    /// Collect or evaluate live geometric and visual QA reports against Epic #17 gates.
     #[command(
-        after_help = "Usage:\n  backlot-cli qa evaluate-live-report <report.json> [--scenario tonic-care] [--strict] [--format human|json]"
+        after_help = "Usage:\n  backlot-cli qa evaluate-live-report <report.json> [--scenario tonic-care] [--strict] [--format human|json]\n  backlot-cli qa collect-tonic-care <plan.json> --game-build <version> --out <new-report.json> [--port 7879] [--timeout-ms 30000] [--format human|json]"
     )]
     Qa {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]

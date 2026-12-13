@@ -428,6 +428,13 @@ pub enum StudioIpcRequest {
     StopPoseCapture {
         capture_id: u64,
     },
+    /// Cancel only this collector's window. Numeric IDs restart after reload.
+    CancelPoseCapture {
+        capture_id: u64,
+        plan: Box<crate::pose_capture::PoseCapturePlan>,
+        core_generation: u32,
+        core_loaded_unix_ms: u64,
+    },
     GetProfilerStats,
     SetNudge {
         scene_id: String,

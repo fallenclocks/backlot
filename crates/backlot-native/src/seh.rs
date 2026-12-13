@@ -94,6 +94,14 @@ where
     }
 }
 
+// Include worker threads and exceptions caught before a native result is
+// reduced to Option. Attribution to a particular actor would be unsound.
+static CAUGHT_FAULTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn caught_fault_count() -> u64 {
+    CAUGHT_FAULTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Execute `f` inside an MSVC `__try`/`__except` block (on Windows) with the thread-local
 /// VEH cooperation guard active.
 ///
@@ -121,6 +129,7 @@ pub fn try_seh<R, F: FnOnce() -> R>(f: F) -> Result<R, SehFault> {
         };
         drop(guard);
         if rc != 0 {
+            CAUGHT_FAULTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Err(SehFault {
                 exception_code: code,
                 exception_address: addr,
@@ -161,6 +170,7 @@ pub unsafe fn seh_probe_read_u64(ptr: *const u64) -> Result<u64, SehFault> {
         if rc == 0 {
             Ok(value)
         } else {
+            CAUGHT_FAULTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Err(SehFault {
                 exception_code: code,
                 exception_address: addr,

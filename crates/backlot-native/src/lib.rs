@@ -191,7 +191,9 @@ use std::{
     thread::ThreadId,
 };
 
-use backlot_bridge::pose_capture::{ObservedBox, ObservedPose, PoseQuery};
+use backlot_bridge::pose_capture::{
+    ObservedBox, ObservedPose, PoseQuery, ProbeCounters, RigBindings, RigSample,
+};
 use backlot_bridge::{
     bones::bone_id_to_name, default_biped_bones, ActorSnapshot, ActorStateFlags,
     AnatomyIdentityKey, AnimClipHash, AnimCommand, AnimDictHash, AnimDictStatus,
@@ -728,6 +730,14 @@ pub trait Rage9NativeOps: Send + std::fmt::Debug + 'static {
     fn capture_snapshot(&mut self, tick: TickId, out: &mut WorldSnapshot);
 
     fn observe_capture_pose(&self, _query: &PoseQuery) -> Option<ObservedPose> {
+        None
+    }
+
+    fn observe_capture_rig(&self, _query: &PoseQuery, _bindings: &mut RigBindings) -> Option<RigSample> {
+        None
+    }
+
+    fn capture_fault_counters(&self) -> Option<ProbeCounters> {
         None
     }
 
@@ -4794,6 +4804,7 @@ pub struct Win32Rage9Ops {
     /// Ring buffer of recent live native / animation / camera calls for `backlot-cli live trace`.
     native_trace: VecDeque<LiveNativeTraceEntry>,
     native_trace_seq: u64,
+    native_failures: u64,
     last_trace_tick: TickId,
     /// Last solved 6-DoF elbow swivel per `(actor, limb_slot_idx)` for temporal smoothness across ticks.
     last_six_dof_swivels: BTreeMap<(EntityHandle, usize), f32>,
@@ -4897,6 +4908,7 @@ impl Win32Rage9Ops {
             pending_anim_plays: Vec::new(),
             native_trace: VecDeque::with_capacity(256),
             native_trace_seq: 0,
+            native_failures: 0,
             last_trace_tick: 0,
             last_six_dof_swivels: BTreeMap::new(),
         }
@@ -5180,6 +5192,7 @@ impl Win32Rage9Ops {
     }
 
     fn record_native_trace(&mut self, op: &str, detail: String, ok: bool) {
+        self.native_failures = self.native_failures.saturating_add(u64::from(!ok));
         self.native_trace_seq = self.native_trace_seq.saturating_add(1);
         if self.native_trace.len() >= 256 {
             self.native_trace.pop_front();
@@ -10848,6 +10861,18 @@ impl Rage9NativeOps for Win32Rage9Ops {
         self.read_capture_pose(query)
     }
 
+    fn observe_capture_rig(&self, query: &PoseQuery, bindings: &mut RigBindings) -> Option<RigSample> {
+        self.read_capture_rig(query, bindings)
+    }
+
+    fn capture_fault_counters(&self) -> Option<ProbeCounters> {
+        (self.mode != LiveBackendMode::StubFallback).then(|| ProbeCounters {
+            native_failures: self.native_failures,
+            hook_errors: cr_skeleton_hook_stats().seh_faults,
+            caught_seh: seh::caught_fault_count(),
+        })
+    }
+
     fn observe_fixed_box(&self, raw: u32) -> Option<ObservedBox> {
         self.read_fixed_box(raw)
     }
@@ -13657,6 +13682,20 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
             return None;
         }
         self.ops.observe_capture_pose(query)
+    }
+
+    fn observe_capture_rig(&self, query: &PoseQuery, bindings: &mut RigBindings) -> Option<RigSample> {
+        if !self.check_fiber_affinity()
+            || self.known_generations.get(&query.player.raw) != Some(&query.player.gen)
+            || self.known_generations.get(&query.target.raw) != Some(&query.target.gen)
+        {
+            return None;
+        }
+        self.ops.observe_capture_rig(query, bindings)
+    }
+
+    fn capture_fault_counters(&self) -> Option<ProbeCounters> {
+        self.ops.capture_fault_counters()
     }
 
     fn observe_fixed_box(&self, raw: u32) -> Option<ObservedBox> {

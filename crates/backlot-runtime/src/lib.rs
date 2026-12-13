@@ -13258,14 +13258,20 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
         }
         self.host.step_live_freecam();
 
+        let before = capture_plan
+            .as_ref()
+            .and_then(|_| self.host.bridge.capture_fault_counters());
         let tick_ok = self.host.guarded_tick(self.tick);
         // Observe the engine after command execution, outside all IPC locks.
         let attempt = capture_plan
             .as_ref()
             .filter(|_| self.gate.get().is_confirmed())
             .map(|plan| {
-                self.capture_scratch
-                    .observe(plan, self.tick, &self.host, tick_ok)
+                let mut sample = self.capture_scratch.observe(plan, self.tick, &self.host, tick_ok);
+                sample.faults = before
+                    .zip(self.host.bridge.capture_fault_counters())
+                    .map(|(before, after)| backlot_bridge::pose_capture::ProbeInterval { before, after });
+                sample
             });
 
         #[cfg(feature = "menu")]
@@ -13365,7 +13371,10 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                 if self.gate.get().is_confirmed() {
                     if let Some(window) = &mut guard.pose_capture {
                         if let (Some(plan), Some(sample)) = (&capture_plan, attempt) {
-                            window.publish(self.tick, plan, sample, &self.capture_scratch.boxes);
+                            window.publish(
+                                self.tick, plan, sample, &self.capture_scratch.boxes,
+                                Some(&self.capture_scratch.bindings),
+                            );
                         }
                         // Includes a stop/start between locks. Publishing to
                         // the matching window has already advanced its tick.
