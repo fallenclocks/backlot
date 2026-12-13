@@ -27,6 +27,8 @@ pub struct AuditCliOptions {
     pub render_sheet: Option<PathBuf>,
     /// `--stage1-ik`: opt into [`AuditConfig::stage1_ik_layer`].
     pub stage1_ik_layer: bool,
+    /// `--canonical-pelvis` opts into the offline canonical pelvis for Stage-1 IK.
+    pub canonical_pelvis: bool,
 }
 
 /// Result of running a pack audit programmatically (packs loaded, audit report, and diagnostics).
@@ -38,7 +40,7 @@ pub struct AuditExecution {
     pub exported_sheets: Vec<PathBuf>,
 }
 
-const AUDIT_USAGE: &str = "usage: backlot-cli audit <pack_or_dir> [--scene <id>] [--matrix fast|full] [--profile auto|standoff|strike|grapple|hug|seated|prone] [--out-report <file.json>] [--render-sheet <dir>] [--stage1-ik] [--format human|json]";
+const AUDIT_USAGE: &str = "usage: backlot-cli audit <pack_or_dir> [--scene <id>] [--matrix fast|full] [--profile auto|standoff|strike|grapple|hug|seated|prone] [--out-report <file.json>] [--render-sheet <dir>] [--stage1-ik [--canonical-pelvis]] [--format human|json]";
 
 fn parse_matrix_mode(raw: &str) -> Option<AuditMatrixMode> {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -69,6 +71,17 @@ fn parse_audit_args(args: &[String]) -> Result<AuditCliOptions, Box<Diagnostic>>
     let mut out_report: Option<PathBuf> = None;
     let mut render_sheet: Option<PathBuf> = None;
     let mut stage1_ik_layer = false;
+    let mut canonical_pelvis = false;
+    let pelvis_error = |message: &str| {
+        Box::new(Diagnostic {
+            code: "E0002".into(),
+            severity: Severity::Error,
+            path: None,
+            field: Some("--canonical-pelvis".into()),
+            message: message.into(),
+            hint: Some(AUDIT_USAGE.into()),
+        })
+    };
 
     let mut i = 0;
     while i < args.len() {
@@ -90,6 +103,13 @@ fn parse_audit_args(args: &[String]) -> Result<AuditCliOptions, Box<Diagnostic>>
             // Opt-in: evaluate the Stage-1 `PRE_EXPR_IK` island-solver layer as the live game does.
             "--stage1-ik" => {
                 stage1_ik_layer = true;
+                i += 1;
+            }
+            "--canonical-pelvis" => {
+                if canonical_pelvis {
+                    return Err(pelvis_error("duplicate flag `--canonical-pelvis`"));
+                }
+                canonical_pelvis = true;
                 i += 1;
             }
             "--scene" | "--matrix" | "--profile" | "--out-report" | "--render-sheet"
@@ -176,6 +196,10 @@ fn parse_audit_args(args: &[String]) -> Result<AuditCliOptions, Box<Diagnostic>>
         }
     }
 
+    if canonical_pelvis && !stage1_ik_layer {
+        return Err(pelvis_error("`--canonical-pelvis` requires `--stage1-ik`"));
+    }
+
     let Some(target) = target else {
         return Err(Box::new(Diagnostic {
             code: "E0002".into(),
@@ -195,6 +219,7 @@ fn parse_audit_args(args: &[String]) -> Result<AuditCliOptions, Box<Diagnostic>>
         out_report,
         render_sheet,
         stage1_ik_layer,
+        canonical_pelvis,
     })
 }
 
@@ -675,6 +700,7 @@ pub fn execute_audit(options: &AuditCliOptions) -> AuditExecution {
         failed_pairs: 0,
         scenes: Vec::new(),
         stage1_ik_layer: options.stage1_ik_layer,
+        canonical_pelvis: options.canonical_pelvis,
     };
 
     let qset = match load_packs_quarantined(&options.target) {
@@ -739,6 +765,7 @@ pub fn execute_audit(options: &AuditCliOptions) -> AuditExecution {
         mode: options.matrix,
         profile: options.profile,
         stage1_ik_layer: options.stage1_ik_layer,
+        canonical_pelvis: options.canonical_pelvis,
         ..AuditConfig::default()
     };
 
@@ -1011,7 +1038,9 @@ pub fn execute_audit(options: &AuditCliOptions) -> AuditExecution {
         message: format!(
             "audit summary ({:?} matrix{}, {} bclip(s)): scenes={}, pairs={}/{} passed, peak_pen={:.1}mm, max_ik_err={:.1}mm, rom_violations={}, worst_ang_vel={:.1}deg/s, passed={}",
             audit_report.mode,
-            if audit_report.stage1_ik_layer {
+            if audit_report.canonical_pelvis {
+                ", stage-1 IK layer (offline canonical pelvis)"
+            } else if audit_report.stage1_ik_layer {
                 ", stage-1 IK layer"
             } else {
                 ""
@@ -2218,12 +2247,66 @@ mod tests {
         let to_args = |v: &[&str]| v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
         let opts = parse_audit_args(&to_args(&["some/pack"])).expect("plain audit args");
         assert!(!opts.stage1_ik_layer, "stage-1 IK mode must be off by default");
+        assert!(!opts.canonical_pelvis);
         let opts = parse_audit_args(&to_args(&["--stage1-ik", "some/pack", "--matrix", "full"]))
             .expect("--stage1-ik must be accepted");
         assert!(opts.stage1_ik_layer);
+        assert!(!opts.canonical_pelvis);
         assert_eq!(opts.target, PathBuf::from("some/pack"));
         assert!(matches!(opts.matrix, AuditMatrixMode::Full));
         assert!(AUDIT_USAGE.contains("--stage1-ik"));
+    }
+
+    #[test]
+    fn canonical_pelvis_requires_stage1_ik_and_cannot_repeat() {
+        let parse = |flags: &[&str]| {
+            let mut args = vec!["some/pack".to_owned()];
+            args.extend(flags.iter().map(|flag| flag.to_string()));
+            parse_audit_args(&args)
+        };
+        let err = parse(&["--canonical-pelvis"]).unwrap_err();
+        assert!(err.message.contains("requires `--stage1-ik`"));
+        let err = parse(&["--stage1-ik", "--canonical-pelvis", "--canonical-pelvis"]).unwrap_err();
+        assert!(err.message.contains("duplicate"));
+        for flags in [
+            ["--canonical-pelvis", "--stage1-ik"],
+            ["--stage1-ik", "--canonical-pelvis"],
+        ] {
+            let opts = parse(&flags).unwrap();
+            assert!(opts.stage1_ik_layer && opts.canonical_pelvis);
+        }
+        assert!(AUDIT_USAGE.contains("--canonical-pelvis"));
+    }
+
+    #[test]
+    fn canonical_pelvis_holds_tonic_feet_during_blend_in_and_labels_the_report() {
+        let pack = workspace_root()
+            .join("showcase/phase1-pocs/tonic-care/packs/backlot.poc.tonic-care");
+        let opts = parse_audit_args(&[
+            pack.display().to_string(),
+            "--scene".into(),
+            "tonic_care_feed".into(),
+            "--matrix".into(),
+            "fast".into(),
+            "--stage1-ik".into(),
+            "--canonical-pelvis".into(),
+        ])
+        .unwrap();
+        let exec = execute_audit(&opts);
+        let report = &exec.audit_report;
+        assert_eq!(report.total_pairs, 7);
+        assert_eq!(report.scenes.len(), 1);
+        // Keep this test about planted feet. The audit still reports independent
+        // grip and chest collisions on extreme body pairs.
+        for pair in &report.scenes[0].pairs {
+            assert!(pair.ticks_simulated > 48);
+            assert!(pair.max_foot_ground_penetration_mm <= report.budgets.max_foot_ground_penetration_mm,
+                "{} -> {} penetrated the ground by {} mm",
+                pair.initiator_build, pair.target_build, pair.max_foot_ground_penetration_mm);
+        }
+        let json = serde_json::to_value(report).unwrap();
+        assert_eq!(json["canonical_pelvis"], true);
+        assert_eq!(json["scenes"][0]["canonical_pelvis"], true);
     }
 
     #[test]
@@ -2243,6 +2326,7 @@ mod tests {
             out_report: Some(report_path.clone()),
             render_sheet: Some(sheets_dir.clone()),
             stage1_ik_layer: false,
+            canonical_pelvis: false,
         };
 
         let exec = execute_audit(&opts);
@@ -2254,6 +2338,7 @@ mod tests {
 
         let parsed_json: AuditReport =
             serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
+        assert!(!parsed_json.canonical_pelvis);
         assert_eq!(parsed_json.total_scenes, 2);
         assert_eq!(parsed_json.total_pairs, 14);
 
@@ -2390,6 +2475,7 @@ duration_sec = 0.6
             out_report: None,
             render_sheet: None,
             stage1_ik_layer: false,
+            canonical_pelvis: false,
         });
         assert!(
             clean_exec.audit_report.passed,
@@ -2474,6 +2560,7 @@ contact_anchor = { source_role = "initiator", target_role = "target", kind = "pe
             out_report: None,
             render_sheet: None,
             stage1_ik_layer: false,
+            canonical_pelvis: false,
         });
         assert!(!bad_exec.audit_report.passed);
         assert_eq!(bad_exec.audit_report.total_scenes, 1);
@@ -2520,6 +2607,7 @@ contact_anchor = { source_role = "initiator", target_role = "target", kind = "pe
             pairs: vec![],
             min_hand_to_entry_clearance_mm: None,
             stage1_ik_layer: false,
+            canonical_pelvis: false,
         };
         let pair = AuditPairResult {
             initiator_build: "5'0\" Skinny".into(),
@@ -2629,6 +2717,7 @@ duration_sec = 0.5
             out_report: None,
             render_sheet: None,
             stage1_ik_layer: false,
+            canonical_pelvis: false,
         });
         assert!(!exec.diagnostics.ok);
         assert!(!exec.audit_report.passed);
