@@ -199,6 +199,20 @@ pub trait GameBridge: Send + 'static {
         }
     }
 
+    /// Read the actual attached prop and both skeletal reference points in the
+    /// post-command capture phase. Never reconstruct a pose from queued commands.
+    fn observe_capture_pose(
+        &self,
+        _query: &crate::pose_capture::PoseQuery,
+    ) -> Option<crate::pose_capture::ObservedPose> {
+        None
+    }
+
+    /// Query one member of the independent fixed set in the same phase.
+    fn observe_fixed_box(&self, _raw: u32) -> Option<crate::pose_capture::ObservedBox> {
+        None
+    }
+
     /// Return up to `limit` most recent live native / anim / camera trace entries.
     fn recent_native_traces(&self, _limit: usize) -> Vec<LiveNativeTraceEntry> {
         Vec::new()

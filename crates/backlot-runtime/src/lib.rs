@@ -16,6 +16,7 @@ use std::{
 pub mod diagnostics;
 pub mod ipc_server;
 pub mod perf_hud;
+mod pose_capture;
 pub mod safe_mode;
 
 pub use diagnostics::{
@@ -12191,6 +12192,7 @@ pub struct LiveBootstrapSession<B: GameBridge> {
     pub logger: Option<Arc<StructuredFileLogger>>,
     pub ipc: Option<StudioIpcServer>,
     pub host: RuntimeHost<B>,
+    capture_scratch: pose_capture::CaptureScratch,
     tick: TickId,
     applied_nudges_count: u64,
     processed_dump_count: u64,
@@ -12474,6 +12476,7 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             logger,
             ipc,
             host,
+            capture_scratch: pose_capture::CaptureScratch::default(),
             tick: 0,
             applied_nudges_count: 0,
             processed_dump_count: 0,
@@ -12690,6 +12693,16 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                 Err(p) => p.into_inner(),
             };
             guard.status.single_player_safe = safe;
+            if safe {
+                // A capture armed during confirmation starts at this tick.
+                // Paused ticks while the gate was unknown precede that window.
+                guard.status.tick = guard.status.tick.max(self.tick.saturating_sub(1));
+            } else {
+                guard.reconcile_capture();
+                if let Some(window) = &mut guard.pose_capture {
+                    window.stop(backlot_bridge::pose_capture::CaptureStop::Safety);
+                }
+            }
         }
     }
 
@@ -13210,17 +13223,20 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             }
         }
 
+        let mut capture_plan = None;
         // Snapshot #1 (pre-tick, non-blocking): when a world snapshot is already available
         // (tick 2+), drain pending Studio alignment nudges via a single `try_lock()` so IK
         // retargeting reflects them immediately without ever blocking the 60 Hz script fiber.
         if let Some(server) = &self.ipc {
-            if !self.host.main_snapshot.actors.is_empty() {
-                let pending_nudges = server
-                    .state()
-                    .try_lock()
-                    .ok()
-                    .map(|mut guard| std::mem::take(&mut guard.nudges))
-                    .unwrap_or_default();
+            let pending_nudges = server.state().try_lock().ok().map(|mut guard| {
+                guard.reconcile_capture();
+                capture_plan = guard.pose_capture.as_ref().and_then(|c| c.active_plan());
+                if self.host.main_snapshot.actors.is_empty() {
+                    return BTreeMap::new();
+                }
+                std::mem::take(&mut guard.nudges)
+            });
+            if let Some(pending_nudges) = pending_nudges {
                 let applied = self.host.apply_ipc_nudges_batch(pending_nudges);
                 if applied > 0 {
                     self.applied_nudges_count =
@@ -13242,7 +13258,15 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
         }
         self.host.step_live_freecam();
 
-        let _ = self.host.guarded_tick(self.tick);
+        let tick_ok = self.host.guarded_tick(self.tick);
+        // Observe the engine after command execution, outside all IPC locks.
+        let attempt = capture_plan
+            .as_ref()
+            .filter(|_| self.gate.get().is_confirmed())
+            .map(|plan| {
+                self.capture_scratch
+                    .observe(plan, self.tick, &self.host, tick_ok)
+            });
 
         #[cfg(feature = "menu")]
         {
@@ -13338,6 +13362,16 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
 
             let live_capabilities = self.host.live_capabilities();
             let drained = if let Ok(mut guard) = server.state().try_lock() {
+                if self.gate.get().is_confirmed() {
+                    if let Some(window) = &mut guard.pose_capture {
+                        if let (Some(plan), Some(sample)) = (&capture_plan, attempt) {
+                            window.publish(self.tick, plan, sample, &self.capture_scratch.boxes);
+                        }
+                        // Includes a stop/start between locks. Publishing to
+                        // the matching window has already advanced its tick.
+                        window.missed_through(self.tick);
+                    }
+                }
                 guard.live_capabilities = Some(live_capabilities);
                 guard.status.tick = self.tick;
                 guard.status.active_scenes = active_scenes;
@@ -13358,6 +13392,9 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                 let dumps = std::mem::take(&mut guard.dump_requests);
                 Some((nudges, devtools, dumps))
             } else {
+                if self.gate.get().is_confirmed() {
+                    server.missed_capture(self.tick);
+                }
                 None
             };
 
@@ -15482,6 +15519,8 @@ end
 
     #[test]
     fn session_stays_inert_until_single_player_is_proved() {
+        use backlot_bridge::StudioIpcRequest;
+
         let tmp = std::env::temp_dir().join(format!(
             "backlot_gate_unknown_test_{}",
             std::process::id()
@@ -15527,6 +15566,16 @@ end
         assert_eq!(ipc_safe(&session), Some(true));
         assert!(session.host.last_tick > 0);
 
+        let state = Arc::clone(session.ipc.as_ref().unwrap().state());
+        let start = StudioIpcRequest::StartPoseCapture {
+            plan: Box::new(pose_capture::tests::plan()),
+        };
+        assert_eq!(
+            pose_capture::tests::request(&state, start.clone()),
+            StudioIpcResponse::PoseCaptureStarted { capture_id: 1 }
+        );
+        session.step_once();
+
         // Losing the answer again pauses the runtime without latching.
         let ticked = session.host.last_tick;
         session.host.bridge.session_probe_override = Some(backlot_bridge::SessionProbe::Unknown);
@@ -15535,6 +15584,25 @@ end
         assert!(!session.is_halted_by_safety_gate());
         assert_eq!(session.host.last_tick, ticked);
         assert_eq!(ipc_safe(&session), Some(false));
+        let StudioIpcResponse::PoseCapturePage(page) = pose_capture::tests::request(
+            &state,
+            StudioIpcRequest::ReadPoseCapture {
+                capture_id: 1,
+                after_seq: 0,
+            },
+        ) else {
+            panic!("missing stopped capture")
+        };
+        assert_eq!(
+            page.stopped,
+            Some(backlot_bridge::pose_capture::CaptureStop::Safety)
+        );
+        assert_eq!((page.latest_seq, page.failed), (1, 1));
+        assert_eq!(page.attempts[0].tick, ticked);
+        assert!(matches!(
+            pose_capture::tests::request(&state, start),
+            StudioIpcResponse::Error { .. }
+        ));
 
         session.shutdown();
         let _ = std::fs::remove_dir_all(&tmp);

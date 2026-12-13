@@ -3,7 +3,7 @@ use std::{
     io::{BufRead, BufReader, Write},
     net::{TcpListener, TcpStream},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     thread::{self, JoinHandle},
@@ -137,6 +137,8 @@ pub const IPC_CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Default)]
 pub struct LiveIpcState {
+    pub(crate) pose_capture: Option<crate::pose_capture::CaptureWindow>,
+    pub(crate) missed_capture_tick: Arc<AtomicU64>,
     pub status: LiveSessionStatus,
     pub snapshot: LiveWorldSummary,
     pub nudges: BTreeMap<String, (f32, f32)>,
@@ -172,10 +174,23 @@ pub struct LiveIpcState {
     pub mock_probe_memory: BTreeMap<u64, Vec<u8>>,
 }
 
+impl LiveIpcState {
+    /// Include a final failed publication even if the client stops before
+    /// another sample can arrive. The fiber never waits on the client.
+    pub(crate) fn reconcile_capture(&mut self) -> u64 {
+        let tick = self.missed_capture_tick.load(Ordering::Acquire);
+        if let Some(window) = &mut self.pose_capture {
+            window.missed_through(tick);
+        }
+        tick.max(self.status.tick)
+    }
+}
+
 /// Localhost-only NDJSON IPC server attaching **Backlot Live Studio** to a live session.
 #[derive(Debug)]
 pub struct StudioIpcServer {
     port: u16,
+    missed_capture_tick: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
     state: Arc<Mutex<LiveIpcState>>,
     thread: Option<JoinHandle<()>>,
@@ -200,7 +215,9 @@ impl StudioIpcServer {
         listener.set_nonblocking(true)?;
 
         let shutdown = Arc::new(AtomicBool::new(false));
-        let state = Arc::new(Mutex::new(LiveIpcState::default()));
+        let initial = LiveIpcState::default();
+        let missed_capture_tick = Arc::clone(&initial.missed_capture_tick);
+        let state = Arc::new(Mutex::new(initial));
         let sh = Arc::clone(&shutdown);
         let st = Arc::clone(&state);
 
@@ -240,6 +257,7 @@ impl StudioIpcServer {
 
         Ok(Self {
             port: actual_port,
+            missed_capture_tick,
             shutdown,
             state,
             thread: Some(handle),
@@ -252,6 +270,10 @@ impl StudioIpcServer {
 
     pub fn state(&self) -> &Arc<Mutex<LiveIpcState>> {
         &self.state
+    }
+
+    pub(crate) fn missed_capture(&self, tick: u64) {
+        self.missed_capture_tick.store(tick, Ordering::Release);
     }
 
     pub fn set_core_reload_handler(&self, handler: CoreReloadHandler) {
@@ -304,17 +326,31 @@ fn handle_client(mut stream: TcpStream, state: &Arc<Mutex<LiveIpcState>>) -> std
 /// Process a single NDJSON `StudioIpcRequest` line against `state` and return an encoded
 /// NDJSON `StudioIpcResponse` line (also usable directly in-memory without sockets).
 pub fn dispatch_ipc_line(line: &str, state: &Arc<Mutex<LiveIpcState>>) -> String {
-    let resp = match decode_ipc_line::<StudioIpcRequest>(line) {
+    let mut resp = match decode_ipc_line::<StudioIpcRequest>(line) {
         Ok(req) => process_request(req, state),
         Err(e) => StudioIpcResponse::Error {
             message: format!("invalid IPC request: {e}"),
         },
     };
-    let mut out = serde_json::to_string(&resp).unwrap_or_else(|_| {
-        "{\"kind\":\"error\",\"message\":\"ipc serialization error\"}".into()
-    });
-    out.push('\n');
-    out
+    // Encode on the server thread after releasing the state lock. Only
+    // advance through records actually returned, including the NDJSON newline.
+    loop {
+        let mut out = serde_json::to_string(&resp).unwrap_or_else(|_| {
+            "{\"kind\":\"error\",\"message\":\"ipc serialization error\"}".into()
+        });
+        out.push('\n');
+        let StudioIpcResponse::PoseCapturePage(page) = &mut resp else {
+            return out;
+        };
+        if out.len() <= MAX_IPC_LINE_BYTES {
+            return out;
+        }
+        page.attempts.truncate(page.attempts.len() / 2);
+        let Some(last) = page.attempts.last() else {
+            return "{\"kind\":\"error\",\"message\":\"pose capture page exceeds IPC limit\"}\n".into();
+        };
+        page.next_cursor = last.trace_seq;
+    }
 }
 
 /// Canonical dump filename inside the session `logs/` directory for each [`DumpKind`].
@@ -346,6 +382,31 @@ fn process_request(req: StudioIpcRequest, state: &Arc<Mutex<LiveIpcState>>) -> S
         StudioIpcRequest::Ping => StudioIpcResponse::Pong { version: 1 },
         StudioIpcRequest::GetStatus => StudioIpcResponse::Status(guard.status.clone()),
         StudioIpcRequest::GetLiveSnapshot => StudioIpcResponse::LiveSnapshot(guard.snapshot.clone()),
+        StudioIpcRequest::StartPoseCapture { plan } => {
+            if !guard.status.attached || !guard.status.single_player_safe {
+                return StudioIpcResponse::Error {
+                    message: "pose capture requires a confirmed single-player session".into(),
+                };
+            }
+            let tick = guard.reconcile_capture();
+            crate::pose_capture::CaptureWindow::start(&mut guard.pose_capture, *plan, tick)
+        }
+        StudioIpcRequest::ReadPoseCapture {
+            capture_id,
+            after_seq,
+        } => {
+            guard.reconcile_capture();
+            crate::pose_capture::CaptureWindow::page(
+                &mut guard.pose_capture,
+                capture_id,
+                after_seq,
+                false,
+            )
+        }
+        StudioIpcRequest::StopPoseCapture { capture_id } => {
+            guard.reconcile_capture();
+            crate::pose_capture::CaptureWindow::page(&mut guard.pose_capture, capture_id, 0, true)
+        }
         StudioIpcRequest::GetProfilerStats => StudioIpcResponse::ProfilerStats {
             entries: guard.profiler.clone(),
         },
