@@ -117,6 +117,21 @@ impl Recording {
         Ok(done)
     }
 
+    // The entire permitted window fits in the producer's 512-slot history.
+    // Reading a page takes the same lock the fiber only tries once. Batch
+    // reads while recording, then drain a stopped window without sleeping.
+    // 16 ms/tick is only a pacing hint. Never infer completion from time.
+    fn read_delay(&self, budget: Duration) -> Duration {
+        let Some(page) = &self.page else {
+            return Duration::ZERO;
+        };
+        if page.stopped.is_some() {
+            return Duration::ZERO;
+        }
+        let left = u64::from(self.plan.max_ticks).saturating_sub(page.latest_seq);
+        Duration::from_millis((left * 16).clamp(16, 1_000)).min(budget / 2)
+    }
+
     fn poll(
         &mut self,
         send: &mut impl FnMut(Request) -> Reply,
@@ -140,8 +155,9 @@ impl Recording {
             if self.push(page)? {
                 break;
             }
-            if cursor == self.cursor() {
-                std::thread::sleep(Duration::from_millis(15));
+            let delay = self.read_delay(timeout.saturating_sub(start.elapsed()));
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
             }
         }
         let end = status(send)?;
