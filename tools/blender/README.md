@@ -6,6 +6,7 @@ Python add-ons and headless CLI utilities for authoring Backlot animations, star
 
 | Script | Mode | Purpose |
 | :--- | :--- | :--- |
+| `handoff_study.py` | Background Blender | Generates and verifies the seated handoff target tracks for #38. |
 | `backlot_export.py` | Blender N-panel add-on & CLI | Exports `manifest.toml`, `.bclip` v1 keyframes, `.bsdf` SDFs, IK pins, markers, and FBX/BVH retargets (`N-Panel -> Backlot`). |
 | `create_starter_rig.py` | Headless Blender CLI | Generates a clean `rage9_biped_v1` starter rig `.blend` (`-Y` forward, `+Z` up, `1.0m` scale, `30 fps`) with pre-wired sockets. |
 | `backlot_body_kit.py` | Blender N-panel add-on, library & pure-Python CLI | Authors Tier 1 46-bone rigs, 4-bone/vertex weights, 3-orifice `.bmesh` meshes, `.bsdf` SDFs, and `body_profile.toml` packs (`N-Panel -> Backlot Body Kit`). |
@@ -13,6 +14,18 @@ Python add-ons and headless CLI utilities for authoring Backlot animations, star
 | `test_backlot_body_kit.py` | Offline `unittest` suite | Tests 15 morphs, 8 materials, rectovaginal septum clearance, `.bmesh`/`.bsdf` binary roundtrips, and tamper guards. |
 
 ---
+
+## Handoff reference scene
+
+From a checkout, run this in a fresh background process. Choose a new output path. Omit `--save` for verification only.
+
+```sh
+blender --background --factory-startup --python-exit-code 1 --python tools/blender/handoff_study.py -- --self-test --save seated-cup-handoff.blend
+```
+
+Scrub the timeline in solid mode with material colors. Blue represents the standing giver, green the seated recipient, and orange the cup. These are blocking references and editable grip targets. There are no character rigs, calculated joint angles, surface guarantees, or runtime pack in this study.
+
+At 30 fps the recipient joins at frames 52 and 60. All three targets track a single cup through frame 72. The recipient sets it on the table at 156 and releases after 165. The self-test evaluates the actual Blender object matrices, injects three faults into the generated scene, requires the correct failures, restores the original keys and rechecks every frame. The 1 mm grip and table tolerances and 40 mm per-frame jump limit only apply to this fixture. Use these target trajectories as a reference for the future shared Rust solver.
 
 ## 1. Scene Pack Exporter (`backlot_export.py` & `create_starter_rig.py`)
 
