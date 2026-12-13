@@ -622,6 +622,9 @@ impl ScanState {
             self.spatial_scan(probe, tick, actors, out);
         }
 
+        // Spatial scans require at least one actor and submit SCAN_AZIMUTHS sweeps
+        // per actor. A cached result keeps its original attempt tick.
+        out.obstacle_scan_tick = self.has_scanned.then_some(self.last_scan_tick);
         out.obstacles.extend_from_slice(&self.obstacles);
         for a in &self.affordances {
             out.affordances.push(PerceivedAffordance {
@@ -1698,6 +1701,26 @@ mod tests {
     }
 
     #[test]
+    fn obstacle_scan_requires_an_actor_and_tracks_tick_rollback() {
+        let mut scanner = Rage8WorldPerceptionScanner::new();
+        let mut world = wall_world(1.5);
+        let actors = [actor_at(1, Vec3::ZERO)];
+        let mut out = WorldPerceptionSnapshot {
+            obstacle_scan_tick: Some(99),
+            ..Default::default()
+        };
+        sample(&mut scanner, &mut world, 10, &[], &mut out);
+        assert_eq!(out.obstacle_scan_tick, None);
+        sample(&mut scanner, &mut world, 11, &actors, &mut out);
+        assert_eq!(out.obstacle_scan_tick, Some(11));
+        sample(&mut scanner, &mut world, 12, &[], &mut out);
+        assert_eq!(out.obstacle_scan_tick, Some(11));
+        sample(&mut scanner, &mut world, 0, &actors, &mut out);
+        assert_eq!(out.obstacle_scan_tick, Some(0));
+        assert_eq!(scanner.spatial_scan_count(), 2);
+    }
+
+    #[test]
     fn spatial_tier_is_throttled_to_6_ticks_unless_actor_moves_over_15cm() {
         let mut world = wall_world(1.5);
         let (mut actor, bones) = standing_actor_on(Ground::Flat, 0.0);
@@ -1712,20 +1735,25 @@ mod tests {
         for tick in 101..106 {
             sample(&mut scanner, &mut world, tick, std::slice::from_ref(&actor), &mut out);
             assert_eq!(scanner.spatial_scan_count(), 1, "tick {tick}");
+            assert_eq!(out.tick, tick);
+            assert_eq!(out.obstacle_scan_tick, Some(100));
             // Cached obstacles are re-emitted every tick.
             assert_eq!(out.obstacles, first_obstacles);
             assert!(!out.affordances.is_empty());
         }
         sample(&mut scanner, &mut world, 106, std::slice::from_ref(&actor), &mut out);
+        assert_eq!(out.obstacle_scan_tick, Some(106));
         assert_eq!(scanner.spatial_scan_count(), 2);
 
         // 10 cm move: still throttled. 20 cm move: immediate rescan.
         let mut moved = actor.clone();
         moved.root.position[0] += 0.10;
         sample(&mut scanner, &mut world, 107, std::slice::from_ref(&moved), &mut out);
+        assert_eq!(out.obstacle_scan_tick, Some(106));
         assert_eq!(scanner.spatial_scan_count(), 2);
         moved.root.position[0] += 0.10;
         sample(&mut scanner, &mut world, 108, &[moved], &mut out);
+        assert_eq!(out.obstacle_scan_tick, Some(108));
         assert_eq!(scanner.spatial_scan_count(), 3);
     }
 

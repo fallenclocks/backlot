@@ -132,6 +132,11 @@ pub struct PerceivedActorDimensions {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WorldPerceptionSnapshot {
     pub tick: TickId,
+    /// Tick of the spatial scan that produced the cached obstacles. None if unknown.
+    /// This dates a scan attempt only. Providers can return misses for unsupported,
+    /// failed or budget-limited probes, and the obstacle list can be truncated.
+    #[serde(default)]
+    pub obstacle_scan_tick: Option<TickId>,
     #[serde(default)]
     pub actor_terrain: Vec<ActorTerrainPerception>,
     #[serde(default)]
@@ -148,6 +153,7 @@ impl WorldPerceptionSnapshot {
     pub fn with_capacity(actors: usize, obstacles: usize, affordances: usize) -> Self {
         Self {
             tick: 0,
+            obstacle_scan_tick: None,
             actor_terrain: Vec::with_capacity(actors),
             obstacles: Vec::with_capacity(obstacles),
             affordances: Vec::with_capacity(affordances),
@@ -158,6 +164,7 @@ impl WorldPerceptionSnapshot {
 
     pub fn clear_in_place(&mut self) {
         self.tick = 0;
+        self.obstacle_scan_tick = None;
         self.actor_terrain.clear();
         self.obstacles.clear();
         self.affordances.clear();
@@ -188,4 +195,24 @@ pub trait WorldPerceptionProvider: Send {
         actors: &[ActorSnapshot],
         out: &mut WorldPerceptionSnapshot,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn obstacle_scan_tick_is_unknown_for_legacy_or_cleared_snapshots() {
+        let legacy: WorldPerceptionSnapshot = serde_json::from_str(r#"{"tick":42}"#).unwrap();
+        assert_eq!(legacy.obstacle_scan_tick, None);
+
+        let mut out = WorldPerceptionSnapshot::with_capacity(1, 1, 1);
+        assert_eq!(out.obstacle_scan_tick, None);
+        out.obstacle_scan_tick = Some(0);
+        let encoded = serde_json::to_string(&out).unwrap();
+        let decoded: WorldPerceptionSnapshot = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.obstacle_scan_tick, Some(0));
+        out.clear_in_place();
+        assert_eq!(out.obstacle_scan_tick, None);
+    }
 }
