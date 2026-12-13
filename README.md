@@ -2,12 +2,14 @@
 
 [![CI](https://github.com/fallenclocks/backlot/actions/workflows/ci.yml/badge.svg)](https://github.com/fallenclocks/backlot/actions/workflows/ci.yml)
 ![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)
-![Target](https://img.shields.io/badge/target-GTA%20VI%20PC%20(RAGE%209)-orange)
+![Target](https://img.shields.io/badge/target-RDR2%20Story%20Mode-orange)
 ![ABI](https://img.shields.io/badge/C--ABI-v0.12-informational)
 ![Stage](https://img.shields.io/badge/status-0.1.0--preview-yellow)
 ![Mode](https://img.shields.io/badge/mode-single--player%20only-green)
 
-**Backlot is a single-player modding framework for Grand Theft Auto VI** (think SKSE + Address Library + SkyUI). For players, you install it once so community animation packs, custom-body profiles, NPC memory mods, and MCM pause menus stack cleanly without overwriting game files. For creators, you build multi-character scenes in Blender and ship sandboxed Lua, C++, or Rust mods against a stable SDK.
+**Backlot is a single-player animation framework in development for Red Dead Redemption 2 Story Mode.** Its goal is to adapt authored performances to different characters and environments while preserving contact and timing. The first end-to-end milestone is a seated cup handoff, from Blender preview to in-game playback and cleanup.
+
+**Current direction** · Follow the [animation roadmap](ANIMATION_ROADMAP.md) and [#38](https://github.com/fallenclocks/backlot/issues/38) for implementation order. Prioritize RDR2 Story Mode playback and the shared headless solver. Keep Backlot builds independent of private host code. The existing workspace describes today's integration. GTA VI and Fable are unverified targets.
 
 > **Documentation Site:** [https://backlot-docs.clocks.workers.dev](https://backlot-docs.clocks.workers.dev)
 >

@@ -5,8 +5,10 @@
 ---
 
 ## 1. North Star & Product Mission
-- **What Backlot Is:** Open-source (`MIT OR Apache-2.0`), **strictly single-player** (fail-closed Online/anti-cheat gate; zero Rockstar assets/keys shipped), self-reliant **Universal Game Bridge & Animation/World Modding Platform** for Windows `x86_64` **RAGE 8 (`RDR2.exe` Story Mode testbed)** targeting **RAGE 9 (`GTA VI`)**.
-- **Why Backlot Exists (Eliminating the 4 Legacy GTA V / RDR2 Modding Walls):**
+**Current direction** · Follow the [animation roadmap](ANIMATION_ROADMAP.md) and [#38](https://github.com/fallenclocks/backlot/issues/38) for implementation order. Prioritize RDR2 Story Mode playback and the shared headless solver. Keep Backlot builds independent of private host code. The existing workspace describes today's integration. GTA VI and Fable are unverified targets.
+
+- **What Backlot Is** · Open-source (`MIT OR Apache-2.0`), strictly single-player animation runtime and authoring tools. Fail closed on Online or anti-cheat uncertainty. Ship zero Rockstar assets or keys.
+- **Current workspace responsibilities before extraction**
   1. **Virtual Asset Mounting & Load-Time Delta Patching (`backlot-vfs`):** Replace destructive `.rpf` edits and last-file-wins `dlclist.xml` / `.ymt` / `.meta` surgery with zero-alloc `BacklotFiDevice`, lazy open-time tree-preserving XML delta patching, and automatic pool scaling (`PoolAdjustmentPlan`).
   2. **Open-Source Self-Healing Single-Fiber Bridge (`backlot-scan` + `backlot-native`):** Eliminate ScriptHook Title-Update cliffs and fiber wars (`SHV` vs `RPH` vs `SHVDN`) via `AddressLib` (`BLAL`), `NativeCrossmap` (`BLCM`), `dump-anchors`, `auto-sig`, SEH/VEH fail-closed guards, and `Backlot.asi` owning the single script fiber.
   3. **1-Click Modpacks & Split Storage:** Canonical split paths (`<GAME_ROOT>/Backlot/{packs,plugins}` for portable packs/mods; `%LOCALAPPDATA%\Backlot\{user,saves,logs}` for persistent saves/logs/settings with zero OneDrive locks), USVFS/MO2/Vortex clean load ordering, conflict linting, and VEH crash-blame attribution.
@@ -32,7 +34,7 @@ Keep the workspace DAG strictly acyclic across all 16 Rust crates. The layers be
 
 ## 4. Non-Negotiable Engineering Guardrails
 1. **Native-First Rendering (`VS2`/`VS3`):** Post-Present DX12 3D custom-mesh rendering is **demoted strictly to `DebugCutawayOnly`** QA visualization. Shipping character soft-tissue deformation, skin micro-material response (`T2A`), and wardrobe layering run natively inside RAGE's G-buffer (`backlot_tier2_deform.hlsl` / `CSMainVelocity`) and `fiDevice` VFS (`BacklotFiDevice` / MetaPed).
-2. **100% Native Vanilla Body Compatibility (`T1A`–`T2B`):** Interaction-mesh retargeting, Havok affordance scans, contact-preserving transitions, procedural life, strain micro-materials, direct touch admittance, and XPBD tethers must work seamlessly on **100% native vanilla characters** as well as custom `.bmesh` bodies.
+2. **Vanilla compatibility and explicit fidelity** · Support vanilla characters at a measured standard or enhanced tier, and custom bodies at their demonstrated fidelity. Report unsupported features per region and outfit. Refuse scenes whose required tier or participant eligibility cannot be established.
 3. **Platform Primitives, Not Hardcoded Behaviors (`VS4`):** Expose low-level RAGE physics (`CFragInstNM`), `CWanted`, `CEvent`/`CShockingEvents`, weather/lighting/interior telemetry, and scene handoff hooks cleanly via C-ABI + Lua; never hardcode gameplay mod behaviors into the core engine.
 4. **Observe & Layer, Never Hijack:** Never overwrite Rockstar's native daily NPC schedules; acquire temporary leases via `EntityLeaseRegistry` during active scenes and release cleanly on abort/teardown.
 5. **Real-Time Script-Fiber Safety & Clean Boundaries:**
