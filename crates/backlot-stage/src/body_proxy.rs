@@ -163,6 +163,14 @@ pub struct OrientedCapsule {
     pub radius: f32,
 }
 
+pub(crate) fn foot_capsule(ankle: Vec3, rotation: Quat, heel_m: f32) -> OrientedCapsule {
+    OrientedCapsule {
+        start: (ankle + rotation * Vec3::new(0.0, 0.02, 0.0)).to_array(),
+        end: (ankle + rotation * Vec3::new(0.0, -0.16, 0.0)).to_array(),
+        radius: heel_m.clamp(0.015, 0.045),
+    }
+}
+
 impl Default for OrientedCapsule {
     fn default() -> Self {
         Self {
@@ -690,8 +698,10 @@ impl ActorBodyVolume {
         let hand_r = ((skel.effective_arm_radius_mm() as f32 / 1000.0).max(0.020) * 0.72).max(0.016);
         let thigh_r = (skel.effective_thigh_radius_mm() as f32 / 1000.0).max(0.030) + lower_pad_m;
         let calf_r = (thigh_r * 0.78).max(0.024);
-        let heel_m = (skel.heel_offset_mm as f32 / 1000.0).clamp(0.015, 0.045);
-        let foot_r = heel_m;
+        let heel_m = skel.heel_offset_mm as f32 / 1000.0;
+        let l_foot = foot_capsule(p_l_foot, r_l_foot, heel_m);
+        let r_foot = foot_capsule(p_r_foot, r_r_foot, heel_m);
+        let foot_r = l_foot.radius;
 
         let head = OrientedCapsule {
             start: (p_neck + (p_head - p_neck) * 0.25).to_array(),
@@ -797,14 +807,6 @@ impl ActorBodyVolume {
             }
         };
 
-        let make_foot = |p_foot: Vec3, r_foot: Quat| -> OrientedCapsule {
-            OrientedCapsule {
-                start: (p_foot + r_foot * Vec3::new(0.0, 0.02, 0.0)).to_array(),
-                end: (p_foot + r_foot * Vec3::new(0.0, -0.16, 0.0)).to_array(),
-                radius: foot_r,
-            }
-        };
-
         Self {
             role: rig.role.clone(),
             actor: rig.actor,
@@ -845,14 +847,14 @@ impl ActorBodyVolume {
                 radius: thigh_r,
             },
             l_calf: make_calf(p_l_calf, p_l_foot),
-            l_foot: make_foot(p_l_foot, r_l_foot),
+            l_foot,
             r_thigh: OrientedCapsule {
                 start: p_r_thigh.to_array(),
                 end: p_r_calf.to_array(),
                 radius: thigh_r,
             },
             r_calf: make_calf(p_r_calf, p_r_foot),
-            r_foot: make_foot(p_r_foot, r_r_foot),
+            r_foot,
         }
     }
 
