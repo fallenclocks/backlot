@@ -1524,7 +1524,7 @@ impl BodyProfileRegistry {
         } else {
             self.author_profiles.push(spec);
         }
-        self.cache.clear();
+        self.clear_cache();
     }
 
     /// Tier 3: register an automatic capsule/bounds calibration for an exact [`AnatomyIdentityKey`].
@@ -1539,10 +1539,13 @@ impl BodyProfileRegistry {
 
     pub fn clear_cache(&mut self) {
         self.cache.clear();
+        self.actor_runtime_cache.clear();
     }
 
     fn invalidate_key(&mut self, key: AnatomyIdentityKey) {
         self.cache.retain(|&(k, _), _| k != key);
+        // Merged profiles inherit every channel the companion left unspecified.
+        self.actor_runtime_cache.retain(|&(_, k, _, _), _| k != key);
     }
 
     fn extra_bones_hash(extra_bone_names: &[&str]) -> u64 {
@@ -1781,6 +1784,125 @@ impl BodyProfileRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Fixed landmarks for a 1.80 m standing rig, in mm.
+    fn fixture_rig() -> SkeletonMetrics {
+        SkeletonMetrics::from_measurements_mm(960, 1480, 1800, 455, 445, 25)
+    }
+    // Generate a 400 mm wide elliptical chest section.
+    fn generated_surface(depth_radius_mm: u16) -> RuntimeAppearanceSurface {
+        let mut d = DirectionalBodyMetricsMm::from_skeleton_metrics(fixture_rig());
+        let mut bounds = [i32::MAX, i32::MIN, i32::MAX, i32::MIN];
+        for i in 0..32 {
+            let (sin, cos) = (std::f32::consts::TAU * i as f32 / 32.0).sin_cos();
+            let x = (200.0 * cos).round() as i32;
+            let y = (depth_radius_mm as f32 * sin).round() as i32;
+            bounds = [
+                bounds[0].min(x),
+                bounds[1].max(x),
+                bounds[2].min(y),
+                bounds[3].max(y),
+            ];
+        }
+        d.chest_width_mm = (bounds[1] - bounds[0]) as u16;
+        d.chest_anterior_mm = (-bounds[2]) as u16;
+        d.chest_posterior_mm = bounds[3] as u16;
+        RuntimeAppearanceSurface {
+            directional_mm: d,
+            age_norm: 0.0,
+            muscle_mass: 0.0,
+            body_fat: 0.0,
+            breast_volume: 0.0,
+            garment_support: 0.0,
+            sockets: vec![],
+            revision: 0,
+        }
+    }
+
+    #[test]
+    fn same_rig_surface_swaps_refresh_proxies_and_isolate_actors() {
+        use crate::{
+            body_proxy::resolve_body_volume_for_actor, manifest::PostureState,
+            pose_eval::evaluate_actor_rig_pose,
+        };
+        use backlot_bridge::TransformPod;
+
+        let mut reg = BodyProfileRegistry::default();
+        let key = AnatomyIdentityKey {
+            skeleton_sig_hash: 777,
+            ..Default::default()
+        };
+        let skel = fixture_rig();
+        let rig = |actor| {
+            evaluate_actor_rig_pose(
+                "fixture",
+                actor,
+                TransformPod::IDENTITY,
+                skel,
+                PostureState::Standing,
+                &[],
+                [0.0; 3],
+                &[],
+            )
+        };
+        let changing = rig(EntityHandle::new(1, 1));
+        let control = rig(EntityHandle::new(2, 1));
+        let volume = |pose, profile: &ResolvedBodyProfile| {
+            resolve_body_volume_for_actor(
+                pose,
+                skel,
+                Some(profile),
+                GarmentRefitMode::Natural,
+                None,
+            )
+        };
+        let a = generated_surface(120);
+        let b = generated_surface(180);
+        reg.upsert_runtime_surface(control.actor, a.clone());
+        let stable = reg.resolve_for_actor(control.actor, key, skel, &[]);
+        let baseline = volume(&control, &stable);
+        for (surface, radius) in [(&a, 120), (&b, 180), (&a, 120), (&b, 180), (&a, 120)] {
+            reg.upsert_runtime_surface(changing.actor, surface.clone());
+            let profile = reg.resolve_for_actor(changing.actor, key, skel, &[]);
+            assert_eq!(profile.directional_mm, surface.directional_mm);
+            assert_eq!(profile.effective_metrics.chest_depth_mm, radius * 2);
+            let current = volume(&changing, &profile);
+            assert!((current.chest.radii[0] - 0.2).abs() < 1e-6);
+            assert!((current.chest.radii[1] * 1000.0 - radius as f32).abs() < 1e-3);
+            assert_eq!(current.belly, baseline.belly);
+            assert_eq!(current.pelvis, baseline.pelvis);
+            if radius == 120 {
+                assert_eq!(current.chest, baseline.chest);
+            }
+            let other = reg.resolve_for_actor(control.actor, key, skel, &[]);
+            assert!(Arc::ptr_eq(&stable, &other));
+            assert_eq!(volume(&control, &other), baseline);
+        }
+    }
+
+    #[test]
+    fn recalibration_refreshes_inherited_channels_under_an_unchanged_surface() {
+        let mut reg = BodyProfileRegistry::default();
+        let actor = EntityHandle::new(1, 1);
+        let key = AnatomyIdentityKey::default();
+        let skel = fixture_rig();
+        let mut partial = generated_surface(120);
+        partial.directional_mm.chest_anterior_mm = 0;
+        reg.upsert_runtime_surface(actor, partial);
+        for radius in [120, 180, 120] {
+            reg.register_auto_calibration(
+                key,
+                BodyMetricsMmSpec {
+                    chest_anterior_mm: Some(radius),
+                    chest_posterior_mm: Some(90),
+                    ..Default::default()
+                },
+            );
+            let profile = reg.resolve_for_actor(actor, key, skel, &[]);
+            assert_eq!(profile.directional_mm.chest_anterior_mm, radius);
+            assert_eq!(profile.directional_mm.chest_posterior_mm, 120);
+        }
+    }
 
     const SAMPLE_CURVY_PROFILE: &str = r#"
 [body]
