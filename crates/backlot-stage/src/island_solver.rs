@@ -1677,14 +1677,16 @@ fn solve_leg_pre_expression(
     let hip_pos = rig.pos[ti] + leg_shift;
     let l1 = rig.parent_local_offset[ci].length().max(0.15);
     let l2 = rig.parent_local_offset[fi].length().max(0.15);
-    // Express targets and the desired world foot orientation in the solver's
-    // frame. Parent-local IK output then composes under the actual clip pelvis.
+    // Only external world targets need conversion. The rig already contains
+    // the solver pelvis rotation, so converting its foot a second time would
+    // feed the previous tick's pelvis tilt back into the next world pose.
+    let base_f = rig.rot[fi];
     let pivot = rig.pos[RigBone::Pelvis as usize] + leg_shift;
     let reframe = |point| pivot + to_solver * (point - pivot);
-    let (target_world, pole_hint_world, base_f) = if to_solver == Quat::IDENTITY {
-        (target_world, pole_hint_world, rig.rot[fi])
+    let (target_world, pole_hint_world) = if to_solver == Quat::IDENTITY {
+        (target_world, pole_hint_world)
     } else {
-        (reframe(target_world), pole_hint_world.map(reframe), to_solver * rig.rot[fi])
+        (reframe(target_world), pole_hint_world.map(reframe))
     };
 
     let to_ankle = target_world - hip_pos;
@@ -2520,6 +2522,11 @@ mod tests {
                 let foot = live.iter().find(|(id, _)| *id == SKEL_L_FOOT).unwrap().1;
                 let error_mm = foot.position_vec3().distance(pin) * 1000.0;
                 assert!(error_mm < 1.0, "{case}: z={height}, w={weight}, pin error {error_mm} mm");
+                // Only the pelvis animates in this straight-bind fixture. The
+                // previous tick's tilt must not accumulate in the world foot.
+                let expected = actor.root.rotation_quat() * rotation;
+                let angular_error = foot.rotation_quat().angle_between(expected).abs();
+                assert!(angular_error < 0.001, "{case}: w={weight}, foot drift {angular_error} rad");
             }
         }
     }
