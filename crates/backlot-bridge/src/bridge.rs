@@ -9,7 +9,7 @@ use crate::{
     perception::WorldPerceptionSnapshot,
     streaming::{StreamResourceKind, StreamResourceStatus},
     types::{
-        AnimDictHash, EntityHandle, ProbeEntityKind, SpatialClearance, SurfaceHit, TickId,
+        AnimDictHash, EntityHandle, ProbeEntityKind, SceneInstanceId, SpatialClearance, SurfaceHit, TickId,
         WorldProbeHit, WorldProbeRequest, WorldSnapshot,
     },
 };
@@ -67,6 +67,19 @@ pub trait GameBridge: Send + 'static {
     /// and archetype mesh identity) when available, or `None` when unbound/headless.
     fn resolve_actor_native_binding(&self, _actor: EntityHandle) -> Option<(u64, u64)> {
         None
+    }
+
+    /// Free only this scene's pooled appearance. Never restore it onto a new occupant.
+    fn discard_appearance_snapshot(&mut self, _actor: EntityHandle, _scene: SceneInstanceId) {}
+
+    /// Forget stale per-actor scene writes without sending cleanup to the game.
+    fn discard_actor_scene_state(&mut self, _actor: EntityHandle) {}
+
+    /// Test an earlier CPed binding independently of drawable readiness and snapshot
+    /// visibility. False proves disappearance or reuse. None defers all cleanup.
+    fn actor_owner_matches(&self, actor: EntityHandle, owner: u64) -> Option<bool> {
+        self.resolve_actor_native_binding(actor)
+            .and_then(|(now, _)| (now != 0).then_some(now == owner))
     }
 
     /// Query streaming readiness for any tracked resource kind (`Model`, `AnimDict`, `PtfxAsset`).

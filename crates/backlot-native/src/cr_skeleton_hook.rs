@@ -431,6 +431,45 @@ pub fn read_live_entity_skeleton(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SkeletonIdentity {
+    pub entity: u64,
+    pub skeleton: usize,
+    pub transforms: usize,
+    pub count: u32,
+    pub signature: u64,
+}
+
+/// Read only the owner, even while the drawable or skeleton is being rebuilt.
+pub(crate) fn live_owner(va: u64, ped: i32) -> Option<u64> {
+    #[cfg(target_os = "windows")]
+    {
+        win32::live_owner(va, ped)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (va, ped);
+        None
+    }
+}
+
+/// Validate a persistent fit independently of the 30-tick pose cache.
+pub(crate) fn live_identity(
+    handle_to_entity_va: u64,
+    entity_id: i32,
+    layout: &SkeletonLayoutSpec,
+) -> Option<SkeletonIdentity> {
+    #[cfg(target_os = "windows")]
+    {
+        win32::live_identity(handle_to_entity_va, entity_id, layout)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (handle_to_entity_va, entity_id, layout);
+        None
+    }
+}
+
 /// Fast per-tick sampler reading ONLY the requested `(canonical_bone_id, live_bone_index, live_rest_obj_rot)`
 /// tuples from a live entity's `crSkeleton` `m_ObjectTransforms` + `m_ParentMatrix` (< 2 us per ped)
 /// so `WorldSnapshot` reflects real live RAGE skeletons for IK, alignment, and anti-clipping.
@@ -1226,6 +1265,143 @@ mod win32 {
         }
     }
 
+    pub(super) fn live_owner(va: u64, ped: i32) -> Option<u64> {
+        if va == 0 || ped == 0 {
+            return None;
+        }
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            seh::try_seh(|| unsafe { resolve_owner(va, ped) })
+        }));
+        res.ok().and_then(Result::ok).flatten().map(|p| p as u64)
+    }
+
+    // Call only from within the SEH guard on the script fiber.
+    unsafe fn resolve_owner(handle_to_entity_va: u64, entity_id: i32) -> Option<usize> {
+        let handle_to_entity: unsafe extern "C" fn(i32) -> *mut c_void =
+            core::mem::transmute::<usize, unsafe extern "C" fn(i32) -> *mut c_void>(
+                handle_to_entity_va as usize,
+            );
+        let entity_ptr = handle_to_entity(entity_id) as usize;
+        if !is_plausible_user_ptr(entity_ptr) {
+            return None;
+        }
+        Some(entity_ptr)
+    }
+
+    // Call only from within the SEH guard on the script fiber.
+    unsafe fn resolve_live_skeleton(
+        handle_to_entity_va: u64,
+        entity_id: i32,
+        layout: &SkeletonLayoutSpec,
+    ) -> Option<(usize, usize)> {
+        let entity_ptr = resolve_owner(handle_to_entity_va, entity_id)?;
+        let mut skel_ptr = 0usize;
+        let vtable = *(entity_ptr as *const usize);
+        if is_plausible_user_ptr(vtable) {
+            let get_frag_fn_va =
+                *((vtable + layout.frag_inst_vtable_offset) as *const usize);
+            if is_plausible_user_ptr(get_frag_fn_va) {
+                let get_frag: unsafe extern "C" fn(*mut c_void) -> *mut c_void =
+                    core::mem::transmute::<
+                        usize,
+                        unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+                    >(get_frag_fn_va);
+                let frag_inst = get_frag(entity_ptr as *mut c_void) as usize;
+                if is_plausible_user_ptr(frag_inst) {
+                    let cache_entry =
+                        *((frag_inst + layout.frag_cache_offset) as *const usize);
+                    if is_plausible_user_ptr(cache_entry) {
+                        skel_ptr = *((cache_entry + layout.frag_cache_skeleton_offset)
+                            as *const usize);
+                    }
+                }
+            }
+        }
+        if !is_plausible_user_ptr(skel_ptr) {
+            let dyn_comp = *((entity_ptr + layout.entity_dyn_comp_offset) as *const usize);
+            if is_plausible_user_ptr(dyn_comp) {
+                skel_ptr =
+                    *((dyn_comp + layout.dyn_comp_skeleton_offset) as *const usize);
+            }
+        }
+        if !is_plausible_user_ptr(skel_ptr) {
+            return None;
+        }
+        Some((entity_ptr, skel_ptr))
+    }
+
+    pub(super) fn live_identity(
+        handle_to_entity_va: u64,
+        entity_id: i32,
+        layout: &SkeletonLayoutSpec,
+    ) -> Option<super::SkeletonIdentity> {
+        if handle_to_entity_va == 0 || entity_id == 0 || !layout.is_verified() {
+            return None;
+        }
+        // Same FNV-1a order as build_cached_live_skeleton_from_snapshot, with no strings,
+        // collections or destructors crossing SEH. Reject any incomplete composite.
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            seh::try_seh(|| unsafe {
+                let (entity, skel) = resolve_live_skeleton(handle_to_entity_va, entity_id, layout)?;
+                let total = *((skel + layout.skel_total_bones_offset) as *const u32);
+                let subs = *((skel + layout.skel_num_datas_offset) as *const u32) as usize;
+                let transforms = *((skel + layout.skel_transforms_offset) as *const usize);
+                if !(1..=2048).contains(&total) || !(1..=layout.skel_max_datas).contains(&subs)
+                    || !is_plausible_user_ptr(transforms)
+                {
+                    return None;
+                }
+                let mut sig = 0xcbf2_9ce4_8422_2325u64;
+                let mut feed = |byte: u8| {
+                    sig = (sig ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+                };
+                total.to_le_bytes().into_iter().for_each(&mut feed);
+                let mut seen = 0;
+                for i in 0..subs {
+                    let data = *((skel + layout.skel_datas_array_offset + i * 8) as *const usize);
+                    if !is_plausible_user_ptr(data) {
+                        return None;
+                    }
+                    let count = *((data + layout.skel_data_num_bones_offset) as *const u16) as usize;
+                    let bones = *((data + layout.skel_data_bones_offset) as *const usize);
+                    seen += count;
+                    if count == 0 || seen > total as usize || !is_plausible_user_ptr(bones) {
+                        return None;
+                    }
+                    for j in 0..count {
+                        let bone = bones + j * layout.bone_data_stride;
+                        let id = core::ptr::read_unaligned((bone + layout.bone_data_id_offset) as *const u16);
+                        id.to_le_bytes().into_iter().for_each(&mut feed);
+                        if layout.bone_data_name_offset != 0 {
+                            let name = core::ptr::read_unaligned((bone + layout.bone_data_name_offset) as *const usize);
+                            if !is_plausible_user_ptr(name) {
+                                continue;
+                            }
+                            for k in 0..96 {
+                                let ch = *((name + k) as *const u8);
+                                if ch == 0 {
+                                    break;
+                                }
+                                if !(0x20..=0x7e).contains(&ch) {
+                                    return None;
+                                }
+                                feed(ch);
+                            }
+                        }
+                    }
+                }
+                (seen == total as usize).then_some(super::SkeletonIdentity {
+                    entity: entity as u64,
+                    skeleton: skel,
+                    transforms,
+                    count: total,
+                    signature: sig,
+                })
+            })
+        }));
+        res.ok().and_then(Result::ok).flatten()
+    }
+
     pub fn sample_live_world_bones_fast_win32(
         handle_to_entity_va: u64,
         entity_id: i32,
@@ -1241,46 +1417,7 @@ mod win32 {
         }
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             seh::try_seh(|| unsafe {
-                let handle_to_entity: unsafe extern "C" fn(i32) -> *mut c_void =
-                    core::mem::transmute::<usize, unsafe extern "C" fn(i32) -> *mut c_void>(
-                        handle_to_entity_va as usize,
-                    );
-                let entity_ptr = handle_to_entity(entity_id) as usize;
-                if !is_plausible_user_ptr(entity_ptr) {
-                    return None;
-                }
-                let mut skel_ptr = 0usize;
-                let vtable = *(entity_ptr as *const usize);
-                if is_plausible_user_ptr(vtable) {
-                    let get_frag_fn_va =
-                        *((vtable + layout.frag_inst_vtable_offset) as *const usize);
-                    if is_plausible_user_ptr(get_frag_fn_va) {
-                        let get_frag: unsafe extern "C" fn(*mut c_void) -> *mut c_void =
-                            core::mem::transmute::<
-                                usize,
-                                unsafe extern "C" fn(*mut c_void) -> *mut c_void,
-                            >(get_frag_fn_va);
-                        let frag_inst = get_frag(entity_ptr as *mut c_void) as usize;
-                        if is_plausible_user_ptr(frag_inst) {
-                            let cache_entry =
-                                *((frag_inst + layout.frag_cache_offset) as *const usize);
-                            if is_plausible_user_ptr(cache_entry) {
-                                skel_ptr = *((cache_entry + layout.frag_cache_skeleton_offset)
-                                    as *const usize);
-                            }
-                        }
-                    }
-                }
-                if !is_plausible_user_ptr(skel_ptr) {
-                    let dyn_comp = *((entity_ptr + layout.entity_dyn_comp_offset) as *const usize);
-                    if is_plausible_user_ptr(dyn_comp) {
-                        skel_ptr =
-                            *((dyn_comp + layout.dyn_comp_skeleton_offset) as *const usize);
-                    }
-                }
-                if !is_plausible_user_ptr(skel_ptr) {
-                    return None;
-                }
+                let (_, skel_ptr) = resolve_live_skeleton(handle_to_entity_va, entity_id, layout)?;
                 let transforms_ptr =
                     *((skel_ptr + layout.skel_transforms_offset) as *const usize);
                 let parent_matrix_ptr =
