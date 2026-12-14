@@ -1677,14 +1677,16 @@ fn solve_leg_pre_expression(
     let hip_pos = rig.pos[ti] + leg_shift;
     let l1 = rig.parent_local_offset[ci].length().max(0.15);
     let l2 = rig.parent_local_offset[fi].length().max(0.15);
-    // Express targets and the desired world foot orientation in the solver's
-    // frame. Parent-local IK output then composes under the actual clip pelvis.
+    // World goals need the inverse frame change. The sampled foot already
+    // follows the solver pelvis. Applying the inverse again would preserve
+    // its double-blended tilt and accumulate rotation on repeated input.
     let pivot = rig.pos[RigBone::Pelvis as usize] + leg_shift;
     let reframe = |point| pivot + to_solver * (point - pivot);
-    let (target_world, pole_hint_world, base_f) = if to_solver == Quat::IDENTITY {
-        (target_world, pole_hint_world, rig.rot[fi])
+    let base_f = rig.rot[fi];
+    let (target_world, pole_hint_world) = if to_solver == Quat::IDENTITY {
+        (target_world, pole_hint_world)
     } else {
-        (reframe(target_world), pole_hint_world.map(reframe), to_solver * rig.rot[fi])
+        (reframe(target_world), pole_hint_world.map(reframe))
     };
 
     let to_ankle = target_world - hip_pos;
@@ -2448,6 +2450,7 @@ mod tests {
             ("lowered", rest - 0.10, blend, Vec3::ZERO),
             ("compensated", rest, blend, offset),
             ("tilted", rest, blend, offset),
+            ("held tilt", rest, [blend[0]; 2], offset),
         ] {
             let underlay = Vec3::Z * underlay_z;
             // Straight bind axes isolate pelvis timing from calf/ankle bind offsets.
@@ -2472,12 +2475,13 @@ mod tests {
             }
             let mut cache = IslandTemporalCache::default();
             let mut live = solve_fk_world_bones_layered(actor.root, skel, &[(&bind, false, 1.0)]);
-            for (height, weight) in frames {
+            let cycles = if case == "held tilt" { 30 } else { 1 };
+            for (height, weight) in frames.into_iter().cycle().take(2 * cycles) {
                 // A horizontal component also exercises the actor's yaw.
                 let local = Vec3::new(0.01, -0.015, height);
                 // The next tick sees the prior blended pelvis. Applying the same
                 // clip rotation again tilts the solved leg relative to final FK.
-                let tilt = if case == "tilted" {
+                let tilt = if matches!(case, "tilted" | "held tilt") {
                     Quat::from_rotation_x(-0.14) * Quat::from_rotation_y(0.07)
                 } else {
                     Quat::IDENTITY
@@ -2520,6 +2524,9 @@ mod tests {
                 let foot = live.iter().find(|(id, _)| *id == SKEL_L_FOOT).unwrap().1;
                 let error_mm = foot.position_vec3().distance(pin) * 1000.0;
                 assert!(error_mm < 1.0, "{case}: z={height}, w={weight}, pin error {error_mm} mm");
+                let authored = actor.root.rotation_quat() * rotation;
+                let angle = foot.rotation_quat().angle_between(authored).to_degrees();
+                assert!(angle < 0.1, "{case}: w={weight}, foot drift {angle} degrees");
             }
         }
     }
