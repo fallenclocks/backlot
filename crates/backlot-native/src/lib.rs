@@ -3648,14 +3648,57 @@ fn extract_calibrated_hand_geometry(
     })
 }
 
+const BODY_LAYER: (AnimClipHash, InternedId) = (
+    backlot_bridge::BODY_PROPORTION_CLIP_HASH,
+    backlot_bridge::BODY_PROPORTION_MASK,
+);
+
+fn valid_body_fit(overrides: &[BonePoseOverride]) -> bool {
+    use backlot_bridge::bones::*;
+    let required = [
+        SKEL_SPINE3,
+        SKEL_L_UPPER_ARM,
+        SKEL_R_UPPER_ARM,
+        SKEL_L_THIGH,
+        SKEL_R_THIGH,
+    ];
+    overrides.len() == required.len()
+        && required.iter().all(|id| {
+            overrides.iter().any(|o| {
+                o.bone_id == *id
+                    && o.weight == 1.0
+                    && o.local_rotation.is_none()
+                    && o.local_translation.is_none()
+                    && o.local_scale
+                        .is_some_and(|[x, y, z]| (0.94..=1.06).contains(&x) && x == y && x == z)
+            })
+        })
+}
+
 impl ActiveActorSkeletonState {
+    fn update_collision_weight(&mut self) {
+        self.self_collision.blend_weight = self
+            .layers
+            .iter()
+            .filter(|(key, _)| **key != BODY_LAYER)
+            .map(|(_, layer)| layer.weight)
+            .fold(0.0f32, f32::max)
+            .clamp(0.0, 1.0);
+    }
+
+    fn has_scene_work(&self) -> bool {
+        self.layers.keys().any(|key| *key != BODY_LAYER) || self.has_ik_work()
+    }
+
     #[inline]
     fn has_any_active_work(&self) -> bool {
-        !self.layers.is_empty()
-            || self
-                .live_ik_pins
-                .iter()
-                .any(|p| p.is_some_and(|pin| pin.weight.is_finite() && pin.weight > 1e-4))
+        !self.layers.is_empty() || self.has_ik_work()
+    }
+
+    fn has_ik_work(&self) -> bool {
+        self.live_ik_pins
+            .iter()
+            .any(|p| p.is_some_and(|pin| pin.weight.is_finite() && pin.weight > 1e-4))
             || self.live_six_dof_effectors.iter().any(|e| {
                 e.is_some_and(|eff| {
                     (eff.position_weight.is_finite() && eff.position_weight > 1e-4)
@@ -5848,7 +5891,8 @@ impl Win32Rage9Ops {
                 if !state.has_any_active_work() {
                     continue;
                 }
-                let pre_ik_slot_idx = if next_pre_ik_slot < MAX_PRE_IK_SLOTS {
+                let scene_work = state.has_scene_work();
+                let pre_ik_slot_idx = if scene_work && next_pre_ik_slot < MAX_PRE_IK_SLOTS {
                     let s = next_pre_ik_slot as u8;
                     next_pre_ik_slot += 1;
                     s
@@ -5885,6 +5929,9 @@ impl Win32Rage9Ops {
                 let mut pub_ik_pins = state.live_ik_pins;
                 let mut pub_six_dof = state.live_six_dof_effectors;
                 let mut sc = state.self_collision;
+                if !scene_work {
+                    sc.enabled = false;
+                }
                 let mut skip_arms_mask = 0u8;
                 if has_pre_expr_ik {
                     // Epic #34 Phase 2: suppress redundant post-expression Stage-2 IK & arm-vs-torso
@@ -7831,7 +7878,11 @@ impl Rage9NativeOps for Win32Rage9Ops {
             // Latch `last_ground_offset_m` while the ped is standing under native RAGE control so
             // mid-scene kneeling/alignment never feeds oscillating `GET_ENTITY_HEIGHT_ABOVE_GROUND`
             // readings back into `set_actor_root_transform` (eliminating vertical entry jitter).
-            let ground_offset_m = if self.active_skeleton_actors.contains_key(&handle) {
+            let scene_work = self
+                .active_skeleton_actors
+                .get(&handle)
+                .is_some_and(ActiveActorSkeletonState::has_scene_work);
+            let ground_offset_m = if scene_work {
                 *self
                     .last_ground_offset_m
                     .entry(ped_id)
@@ -7865,7 +7916,7 @@ impl Rage9NativeOps for Win32Rage9Ops {
             // barefoot, and high heels to ~2 mm without hardcoded 25 mm offsets.
             if let (Some(ref mut cached), Some(ref lb)) = (&mut cached_skel, &live_bones) {
                 if cached.calibrated_heel_mm.is_none()
-                    && !self.active_skeleton_actors.contains_key(&handle)
+                    && !scene_work
                     && !in_vehicle
                     && !is_ragdoll
                     && !is_dead
@@ -7927,7 +7978,7 @@ impl Rage9NativeOps for Win32Rage9Ops {
             let start = out.bones.len() as u32;
             let len = bones.len() as u16;
             out.bones.extend(bones);
-            let pre_ik_bone_slice = if self.active_skeleton_actors.contains_key(&handle) {
+            let pre_ik_bone_slice = if scene_work {
                 if let Some(ref cached) = cached_skel {
                     let mut pre_buf = Vec::new();
                     if self
@@ -7960,9 +8011,7 @@ impl Rage9NativeOps for Win32Rage9Ops {
             // in a vehicle, keeps the flat fallback.
             let ground_normal = if !in_vehicle
                 && ground_normal_probes < MAX_GROUND_NORMAL_PROBES_PER_SNAPSHOT
-                && (ped_id == player_ped
-                    || ped_id == focused_ped
-                    || self.active_skeleton_actors.contains_key(&handle))
+                && (ped_id == player_ped || ped_id == focused_ped || scene_work)
             {
                 ground_normal_probes += 1;
                 self.probe_actor_ground_normal(handle, rage_coords, ground_offset_m)
@@ -8742,32 +8791,18 @@ impl Rage9NativeOps for Win32Rage9Ops {
         // Remove ONLY the target actor's matching layers without ever disturbing sibling actors
         // or active live Stage-2 IK pins / pelvis offsets!
         let mut skeleton_changed = false;
-        if bone_mask == 0 {
-            if let Some(state) = self.active_skeleton_actors.get_mut(&actor) {
-                if !state.layers.is_empty() {
-                    state.layers.clear();
-                    state.self_collision.blend_weight = 0.0;
-                    skeleton_changed = true;
-                }
-                if !state.has_any_active_work() {
-                    self.active_skeleton_actors.remove(&actor);
-                    skeleton_changed = true;
-                }
-            }
-        } else if let Some(state) = self.active_skeleton_actors.get_mut(&actor) {
+        if let Some(state) = self.active_skeleton_actors.get_mut(&actor) {
             let before = state.layers.len();
-            state.layers.retain(|_, entry| entry.bone_mask != bone_mask);
+            // Fits outlive scene teardown. Only an explicit empty fit or actor retirement removes one.
+            state.layers.retain(|key, entry| {
+                *key == BODY_LAYER || (bone_mask != 0 && entry.bone_mask != bone_mask)
+            });
             if state.layers.len() != before {
                 skeleton_changed = true;
                 if !state.has_any_active_work() {
                     self.active_skeleton_actors.remove(&actor);
                 } else {
-                    state.self_collision.blend_weight = state
-                        .layers
-                        .values()
-                        .map(|l| l.weight)
-                        .fold(0.0f32, f32::max)
-                        .clamp(0.0, 1.0);
+                    state.update_collision_weight();
                 }
             }
         }
@@ -9449,6 +9484,14 @@ impl Rage9NativeOps for Win32Rage9Ops {
             );
         }
         let layer_key = (clip_hash, bone_mask);
+        let body_fit = layer_key == BODY_LAYER;
+        if body_fit
+            && (additive
+                || !(weight == 0.0 && overrides.is_empty()
+                    || weight == 1.0 && valid_body_fit(overrides)))
+        {
+            return OpOutcome::Failed;
+        }
         if overrides.is_empty() || !weight.is_finite() || weight <= 0.0 {
             // Remove ONLY the matching `(clip_hash, bone_mask)` layer; preserve sibling layers on
             // the same actor and remove the actor entry only once all layers are gone.
@@ -9459,12 +9502,7 @@ impl Rage9NativeOps for Win32Rage9Ops {
                     if !state.has_any_active_work() {
                         self.active_skeleton_actors.remove(&actor);
                     } else {
-                        state.self_collision.blend_weight = state
-                            .layers
-                            .values()
-                            .map(|l| l.weight)
-                            .fold(0.0f32, f32::max)
-                            .clamp(0.0, 1.0);
+                        state.update_collision_weight();
                     }
                 }
             }
@@ -9495,6 +9533,17 @@ impl Rage9NativeOps for Win32Rage9Ops {
         // Without a resolved live skeleton the layer is still queued by bone name, but the
         // worker hook has no `crSkeleton*` to match it to: reported as failed, not applied.
         let skeleton_resolved = cached_skel.is_some();
+        if body_fit {
+            let usable = cached_skel.as_ref().is_some_and(|s| {
+                s.cr_skeleton_ptr != 0 && (1..=u16::MAX as u32).contains(&s.total_bones)
+            });
+            if !usable
+                || (self.mode != LiveBackendMode::StubFallback
+                    && self.pose_outcome(true) != OpOutcome::Applied)
+            {
+                return self.pose_outcome(false);
+            }
+        }
         let mut root_writes = Vec::new();
         let mut pre_skin_writes = Vec::new();
         let mut post_facial_writes = Vec::new();
@@ -9563,13 +9612,21 @@ impl Rage9NativeOps for Win32Rage9Ops {
                     }
                 }
 
-                // Push resolved `live_bone.bone_index` (not canonical bone tag e.g. `57005`) into
-                // the Mat34V fallback batch so `try_apply_for_actor` indexes valid skeleton slots.
-                let mat = CrBoneMatrix3x4::from_transform_pod(TransformPod {
-                    position: ov.local_translation.unwrap_or([0.0, 0.0, 0.0]),
-                    rotation: ov.local_rotation.unwrap_or([0.0, 0.0, 0.0, 1.0]),
-                });
-                layer_batch.push_for_pass(live_bone.bone_index, bone_name, non_facial_pass, mat);
+                // A matrix cannot express a scale-only write without replacing native pose channels.
+                if !body_fit {
+                    // Push resolved `live_bone.bone_index` (not canonical bone tag e.g. `57005`) into
+                    // the Mat34V fallback batch so `try_apply_for_actor` indexes valid skeleton slots.
+                    let mat = CrBoneMatrix3x4::from_transform_pod(TransformPod {
+                        position: ov.local_translation.unwrap_or([0.0, 0.0, 0.0]),
+                        rotation: ov.local_rotation.unwrap_or([0.0, 0.0, 0.0, 1.0]),
+                    });
+                    layer_batch.push_for_pass(
+                        live_bone.bone_index,
+                        bone_name,
+                        non_facial_pass,
+                        mat,
+                    );
+                }
 
                 // Handle canonical rest-relative deltas smoothly with zero threshold jumps.
                 let adjusted_translation = ov
@@ -9788,6 +9845,20 @@ impl Rage9NativeOps for Win32Rage9Ops {
         } else {
             PoseLayerMode::Override
         };
+        if body_fit {
+            // Resolve atomically, rejecting missing, filtered, aliased or invalid indices.
+            let count = cached_skel.as_ref().map_or(0, |s| s.total_bones);
+            if pre_skin_writes.len() != overrides.len()
+                || pre_skin_writes.iter().enumerate().any(|(i, w)| {
+                    u32::from(w.bone_index) >= count
+                        || pre_skin_writes[..i]
+                            .iter()
+                            .any(|other| other.bone_index == w.bone_index)
+                })
+            {
+                return self.pose_outcome(false);
+            }
+        }
         let layer_id = Self::compute_pose_layer_id(clip_hash, bone_mask);
         let priority = if additive {
             20
@@ -9909,12 +9980,7 @@ impl Rage9NativeOps for Win32Rage9Ops {
                 batch: layer_batch,
             },
         );
-        state.self_collision.blend_weight = state
-            .layers
-            .values()
-            .map(|l| l.weight)
-            .fold(0.0f32, f32::max)
-            .clamp(0.0, 1.0);
+        state.update_collision_weight();
 
         self.skeleton_state_dirty = true;
         if !self.in_command_batch {
@@ -12068,8 +12134,11 @@ impl Rage9NativeOps for Win32Rage9Ops {
     fn end_command_batch(&mut self, tick: TickId) {
         self.in_command_batch = false;
         if self.skeleton_state_dirty
-            || (!self.active_skeleton_actors.is_empty()
-                && tick != self.last_published_skeleton_tick)
+            || (tick != self.last_published_skeleton_tick
+                && self
+                    .active_skeleton_actors
+                    .values()
+                    .any(ActiveActorSkeletonState::has_scene_work))
         {
             self.publish_active_skeleton_actors(tick);
         }
@@ -20382,6 +20451,78 @@ mod tests {
             0,
             0,
         )
+    }
+
+    #[test]
+    fn body_fit_is_scale_only_atomic_persistent_and_independent_per_actor() {
+        use backlot_bridge::bones::*;
+        let mut ops = Win32Rage9Ops::new_stub_fallback();
+        let a = EntityHandle::new(77, 1);
+        let b = EntityHandle::new(88, 1);
+        let mut fit = [
+            SKEL_SPINE3,
+            SKEL_L_UPPER_ARM,
+            SKEL_R_UPPER_ARM,
+            SKEL_L_THIGH,
+            SKEL_R_THIGH,
+        ]
+        .map(|bone_id| BonePoseOverride {
+            bone_id,
+            local_translation: None,
+            local_rotation: None,
+            local_scale: Some([1.03; 3]),
+            weight: 1.0,
+        });
+        let apply = |ops: &mut Win32Rage9Ops, actor, writes: &[BonePoseOverride]| {
+            let _ = ops.apply_bone_pose_overrides(
+                actor,
+                BODY_LAYER.0,
+                BODY_LAYER.1,
+                false,
+                if writes.is_empty() { 0.0 } else { 1.0 },
+                writes,
+            );
+        };
+        apply(&mut ops, a, &fit);
+        assert!(ops.active_skeleton_actors.is_empty());
+        for actor in [a, b] {
+            let ped = Win32Rage9Ops::resolve_entity_id(actor);
+            let cached = cached_test_skeleton(&ops, ped, 1);
+            ops.live_skeleton_cache.insert(ped, cached);
+            apply(&mut ops, actor, &fit);
+            let state = &ops.active_skeleton_actors[&actor];
+            assert!(!state.has_scene_work());
+            assert_eq!(state.self_collision.blend_weight, 0.0);
+            let layer = &state.layers[&BODY_LAYER];
+            assert!(layer.batch.post_anim_pre_skinning.is_empty());
+            assert_eq!(layer.resolved_layers[0].writes.len(), 5);
+        }
+        let published = ops.last_published_skeleton_tick;
+        ops.begin_command_batch(100);
+        ops.end_command_batch(100);
+        assert_eq!(ops.last_published_skeleton_tick, published);
+        let _ = ops.apply_bone_pose_overrides(a, 100, 200, false, 0.5, &fit);
+        assert_eq!(
+            ops.active_skeleton_actors[&a].self_collision.blend_weight,
+            0.5
+        );
+        ops.stop_layered_clip(a, 0, 0.0);
+        assert!(!ops.active_skeleton_actors[&a].has_scene_work());
+        fit[0].local_scale = Some([0.97; 3]);
+        let cached = ops.live_skeleton_cache.get_mut(&77).unwrap();
+        cached.bones_by_resolved_id.clear();
+        cached.bones_by_engine_id.clear();
+        apply(&mut ops, a, &fit);
+        assert_eq!(
+            ops.active_skeleton_actors[&a].layers[&BODY_LAYER].resolved_layers[0].writes[0]
+                .local_scale,
+            Some([1.03; 3])
+        );
+        apply(&mut ops, a, &[]);
+        assert!(!ops.active_skeleton_actors.contains_key(&a));
+        assert!(ops.active_skeleton_actors.contains_key(&b));
+        ops.forget_scene_ped(88);
+        assert!(ops.active_skeleton_actors.is_empty());
     }
 
     /// Put `actor` into the state a running scene leaves it in: shell on, AI locked and held,
