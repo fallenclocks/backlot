@@ -4,6 +4,8 @@ from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path, PureWindowsPath
 import re
+import sys
+from tempfile import TemporaryDirectory
 import tkinter as tk
 from tkinter import filedialog, ttk
 from tkinter.scrolledtext import ScrolledText
@@ -18,7 +20,7 @@ from skyrim_picker import members, read_member, summary
 ROLES = ("body", "hands", "feet")
 RIGS = {"Female": ("skeleton_female_sse.nif", "skeleton_female.nif"),
         "Male": ("skeleton_male_sse.nif", "skeleton_male.nif", "skeleton.nif")}
-SKIP = re.compile(r"1st|first[\W_]*person|collision|3bca|virtualground|smp object", re.I)
+SKIP = re.compile(r"(?<!\d)1st|first[\W_]*person|collision|3bca|virtualground|smp object", re.I)
 FILTER = [("NIF or archive", "*.nif *.zip *.rar *.7z")]
 
 
@@ -103,10 +105,17 @@ def review(sources, shapes, scale, **flags):
     inputs = {role: recipe.read_source(role, record) for role, record in sources.items()}
     meshes, report = convert_parts(**inputs, body_shape=shapes["body"], hand_shape=shapes["hands"],
                                    foot_shape=shapes["feet"], meters_per_unit=meters, **flags)
-    lines = [f"Offline check passed  ·  {report['meters_per_unit']:.10g} meters per unit",
-             "Matching boundary pairs (left / right)    " +
+    lines = [f"Offline conversion  ·  {report['meters_per_unit']:.10g} meters per unit",
+             "Source rest boundary pairs (left / right)    " +
              "    ".join(f"{role}  {pairs['L']} / {pairs['R']}"
                          for role, pairs in report["boundary_pairs"].items())]
+    limit = report["match_mm"]
+    lines.append(f"Maximum exported rest gap (tolerance {limit:g} mm)")
+    for role, joint in (("hands", "wrist"), ("feet", "ankle")):
+        for side, label in (("L", "Left"), ("R", "Right")):
+            gap = report["exported_rest_max_mm"][role][side]
+            warning = "  WARNING exceeds tolerance" if gap > limit else ""
+            lines.append(f"{label} {joint}    {gap:.4g} mm{warning}")
     for role, part in report["parts"].items():
         lines.extend(["", f"{role.upper()}    {part['shape']}", summary(part)])
         if part["collapsed_bones"]:
@@ -125,13 +134,35 @@ def destination(parent, name):
     return target
 
 
+def publish(staged, target):
+    # POSIX rename can replace an empty directory created after destination().
+    if os.name == "nt":
+        staged.rename(target)
+        return
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+        # AT_FDCWD, RENAME_NOREPLACE
+        result = libc.renameat2(-100, os.fsencode(staged), -100, os.fsencode(target), 1)
+    elif sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+        result = libc.renamex_np(os.fsencode(staged), os.fsencode(target), 4)  # RENAME_EXCL
+    else:
+        raise OSError("This system lacks an exclusive directory rename.")
+    if result:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), target)
+
+
 def export(settings, parent, name, private):
     require(settings, "Check the set before saving.")
     target = destination(parent, name)
     parent.mkdir(parents=True, exist_ok=True)
-    recipe.replay(settings, target)
-    if private:
-        recipe.save(target / "settings.json", settings)
+    with TemporaryDirectory(dir=parent, prefix=".backlot-") as folder:
+        staged = Path(folder) / "set"
+        recipe.replay(settings, staged)
+        if private:
+            recipe.save(staged / "settings.json", settings)
+        publish(staged, target)
     return target
 
 

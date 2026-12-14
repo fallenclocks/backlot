@@ -62,6 +62,8 @@ class DiscoveryTest(unittest.TestCase):
         self.assertEqual(picker.skeletons(path, "Female"), ["skeleton_female_sse.nif"])
 
     def test_loose_body_determines_matching_endpoint(self):
+        self.root = self.root / "21stCentury" / "mods"
+        self.root.mkdir(parents=True)
         for weight in "01":
             for role in picker.ROLES:
                 (self.root / f"male{role}_{weight}.nif").touch()
@@ -101,6 +103,25 @@ class DiscoveryTest(unittest.TestCase):
                 callback.assert_not_called()
                 view.invalidate.assert_called_once()
 
+    def test_failed_or_racing_publish(self):
+        target = self.root / "Build"
+
+        def write(settings, staged):
+            self.assertFalse(target.exists())
+            staged.mkdir()
+            (staged / "body.bmesh").write_bytes(b"partial")
+
+        with patch.object(picker.recipe, "replay", write):
+            with patch.object(picker.recipe, "save", side_effect=OSError("full")):
+                with self.assertRaisesRegex(OSError, "full"):
+                    picker.export({"fake": True}, self.root, target.name, True)
+            self.assertEqual(list(self.root.iterdir()), [])
+            with patch.object(picker.recipe, "save", side_effect=lambda *_: target.mkdir()):
+                with self.assertRaises(OSError):
+                    picker.export({"fake": True}, self.root, target.name, True)
+            self.assertEqual(list(self.root.iterdir()), [target])
+            self.assertEqual(list(target.iterdir()), [])
+
     def test_dangling_destination(self):
         target = self.root / "Dangling"
         try:
@@ -131,6 +152,31 @@ class DiscoveryTest(unittest.TestCase):
 
 
 class MaleConversionTest(unittest.TestCase):
+    def test_exported_rest_gap_warns_without_blocking(self):
+        fixture = parts.PartsTest()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        _, _, binds, (_, _, _, weights, slots, _) = fixture.inputs[b"hands"]
+        hand = "NPC L Hand [LHnd]"
+        binds[hand][0, 3] = .5
+        # Only the second copy of vertex 0 moves in the exported mesh.
+        weights[4, :2] = .5
+        slots[4, 1] = list(binds).index(hand)
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        sources = {}
+        for role in (*picker.ROLES, "skeleton"):
+            path = root / (role + ".nif")
+            data = b"rig" if role == "skeleton" else role.encode()
+            path.write_bytes(data)
+            sources[role] = picker.recipe.source(path, data)
+        settings, text = picker.review(sources, {r: r for r in picker.ROLES}, "",
+                                       fit_hands=True, collapse=True, drop_degenerate=False)
+        self.assertIn("Source rest boundary pairs", text)
+        self.assertIn("hands  7 / 7", text)
+        self.assertIn("Left wrist    2.5 mm  WARNING", text)
+        self.assertEqual(text.count("WARNING"), 1)
+        self.assertTrue((picker.export(settings, root, "Checked", False) / "hands.bmesh").is_file())
+
     def test_preview_replay_and_changed_input(self):
         # Reuse the generated paired rings, mocking only the NIF decoder.
         fixture = parts.PartsTest()

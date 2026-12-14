@@ -25,7 +25,9 @@ An archive with separate body variants and feet but no hands, such as TNG 4.2.7,
 
 - Leave **m/unit** blank to normalize the body pelvis to 0.95 m. Enter a positive decimal to override the shared scale. Keep **Fit hands to rig** enabled to fit hand and finger joints.
 - Select **Check set**. Enable **Merge helper weights** only if losing independent helper motion is acceptable. Enable **Remove zero-area faces** only if discarding these triangles is acceptable. UBE Release may require both. If unmapped weighted bones remain, conversion stops. Use a supported build. For boundary errors, recheck the build, weight and selected shapes.
-- Read the scale, left and right pair counts, geometry, pivot gaps, merged weights, removed faces and unused vertices. Changing a selection or conversion option requires a new check.
+- Pair counts describe the source meshes at rest. Check the maximum exported rest gap at each wrist and ankle. This includes every matched copy of a split vertex after conversion. A gap above 0.25 mm triggers a warning and still allows saving. Inspect that seam before using the set.
+- Review the scale, geometry, pivot gaps, merged weights, removed faces and unused vertices. Changing a selection or conversion option requires a new check.
+- The picker writes the meshes and optional settings in a temporary folder under the chosen parent. The set appears under its final name only when complete. If another process claims that name first, choose another name.
 - Confirm **Parent folder…** and enter a fresh set name such as `Studio-Weight0`. The Windows default is `%LOCALAPPDATA%\Backlot\user\bodies`. **Save new set** checks the source hashes and reconverts against the preview hashes before creating the new set directory with `body.bmesh`, `hands.bmesh` and `feet.bmesh`. Existing sets are protected.
 - **Save settings** optionally adds `settings.json` containing private absolute paths, member names and hashes. Keep it local. Replay trusted settings with `python tools/blender/skyrim_recipe.py "C:\MySets\Studio-Weight0\settings.json"`. Add `--out` followed by a new directory to export again.
 
