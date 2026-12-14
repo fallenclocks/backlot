@@ -93,7 +93,7 @@ def signed_ratios(rest, posed, linear, faces):
     return ratios
 
 
-def replay(mesh, out):
+def replay(mesh, out, preview=None):
     ids = importer.kit.RAGE9_BIPED_V1_EXTENDED_BONE_IDS
     slots = {bone: i for i, (bone, _) in enumerate(mesh["bones"])}
     pivots = -np.array([matrix[12:15] for _, matrix in mesh["bones"]])
@@ -117,6 +117,8 @@ def replay(mesh, out):
         belongs = ((weights == 0) | np.isin(indices, side_slots)).all(axis=1)
         face_ids = np.flatnonzero(belongs[faces].all(axis=1))
         subset = faces[face_ids]
+        if preview is not None:
+            preview[side] = dict(face_ids=face_ids, wrist=pivots[wrist], joints=pivots[fingers])
         used = indices[subset]
         require(set(digits) <= set(used[weights[subset] > 0]), f"incomplete {side} finger coverage")
         total += len(subset)
@@ -142,24 +144,32 @@ def replay(mesh, out):
                     snapshot = dict(posed=posed, faces=faces, reversed_ids=reversed_ids,
                                     zero_ids=flat_ids, step=step)
             name = f"{side}-{gesture}"
+            if preview is not None:
+                preview[side][gesture] = snapshot
             np.savez_compressed(out / f"{name}.npz", **snapshot)
             results[name] = dict(face_count=len(subset), worst=frames[worst_step], frames=frames)
     require(total == len(faces), "expected a hands-only shape with no mixed-side faces")
     return results
 
 
-def run_case(hand, skeleton, out, shape=None):
+def run_case(hand, skeleton, out, shape=None, preview=False):
     source = importer.read_file(hand)
     rig = importer.read_file(skeleton)
-    raw, report = importer.convert(source, shape=shape, skeleton=rig, collapse=True)
+    study = {} if preview else None
+    raw, report = importer.convert(source, shape=shape, skeleton=rig, collapse=True,
+                                   hand_preview=study)
     out.mkdir(parents=True, exist_ok=False)
     (out / "hands.bmesh").write_bytes(raw)
-    results = replay(importer.kit.decode_bmesh_bytes(raw), out)
+    mesh = importer.kit.decode_bmesh_bytes(raw)
+    results = replay(mesh, out, study)
     evidence = dict(status="offline-only", hand=hand.name, skeleton=skeleton.name,
                     hand_sha256=hashlib.sha256(source).hexdigest(),
                     skeleton_sha256=hashlib.sha256(rig).hexdigest(),
                     mesh_sha256=hashlib.sha256(raw).hexdigest(), fit=report, sweeps=results)
     (out / "report.json").write_text(json.dumps(evidence, indent=2, allow_nan=False), encoding="utf8")
+    if preview:
+        from skyrim_hand_preview import write_preview
+        write_preview(out, mesh, study, evidence)
     return results
 
 
@@ -168,10 +178,11 @@ def main():
     parser.add_argument("hand", type=Path)
     parser.add_argument("skeleton", type=Path)
     parser.add_argument("--shape")
+    parser.add_argument("--preview", action="store_true", help="also write private preview.html")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     try:
-        results = run_case(args.hand, args.skeleton, args.out, args.shape)
+        results = run_case(args.hand, args.skeleton, args.out, args.shape, args.preview)
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
     for name, sweep in results.items():
