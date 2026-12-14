@@ -994,6 +994,15 @@ mod tests {
                 clip.header.flags = BclipFlags::from_bits_raw(
                     clip.header.flags.bits() & !BclipFlags::LOOPING.bits(),
                 );
+                // The tonic demo uses local pelvis tracks. Give its target a
+                // distinct origin so this fixture is a valid shared take.
+                if binding.role == "target" {
+                    let pelvis = clip.tracks.iter_mut()
+                        .find(|t| t.bone_id == backlot_bridge::bones::SKEL_PELVIS).unwrap();
+                    for t in pelvis.translations.as_mut().unwrap() {
+                        t[1] += 0.3;
+                    }
+                }
                 lib.insert_for_pack(&pack.pack.id, path, std::sync::Arc::new(clip));
             }
         }
@@ -1164,6 +1173,15 @@ mod tests {
             assert_eq!(host.leases.active_count(), 0);
         }
         host.main_snapshot.bones[start] = original;
+        let bystander = host.main_snapshot.actors.iter_mut()
+            .find(|a| a.handle != player && a.handle != npc).unwrap();
+        let before = bystander.root;
+        bystander.root.position = [0.5, 0.0, 0.0];
+        host.handle_builtin_system_action(play);
+        assert!(host.preview_instance().is_none());
+        assert_eq!(host.leases.active_count(), 0);
+        host.main_snapshot.actors.iter_mut()
+            .find(|a| a.handle != player && a.handle != npc).unwrap().root = before;
         host.handle_builtin_system_action(hash_canonical_str("backlot.sys.preview.swap"));
         host.handle_builtin_system_action(play);
         assert!(host.preview_instance().is_some());
