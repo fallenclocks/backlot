@@ -1,5 +1,6 @@
 """Generated wrist and ankle rings exercise real conversion after NIF decoding."""
 
+import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -8,6 +9,7 @@ from unittest.mock import patch
 import numpy as np
 
 import skyrim_parts as parts
+import skyrim_recipe as recipe
 from test_skyrim_wrist_seams import source
 
 
@@ -73,6 +75,34 @@ class PartsTest(unittest.TestCase):
                         role.encode(), shape=role, skeleton=b"rig", meters_per_unit=scale, **options)
                     self.assertEqual(report["parts"][role], stats)
                     self.assertEqual((target / f"{role}.bmesh").read_bytes(), raw)
+
+    def test_replay_all_parts_or_none(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            paths = [root / (role + ".nif") for role in ("body", "hands", "feet", "rig")]
+            for path in paths:
+                path.write_bytes(path.stem.encode())
+            settings = root / "local.json"
+            argv = ["skyrim_parts.py", *map(str, paths[:3]), "--skeleton", str(paths[3]),
+                    "--collapse", "--keep-source-hands", "--save-settings", str(settings),
+                    "--out", str(root / "first")]
+            with patch("sys.argv", argv), patch("sys.stdout"):
+                parts.main()
+            saved = json.loads(settings.read_text())
+            self.assertEqual(saved["options"], dict(meters_per_unit=.01, collapse=True,
+                                                    drop_degenerate=False, fit_hands=False))
+            self.assertEqual(saved["shapes"], dict(body="body", hands="hands", feet="feet"))
+            recipe.replay(saved, root / "again")
+            for role in saved["shapes"]:
+                name = role + ".bmesh"
+                self.assertEqual((root / "first" / name).read_bytes(), (root / "again" / name).read_bytes())
+            for path in paths:
+                before = path.read_bytes()
+                path.write_bytes(before + b"!")
+                with self.assertRaisesRegex(ValueError, "changed or unavailable"):
+                    recipe.replay(saved, root / "reject")
+                self.assertFalse((root / "reject").exists())
+                path.write_bytes(before)
 
     def test_swapped_roles(self):
         with self.assertRaisesRegex(ValueError, "body and hands: part missing weighted joints"):
