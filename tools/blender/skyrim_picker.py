@@ -16,11 +16,11 @@ from import_skyrim_body import convert
 from skyrim_nif import MAX_BYTES, require
 
 
-def _tar(path, member=None, *, extract=False):
+def _tar(path, member=None, *, extract=False, max_bytes=MAX_BYTES):
     # Windows ships libarchive's tar. Never run a program found in a mod folder.
     require(os.name == "nt", "Open a loose file or ZIP here. RAR and 7z need Windows tar.")
     exe = Path(os.environ["SystemRoot"]) / "System32" / "tar.exe"
-    limit = MAX_BYTES if extract else 8 * 1024 * 1024
+    limit = max_bytes if extract else 8 * 1024 * 1024
     args = [exe, "-xqOf" if extract else "-tf", path]
     if member is not None:
         require(not any(c in member for c in "*?[]\\\r\n"), "Choose a loose file for this member name.")
@@ -70,27 +70,27 @@ def members(path, skeleton=False, *, sliders=False):
     return sorted(choices, key=lambda name: _rank(name, skeleton))
 
 
-def read_member(path, name):
+def read_member(path, name, *, max_bytes=MAX_BYTES):
     ext = path.suffix.lower()
     if ext == ".zip":
         with zipfile.ZipFile(path) as archive:
             require(archive.namelist().count(name) == 1, "Archive member missing or duplicated.")
             try:
                 with archive.open(name) as stream:
-                    data = stream.read(MAX_BYTES + 1)
+                    data = stream.read(max_bytes + 1)
             except (zlib.error, EOFError, lzma.LZMAError) as error:
                 raise ValueError(f"Cannot decompress {name}. Check the ZIP or use a loose file.") from error
     elif ext in (".nif", ".tri", ".osd"):
         require(name == path.name, "Loose file name changed.")
         with path.open("rb") as stream:
-            data = stream.read(MAX_BYTES + 1)
+            data = stream.read(max_bytes + 1)
     else:
         require(ext in (".rar", ".7z"), "Choose a supported archive.")
         # Ask tar for every match, including descendants and aliases such as ./mesh.nif.
         require(_tar(path, name).splitlines() == [name.encode("utf-8")],
                 "Archive member missing or ambiguous. Choose a loose file instead.")
-        data = _tar(path, name, extract=True)
-    require(0 < len(data) <= MAX_BYTES, "Missing or oversized input file.")
+        data = _tar(path, name, extract=True, max_bytes=max_bytes)
+    require(0 < len(data) <= max_bytes, "Missing or oversized input file.")
     return data
 
 

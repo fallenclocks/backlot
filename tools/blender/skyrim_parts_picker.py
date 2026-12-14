@@ -12,6 +12,7 @@ from tkinter.scrolledtext import ScrolledText
 import zipfile
 
 import skyrim_recipe as recipe
+import skyrim_materials as materials
 from skyrim_nif import Nif, require
 from skyrim_parts import convert_parts
 from skyrim_picker import members, read_member, summary
@@ -94,7 +95,7 @@ def inspect_set(group):
     return sources, choices
 
 
-def review(sources, shapes, scale, **flags):
+def review(sources, shapes, scale, *, sex=None, skin=None, **flags):
     require(set(sources) == {*ROLES, "skeleton"}, "Choose a complete set and a skeleton.")
     for role in ROLES:
         require(shapes.get(role), f"Choose the {role} shape.")
@@ -109,18 +110,27 @@ def review(sources, shapes, scale, **flags):
              "Source rest boundary pairs (left / right)    " +
              "    ".join(f"{role}  {pairs['L']} / {pairs['R']}"
                          for role, pairs in report["boundary_pairs"].items())]
+    neck = report["neck"]
+    lines.append(f"Neck boundary    {neck['vertices']} points, "
+                 f"{'closed loops' if neck['closed_loops'] else 'inspect rim'} · head fit untested")
     limit = report["match_mm"]
     lines.append(f"Maximum exported rest gap (tolerance {limit:g} mm)")
     for role, joint in (("hands", "wrist"), ("feet", "ankle")):
         for side, label in (("L", "Left"), ("R", "Right")):
             gap = report["exported_rest_max_mm"][role][side]
             warning = "  WARNING exceeds tolerance" if gap > limit else ""
-            lines.append(f"{label} {joint}    {gap:.4g} mm{warning}")
+            posed = report["exported_pose_max_mm"][role][side]
+            lines.append(f"{label} {joint}    {gap:.4g} mm{warning}    ±15° probe {posed:.4g} mm")
     for role, part in report["parts"].items():
         lines.extend(["", f"{role.upper()}    {part['shape']}", summary(part)])
         if part["collapsed_bones"]:
             lines.append("Merged helpers    " + ", ".join(sorted(part["collapsed_bones"])))
-    return recipe.settings(sources.copy(), report, meshes, **flags), "\n".join(lines)
+    settings = recipe.settings(sources.copy(), report, meshes, **flags)
+    if sex:
+        settings["skin"] = str(skin) if skin else None
+        settings["body_set"] = materials.package(settings, inputs, meshes, sex.lower(), skin)
+        lines.insert(0, materials.summary(settings["body_set"]))
+    return settings, "\n".join(lines)
 
 
 def destination(parent, name):
@@ -215,9 +225,16 @@ class PartsPicker:
         self.scale = tk.StringVar()
         self.scale.trace_add("write", lambda *_: self.invalidate())
         ttk.Entry(options, textvariable=self.scale, width=11).pack(side="left", padx=6)
-        ttk.Label(panel, text="Blank scale fits the pelvis to 0.95 m. Merging loses helper motion. "
-                  "Only the three selected shapes are exported.", foreground="#526171").grid(
-            row=7, columnspan=3, sticky="w", pady=(2, 8))
+        skins = ttk.Frame(panel)
+        skins.grid(row=7, columnspan=3, sticky="ew", pady=(2, 8))
+        self.skin_label = ttk.Label(skins, width=36)
+        self.skin_label.pack(side="right")
+        ttk.Button(skins, text="Skin archive…", command=lambda: self.accept_path(
+            filedialog.askopenfilename(parent=self.window, filetypes=[("Skin", "*.zip *.rar *.7z")]),
+            self.set_skin)).pack(side="left")
+        ttk.Button(skins, text="Skin folder…", command=lambda: self.accept_path(
+            filedialog.askdirectory(parent=self.window, mustexist=True), self.set_skin)).pack(side="left")
+        ttk.Button(skins, text="Use neutral", command=lambda: self.set_skin(None)).pack(side="left")
         self.details = ScrolledText(panel, width=80, height=10, wrap="word", font=("Segoe UI", 10),
                                     relief="flat", padx=10, pady=6)
         self.details.grid(row=8, columnspan=3, sticky="nsew")
@@ -265,8 +282,16 @@ class PartsPicker:
             self.labels[role].configure(text="—")
         self.invalidate()
 
+    def set_skin(self, path):
+        self.skin = path
+        self.skin_chosen = True
+        self.skin_label.configure(text=path.name if path else "Neutral · no maps")
+        self.invalidate()
+
     def reset(self):
         self.sources, self.groups = {}, {}
+        self.skin_chosen = False
+        self.skin_label.configure(text='Choose skin or neutral')
         for box in (self.build, self.rig):
             box.set("")
             box.configure(values=())
@@ -384,10 +409,14 @@ class PartsPicker:
 
     def check(self):
         self.invalidate()
+        if not self.skin_chosen:
+            self.show("Choose a skin folder or archive, or select Use neutral for a set without maps.")
+            return
         sources = self.sources.copy()
         shapes = {role: box.get() for role, box in self.shapes.items()}
         flags = {key: flag.get() for key, flag in self.flags.items()}
         scale = self.scale.get()
+        flags.update(sex=self.sex.get(), skin=self.skin)
 
         def checked(result):
             self.settings, text = result
@@ -412,8 +441,8 @@ class PartsPicker:
             return
 
         def saved(path):
-            self.status.configure(text="Saved three meshes.")
-            self.show(f"Saved {path}\n\nbody.bmesh\nhands.bmesh\nfeet.bmesh" +
+            self.status.configure(text="Saved verified body set.")
+            self.show(f"Saved {path}\n\nbody-set.json\nbody.bmesh\nhands.bmesh\nfeet.bmesh" +
                       ("\nsettings.json" if args[-1] else ""))
 
         self.run("Rechecking inputs and output bytes…", lambda: export(*args), saved)

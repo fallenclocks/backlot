@@ -11,6 +11,55 @@ import skyrim_wrist_seams as seams
 from skyrim_nif import require
 
 
+def neck_boundary(mesh):
+    """Probe the highest upper-torso rim. Some builds weight the neck to Spine3."""
+    ids = importer.kit.RAGE9_BIPED_V1_EXTENDED_BONE_IDS
+    palette = np.array([bone for bone, _ in mesh["bones"]])
+    vertices = mesh["vertices"]
+    influences = palette[[v["bone_ids"] for v in vertices]]
+    weights = np.array([v["bone_weights"] for v in vertices])
+    upper = np.isin(influences, [ids["SKEL_Spine3"], ids["SKEL_Neck_1"], ids["SKEL_Head"]])
+    neck = (weights * upper).sum(axis=1) >= 0.5
+    if not neck.any():
+        return dict(vertices=0, closed_loops=False)
+    points = np.array([v["pos"] for v in vertices])
+    unique, group = np.unique(points, axis=0, return_inverse=True)
+    group = group.ravel()
+    faces = np.array(mesh["indices"]).reshape(-1, 3)
+    neighbors, _ = seams._boundary_neighbors(group, faces)
+    candidates = set(group[neck]).intersection(neighbors)
+    if not candidates:
+        return dict(vertices=0, closed_loops=False)
+    todo = [max(candidates, key=lambda i: unique[i, 2])]
+    rim = set()
+    while todo:
+        point = todo.pop()
+        if point not in rim:
+            rim.add(point)
+            todo.extend(neighbors[point])
+    x = unique[list(rim), 0]
+    return dict(vertices=len(rim), closed_loops=bool(x.min() < 0 < x.max())
+                and all(len(neighbors[i]) == 2 for i in rim))
+
+
+def seam_motion(mesh, indices, side, joint):
+    """Pose each ring from its own exported bind. Hold the proximal bone still."""
+    ids = importer.kit.RAGE9_BIPED_V1_EXTENDED_BONE_IDS
+    target = ids[f"SKEL_{side}_{joint}"]
+    palette = np.array([bone for bone, _ in mesh["bones"]])
+    rows = [mesh["vertices"][i] for i in indices]
+    points = np.array([v["pos"] for v in rows])
+    weights = np.array([v["bone_weights"] for v in rows])
+    influences = palette[[v["bone_ids"] for v in rows]]
+    moving = (weights * (influences == target)).sum(axis=1, keepdims=True)
+    pivot = next((-np.array(m[12:15]) for bone, m in mesh["bones"] if bone == target), None)
+    if pivot is None:
+        return np.broadcast_to(points, (2, *points.shape))
+    axis = np.array([0., 1., 0.] if joint == "Hand" else [1., 0., 0.])
+    return np.stack([points + moving * ((points - pivot) @ seams.rotation(axis, angle).T + pivot - points)
+                     for angle in np.deg2rad([-15., 15.])])
+
+
 def convert_parts(body, hands, feet, skeleton, *, body_shape=None, hand_shape=None,
                   foot_shape=None, meters_per_unit=None, collapse=False,
                   drop_degenerate=False, fit_hands=True):
@@ -30,7 +79,7 @@ def convert_parts(body, hands, feet, skeleton, *, body_shape=None, hand_shape=No
         return importer.kit.decode_bmesh_bytes(meshes[role])
 
     base = convert("body", body, body_shape, meters_per_unit)
-    gaps = {}
+    gaps, posed = {}, {}
     scale = reports["body"]["meters_per_unit"]
     for role, data, shape, joints in (
         ("hands", hands, hand_shape, seams.WRIST),
@@ -45,14 +94,19 @@ def convert_parts(body, hands, feet, skeleton, *, body_shape=None, hand_shape=No
             raise ValueError(f"body and {role}: {error}. Check build and weight endpoint.") from error
         matches[role] = {side: len(rows) for side, rows in pairs.items()}
         # match_boundaries includes every combination of split vertex copies.
-        gaps[role] = {}
+        gaps[role], posed[role] = {}, {}
         for side, rows in pairs.items():
             a = np.array([base["vertices"][i]["pos"] for i, _ in rows])
             b = np.array([part["vertices"][j]["pos"] for _, j in rows])
             gaps[role][side] = float(np.linalg.norm(a - b, axis=1).max() * 1000)
+            bi, pi = zip(*rows)
+            motion = seam_motion(base, bi, side, joints[1]) - seam_motion(part, pi, side, joints[1])
+            require(np.isfinite(motion).all(), "Non-finite posed seam")
+            posed[role][side] = float(np.linalg.norm(motion, axis=2).max() * 1000)
 
     return meshes, dict(status="offline-only", meters_per_unit=scale, parts=reports,
-                        match_mm=seams.MATCH_MM, boundary_pairs=matches, exported_rest_max_mm=gaps)
+                        match_mm=seams.MATCH_MM, boundary_pairs=matches, exported_rest_max_mm=gaps,
+                        exported_pose_max_mm=posed, neck=neck_boundary(base))
 
 
 def save_parts(directory, meshes):

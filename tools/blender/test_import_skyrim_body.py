@@ -296,7 +296,7 @@ class TestSkyrimBody(unittest.TestCase):
                     tar.assert_called_once_with(path, "mesh.nif")
             with patch.object(picker, "_tar", side_effect=[b"mesh.nif\r\n", nif()]) as tar:
                 self.assertEqual(recipe.replay(saved)["shape"], "Body")
-                tar.assert_called_with(path, "mesh.nif", extract=True)
+                tar.assert_called_with(path, "mesh.nif", extract=True, max_bytes=picker.MAX_BYTES)
 
     def test_corrupt_zip_member_warns_before_replay(self):
         with tempfile.TemporaryDirectory() as tmp:

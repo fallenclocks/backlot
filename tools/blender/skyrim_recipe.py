@@ -96,6 +96,9 @@ def replay(recipe, out=None):
             save_mesh(out, meshes["mesh"])
         else:
             save_parts(out, meshes)
+    if not single and "body_set" in recipe:
+        from skyrim_materials import stage
+        stage(recipe, data, meshes, out)
     return report
 
 
@@ -106,7 +109,11 @@ def main():
     args = parser.parse_args()
     try:
         recipe = json.loads(args.settings.read_text(encoding="utf-8"))
-        print(json.dumps(replay(recipe, args.out), indent=2, allow_nan=False))
+        if args.out and "body_set" in recipe:
+            from skyrim_parts_picker import export
+            print(export(recipe, args.out.absolute().parent, args.out.name, False))
+        else:
+            print(json.dumps(replay(recipe, args.out), indent=2, allow_nan=False))
     except (OSError, ValueError, OverflowError, np.linalg.LinAlgError) as error:
         parser.error(str(error))
     except (KeyError, TypeError, AttributeError) as error:
