@@ -4258,7 +4258,7 @@ impl<B: GameBridge> RuntimeHost<B> {
     ) -> Result<(), String> {
         self.last_backlot_paths = Some(paths.clone());
         #[cfg(feature = "menu")]
-        self.load_bodies(&paths.user_dir);
+        self.load_bodies(&paths.user_dir, skip_third_party_mods);
         self.user_overrides = load_user_overrides(&paths.user_overrides_path())
             .map_err(|e| format!("failed to load user overrides: {e}"))?;
 

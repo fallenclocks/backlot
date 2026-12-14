@@ -102,12 +102,17 @@ impl Default for Bodies {
 }
 
 impl<B: GameBridge> RuntimeHost<B> {
-    pub(super) fn load_bodies(&mut self, dir: &Path) {
+    pub(super) fn load_bodies(&mut self, dir: &Path, skip: bool) {
         // A host can reload packs from F4 or IPC. Only first startup may read meshes.
         if !self.bodies.loaded {
+            // A safe startup also consumes the one startup opportunity. Never
+            // defer heavy package verification to a later menu or IPC reload.
+            self.bodies.loaded = true;
+            if skip || self.safe_mode_active {
+                return;
+            }
             self.bodies.presets.extend(catalog::load(dir));
             self.bodies.favorite = favorite::Favorites::load(dir);
-            self.bodies.loaded = true;
         }
     }
 
@@ -1487,11 +1492,27 @@ mod tests {
         }
     }
     #[test]
+    fn safe_start_skips_catalog_even_on_later_reload() {
+        let root = std::env::temp_dir().join(format!("backlot-safe-fit-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let paths = BacklotPaths::resolve(&root, Some(root.join("data")));
+        let dir = paths.user_dir.join("bodies/Old");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("body.bmesh"), catalog::tests::fixture().to_bytes()).unwrap();
+        let (mut host, _, _) = fixture();
+        host.load_from_paths_with_options(&paths, 0, &BTreeSet::new(), true).unwrap();
+        host.load_bodies(&paths.user_dir, false);
+        assert_eq!(host.bodies.presets.len(), 3);
+        assert_eq!(catalog::load(&paths.user_dir).len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn only_explicit_player_recall_accepts_current_model_and_verified_identity() {
         let root = std::env::temp_dir().join(format!("backlot-fit-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
         let (mut host, _, _) = fixture();
-        host.load_bodies(&root);
+        host.load_bodies(&root, false);
         let pkg = package::Package {
             identity: "a".repeat(64).into(),
             summary: "test".into(),
@@ -1510,7 +1531,7 @@ mod tests {
         }
         assert!(host.bodies.favorite.label().contains("#aaaaaaaaaaaa"));
         let (mut next, player, _) = fixture();
-        next.load_bodies(&root);
+        next.load_bodies(&root, false);
         assert_eq!(next.bodies.fits, [None, None]);
         assert!(next.recall_player_fit().is_err());
         next.bodies.presets[1].package = Some(package::Package {
