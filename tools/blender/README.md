@@ -10,6 +10,7 @@ Python add-ons and headless CLI utilities for authoring Backlot animations, star
 | `backlot_export.py` | Blender N-panel add-on & CLI | Exports `manifest.toml`, `.bclip` v1 keyframes, `.bsdf` SDFs, IK pins, markers, and FBX/BVH retargets (`N-Panel -> Backlot`). |
 | `create_starter_rig.py` | Headless Blender CLI | Generates a clean `rage9_biped_v1` starter rig `.blend` (`-Y` forward, `+Z` up, `1.0m` scale, `30 fps`) with pre-wired sockets. |
 | `backlot_body_kit.py` | Blender N-panel add-on, library & pure-Python CLI | Authors Tier 1 46-bone rigs, 4-bone/vertex weights, 3-orifice `.bmesh` meshes, `.bsdf` SDFs, and `body_profile.toml` packs (`N-Panel -> Backlot Body Kit`). |
+| [`import_skyrim_body.py`](skyrim-body.md) | Offline Python and NumPy | Imports one Skyrim SE skinned shape with XP32 pivot checks and explicit TRI or OSD morph mappings. |
 | `build_studio_custom_bodies.py` | Blender CLI (`CC0 Human Base Meshes v1.4.1`) | Builds high-resolution custom studio character `.bmesh` / `.blend` assets with ray-occluded mouth bags, septum clearance guards, and offscreen OpenGL QA renders. |
 | `test_backlot_body_kit.py` | Offline `unittest` suite | Tests 15 morphs, 8 materials, rectovaginal septum clearance, `.bmesh`/`.bsdf` binary roundtrips, and tamper guards. |
 

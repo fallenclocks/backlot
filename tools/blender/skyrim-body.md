@@ -1,0 +1,48 @@
+# Skyrim SE body studies
+
+**offline-only** · Convert one skinned shape to [Backlot `.bmesh` v1](../../docs/src/content/docs/animators/custom-body-and-morph-contract.md). Use ordinary Python 3.11+ with NumPy 2.x. Blender, the game and mod executables are unnecessary. The importer never installs a pack.
+
+## Windows picker
+
+Double-click [import_skyrim_body.pyw](import_skyrim_body.pyw) with Python and Tk installed, or run `python tools/blender/import_skyrim_body.pyw` from the checkout.
+
+1. Choose a mesh NIF or a local ZIP, RAR or 7z archive. Use the dropdown to choose a body, hand or foot mesh and check the shape name. The archive stays on disk and selected NIF data is read into memory. RAR and 7z require Windows' built-in tar. If an archive name or layout is unsupported, select a loose NIF.
+2. Choose the matching skeleton NIF or archive, for example XP32. Check the variant in the dropdown. Use the same skeleton for the body and hands. Hand fitting is on by default. Clear it to compare the original bind.
+3. Click **Check import**. Enable helper merging or face removal only if the reported loss is acceptable. Check the exported pivot gap, surface adjustment, merged weights and unused vertices. Changing the selection or options invalidates the preview.
+4. Click **Save mesh** and choose a new `.bmesh` file. Existing files are protected. Repeat for other parts. The picker handles one skinned shape at a time. For explicit morph mappings or scale overrides use the CLI below.
+
+## Command line
+
+Use matching files from the same body build. Keep downloads, extracted inputs, reports and derived meshes outside version control. The examples assume a local ignored `.cache/body` directory. Substitute your shape and dataset names.
+
+```powershell
+python -m pip install "numpy>=2,<3"
+python tools/blender/import_skyrim_body.py .cache/body/body.nif
+python tools/blender/import_skyrim_body.py .cache/body/body.nif --shape Body --skeleton .cache/body/skeleton_female.nif --collapse --tri .cache/body/body.tri
+python tools/blender/import_skyrim_body.py .cache/body/body.nif --shape Body --collapse --tri .cache/body/body.tri --morph "MyCorrective=belly_bulge" --out .cache/body/study.bmesh
+```
+
+The default run prints JSON after encoding and decoding in memory. Multiple shapes require an exact `--shape`. An ambiguity error lists up to 32 choices. Only `--out` writes a mesh, and the destination must be new. Read the report before using a result.
+
+- **Skeleton and units.** The raw Skyrim basis rotates 180° around Z to Backlot meters, giving `(-x, -y, z)` and preserving winding. Default scale is 0.95 divided by bind pelvis Z, a normalization choice shared with the named HKX prototype. Supply `--meters-per-unit` to override it or to use the same measured scale across separate body parts. Without a pelvis, supply a scale or an XP32 skeleton. Coordinates stay ground-relative.
+- **Bind pose.** The inverse global-to-skin transform places vertices in rest space. Compose it with each inverse skin-to-bone transform to recover the source joint frame. With `--skeleton`, hand and finger frames come from the target hierarchy. The importer blends target times inverse source transforms using each vertex's original weights, transforms normals by inverse transpose, and applies only the linear part to morph offsets. Other joints retain their mesh bind when available. Backlot stores translation-only inverse binds for rest-relative rotations. Use `--keep-source-hands` to measure without fitting. No T-pose or animation conversion occurs.
+- **Measurements.** `max_source_pivot_error_mm` compares source pivots against the skeleton. `max_xp32_pivot_error_mm` compares the decoded output pivots against that same skeleton. A null maximum means there are no comparable pivots. Per-bone values in `source_pivot_error_m` and `xp32_pivot_error_m` are in meters.
+- **Hand surface.** Different offsets across a knuckle can fold triangles even with correctly fitted pivots. The importer compares signed area against the same triangle transformed with constant mean weights. Below 8% it projects the corners toward 12% to allow neighboring corrections to settle. These are prototype heuristics. Failure to stabilize within 64 passes rejects the fit. `hand_faces_guarded` counts initially flagged faces and `max_hand_adjustment_mm` reports the largest displacement from the weighted fit. This local check cannot establish global non-intersection, seam compatibility across separate meshes or behavior under animation.
+- **Weights.** XP32 pelvis, torso, neck, head, limbs and fingers use exact names and body-kit IDs. Skyrim Spine, Spine1 and Spine2 map to Backlot Spine0, Spine1 and Spine3. No synthetic Spine2 influences are inserted. Packed global bone slots become palette indices. Equal targets merge and weights normalize. Unknown weighted bones fail. `--collapse` explicitly projects listed twist, toe and soft-tissue helpers onto primary bones. Review `collapsed_bones`, affected vertex count and the mean fraction of weight reassigned per vertex. This loses independent helper motion.
+- **Geometry.** UVs retain source ordering. Normals come from packed data or area-weighted faces. The dominant target supplies a region hint and skin or limb material. Repeated triangle indices fail. Distinct vertices can coincide at rest. By default those zero-area faces also fail. `--drop-degenerate` omits them while preserving all vertex numbers and reports dropped faces and unused vertices. This may remove faces that would open under a morph.
+- **Morphs.** Supply either a RaceMenu TRIP `.tri` or a BodySlide v1 `.osd`. Inspect `position_sliders` or `osd_candidates`. OSD candidates use the full dataset key starting with the shape name. Prefix matching alone cannot establish ownership or distinguish position, zap and UV data. Check the source slider project and map only verified position offsets. For example, use `--osd .cache/body/body.osd --morph "BodyMyCorrective=belly_bulge"`. Repeat `--morph` for distinct canonical channels. The importer transforms sparse position deltas as vectors and writes zero normal deltas. Check `mapped_deltas` and `missing_channels`. Matching indices cannot prove identical topology or semantic equivalence. No mapping is inferred or certified.
+
+## Limits and verification
+
+The [NIF reader](skyrim_nif.py) accepts little-endian Gamebryo 20.2.0.7, user 12, stream 100, skinned BSTriShape with NiSkinInstance or BSDismemberSkinInstance, NiSkinData and triangle-list NiSkinPartition. Supported packed strides are 32, 40 and 44 bytes with the exact descriptors in the reader. Inputs are capped at 64 MiB each. See the [NIF schema](https://github.com/niftools/nifxml/blob/develop/nif.xml) and [BodySlide dataset format](https://github.com/ousnius/BodySlide-and-Outfit-Studio/blob/dev/src/components/DiffData.cpp).
+
+Unsupported features include classic Skyrim NiTriShape, inline or static geometry, strip partitions, other vertex layouts, joining shapes, weight endpoint interpolation, head TRI, UV morph export, preset or OSP evaluation, texture and shader conversion, and CBPC/SMP simulation. The tool neither reads HKX nor depends on the motion importer.
+
+A successful round trip establishes binary compatibility only. A complete body pack still needs rig and pose checks, watertight geometry, authored material regions and correctives, measured septum clearance, corridor grids, calibration and visual review. This tool produces no pack, body profile or live verification.
+
+Run the generated binary fixtures and existing contract tests from the repository root.
+
+```powershell
+python -B tools/blender/test_import_skyrim_body.py
+python -B tools/blender/test_backlot_body_kit.py
+```
