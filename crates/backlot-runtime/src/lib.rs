@@ -7641,6 +7641,14 @@ impl<B: GameBridge> RuntimeHost<B> {
             anchor_id,
             &mut self.pending_init_cmds,
         )?;
+        self.dispatch_scene_start(sid, scene_hash)
+    }
+
+    fn dispatch_scene_start(
+        &mut self,
+        sid: SceneInstanceId,
+        scene_hash: InternedId,
+    ) -> Option<SceneInstanceId> {
         let ev = HookEvent::new(HookKind::OnSceneStart, self.last_tick, sid, 0, scene_hash);
         let _ = self.dispatch_hook_into(&ev, false);
         if self.runner.scene_phase(sid).is_some() {

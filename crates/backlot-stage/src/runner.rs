@@ -1177,7 +1177,6 @@ struct SceneArmDiagnostics {
 pub struct ActiveScene {
     // Pinned at start so reloads cannot change ownership at teardown.
     preserve_appearance: bool,
-    suppress_wardrobe: bool,
     pub instance_id: SceneInstanceId,
     pub scene_hash: InternedId,
     pub snapshot: Arc<ManifestSnapshot>,
@@ -1391,7 +1390,7 @@ impl ActiveScene {
     /// A tag alone grants no permission to modify either actor.
     pub fn outerwear_status(&self, approved_pair: [EntityHandle; 2]) -> Option<&'static str> {
         let spec = self.snapshot.scenes.get(&self.scene_hash)?;
-        if !self.preserve_appearance
+        if !spec.shared_origin()
             || spec.content_rating != crate::manifest::ContentRating::Mature
             || !spec.tags.iter().any(|tag| tag == "adult")
             || spec.roles.len() != 2
@@ -2577,13 +2576,6 @@ impl SceneRunner {
         self.active.get(&id).map(|s| &s.phase)
     }
 
-    /// Suppress authored clothing changes without changing snapshot ownership.
-    pub fn suppress_wardrobe(&mut self, id: SceneInstanceId) {
-        if let Some(scene) = self.active.get_mut(&id) {
-            scene.suppress_wardrobe = true;
-        }
-    }
-
     /// Borrow the instance and its pinned manifest without cloning role bindings.
     pub fn active_scene(&self, id: SceneInstanceId) -> Option<&ActiveScene> {
         self.active.get(&id)
@@ -3372,6 +3364,29 @@ impl SceneRunner {
         anchor_id: Option<u64>,
         out_cmds: &mut Vec<SceneCommand>,
     ) -> Option<SceneInstanceId> {
+        self.start_scene_internal(manager, scene_hash, role_bindings, anchor_id, false, out_cmds)
+    }
+
+    /// F4 previews never take ownership of an actor's outfit, even during startup.
+    pub fn start_preview(
+        &mut self,
+        manager: &mut ManifestManager,
+        scene_hash: InternedId,
+        role_bindings: BTreeMap<String, EntityHandle>,
+        out_cmds: &mut Vec<SceneCommand>,
+    ) -> Option<SceneInstanceId> {
+        self.start_scene_internal(manager, scene_hash, role_bindings, None, true, out_cmds)
+    }
+
+    fn start_scene_internal(
+        &mut self,
+        manager: &mut ManifestManager,
+        scene_hash: InternedId,
+        role_bindings: BTreeMap<String, EntityHandle>,
+        anchor_id: Option<u64>,
+        preview: bool,
+        out_cmds: &mut Vec<SceneCommand>,
+    ) -> Option<SceneInstanceId> {
         if self.active.len() >= self.max_concurrent {
             return None;
         }
@@ -3447,9 +3462,8 @@ impl SceneRunner {
 
         let actors: Vec<EntityHandle> = role_bindings.values().copied().collect();
         self.cancel_fading_releases_for_actors(&actors, out_cmds);
-        // Shared-origin imports own motion only. Even restoring an untouched shop
-        // snapshot can replace the selected body or lose native wearable state.
-        let preserve_appearance = spec.shared_origin();
+        // Restoring an untouched shop snapshot can invalidate the fitted rig.
+        let preserve_appearance = preview || spec.shared_origin();
         for &actor in &actors {
             if !preserve_appearance {
                 out_cmds.push(SceneCommand::SnapshotActorAppearance {
@@ -3478,7 +3492,6 @@ impl SceneRunner {
             instance_id,
             ActiveScene {
                 preserve_appearance,
-                suppress_wardrobe: preserve_appearance,
                 instance_id,
                 scene_hash,
                 snapshot,
@@ -4925,7 +4938,7 @@ impl SceneRunner {
 
             Self::emit_node_keyframes(
                 id,
-                scene.suppress_wardrobe,
+                scene.preserve_appearance,
                 node,
                 pack_id.unwrap_or(""),
                 active_ov,

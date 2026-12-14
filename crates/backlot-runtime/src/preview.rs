@@ -331,13 +331,18 @@ impl<B: GameBridge> RuntimeHost<B> {
             leases[i] = id;
         }
         let bindings = ROLES.map(String::from).into_iter().zip(actors).collect();
-        let Some(id) = self.start_scene(hash, bindings, None) else {
+        let started = self.runner.start_preview(
+            &mut self.manifests,
+            hash,
+            bindings,
+            &mut self.pending_init_cmds,
+        );
+        let Some(id) = started.and_then(|sid| self.dispatch_scene_start(sid, hash)) else {
             for held in leases {
                 self.leases.release(held, &mut self.pending_init_cmds);
             }
             return Err("Scene start rejected");
         };
-        self.runner.suppress_wardrobe(id);
         self.preview.playing = Some(Playing {
             id,
             leases,
@@ -829,6 +834,7 @@ mod tests {
             h.bridge.ai_locked_count(),
             h.bridge.unclosed_appearance_snapshots(),
         );
+        assert_eq!(baseline.1, 1); // Only the ordinary solo scene owns an outfit.
         let mut previous = None;
         for start in [65, 166] {
             let before = h.runner.node_elapsed_sec(other).unwrap();
@@ -840,6 +846,7 @@ mod tests {
             assert_ne!(Some(id), previous);
             previous = Some(id);
             assert_eq!(h.leases.active_count(), 2);
+            assert_eq!(h.bridge.unclosed_appearance_snapshots(), 1);
             h.sync_creator_overlay_timeline();
             assert_eq!(h.ui_ctrl.creator.timeline.active_scene_id, Some(id));
             for action in [
@@ -884,6 +891,12 @@ mod tests {
                 baseline
             );
         }
+        assert!(h.abort_scene(other));
+        assert!(h.guarded_tick(267));
+        assert!(h.stamped_scratch.iter().any(|s| matches!(s.command,
+            SceneCommand::RestoreActorAppearance { actor, scene } if actor == extra && scene == other
+        )));
+        assert_eq!(h.bridge.unclosed_appearance_snapshots(), 0);
     }
 
     #[test]
