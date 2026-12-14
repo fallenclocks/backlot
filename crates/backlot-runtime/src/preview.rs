@@ -36,6 +36,7 @@ struct Playing {
     id: SceneInstanceId,
     leases: [u64; 2],
     pinned: Option<[bodies::Target; 2]>,
+    shared_origin: bool,
     original_clock: Option<(bool, f32)>,
 }
 
@@ -232,6 +233,32 @@ impl<B: GameBridge> RuntimeHost<B> {
         Ok(())
     }
 
+    fn measured_biped(&self, actor: &ActorSnapshot) -> bool {
+        // Check the raw rotation before rotation_quat can substitute identity.
+        let usable = |t: &TransformPod| {
+            let norm_sq = t.rotation.iter().map(|q| q * q).sum::<f32>();
+            t.position_vec3().is_finite() && norm_sq.is_finite() && norm_sq > 1e-8
+        };
+        let bones = self.main_snapshot.bones_for(actor);
+        actor
+            .flags
+            .contains(ActorStateFlags::BONES_LIVE_WORLD_SPACE)
+            && !actor.flags.intersects(
+                ActorStateFlags::DEAD | ActorStateFlags::DOWNED | ActorStateFlags::RAGDOLL,
+            )
+            && actor.health_norm.is_finite()
+            && actor.health_norm > 0.0
+            && actor.skeleton.arm_span_mm > 0
+            && actor.skeleton.pelvis_height_mm > 0
+            && usable(&actor.root)
+            && backlot_bridge::RAGE9_BIPED_V1_BONES.iter().all(|&(_, id)| {
+                bones
+                    .iter()
+                    .find(|(bone, _)| *bone == id)
+                    .is_some_and(|(_, t)| usable(t))
+            })
+    }
+
     fn play_preview(&mut self) -> Result<SceneInstanceId, &'static str> {
         self.reconcile_preview();
         if self.safe_mode_active || self.preview.playing.is_some() {
@@ -247,7 +274,9 @@ impl<B: GameBridge> RuntimeHost<B> {
             .get(&hash)
             .filter(|s| generation == snap.generation && supported(s))
             .ok_or("Packs changed. Select the scene again")?;
+        let shared_origin = scene.tags.iter().any(|tag| tag == "shared_origin");
         let pinned = match self.preview.body_pair {
+            Pair::Automatic if shared_origin => return Err("Choose Use selected pair in Bodies"),
             Pair::Automatic => None,
             Pair::Selected(pair) if self.body_pair() == Some(pair) => Some(pair),
             _ => return Err("Reselect the pair in Bodies"),
@@ -263,6 +292,9 @@ impl<B: GameBridge> RuntimeHost<B> {
             return Err("Choose two available actors nearby on open ground");
         }
 
+        if shared_origin && (!self.measured_biped(a) || !self.measured_biped(b)) {
+            return Err("Wait for both full-body poses and reselect the pair");
+        }
         let actors = [a.handle, b.handle];
         let mut leases = [0; 2];
         for (i, actor) in actors.into_iter().enumerate() {
@@ -293,6 +325,7 @@ impl<B: GameBridge> RuntimeHost<B> {
             id,
             leases,
             pinned,
+            shared_origin,
             original_clock: None,
         });
         Ok(id)
@@ -311,7 +344,18 @@ impl<B: GameBridge> RuntimeHost<B> {
             self.pair_member_current(pair[0], 0),
             self.pair_member_current(pair[1], 1),
         ];
-        if valid == [true; 2] {
+        // Pose loss still permits cleanup on the original actor. Only identity
+        // loss should suppress the release commands below.
+        if valid == [true; 2]
+            && (!playing.shared_origin
+                || pair.iter().all(|target| {
+                    self.main_snapshot
+                        .actors
+                        .iter()
+                        .find(|a| target.matches(a))
+                        .is_some_and(|a| self.measured_biped(a))
+                }))
+        {
             return;
         }
         self.invalidate_body_pair();

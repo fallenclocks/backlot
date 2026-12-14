@@ -45,6 +45,8 @@ At startup Backlot reads `body.bmesh` for three session-only adjustments to the 
 
 ## Cast, swap and play
 
+Imported `shared_origin` scenes require **Bodies → Use selected pair** and a complete measured pose for both actors. If either pose disappears, playback stops. Wait for both rigs to recover and select the pair again.
+
 1. Choose **Use selected pair** in **Bodies** to open **Preview**. Cycle **Scene** to your installed take. Check **Initiator** (source actor 0) and **Target** (source actor 1).
 2. Use **Swap roles** to exchange parts while keeping your selected pair. Cycling **Initiator** or **Target** individually clears that explicit selection. Use **Bodies → Use selected pair** again to recover it.
 3. Choose **Play**. Both actors share an open-ground placement and a synchronized timeline. Check where their hands and feet land.
