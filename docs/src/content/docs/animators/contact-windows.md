@@ -76,6 +76,8 @@ backlot-cli motion-events take.json --reach --max-error-mm 5 --format json
 
 For one actor, inspect the least extension and flexion slack and the associated ticks for each tracked arm and leg. These are distances to the outer and inner radii of the two-segment chain. Straight limbs can have zero extension slack. Missing chains are listed separately. A single actor has no pair verdict.
 
+In human output, `backlot-cli motion-events take.json --reach` names the worst failing full-take contact, tick, measured error and excess over the limit. A movement or arm constraint is named only when its geometric lower bound proves a miss. The bound cannot tell you how far to move a particular actor. Unresolved misses need inspection of the shared plan. Source key checks remain separate.
+
 With contacts, `reach.pairs` follows input order. Each `full` and `active` summary counts each sample once, identifies the peak residual and records its lower bounds. No timing evidence produces a null active result. Check `active_pairs` for coverage. An active verdict describes only pairs with covered ticks.
 
 1. A residual within the limit counts toward `within_limit`.
