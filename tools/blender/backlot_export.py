@@ -848,6 +848,7 @@ class RootMotionMetrics:
     avg_speed_mps: float = 0.0
     peak_speed_mps: float = 0.0
     yaw_delta_deg: float = 0.0
+    start_world: Optional[Tuple[float, float, float, float]] = None
 
 
 @dataclass
@@ -926,6 +927,7 @@ class SceneExportData:
     max_slope_deg: float = 15.0
     visibility_tags: List[str] = field(default_factory=list)
     allowed_anchors: List[str] = field(default_factory=lambda: ["open_ground"])
+    paired_take: Optional[Dict[str, Any]] = None
 
 
 def _toml_str(val: str) -> str:
@@ -5043,6 +5045,8 @@ def write_export_bundle(
             for n in data.nodes
         ],
     }
+    if data.paired_take is not None:
+        report["paired_take"] = data.paired_take
     report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     return manifest_path, report_path
 
@@ -6762,6 +6766,10 @@ def _extract_node_frame_data_single_pass(
                 yaw_delta_deg=yaw_delta,
             )
 
+        if pts:
+            origin, yaw = pts[0]
+            root_metrics[slot].start_world = (*origin, math.degrees(yaw))
+
         tracks = [
             BclipBoneTrack(
                 bone_id=bone_id,
@@ -6789,6 +6797,94 @@ def _extract_node_frame_data_single_pass(
         )
 
     return root_metrics, clips, contact_samples, pin_results, sock_results
+
+
+def _select_paired_take(
+    arms: Iterable[Any], initiator: str, target: str, take: str
+) -> Tuple[Dict[str, Any], int, int]:
+    """Resolve both GLB armatures by exact object name and bind the imported NLA slots."""
+    arms = list(arms)
+    if not initiator or not target or initiator == target or not take:
+        candidates = {
+            arm.name: sorted(track.name for track in arm.animation_data.nla_tracks) if arm.animation_data else []
+            for arm in sorted(arms, key=lambda arm: arm.name)
+        }
+        raise ValueError(f"Specify two distinct armatures and one shared GLB take. Available tracks by armature: {candidates}")
+    selected = {}
+    bindings = {}
+    ranges = []
+    for role, name in (("initiator", initiator), ("target", target)):
+        matches = [arm for arm in arms if arm.name == name]
+        if len(matches) != 1:
+            raise ValueError(f"Expected one armature '{name}', found {sorted(a.name for a in arms)}")
+        obj = selected[role] = matches[0]
+        # Animated parent empties can contribute to the world root transform.
+        while obj is not None and obj.name not in bindings:
+            anim = obj.animation_data
+            tracks = list(anim.nla_tracks) if anim else []
+            if tracks or obj is selected[role] or (anim and anim.action):
+                matching = [track for track in tracks if track.name == take]
+                if len(matching) != 1 or len(matching[0].strips) != 1:
+                    raise ValueError(f"Expected one take '{take}' on '{obj.name}', found {sorted(t.name for t in tracks)}")
+                strip = matching[0].strips[0]
+                if strip.action is None:
+                    raise ValueError(f"Missing action for take '{take}' on '{obj.name}'")
+                bindings[obj.name] = (obj, strip)
+                ranges.append(tuple(strip.action.frame_range))
+            obj = obj.parent
+
+    for obj, strip in bindings.values():
+        anim = obj.animation_data
+        anim.action = None
+        # Reset channels that the previously active take keyed but this take omits.
+        if hasattr(obj, "gltf2_animation_rest"):
+            obj.matrix_basis = obj.gltf2_animation_rest
+        if getattr(obj, "pose", None):
+            for bone in obj.pose.bones:
+                bone.matrix_basis = bone.matrix_basis.Identity(4)
+        anim.action = strip.action
+        if hasattr(strip, "action_slot"):
+            anim.action_slot = strip.action_slot
+    return selected, math.floor(min(r[0] for r in ranges)), math.ceil(max(r[1] for r in ranges))
+
+
+def _paired_quick_pack(
+    scene: Any, arms: Iterable[Any], initiator: str, target: str, take: str, stem: str, pack_id: str
+) -> SceneExportData:
+    selected, start, end = _select_paired_take(arms, initiator, target, take)
+    fps = int(scene.render.fps)
+    if end <= start or fps <= 0:
+        raise ValueError("Paired take requires a positive duration and sample rate")
+    slug = re.sub(r"[^a-z0-9_]+", "_", stem.lower()).strip("_") or "paired_clip"
+    node = NodeData(id=slug, start_frame=start, end_frame=end, duration_sec=(end - start) / fps)
+    node.root_motion, node.bclips, _, _, _ = _extract_node_frame_data_single_pass(
+        scene=scene, armatures_by_role=selected, node=node, fps=fps
+    )
+    # Bclip root motion is differential. Keep initial spacing separate so the first
+    # sample stays zero and replay never turns static staging into a velocity spike.
+    origin = node.root_motion["initiator"].start_world
+    roles = []
+    roots = {}
+    for role, arm in selected.items():
+        root = node.root_motion[role].start_world
+        if not root or not origin or not all(math.isfinite(x) for x in root):
+            raise ValueError(f"Missing or invalid initial root for {role}")
+        roots[role] = {
+            "armature": arm.name,
+            "offset_world_m": [root[i] - origin[i] for i in range(3)],
+            "yaw_world_deg": root[3],
+        }
+        names = [bone.name for bone in arm.data.bones]
+        roles.append(RoleData(
+            slot=role, anim_dict=f"backlot@quickpack@{slug}",
+            bones=[_remap_bone_name(name, names) for name in names],
+        ))
+    return SceneExportData(
+        pack_id=_sanitize_body_id(pack_id or f"quickpack.{slug.replace('_', '-')}"),
+        pack_name=f"Quick Pack ({stem})", pack_version="0.1.0", scene_id=slug, display_name=stem,
+        fps=fps, unit_scale=float(scene.unit_settings.scale_length), roles=roles, nodes=[node],
+        paired_take={"take": take, "origin": "initiator", "initial_roots": roots},
+    )
 
 
 def extract_from_blender_scene(scene: Any) -> SceneExportData:
@@ -9302,6 +9398,9 @@ if HAS_BPY:
             default="*.fbx;*.bvh;*.glb;*.gltf",
             options={"HIDDEN"},
         )
+        glb_initiator: bpy.props.StringProperty(name="GLB initiator armature", default="")
+        glb_target: bpy.props.StringProperty(name="GLB target armature", default="")
+        glb_take: bpy.props.StringProperty(name="Shared GLB take (NLA track)", default="")
         use_active_armature: bpy.props.BoolProperty(  # type: ignore
             name="Use Active Armature",
             description="Pack the currently selected armature without importing a file",
@@ -9324,6 +9423,12 @@ if HAS_BPY:
             fps = int(scene.render.fps) or 30
             prefs = _get_addon_prefs(context)
             cli_override = getattr(prefs, "backlot_cli_path", None) or None
+
+            paired_arms = []
+            pair = (self.glb_initiator.strip(), self.glb_target.strip(), self.glb_take.strip())
+            if any(pair) and (self.use_active_armature or Path(self.filepath).suffix.lower() not in (".glb", ".gltf")):
+                self.report({"ERROR"}, "Paired role and take selection requires a GLB or glTF file")
+                return {"CANCELLED"}
 
             if not self.use_active_armature and self.filepath:
                 src_path = Path(self.filepath)
@@ -9354,7 +9459,10 @@ if HAS_BPY:
                 if not new_arms:
                     self.report({"ERROR"}, f"Imported {src_path.name} but found no armature")
                     return {"CANCELLED"}
-                work_arm = new_arms[0]
+                if ext in (".glb", ".gltf") and (any(pair) or len(new_arms) > 1):
+                    paired_arms = new_arms
+                else:
+                    work_arm = new_arms[0]
                 cleanup_objs = [o for o in bpy.data.objects if o not in before_objs]
                 clip_stem = src_path.stem
             else:
@@ -9368,6 +9476,19 @@ if HAS_BPY:
                 clip_stem = work_arm.name
 
             try:
+                if paired_arms:
+                    try:
+                        scene_data = _paired_quick_pack(scene, paired_arms, *pair, clip_stem, self.pack_id.strip())
+                        out_dir = _resolve_export_dir(context, default_leaf=f"quickpack-{scene_data.scene_id}")
+                        manifest_path, _ = write_export_bundle(scene_data, out_dir)
+                    except ValueError as exc:
+                        self.report({"ERROR"}, str(exc))
+                        return {"CANCELLED"}
+                    _sync_export_dir(context, out_dir)
+                    ok, msg = run_backlot_lint(manifest_path, cli_override)
+                    self.report({"INFO" if ok else "WARNING"}, f"Paired take {pair[2]} -> {manifest_path} (lint={'OK' if ok else msg[:80]})")
+                    return {"FINISHED"}
+
                 all_names = [b.name for b in work_arm.data.bones]
                 existing = set(all_names)
                 for bone in list(work_arm.data.bones):
