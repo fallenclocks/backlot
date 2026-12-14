@@ -53,6 +53,7 @@ pub mod pose_eval;
 pub mod pose_match;
 pub mod rig_profile;
 pub mod runner;
+mod shared_fit;
 pub mod snapshot;
 pub mod soft_tissue;
 pub mod spring_bones;

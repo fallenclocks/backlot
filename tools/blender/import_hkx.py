@@ -161,10 +161,11 @@ def interpolate(t, q, s, count):
     return linear(t), Slerp(old, q)(new), linear(s)
 
 
-def world(sk, order, frames, count, allow_scale_loss):
+def world(sk, order, frames, count, allow_scale_loss, bake_affine):
     """Compose local TRS through all helpers, retaining full affine translations."""
     result = {}
     nonunit = negative = 0
+    max_anisotropy = 1.
     for i, track in order.items():
         ref = sk.reference_pose[i]
         name = sk.bones[i]
@@ -174,8 +175,11 @@ def world(sk, order, frames, count, allow_scale_loss):
         negative += int(np.any(motion[2] < 0))
         if not allow_scale_loss:
             for scale in (rest[2], motion[2]):
-                require(np.min(scale) > 1e-6 and np.max(np.ptp(scale, axis=-1)) < 1e-4,
+                require(np.min(scale) > 1e-6
+                        and (bake_affine or np.max(np.ptp(scale, axis=-1)) < 1e-4),
                         f"nonuniform, negative or singular scale on {name}")
+                ratio = scale.max(axis=-1) / scale.min(axis=-1)
+                max_anisotropy = max(max_anisotropy, float(ratio.max()))
         pair = []
         for k, (t, q, s) in enumerate((rest, interpolate(*motion, count))):
             matrix = q.as_matrix() * s[..., None, :]
@@ -188,9 +192,80 @@ def world(sk, order, frames, count, allow_scale_loss):
             require(np.isfinite(t).all() and np.max(np.abs(t)) < 10000
                     and np.isfinite(matrix).all() and np.max(np.linalg.norm(matrix, axis=-2)) < 10,
                     f"extreme world transform on {name}")
+            if bake_affine:
+                # Check principal stretches even when shear hides collapse or
+                # excessive expansion from the individual column lengths.
+                stretches = np.linalg.svd(matrix, compute_uv=False)
+                require(stretches.min() > 1e-6 and stretches.max() < 10,
+                        f"singular or extreme world transform on {name}")
             pair.append((t, q, matrix))
         result[i] = pair
-    return result, nonunit, negative
+    return result, nonunit, negative, None if allow_scale_loss else max_anisotropy
+
+
+def shortest_swing(source, target):
+    """Minimal world swing per frame. Undefined directions keep the authored pose."""
+    a = np.linalg.norm(source, axis=1)
+    b = np.linalg.norm(target, axis=1)
+    valid = (a > 1e-8) & (b > 1e-8)
+    start = source / np.where(valid, a, 1)[:, None]
+    end = target / np.where(valid, b, 1)[:, None]
+    swings = np.column_stack((np.cross(start, end), 1 + np.sum(start * end, axis=1)))
+    swings[~valid] = [0, 0, 0, 1]
+    # Exact half turn has no unique axis. Choose a perpendicular.
+    for i in np.flatnonzero(np.linalg.norm(swings, axis=1) < 1e-10):
+        helper = np.eye(3)[np.argmin(np.abs(start[i]))]
+        swings[i] = [*np.cross(start[i], helper), 0]
+    return Rotation.from_quat(swings)
+
+
+def align_native_spine(positions, rotations, height_mm):
+    """Aim the fixed-length playback spine at authored shoulder and head centers.
+
+    Native playback keeps only pelvis translation. Mirror SkeletonMetrics::preset_average
+    and default_biped_local_bones in source meters. Rotate each chain as a unit to
+    preserve its bend and twist. Derived locals compensate at the unchanged branches
+    (clavicles and head), while full translation tracks still reproduce source FK.
+    """
+    span = .510 * height_mm / 950
+    pivot = positions[PELVIS] + rotations[PELVIS].apply([0, 0, .20 * span])
+    shoulders = (positions["SKEL_L_UpperArm"] + positions["SKEL_R_UpperArm"]) / 2
+    torso = ("SKEL_Spine0", "SKEL_Spine1", MID)
+    neck = ("SKEL_Spine3", "SKEL_Neck_1")
+    for chain, lengths, goal in ((torso, (.25 * span, .25 * span, .30 * span), shoulders),
+                                 (neck, (.08, .11), positions["SKEL_Head"])):
+        reach = sum(rotations[name].apply([0, 0, length])
+                    for name, length in zip(chain, lengths))
+        swing = shortest_swing(reach, goal - pivot)
+        for name in chain:
+            rotations[name] = swing * rotations[name]
+        pivot = pivot + swing.apply(reach)
+
+
+def tpose_frames(positions, rotations):
+    """Reorient world frames before deriving locals, preserving every FK center.
+
+    Match the arm and leg segments in retarget_pre_expr_ik_overrides_to_default_biped.
+    Carry twist forward with the smallest swing between consecutive directions,
+    avoiding flips when a segment crosses the antipode of its canonical axis.
+    """
+    for side, sign in (("L", 1), ("R", -1)):
+        for chain, axis in ((("UpperArm", "Forearm", "Hand"), [sign, 0, 0]),
+                            (("Thigh", "Calf", "Foot"), [0, 0, -1])):
+            names = [f"SKEL_{side}_{part}" for part in chain]
+            for joint, child in zip(names, names[1:]):
+                frame = rotations[joint]
+                offsets = frame.inv().apply(positions[child] - positions[joint])
+                lengths = np.linalg.norm(offsets, axis=1)
+                require(np.all(lengths > 1e-8), f"degenerate segment at {joint}")
+                directions = offsets / lengths[:, None]
+                previous = np.vstack((axis, directions[:-1]))
+                correction = Rotation.identity()
+                frames = []
+                for swing in shortest_swing(previous, directions):
+                    correction = swing * correction
+                    frames.append(correction.as_quat())
+                rotations[joint] = frame * Rotation.from_quat(frames)
 
 
 def readback(blob, clip, expected, centers):
@@ -200,7 +275,7 @@ def readback(blob, clip, expected, centers):
     require(header["frame_count"] == n and header["fps"] == clip.fps
             and header["duration_ms"] == clip.duration_ms
             and header["source_pelvis_height_mm"] == clip.source_pelvis_height_mm
-            and header["bone_count"] == len(clip.tracks) and header["flags"] == 0,
+            and header["bone_count"] == len(clip.tracks) and header["flags"] == (8 if clip.tpose_reference else 0),
             "unexpected encoded clip header")
     offset = be._BCLIP_HEADER_STRUCT.size + len(clip.tracks) * be._BCLIP_TRACK_DESC_STRUCT.size
     rotations, positions = {}, {}
@@ -238,15 +313,18 @@ def readback(blob, clip, expected, centers):
 
 
 def convert(skeleton, animation, *, mode="reference", fps=None, mapping=None,
-            basis="skyrim", meters_per_unit=None, allow_scale_loss=False, blender_suffixes=False):
+            basis="skyrim", meters_per_unit=None, allow_scale_loss=False, blender_suffixes=False,
+            bake_affine=False, tpose_reference=False):
     """Convert decoded named tracks and return clip bytes, report and source centers."""
     require(mode in ("reference", "rotations"), "unknown mode")
     require(mode == "rotations" or not allow_scale_loss, "scale loss requires rotations mode")
+    require(mode == "reference" or not bake_affine, "affine baking requires reference mode")
     require(basis in ("skyrim", "backlot"), "unknown basis")
     mapping = SKYRIM if mapping is None else mapping
     rate, count = clock(animation, fps)
     bones, order = binding(skeleton, animation, mapping, blender_suffixes)
-    poses, nonunit, negative = world(skeleton, order, animation.num_frames, count, allow_scale_loss)
+    poses, nonunit, negative, max_anisotropy = world(
+        skeleton, order, animation.num_frames, count, allow_scale_loss, bake_affine)
     axes = Rotation.from_quat([0, 0, 1, 0]) if basis == "skyrim" else Rotation.identity()
     rest_pelvis = poses[bones[mapping[PELVIS]]][0][0]
     require(rest_pelvis[2] > 0, "expected positive bind pelvis height")
@@ -265,9 +343,13 @@ def convert(skeleton, animation, *, mode="reference", fps=None, mapping=None,
     if MID not in mapping:
         positions[MID] = (positions["SKEL_Spine1"] + positions["SKEL_Spine3"]) / 2
         rotations[MID] = rotations["SKEL_Spine1"]
+    if tpose_reference:
+        require(mode == "reference", "T-pose conversion requires reference tracks")
+        align_native_spine(positions, rotations, height)
+        tpose_frames(positions, rotations)
     centers = {}
     clip = be.BclipData("motion", rate, count, round(1000 * (count - 1) / rate),
-                        source_pelvis_height_mm=height)
+                        source_pelvis_height_mm=height, tpose_reference=tpose_reference)
     for name, parent in PARENT.items():
         q, t = rotations[name], positions[name]
         if parent is not None:
@@ -301,7 +383,10 @@ def convert(skeleton, animation, *, mode="reference", fps=None, mapping=None,
                   basis=basis, meters_per_unit=unit, source_pelvis_height_mm=height,
                   initial_pelvis_offset_m=positions[PELVIS][0].tolist(), blender_suffixes=blender_suffixes,
                   nonunit_scales=nonunit, negative_scales=negative, allow_scale_loss=allow_scale_loss,
+                  bake_affine=bake_affine, max_anisotropy=max_anisotropy,
                   clip_sha256=hashlib.sha256(blob).hexdigest(), **metrics)
+    if tpose_reference:
+        report["tpose_reference"] = True
     return blob, report, centers
 
 
@@ -313,7 +398,7 @@ def hkx_hash(path):
     return hashlib.sha256(raw).hexdigest()
 
 
-def import_files(motion, skeleton, decoder, out, **settings):
+def import_files(motion, skeleton, decoder, out, *, paired=False, **settings):
     """Publish the whole verified directory together, never overwrite a take."""
     require(not out.exists(), "output already exists")
     motion_hash = hkx_hash(motion)
@@ -325,6 +410,9 @@ def import_files(motion, skeleton, decoder, out, **settings):
                             capture_output=True, timeout=120)
     require(result.returncode == 0, "decoder failed: " + result.stderr.decode("utf8", "replace")[-500:])
     pair = json.loads(result.stdout, object_hook=lambda d: SimpleNamespace(**d))
+    if paired:
+        gold, reference, _ = convert(pair.skeleton, pair.animation, **settings)
+        settings["tpose_reference"] = True
     blob, report, centers = convert(pair.skeleton, pair.animation, **settings)
     report.update(motion_sha256=motion_hash, skeleton_sha256=skeleton_hash)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -334,6 +422,9 @@ def import_files(motion, skeleton, decoder, out, **settings):
         clip = bundle / "motion.bclip"
         clip.write_bytes(blob)
         require(clip.read_bytes() == blob, "written clip differs from verified bytes")
+        if paired:
+            (bundle / "reference.bclip").write_bytes(gold)
+            report["reference_sha256"] = reference["clip_sha256"]
         if centers:
             np.savez(bundle / "centers.npz", **centers)
         (bundle / "report.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n",
@@ -354,6 +445,8 @@ def main():
     parser.add_argument("--meters-per-unit", type=float, help="default normalizes bind pelvis to 950 mm")
     parser.add_argument("--fps", type=int, help="explicitly resample to this integer rate")
     parser.add_argument("--blender-suffixes", action="store_true", help="resolve NPC .L and .R track labels")
+    parser.add_argument("--bake-affine", action="store_true",
+                        help="bake positive nonuniform scale into reference joint positions only")
     parser.add_argument("--allow-scale-loss", action="store_true", help="allow lossy scale in rotations mode")
     args = parser.parse_args()
     try:

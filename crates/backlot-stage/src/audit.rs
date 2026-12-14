@@ -1196,6 +1196,10 @@ fn audit_single_pair(
     });
     let mut ticks_simulated = 0u64;
     let mut entered_playing = false;
+    let shared_take = scene.shared_origin().then(|| {
+        scene.nodes.iter().find(|node| node.id == scene.entry_node)
+    }).flatten();
+    let mut shared_playback = false;
     let mut releases = release::Releases::default();
 
     for tick in 1..=total_ticks {
@@ -1321,7 +1325,8 @@ fn audit_single_pair(
                         }
                         continue;
                     }
-                    if !*additive && tpose_clip_hashes.contains(clip_hash) && !overrides.is_empty() {
+                    // The shared stack maps both arms and legs from the canonical rest basis.
+                    if !scene.shared_origin() && !*additive && tpose_clip_hashes.contains(clip_hash) && !overrides.is_empty() {
                         let skel = role_skels
                             .get(actor)
                             .copied()
@@ -1367,7 +1372,7 @@ fn audit_single_pair(
         if is_playing {
             entered_playing = true;
         }
-        if phase.is_none() && entered_playing {
+        if phase.is_none() && (entered_playing || scene.shared_origin()) {
             break;
         }
 
@@ -1380,6 +1385,23 @@ fn audit_single_pair(
             _ => "idle".to_string(),
         };
         let node_elapsed = runner.node_elapsed_sec(scene_id).unwrap_or(0.0);
+        // Require fresh commands for both actors near the end of a non-looping
+        // take. Cached layers can outlive a failed approach or a dropped track.
+        if let Some(take) = shared_take {
+            if is_playing && node_elapsed > 0.0
+                && (take.looping || node_elapsed + 2.0 * dt >= take.duration_sec)
+                && role_handles.len() == 2
+                && role_handles.values().all(|handle| stamped.iter().any(|cmd| matches!(
+                    &cmd.command,
+                    SceneCommand::ApplyBonePoseOverrides {
+                        actor, bone_mask, weight, overrides, additive: false, ..
+                    } if actor == handle && *weight > 0.0 && !overrides.is_empty()
+                        && *bone_mask == backlot_bridge::hash_canonical_str(crate::manifest::SHARED_ORIGIN_MASK)
+                )))
+            {
+                shared_playback = true;
+            }
+        }
         let node_spec = if is_playing {
             scene.nodes.iter().find(|n| n.id == node_id)
         } else {
@@ -1481,8 +1503,13 @@ fn audit_single_pair(
                 facial_state: FacialArbitrationState::default(),
                 facial_layers: &[],
             };
+            let evaluate = if scene.shared_origin() && !base_layers.is_empty() {
+                crate::pose_eval::evaluate_shared_origin_stack_into
+            } else {
+                evaluate_pose_layer_stack_into
+            };
             if prepass {
-                let pose = evaluate_pose_layer_stack_into(&mut pose_scratch, &input);
+                let pose = evaluate(&mut pose_scratch, &input);
                 partners.insert(actor_h, ActorBodyVolume::from_rig_pose(&pose, skel));
                 continue;
             }
@@ -1506,14 +1533,14 @@ fn audit_single_pair(
             if let Some(layer) = &corrected {
                 input.pre_expr_ik_layer = Some(layer);
             }
-            let mut pose = evaluate_pose_layer_stack_into(&mut pose_scratch, &input);
+            let mut pose = evaluate(&mut pose_scratch, &input);
             if let (Some(node), Some((key, grip))) = (terminal, plan) {
                 if let Some(delta) = releases.correction(
                     key, grip.source_bone_id, node, node_elapsed, &input, &pose,
                 ) {
                     let mut layers = additive_layers.clone();
                     layers.push(delta);
-                    pose = evaluate_pose_layer_stack_into(
+                    pose = evaluate(
                         &mut pose_scratch,
                         &PoseLayerStackInput {
                             additive_layers: &layers,
@@ -1923,6 +1950,9 @@ fn audit_single_pair(
 
     let b = &config.budgets;
     let mut issues = Vec::new();
+    if scene.shared_origin() && !shared_playback {
+        issues.push("shared_origin pair did not play both motion tracks through the take".to_string());
+    }
     if max_unexpected_pen_mm > b.max_unexpected_penetration_mm {
         issues.push(format!(
             "unexpected penetration {max_unexpected_pen_mm:.1} mm > {:.1} mm",

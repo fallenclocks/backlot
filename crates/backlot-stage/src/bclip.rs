@@ -679,6 +679,35 @@ impl Bclip {
 
     /// Sample the clip at `time_sec` with an explicit `looping` override.
     pub fn sample_with_looping(&self, time_sec: f32, looping: bool) -> SampledClipPose {
+        let (wrapped_time, normalized_phase, frames) = self.sample_frames(time_sec, looping);
+        let (f0, f1, alpha) = frames;
+        let mut bone_poses = Vec::with_capacity(self.tracks.len());
+        bone_poses.extend(self.sample_tracks(frames, |_| true));
+
+        let root_motion_delta = self
+            .root_motion
+            .as_ref()
+            .filter(|rm| !rm.is_empty())
+            .map(|rm| {
+                let s0 = rm[f0.min(rm.len() - 1)];
+                let s1 = rm[f1.min(rm.len() - 1)];
+                let d0 = Vec3::from_array(s0.delta_m);
+                let d1 = Vec3::from_array(s1.delta_m);
+                RootMotionSample {
+                    delta_m: d0.lerp(d1, alpha).to_array(),
+                    delta_yaw_deg: s0.delta_yaw_deg + (s1.delta_yaw_deg - s0.delta_yaw_deg) * alpha,
+                }
+            });
+
+        SampledClipPose {
+            time_sec: wrapped_time,
+            normalized_phase,
+            bone_poses,
+            root_motion_delta,
+        }
+    }
+
+    pub(crate) fn sample_frames(&self, time_sec: f32, looping: bool) -> (f32, f32, (usize, usize, f32)) {
         let frames = self.header.frame_count as usize;
         let fps = self.header.fps.max(1) as f32;
         let dur_sec = if self.header.duration_ms > 0 {
@@ -745,8 +774,15 @@ impl Bclip {
             (idx0, idx1, a)
         };
 
-        let mut bone_poses = Vec::with_capacity(self.tracks.len());
-        for track in &self.tracks {
+        (wrapped_time, normalized_phase, (f0, f1, alpha))
+    }
+
+    pub(crate) fn sample_tracks<'a>(
+        &'a self,
+        (f0, f1, alpha): (usize, usize, f32),
+        include: impl Fn(u16) -> bool + 'a,
+    ) -> impl Iterator<Item = BonePoseOverride> + 'a {
+        self.tracks.iter().filter(move |track| include(track.bone_id)).map(move |track| {
             let local_translation = track.translations.as_ref().and_then(|ts| {
                 if ts.is_empty() {
                     return None;
@@ -770,36 +806,14 @@ impl Bclip {
                 Some(q0.slerp(q1, alpha).normalize().to_array())
             });
 
-            bone_poses.push(BonePoseOverride {
+            BonePoseOverride {
                 bone_id: track.bone_id,
                 local_translation,
                 local_rotation,
                 local_scale: None,
                 weight: 1.0,
-            });
-        }
-
-        let root_motion_delta = self
-            .root_motion
-            .as_ref()
-            .filter(|rm| !rm.is_empty())
-            .map(|rm| {
-                let s0 = rm[f0.min(rm.len() - 1)];
-                let s1 = rm[f1.min(rm.len() - 1)];
-                let d0 = Vec3::from_array(s0.delta_m);
-                let d1 = Vec3::from_array(s1.delta_m);
-                RootMotionSample {
-                    delta_m: d0.lerp(d1, alpha).to_array(),
-                    delta_yaw_deg: s0.delta_yaw_deg + (s1.delta_yaw_deg - s0.delta_yaw_deg) * alpha,
-                }
-            });
-
-        SampledClipPose {
-            time_sec: wrapped_time,
-            normalized_phase,
-            bone_poses,
-            root_motion_delta,
-        }
+            }
+        })
     }
 
     /// Integrate per-frame root motion continuously over `[prev_time_sec, curr_time_sec]` so
