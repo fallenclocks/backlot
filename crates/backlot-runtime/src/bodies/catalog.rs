@@ -40,7 +40,7 @@ pub(super) fn load(user_dir: &Path) -> Vec<Preset> {
     {
         return presets;
     }
-    let Ok(entries) = fs::read_dir(root) else {
+    let Ok(entries) = fs::read_dir(&root) else {
         return presets;
     };
     let mut names: Vec<_> = entries
