@@ -2,6 +2,8 @@
 use super::*;
 use backlot_bridge::bridge::ExactOutfit;
 
+const ACTORS: [&str; 2] = ["Player", "NPC"];
+
 #[derive(Debug, Default)]
 pub(super) struct Clothing {
     pending: Option<Pending>,
@@ -47,12 +49,6 @@ impl Clothing {
             .is_some_and(|s| s.retry && (s.failures >= 3 || s.last_attempt == Some(tick)))
     }
 
-    pub(super) fn cancel(&mut self) {
-        if self.pending.take().is_some() {
-            self.status = "Cancelled";
-        }
-    }
-
     pub(super) fn label(&self) -> String {
         match &self.saved {
             Some(saved) if saved.retry => "Retry restore".into(),
@@ -65,6 +61,53 @@ impl Clothing {
 }
 
 impl<B: GameBridge> RuntimeHost<B> {
+    // The existing save worker drains on shutdown. Retry transient contention
+    // next tick without allocating, blocking, or touching the log file here.
+    pub(super) fn flush_clothing_logs(&mut self) {
+        if self.bodies.clothing_logs.is_empty() {
+            return;
+        }
+        let Some(logger) = &self.logger else { return };
+        let Ok(mut ctrl) = self.worker_shared.control.try_lock() else {
+            return;
+        };
+        while ctrl.pending_requests.len() < ctrl.pending_requests.capacity() {
+            let Some((actor, result)) = self.bodies.clothing_logs.pop_front() else {
+                break;
+            };
+            ctrl.pending_requests
+                .push_back(WorkerRequest::SaveFit(Save::Clothing(
+                    logger.clone(),
+                    actor,
+                    result,
+                )));
+        }
+        self.worker_shared.wake.notify_all();
+    }
+
+    pub(super) fn log_clothing(&mut self, actor: &'static str, result: &'static str) {
+        if self.logger.is_none() {
+            return;
+        }
+        let queue = &mut self.bodies.clothing_logs;
+        if queue.len() == queue.capacity() {
+            queue.pop_front();
+        }
+        queue.push_back((actor, result));
+        self.flush_clothing_logs();
+    }
+
+    pub(super) fn clothing_result(&mut self, slot: usize, reason: &'static str) {
+        self.bodies.clothing[slot].status = reason;
+        self.log_clothing(ACTORS[slot], reason);
+    }
+
+    pub(super) fn cancel_clothing(&mut self, slot: usize) {
+        if self.bodies.clothing[slot].pending.take().is_some() {
+            self.clothing_result(slot, "Cancelled");
+        }
+    }
+
     fn fitting_busy(&self, actor: EntityHandle) -> bool {
         self.coat_restore_pending()
             || self.runner.active_count() != 0
@@ -80,21 +123,56 @@ impl<B: GameBridge> RuntimeHost<B> {
 
     pub(super) fn manual_fit(&mut self, slot: usize) -> Result<(), &'static str> {
         let requested = std::mem::take(&mut self.bodies.remove_on_apply);
-        self.apply_fit(slot)?;
-        if requested && self.bodies.clothing[slot].saved.is_none() {
-            let target = self.bodies.fits[slot].expect("successful fit").target;
-            if self.fitting_busy(target.handle) || target.binding.is_none() {
-                self.bodies.clothing[slot].status = "Actor busy or unknown";
-                self.push_toast_warning("Fitting clothes", "Actor busy or unknown");
+        if !requested {
+            return self.apply_fit(slot);
+        }
+        self.log_clothing(ACTORS[slot], "Remove on Apply requested");
+        if let Err(reason) = self.apply_fit(slot) {
+            self.clothing_result(slot, reason);
+            return Err(reason);
+        }
+        self.request_clothing(slot, false)
+    }
+
+    pub(super) fn remove_confirmed_clothing(&mut self, slot: usize) -> Result<(), &'static str> {
+        self.log_clothing(ACTORS[slot], "Remove requested");
+        self.request_clothing(slot, true)
+    }
+
+    fn request_clothing(&mut self, slot: usize, immediate: bool) -> Result<(), &'static str> {
+        let reason = if self.bodies.clothing[slot].saved.is_some() {
+            "Dress before removing again"
+        } else if self.bodies.clothing[slot].pending.is_some() {
+            "Waiting for fit"
+        } else if let Some(fit) = self.bodies.fits[slot] {
+            if self.safe_mode_active
+                || self.fitting_busy(fit.target.handle)
+                || fit.target.binding.is_none()
+            {
+                "Actor busy or unknown"
+            } else if immediate && fit.state != FitState::Active {
+                "Fit unconfirmed"
             } else {
                 self.bodies.clothing[slot].pending = Some(Pending {
                     sent: self.last_tick,
-                    title: "Fitting clothes".into(),
-                    message: String::with_capacity(48),
+                    title: if slot == 0 {
+                        "Player clothing"
+                    } else {
+                        "NPC clothing"
+                    }
+                    .into(),
+                    message: String::with_capacity(96),
                 });
+                if immediate {
+                    self.reconcile_fitting(slot, fit);
+                }
+                return Ok(());
             }
-        }
-        Ok(())
+        } else {
+            "Apply a fit first"
+        };
+        self.clothing_result(slot, reason);
+        Err(reason)
     }
 
     pub(super) fn reconcile_fitting(&mut self, slot: usize, fit: Fit) {
@@ -110,46 +188,56 @@ impl<B: GameBridge> RuntimeHost<B> {
         };
         let reason = if self.last_tick.saturating_sub(sent) >= 120 {
             "Fit timed out"
-        } else if self.fitting_busy(actor)
+        } else if self.safe_mode_active
+            || self.fitting_busy(actor)
             || !self.live_capabilities().contains(Capability::GameCommands)
             || !self.pair_member_current(fit.target, slot)
             || self.same_body_owner(fit.target) != Some(true)
         {
             "Actor busy or unknown"
-        } else if fit.state == FitState::Queued {
+        } else if matches!(
+            fit.state,
+            FitState::Queued | FitState::Waiting | FitState::RecoverySent(_)
+        ) {
             return;
         } else if fit.state != FitState::Active || self.fit_actor(slot).is_none() {
             "Fit unconfirmed"
         } else {
             self.remove_for_fitting(slot, fit.target)
         };
-        self.bodies.clothing[slot].status = reason;
-        if let Some(mut warning) = self.bodies.clothing[slot]
-            .pending
-            .take()
-            .filter(|_| !reason.is_empty())
-        {
-            warning.message.push_str(reason);
-            self.push_toast_warning(warning.title, warning.message);
+        let success = reason.is_empty();
+        let result = if success { "Clothing removed" } else { reason };
+        self.clothing_result(slot, result);
+        if let Some(mut toast) = self.bodies.clothing[slot].pending.take() {
+            if result.len() <= toast.message.capacity() {
+                toast.message.push_str(result);
+                if success {
+                    self.push_toast_success(toast.title, toast.message);
+                } else {
+                    self.push_toast_warning(toast.title, toast.message);
+                }
+            }
         }
     }
 
     fn remove_for_fitting(&mut self, slot: usize, target: Target) -> &'static str {
         let actor = target.handle;
         let Some((owner, original)) = self.bridge.capture_exact_outfit(actor) else {
-            return "No exact restore";
+            // Native probe rechecks its own confirmed gate and fiber affinity.
+            return self
+                .bridge
+                .probe_outfit_capture(actor, true)
+                .err()
+                .unwrap_or("No exact restore");
         };
         if owner == 0
             || original.model == 0
+            || original.model != target.model
             || original.count == 0
             || !original
                 .components
                 .get(..original.count)
-                .is_some_and(|layers| {
-                    layers.iter().all(|e| {
-                        e.component_hash != 0 && e.category_hash != 0 && e.wearable_state_hash != 0
-                    })
-                })
+                .is_some_and(|layers| layers.iter().all(|e| e.is_captured()))
         {
             return "Incomplete outfit";
         }
@@ -158,6 +246,9 @@ impl<B: GameBridge> RuntimeHost<B> {
         };
         if removed == 0 || removed >= original.count {
             return "No supported clothing";
+        }
+        if self.same_body_owner(target) != Some(true) {
+            return "Actor busy or unknown";
         }
         let ok = self.bridge.remove_fitting_clothing(actor, owner, &original);
         if !ok
@@ -185,7 +276,7 @@ impl<B: GameBridge> RuntimeHost<B> {
     }
 
     pub(super) fn dress_fit(&mut self, slot: usize) -> Result<(), &'static str> {
-        self.bodies.clothing[slot].cancel();
+        self.cancel_clothing(slot);
         let Some(mut saved) = self.bodies.clothing[slot].saved.take() else {
             return Ok(());
         };
@@ -195,7 +286,7 @@ impl<B: GameBridge> RuntimeHost<B> {
         }
         match self.same_body_owner(saved.target) {
             Some(false) => {
-                self.bodies.clothing[slot].status = "Actor replaced";
+                self.clothing_result(slot, "Actor replaced");
                 return Ok(());
             }
             Some(true)
@@ -205,10 +296,13 @@ impl<B: GameBridge> RuntimeHost<B> {
                     &saved.original,
                 ) =>
             {
-                self.bodies.clothing[slot].status = "Restored";
+                self.clothing_result(slot, "Restored");
                 return Ok(());
             }
             _ => {}
+        }
+        if !saved.retry {
+            self.clothing_result(slot, "Retry restore");
         }
         saved.retry = true;
         saved.last_attempt = Some(self.last_tick);

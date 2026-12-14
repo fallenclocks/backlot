@@ -15,9 +15,7 @@ impl<B: GameBridge> ExactOuterwear for Wardrobe<'_, B> {
         }
         let (owner, outfit) = self.0.capture_exact_outfit(actor)?;
         let entries = outfit.components.get(..outfit.count)?;
-        if outfit.model == 0 || entries.is_empty() || entries.iter().any(|e| {
-            e.component_hash == 0 || e.category_hash == 0 || e.wearable_state_hash == 0
-        }) {
+        if outfit.model == 0 || entries.is_empty() || entries.iter().any(|e| !e.is_captured()) {
             return None;
         }
         Some((owner, outfit))

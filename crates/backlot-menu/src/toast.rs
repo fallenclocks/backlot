@@ -35,7 +35,10 @@ pub struct ToastQueue {
 
 impl ToastQueue {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            next_id: 0,
+            items: Vec::with_capacity(MAX_TOAST_QUEUE),
+        }
     }
 
     pub fn push(

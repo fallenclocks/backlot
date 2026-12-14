@@ -28,13 +28,30 @@ struct Store {
 }
 
 #[derive(Debug)]
-pub(crate) struct Save {
-    store: Arc<Store>,
-    bookmark: Bookmark,
+pub(crate) enum Save {
+    Favorite(FavoriteWrite),
+    Clothing(Arc<StructuredFileLogger>, &'static str, &'static str),
 }
 
 impl Save {
     pub(crate) fn run(self) {
+        match self {
+            Self::Favorite(write) => write.run(),
+            Self::Clothing(logger, actor, result) => {
+                let _ = logger.log("INFO", "fitting_clothes", &format!("{actor}: {result}"));
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct FavoriteWrite {
+    store: Arc<Store>,
+    bookmark: Bookmark,
+}
+
+impl FavoriteWrite {
+    fn run(self) {
         let success = self.write().is_ok();
         self.store
             .completed
@@ -170,10 +187,10 @@ impl<B: GameBridge> RuntimeHost<B> {
             return Err("Busy - retry save");
         }
         ctrl.pending_requests
-            .push_back(WorkerRequest::SaveFit(Save {
+            .push_back(WorkerRequest::SaveFit(Save::Favorite(FavoriteWrite {
                 store,
                 bookmark: bookmark.clone(),
-            }));
+            })));
         fav.pending = Some(bookmark);
         self.worker_shared.wake.notify_all();
         Ok(())

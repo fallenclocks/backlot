@@ -431,7 +431,7 @@ pub fn discover_rdr2_pool_symbols_from_pe(
 /// Lossless RDR2 meta-ped wardrobe component snapshot including category, wearable state,
 /// asset GUIDs, material palette/tints, and canonical inside-out restoration layer order.
 pub use backlot_bridge::bridge::ExactComponent as Rdr2ComponentSnapshot;
-use backlot_bridge::bridge::ExactOutfit;
+use backlot_bridge::bridge::{ExactComponentKind, ExactOutfit};
 
 // Manual fitting only. Gear, jewelry, spurs and ambiguous accessories stay on.
 fn fitting_clothing(category: u32) -> bool {
@@ -455,9 +455,12 @@ fn fitting_count(outfit: &ExactOutfit) -> Option<usize> {
     let mut count = 0;
     for (index, item) in items.iter().enumerate() {
         let rank = rdr2_natives::rdr2_wardrobe_category_layer_order(item.category_hash);
-        if rank == 0x7fff || rank != item.layer_order
-            || (index > 0 && items[index - 1].layer_order >= rank)
-            || items[..index].iter().any(|c| c.component_hash == item.component_hash)
+        let removable = fitting_clothing(item.category_hash);
+        if !item.is_captured() || rank != item.layer_order
+            || (index > 0 && items[index - 1].layer_order > rank)
+            || (removable && (rank == 0x7fff || item.kind == ExactComponentKind::Retained
+                || items[..index].iter().any(|c| c.category_hash == item.category_hash
+                    || c.component_hash == item.component_hash)))
         {
             return None;
         }
@@ -472,7 +475,7 @@ fn single_coat(outfit: &ExactOutfit) -> Option<&Rdr2ComponentSnapshot> {
     let mut coats = outfit.components.get(..outfit.count)?.iter()
         .filter(|c| c.category_hash == rdr2_natives::PED_CATEGORY_COATS);
     let coat = coats.next()?;
-    coats.next().is_none().then_some(coat)
+    (coats.next().is_none() && coat.is_captured() && coat.kind != ExactComponentKind::Retained).then_some(coat)
 }
 
 fn only_coat_missing(before: &ExactOutfit, after: &ExactOutfit) -> bool {
@@ -6361,8 +6364,8 @@ impl Win32Rage9Ops {
         set_cr_skeleton_has_active_overrides(self.skeleton_queue.has_active_overrides());
     }
 
-    /// Snapshot all equipped meta-ped shop components on `ped` (component hash, category hash,
-    /// asset GUIDs, material palette/tints, and canonical inside-out layer order).
+    /// Shop identities in layer order for base-body queries and slot actions.
+    /// These records have no rendered fingerprint and cannot authorize restoration.
     #[allow(unsafe_code)]
     fn snapshot_ped_shop_components(&self, ped: i32) -> Vec<Rdr2ComponentSnapshot> {
         let mut capture = [Rdr2ComponentSnapshot::default(); 128];
@@ -6371,27 +6374,33 @@ impl Win32Rage9Ops {
     }
 
     // Story Mode only. isMpFemale stays false even for female single-player peds.
-    fn check_wearable_candidate(&self, component: u32, candidate: u32) -> Result<(), &'static str> {
-        if matches!(candidate, 0 | u32::MAX) {
-            return Err("state unknown");
+    fn check_wearable_candidate(&self, component: u32, candidate: u32) -> Result<ExactComponentKind, &'static str> {
+        if candidate == u32::MAX {
+            return Err("state output");
         }
-        // Even a unique variant must match the independently observed state.
-        match self.call_native_readonly(
+        let count = self.call_native_readonly(
             rdr2_natives::GET_SHOP_ITEM_NUM_WEARABLE_STATES,
             &[component.into(), 0, 1],
-        ).ok_or("handler")?[0] {
-            1 => {}
-            0 => return Err("no variants"),
+        ).ok_or("handler")?[0];
+        match count {
+            0 if candidate == 0 => return Ok(ExactComponentKind::Stateless),
+            0 => return Err("state mismatch"),
+            1..=64 if candidate == 0 => return Err("state unknown"),
+            1..=64 => {}
             _ => return Err("variants"),
         }
-        let state = self.call_native_readonly(
-            rdr2_natives::GET_SHOP_ITEM_WEARABLE_STATE_BY_INDEX,
-            &[component.into(), 0, 0, 1],
-        ).ok_or("handler")?[0] as u32;
-        if state != candidate {
-            return Err("state mismatch");
+        // Only confirm membership of the independently observed output. An
+        // available variant (even a unique one) never supplies a missing state.
+        for index in 0..count {
+            let state = self.call_native_readonly(
+                rdr2_natives::GET_SHOP_ITEM_WEARABLE_STATE_BY_INDEX,
+                &[component.into(), index, 0, 1],
+            ).ok_or("handler")?[0] as u32;
+            if state == candidate {
+                return Ok(ExactComponentKind::Stateful);
+            }
         }
-        Ok(())
+        Err("state mismatch")
     }
 
     fn stable_outfit(
@@ -6435,21 +6444,96 @@ impl Win32Rage9Ops {
             .call_native_readonly(rdr2_natives::GET_NUM_COMPONENTS_IN_PED, &[arg_i32(ped)])
             .map(|r| r[0] as i32)
             .unwrap_or(0);
-        if count <= 0 || count > 128 {
+        if count <= 0 || count > 128 || (exact && count > 64) {
             return Err("count");
         }
-        let ped_type = if exact {
-            match self.call_native_readonly(rdr2_natives::GET_META_PED_TYPE, &[arg_i32(ped)]) {
-                Some([kind @ 0..=1, ..]) => kind,
-                _ => return Err("ped type"),
-            }
-        } else {
-            0
+        let ped_type = match self.call_native_readonly(rdr2_natives::GET_META_PED_TYPE, &[arg_i32(ped)]) {
+            Some([kind @ 0..=1, ..]) => kind,
+            _ if exact => return Err("ped type"),
+            _ => 0,
         };
+        // A shop index and a rendered tag index need not refer to the same item.
+        // Keep repeated non-clothing tags as separate fingerprints, including
+        // direct drawables that never had a shop component.
         let mut len = 0;
+        let render_count = if exact { count } else { 0 };
+        for idx in 0..render_count {
+            let category_hash = self.call_native_readonly(
+                rdr2_natives::GET_META_PED_COMPONENT_CATEGORY,
+                &[arg_i32(ped), arg_i32(idx), 0],
+            ).ok_or("category")?[0] as u32;
+            if matches!(category_hash, 0 | u32::MAX) {
+                return Err("category");
+            }
+            if fitting_clothing(category_hash)
+                && snaps[..len].iter().any(|c| c.category_hash == category_hash)
+            {
+                return Err("duplicate garment");
+            }
+            let mut drawable_slot = u64::MAX;
+            let mut albedo_slot = u64::MAX;
+            let mut normal_slot = u64::MAX;
+            let mut material_slot = u64::MAX;
+            let guid = self.call_native_readonly(
+                rdr2_natives::GET_META_PED_ASSET_GUID,
+                &[
+                    arg_i32(ped),
+                    arg_i32(idx),
+                    (&raw mut drawable_slot) as usize as u64,
+                    (&raw mut albedo_slot) as usize as u64,
+                    (&raw mut normal_slot) as usize as u64,
+                    (&raw mut material_slot) as usize as u64,
+                ],
+            );
+
+            let mut palette_slot = u64::MAX;
+            let mut tint0_slot = u64::MAX;
+            let mut tint1_slot = u64::MAX;
+            let mut tint2_slot = u64::MAX;
+            let tint = self.call_native_readonly(
+                rdr2_natives::GET_META_PED_ASSET_TINT,
+                &[
+                    arg_i32(ped),
+                    arg_i32(idx),
+                    (&raw mut palette_slot) as usize as u64,
+                    (&raw mut tint0_slot) as usize as u64,
+                    (&raw mut tint1_slot) as usize as u64,
+                    (&raw mut tint2_slot) as usize as u64,
+                ],
+            );
+
+            if !guid.is_some_and(|r| r[0] as u32 == 1)
+                || [drawable_slot, albedo_slot, normal_slot, material_slot]
+                    .iter().any(|&v| v as u32 == u32::MAX)
+            {
+                return Err("GUID");
+            }
+            if !tint.is_some_and(|r| r[0] as u32 == 1)
+                || palette_slot as u32 == u32::MAX
+                || [tint0_slot, tint1_slot, tint2_slot].iter().any(|&v| v as u32 > 255)
+            {
+                return Err("tint");
+            }
+            snaps[len] = Rdr2ComponentSnapshot {
+                kind: ExactComponentKind::Retained,
+                component_hash: 0,
+                category_hash,
+                wearable_state_hash: 0,
+                drawable_hash: drawable_slot as u32,
+                albedo_hash: albedo_slot as u32,
+                normal_hash: normal_slot as u32,
+                material_hash: material_slot as u32,
+                palette_hash: palette_slot as u32,
+                tint0: tint0_slot as i32,
+                tint1: tint1_slot as i32,
+                tint2: tint2_slot as i32,
+                layer_order: rdr2_natives::rdr2_wardrobe_category_layer_order(category_hash),
+            };
+            len += 1;
+        }
         for idx in 0..count {
             let mut out_flag = [0u64; 16];
-            let mut out_state = [0u64; 16];
+            let mut out_state = [u64::MAX; 16];
             // Public native catalogs disagree about the fifth output's type. Keep the
             // full scratch buffer and treat only its first word as a candidate state.
             let comp_hash = self
@@ -6463,91 +6547,51 @@ impl Win32Rage9Ops {
                         out_state.as_mut_ptr() as u64,
                     ],
                 )
-                .map(|r| r[0] as u32)
-                .unwrap_or(0);
-            if matches!(comp_hash, 0 | u32::MAX) || snaps[..len].iter().any(|c| c.component_hash == comp_hash) {
-                if exact {
-                    return Err("component");
-                }
+                .ok_or("shop output")?[0] as u32;
+            if matches!(comp_hash, 0 | u32::MAX) {
                 continue;
             }
             let category_hash = self
                 .call_native_readonly(
                     rdr2_natives::GET_SHOP_PED_COMPONENT_CATEGORY,
-                    &[u64::from(comp_hash), ped_type, arg_bool(true)],
+                    &[u64::from(comp_hash), ped_type, arg_bool(false)],
                 )
                 .map(|r| r[0] as u32)
                 .unwrap_or(0);
 
-            let mut drawable_slot: u64 = 0;
-            let mut albedo_slot: u64 = 0;
-            let mut normal_slot: u64 = 0;
-            let mut material_slot: u64 = 0;
-            let guid = self.call_native_readonly(
-                rdr2_natives::GET_META_PED_ASSET_GUID,
-                &[
-                    arg_i32(ped),
-                    arg_i32(idx),
-                    (&raw mut drawable_slot) as usize as u64,
-                    (&raw mut albedo_slot) as usize as u64,
-                    (&raw mut normal_slot) as usize as u64,
-                    (&raw mut material_slot) as usize as u64,
-                ],
-            );
-
-            let mut palette_slot: u64 = 0;
-            let mut tint0_slot = if exact { u64::MAX } else { 0u64 };
-            let mut tint1_slot = if exact { u64::MAX } else { 0u64 };
-            let mut tint2_slot = if exact { u64::MAX } else { 0u64 };
-            let tint = self.call_native_readonly(
-                rdr2_natives::GET_META_PED_ASSET_TINT,
-                &[
-                    arg_i32(ped),
-                    arg_i32(idx),
-                    (&raw mut palette_slot) as usize as u64,
-                    (&raw mut tint0_slot) as usize as u64,
-                    (&raw mut tint1_slot) as usize as u64,
-                    (&raw mut tint2_slot) as usize as u64,
-                ],
-            );
-
-            // The list of available variants is not evidence of the active state.
-            let wearable_state_hash = if exact { out_state[0] as u32 } else { 0 };
-            if exact {
-                if matches!(category_hash, 0 | u32::MAX) {
-                    return Err("category");
-                }
-                if !guid.is_some_and(|r| r[0] as u32 == 1)
-                    || [drawable_slot, albedo_slot, normal_slot, material_slot]
-                        .iter().any(|&v| matches!(v as u32, 0 | u32::MAX))
+            if !exact {
+                if !matches!(category_hash, 0 | u32::MAX)
+                    && !snaps[..len].iter().any(|c| c.component_hash == comp_hash)
                 {
-                    return Err("GUID");
+                    snaps[len] = Rdr2ComponentSnapshot {
+                        component_hash: comp_hash,
+                        category_hash,
+                        layer_order: rdr2_natives::rdr2_wardrobe_category_layer_order(category_hash),
+                        ..Default::default()
+                    };
+                    len += 1;
                 }
-                if !tint.is_some_and(|r| r[0] as u32 == 1)
-                    || matches!(palette_slot as u32, 0 | u32::MAX)
-                    || [tint0_slot, tint1_slot, tint2_slot].iter().any(|&v| v as u32 > 255)
-                {
-                    return Err("tint");
-                }
-                self.check_wearable_candidate(comp_hash, wearable_state_hash)?;
+                continue;
             }
-            snaps[len] = Rdr2ComponentSnapshot {
-                component_hash: comp_hash,
-                category_hash,
-                wearable_state_hash,
-                drawable_hash: drawable_slot as u32,
-                albedo_hash: albedo_slot as u32,
-                normal_hash: normal_slot as u32,
-                material_hash: material_slot as u32,
-                palette_hash: palette_slot as u32,
-                tint0: tint0_slot as i32,
-                tint1: tint1_slot as i32,
-                tint2: tint2_slot as i32,
-                layer_order: rdr2_natives::rdr2_wardrobe_category_layer_order(category_hash),
-            };
-            len += 1;
+            if !fitting_clothing(category_hash) {
+                continue;
+            }
+            let item = snaps[..len].iter_mut().find(|c| c.category_hash == category_hash)
+                .ok_or("unmatched garment")?;
+            if item.component_hash != 0 {
+                return Err("duplicate shop");
+            }
+            item.wearable_state_hash = out_state[0] as u32;
+            item.kind = self.check_wearable_candidate(comp_hash, item.wearable_state_hash)?;
+            item.component_hash = comp_hash;
         }
-        snaps[..len].sort_unstable_by_key(|c| (c.layer_order, c.category_hash, c.component_hash));
+        if exact && snaps[..len].iter().any(|c| fitting_clothing(c.category_hash) && c.component_hash == 0) {
+            return Err("missing shop");
+        }
+        snaps[..len].sort_unstable_by_key(|c| (
+            c.layer_order, c.category_hash, c.component_hash, c.drawable_hash,
+            c.albedo_hash, c.normal_hash, c.material_hash, c.palette_hash, c.tint0, c.tint1, c.tint2,
+        ));
         Ok(len)
     }
 
@@ -6558,7 +6602,7 @@ impl Win32Rage9Ops {
             && self.owner_resolver_available()
             && [
                 DOES_ENTITY_EXIST, GET_ENTITY_MODEL, GET_META_PED_TYPE, GET_NUM_COMPONENTS_IN_PED,
-                GET_SHOP_PED_COMPONENT_AT_INDEX, GET_SHOP_PED_COMPONENT_CATEGORY,
+                GET_META_PED_COMPONENT_CATEGORY, GET_SHOP_PED_COMPONENT_AT_INDEX, GET_SHOP_PED_COMPONENT_CATEGORY,
                 GET_META_PED_ASSET_GUID, GET_META_PED_ASSET_TINT,
                 GET_SHOP_ITEM_NUM_WEARABLE_STATES, GET_SHOP_ITEM_WEARABLE_STATE_BY_INDEX,
                 REMOVE_SHOP_ITEM_FROM_PED_BY_CATEGORY, APPLY_SHOP_ITEM_TO_PED,
@@ -6579,7 +6623,7 @@ impl Win32Rage9Ops {
         if self.mode == LiveBackendMode::StubFallback || ped == 0 || components.is_empty()
             || owner == 0 || model == 0 || self.actor_owner_matches(actor, owner) != Some(true)
             || self.read_ped_model(ped) != model
-            || components.iter().any(|c| c.wearable_state_hash == 0)
+            || components.iter().any(|c| !c.is_captured())
         {
             return false;
         }
@@ -6606,7 +6650,7 @@ impl Win32Rage9Ops {
             return false;
         }
         let mut applied = true;
-        for comp in ordered {
+        for comp in ordered.iter().filter(|c| c.kind != ExactComponentKind::Retained) {
             if self.actor_owner_matches(actor, owner) != Some(true) || self.read_ped_model(ped) != model {
                 return false;
             }
@@ -6633,22 +6677,20 @@ impl Win32Rage9Ops {
                     ],
                 ).is_some();
             }
-            if comp.drawable_hash != 0 || comp.palette_hash != 0 {
-                applied &= self.call_native_readonly(
-                    rdr2_natives::SET_META_PED_TAG,
-                    &[
-                        arg_i32(ped),
-                        u64::from(comp.drawable_hash),
-                        u64::from(comp.albedo_hash),
-                        u64::from(comp.normal_hash),
-                        u64::from(comp.material_hash),
-                        u64::from(comp.palette_hash),
-                        arg_i32(comp.tint0),
-                        arg_i32(comp.tint1),
-                        arg_i32(comp.tint2),
-                    ],
-                ).is_some();
-            }
+            applied &= self.call_native_readonly(
+                rdr2_natives::SET_META_PED_TAG,
+                &[
+                    arg_i32(ped),
+                    u64::from(comp.drawable_hash),
+                    u64::from(comp.albedo_hash),
+                    u64::from(comp.normal_hash),
+                    u64::from(comp.material_hash),
+                    u64::from(comp.palette_hash),
+                    arg_i32(comp.tint0),
+                    arg_i32(comp.tint1),
+                    arg_i32(comp.tint2),
+                ],
+            ).is_some();
         }
         let mut readback = [Rdr2ComponentSnapshot::default(); 128];
         self.flush_ped_variation(ped)
@@ -8945,20 +8987,20 @@ impl Rage9NativeOps for Win32Rage9Ops {
         let retained = &before.components[..before.count];
         if (!only_coat_missing(outfit, &before) && fitting_count(outfit).is_none())
             || outfit.components[outfit.count..].iter().any(|c| *c != Rdr2ComponentSnapshot::default())
-            || retained.iter().any(|c| !expected.contains(c))
+            || !expected.iter().filter(|c| retained.contains(c)).eq(retained.iter())
         {
             return false;
         }
         let mut missing = [Rdr2ComponentSnapshot::default(); 64];
         let mut count = 0;
         for item in expected.iter().filter(|c| !retained.contains(c)) {
-            if !fitting_clothing(item.category_hash)
+            if !fitting_clothing(item.category_hash) || !item.is_captured()
                 || item.layer_order != rdr2_natives::rdr2_wardrobe_category_layer_order(item.category_hash)
                 || retained.iter().any(|c| c.component_hash == item.component_hash)
-                || [item.component_hash, item.drawable_hash, item.albedo_hash, item.normal_hash,
-                    item.material_hash, item.palette_hash].iter().any(|&v| matches!(v, 0 | u32::MAX))
+                || [item.drawable_hash, item.albedo_hash, item.normal_hash,
+                    item.material_hash, item.palette_hash].contains(&u32::MAX)
                 || [item.tint0, item.tint1, item.tint2].iter().any(|&v| !(0..=255).contains(&v))
-                || self.check_wearable_candidate(item.component_hash, item.wearable_state_hash).is_err()
+                || self.check_wearable_candidate(item.component_hash, item.wearable_state_hash) != Ok(item.kind)
             {
                 return false;
             }
@@ -17464,11 +17506,12 @@ mod tests {
         // the shirt removal to exercise rollback after partial success.
         static FIT: AtomicU32 = AtomicU32::new(0);
         static MISSING: AtomicU32 = AtomicU32::new(0);
+        static BAD_SHOP: AtomicU32 = AtomicU32::new(0);
         fn component_index(index: u32) -> u32 {
             if FIT.load(Ordering::Relaxed) != 0 {
                 let missing = MISSING.load(Ordering::Relaxed);
-                return (0u32..6).filter(|&i| missing & (1 << i) == 0)
-                    .nth(index as usize).unwrap_or(6);
+                return (0u32..8).filter(|&i| missing & (1 << i) == 0)
+                    .nth(index as usize).unwrap_or(8);
             }
             index + u32::from(index > 0 && COAT.load(Ordering::Relaxed) == 2)
         }
@@ -17501,15 +17544,23 @@ mod tests {
         unsafe extern "C" fn mock_num_comps(ctx: *mut ScrNativeCallContext) {
             let c = &mut *ctx;
             let count = if FIT.load(Ordering::Relaxed) != 0 {
-                6 - MISSING.load(Ordering::Relaxed).count_ones()
+                8 - MISSING.load(Ordering::Relaxed).count_ones()
             } else if COAT.load(Ordering::Relaxed) == 2 { 3 } else { 4 };
             c.set_result_u64(count.into());
         }
         unsafe extern "C" fn mock_comp_at_idx(ctx: *mut ScrNativeCallContext) {
             let c = &mut *ctx;
             let idx = c.arg_u64(1).unwrap_or(0) as u32;
-            let idx = component_index(idx);
-            // Deliberately returned outside-in to prove snapshot/restore sorts inside-out!
+            // Shop order is deliberately reversed relative to rendered tags.
+            let idx = if FIT.load(Ordering::Relaxed) != 0 {
+                component_index(7 - MISSING.load(Ordering::Relaxed).count_ones() - idx)
+            } else {
+                component_index(idx)
+            };
+            if idx >= 3 || (idx == 2 && BAD_SHOP.load(Ordering::Relaxed) == 1) {
+                c.set_result_u64(0); // Base body, gear and direct drawables are not shop items.
+                return;
+            }
             let hash = match idx {
                 0 => COMP_HAT,
                 1 => COMP_COAT,
@@ -17518,11 +17569,17 @@ mod tests {
                 5 => COMP_GEAR,
                 _ => COMP_BODY_UP,
             };
-            *(c.arg_u64(4).unwrap() as *mut u32) = STATE.load(Ordering::Relaxed);
+            if STATE.load(Ordering::Relaxed) != u32::MAX {
+                *(c.arg_u64(4).unwrap() as *mut u32) = STATE.load(Ordering::Relaxed);
+            }
             c.set_result_u64(u64::from(hash));
         }
         unsafe extern "C" fn mock_comp_cat(ctx: *mut ScrNativeCallContext) {
             let c = &mut *ctx;
+            if c.arg_u64(2) != Some(0) || c.arg_u64(1) != Some(1) {
+                c.set_result_u64(0);
+                return;
+            }
             let comp = c.arg_u64(0).unwrap_or(0) as u32;
             let cat = match comp {
                 COMP_HAT => rdr2_natives::PED_CATEGORY_HATS,
@@ -17534,6 +17591,21 @@ mod tests {
             };
             c.set_result_u64(u64::from(cat));
         }
+        unsafe extern "C" fn mock_render_cat(ctx: *mut ScrNativeCallContext) {
+            let c = &mut *ctx;
+            let idx = component_index(c.arg_u64(1).unwrap() as u32);
+            let category = match idx {
+                0 => rdr2_natives::PED_CATEGORY_HATS,
+                1 => rdr2_natives::PED_CATEGORY_COATS,
+                2 => rdr2_natives::PED_CATEGORY_SHIRTS_FULL,
+                3 => rdr2_natives::PED_CATEGORY_BODIES_UPPER,
+                4 => rdr2_natives::PED_CATEGORY_BODIES_LOWER,
+                5 => rdr2_natives::PED_CATEGORY_SATCHELS,
+                _ => 0x9999_6000, // repeated unknown tags
+            };
+            let ok = c.arg_u64(2) == Some(0);
+            c.set_result_u64(if ok { category.into() } else { 0 });
+        }
         unsafe extern "C" fn mock_asset_guid(ctx: *mut ScrNativeCallContext) {
             let c = &mut *ctx;
             let idx = c.arg_u64(1).unwrap_or(0) as u32;
@@ -17541,14 +17613,16 @@ mod tests {
             *(c.arg_u64(2).unwrap_or(0) as *mut u64) = u64::from(0xD000 + idx);
             *(c.arg_u64(3).unwrap_or(0) as *mut u64) = u64::from(0xA000 + idx);
             *(c.arg_u64(4).unwrap_or(0) as *mut u64) = u64::from(0xB000 + idx);
-            *(c.arg_u64(5).unwrap_or(0) as *mut u64) = u64::from(0xC000 + idx);
+            if BAD_SHOP.load(Ordering::Relaxed) != 2 {
+                *(c.arg_u64(5).unwrap_or(0) as *mut u64) = if idx == 1 { 0 } else { u64::from(0xC000 + idx) };
+            }
             c.set_result_u64(1);
         }
         unsafe extern "C" fn mock_asset_tint(ctx: *mut ScrNativeCallContext) {
             let c = &mut *ctx;
             let idx = c.arg_u64(1).unwrap_or(0) as u32;
             let idx = component_index(idx);
-            *(c.arg_u64(2).unwrap_or(0) as *mut u64) = u64::from(0xE000 + idx);
+            *(c.arg_u64(2).unwrap_or(0) as *mut u64) = if idx == 1 { 0 } else { u64::from(0xE000 + idx) };
             *(c.arg_u64(3).unwrap_or(0) as *mut u64) = 1;
             *(c.arg_u64(4).unwrap_or(0) as *mut u64) = 2;
             let tint = TINT.load(Ordering::Relaxed);
@@ -17614,6 +17688,7 @@ mod tests {
         table.register(rdr2_natives::GET_NUM_COMPONENTS_IN_PED, mock_num_comps);
         table.register(rdr2_natives::GET_SHOP_PED_COMPONENT_AT_INDEX, mock_comp_at_idx);
         table.register(rdr2_natives::GET_SHOP_PED_COMPONENT_CATEGORY, mock_comp_cat);
+        table.register(rdr2_natives::GET_META_PED_COMPONENT_CATEGORY, mock_render_cat);
         table.register(rdr2_natives::GET_META_PED_ASSET_GUID, mock_asset_guid);
         table.register(rdr2_natives::GET_META_PED_ASSET_TINT, mock_asset_tint);
         table.register(rdr2_natives::APPLY_SHOP_ITEM_TO_PED, mock_apply);
@@ -17643,13 +17718,27 @@ mod tests {
         STATE.store(42, Ordering::Relaxed); // Not a member of this component's states.
         assert_eq!(ops.probe_outfit_capture(ped, true), Err("state mismatch"));
         STATE.store(17, Ordering::Relaxed);
-        for count in [0, 2] {
+        for count in [0, 65] {
             VARIANT_COUNT.store(count, Ordering::Relaxed);
-            assert_eq!(ops.probe_outfit_capture(ped, true), Err(if count == 0 { "no variants" } else { "variants" }));
+            assert_eq!(ops.probe_outfit_capture(ped, true), Err(if count == 0 { "state mismatch" } else { "variants" }));
             assert!(!ops.exact_coat_ready(ped, 0x10000));
             assert!(!ops.remove_exact_coat(ped, 0x10000));
         }
+        VARIANT_COUNT.store(2, Ordering::Relaxed);
+        STATE.store(9, Ordering::Relaxed);
+        assert_eq!(ops.probe_outfit_capture(ped, true), Ok(4));
+        VARIANT_COUNT.store(0, Ordering::Relaxed);
+        STATE.store(u32::MAX, Ordering::Relaxed);
+        assert_eq!(ops.probe_outfit_capture(ped, true), Err("state output"));
+        STATE.store(0, Ordering::Relaxed);
+        assert_eq!(ops.probe_outfit_capture(ped, true), Ok(4));
         VARIANT_COUNT.store(1, Ordering::Relaxed);
+        STATE.store(17, Ordering::Relaxed);
+        BAD_SHOP.store(1, Ordering::Relaxed);
+        assert_eq!(ops.probe_outfit_capture(ped, true), Err("missing shop"));
+        BAD_SHOP.store(2, Ordering::Relaxed);
+        assert_eq!(ops.probe_outfit_capture(ped, true), Err("GUID"));
+        BAD_SHOP.store(0, Ordering::Relaxed);
         TINT.store(u32::MAX, Ordering::Relaxed); // Missing output despite BOOL success.
         assert_eq!(ops.probe_outfit_capture(ped, true), Err("tint"));
         TINT.store(3, Ordering::Relaxed);
@@ -17659,7 +17748,8 @@ mod tests {
         assert!(ops.alloc_outfit_snapshot(ped, 1).is_none());
         let mut capture = [Rdr2ComponentSnapshot::default(); 128];
         assert_eq!(ops.stable_outfit(ped, 0x10000, 1, &mut capture), Ok(4));
-        assert!(capture[..4].iter().all(|c| c.wearable_state_hash == 17));
+        assert_eq!(capture[0].kind, ExactComponentKind::Retained);
+        assert!(capture[1..4].iter().all(|c| c.wearable_state_hash == 17));
         assert!(!ops.restore_ped_shop_components(ped, 0x20000, 1, &capture[..4]));
         assert!(CALLS.lock().unwrap().is_empty());
         assert!(ops.restore_ped_shop_components(ped, 0x10000, 1, &capture[..4]));
@@ -17672,14 +17762,14 @@ mod tests {
                 .collect();
             assert_eq!(
                 applied,
-                vec![COMP_BODY_UP, COMP_SHIRT, COMP_COAT, COMP_HAT],
+                vec![COMP_SHIRT, COMP_COAT, COMP_HAT],
                 "restoration must strictly apply components inside-out!"
             );
             let tag_calls = calls
                 .iter()
                 .filter(|(h, _)| *h == rdr2_natives::SET_META_PED_TAG)
                 .count();
-            assert_eq!(tag_calls, 4, "all 4 component tints/GUIDs must be restored via SET_META_PED_TAG");
+            assert_eq!(tag_calls, 3, "retained tags must never be written");
             let var_calls = calls
                 .iter()
                 .filter(|(h, _)| *h == rdr2_natives::UPDATE_PED_VARIATION)
@@ -17715,8 +17805,14 @@ mod tests {
 
         assert_eq!(ops.fitting_clothing_count(ped, owner), None); // Missing lower layer.
         FIT.store(1, Ordering::Relaxed);
+        VARIANT_COUNT.store(0, Ordering::Relaxed);
+        STATE.store(0, Ordering::Relaxed);
         let (_, fitting) = ops.capture_exact_outfit(ped).unwrap();
         assert_eq!(ops.fitting_clothing_count(ped, owner), Some(3));
+        assert_eq!(fitting.count, 8);
+        let coat = single_coat(&fitting).unwrap();
+        assert_eq!(coat.kind, ExactComponentKind::Stateless);
+        assert_eq!((coat.drawable_hash, coat.material_hash, coat.palette_hash), (0xD001, 0, 0));
         CALLS.lock().unwrap().clear();
         assert!(!ops.remove_fitting_clothing(ped, owner, &saved));
         assert!(!ops.remove_fitting_clothing(ped, owner + 1, &fitting));
@@ -17729,6 +17825,7 @@ mod tests {
             let calls = CALLS.lock().unwrap();
             let values = |hash| calls.iter().filter(|(h, _)| *h == hash)
                 .map(|(_, args)| args[1] as u32).collect::<Vec<_>>();
+            assert!(values(rdr2_natives::UPDATE_SHOP_ITEM_WEARABLE_STATE).is_empty());
             assert_eq!(values(rdr2_natives::REMOVE_SHOP_ITEM_FROM_PED_BY_CATEGORY),
                 [rdr2_natives::PED_CATEGORY_HATS, rdr2_natives::PED_CATEGORY_COATS,
                  rdr2_natives::PED_CATEGORY_SHIRTS_FULL]);

@@ -39,9 +39,20 @@ pub enum AnimDictStatus {
     Missing,
 }
 
+/// Only a verified zero-variant item may omit its state during reapplication.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ExactComponentKind {
+    #[default]
+    Stateful,
+    Stateless,
+    /// Rendered tag fingerprint only. Never apply or remove it.
+    Retained,
+}
+
 /// One lossless wardrobe record. An unknown wearable state is never restorable.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ExactComponent {
+    pub kind: ExactComponentKind,
     pub component_hash: u32,
     pub category_hash: u32,
     pub wearable_state_hash: u32,
@@ -54,6 +65,17 @@ pub struct ExactComponent {
     pub tint1: i32,
     pub tint2: i32,
     pub layer_order: u16,
+}
+
+impl ExactComponent {
+    pub fn is_captured(&self) -> bool {
+        let valid = |hash| !matches!(hash, 0 | u32::MAX);
+        valid(self.category_hash) && match self.kind {
+            ExactComponentKind::Stateful => valid(self.component_hash) && valid(self.wearable_state_hash),
+            ExactComponentKind::Stateless => valid(self.component_hash) && self.wearable_state_hash == 0,
+            ExactComponentKind::Retained => self.component_hash == 0 && self.wearable_state_hash == 0,
+        }
+    }
 }
 
 /// Canonical layer order and zeroed unused entries permit exact readback comparisons.
