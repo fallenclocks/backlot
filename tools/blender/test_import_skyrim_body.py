@@ -2,14 +2,16 @@
 
 import struct
 import subprocess
-import tempfile
 import sys
+import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import backlot_body_kit as kit  # noqa: E402
 import import_skyrim_body as imp  # noqa: E402
+import skyrim_picker as picker  # noqa: E402
 
 
 IDENTITY = (1, 0, 0, 0, 1, 0, 0, 0, 1)
@@ -149,7 +151,50 @@ class TestSkyrimBody(unittest.TestCase):
         self.assert_vector(mesh["vertices"][0]["pos"], (-.05, -.10, .95))
         self.assert_vector(mesh["morphs"][0][1][0][1], (-.02, -.01, .03))
         # Inverse skin and external parent rotate in opposite directions.
-        self.assertAlmostEqual(report["max_xp32_pivot_error_mm"], 200.)
+        self.assertAlmostEqual(report["max_source_pivot_error_mm"], 200.)
+        self.assertAlmostEqual(report["max_xp32_pivot_error_mm"], 200., places=4)
+
+    def test_finger_fit_moves_geometry_and_morph_with_joint(self):
+        # A displaced finger has a new local offset, rotation and scale. Its parent
+        # (the other weighted joint) remains fixed, so scaling all points cannot pass.
+        for side in "LR":
+            with self.subTest(side=side):
+                finger = f"NPC {side} Finger12 [{side}F12]".encode()
+                source = nif(thigh=finger)
+                skeleton = nif(thigh=finger, skeleton_only=True).replace(
+                    pack("3f9ff", -10, 0, -2, *IDENTITY, 1),
+                    pack("3f9ff", -7, 2, -1, *QUARTER_TURN, .75))
+                opts = dict(tri=trip(), morph_map={"TestSlider": CHANNEL})
+                raw, report = imp.convert(source, skeleton=skeleton, **opts)
+                mesh = kit.decode_bmesh_bytes(raw)
+                bone = f"SKEL_{side}_Finger12"
+                self.assertEqual(report["fitted_hand_bones"], [bone])
+                self.assertAlmostEqual(report["max_source_pivot_error_mm"], 10 * 14 ** .5)
+                self.assertLess(report["max_xp32_pivot_error_mm"], .001)
+                index = kit.RAGE9_BIPED_V1_EXTENDED_BONE_IDS[bone]
+                self.assert_vector(dict(mesh["bones"])[index][12:15], (-.07, .02, -.94))
+                # (-10,5,95) relative to (-10,0,93) becomes (-10.75,2,95.5).
+                self.assert_vector(mesh["vertices"][0]["pos"], (.105625, -.0275, .95375))
+                self.assert_vector(mesh["morphs"][0][1][0][1], (.01375, .000625, .024375))
+                original, before = imp.convert(source, skeleton=skeleton, fit_hands=False, **opts)
+                self.assertEqual(original, imp.convert(source, **opts)[0])
+                self.assertGreater(before["max_xp32_pivot_error_mm"], 37.)
+                self.assertEqual(mesh["indices"], kit.decode_bmesh_bytes(original)["indices"])
+
+    def test_wrist_scale_and_mixed_normal(self):
+        import numpy as np
+        name = b"NPC L Hand [LHnd]"
+        skeleton = nif(thigh=name, skeleton_only=True).replace(
+            pack("3f9ff", -10, 0, -2, *IDENTITY, 1),
+            pack("3f9ff", -10, 0, -2, *QUARTER_TURN, .5))
+        source = nif(thigh=name).replace(bytes([128, 128, 255, 128]), bytes([255, 128, 255, 128]))
+        raw, _ = imp.convert(source, skeleton=skeleton)
+        vertex = kit.decode_bmesh_bytes(raw)["vertices"][0]
+        linear = .25 * np.eye(3) + .375 * np.array(QUARTER_TURN).reshape(3, 3)
+        normal = np.linalg.solve(linear.T, [1, 1 / 255, 1]) * [-1, -1, 1]
+        self.assert_vector(vertex["normal"], normal / np.linalg.norm(normal))
+        self.assert_vector(vertex["bone_weights"], (.75, .25, 0, 0))
+        self.assert_vector(vertex["pos"], (.11875, -.0125, .9425))
 
     def test_collapse_is_explicit_and_merges_slots(self):
         data = nif(thigh=b"NPC L Butt")
@@ -214,6 +259,59 @@ class TestSkyrimBody(unittest.TestCase):
                 imp.convert(nif(), osd=bad, morph_map=mapping)
         with self.assertRaises(ValueError):
             imp.convert(nif(), tri=trip(), osd=data)
+
+    def test_hand_guard_repairs_fold_and_keeps_uv_seam(self):
+        import numpy as np
+        src = np.array([[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 1., 0.], [3., 0., 0.]])
+        raw = src.copy()
+        raw[2:4, 1] = -.05
+        linear = np.repeat(np.eye(3)[None], len(src), axis=0)
+        faces = np.array([[0, 1, 2]])
+        fitted, moved, count = imp.guard_hand_faces(src, raw, linear, faces)
+        self.assertEqual(count, 1)
+        self.assertTrue(moved[3])
+        self.assert_vector(fitted[2], fitted[3])
+        self.assert_vector(fitted[4], src[4])
+        a, b, c = fitted[:3]
+        self.assertGreater(np.cross(b - a, c - a)[2], 0.)
+        with self.assertRaises(ValueError):
+            imp.guard_hand_faces(src, np.zeros_like(src), linear, faces)
+
+    def test_guard_accepts_uniform_rotation_and_scale(self):
+        import numpy as np
+        src = np.array([[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]])
+        rotation = np.diag([.2, -.2, -.2])
+        target = src @ rotation.T + 1
+        result, moved, count = imp.guard_hand_faces(
+            src, target, np.repeat(rotation[None], 3, axis=0), np.array([[0, 1, 2]]))
+        self.assertEqual(count, 0)
+        self.assertFalse(moved.any())
+        np.testing.assert_array_equal(result, target)
+
+    def test_picker_reads_only_selected_member_and_saves_new_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            path = folder / "local.zip"
+            body = "base/character assets/femalebody_0.nif"
+            rig = "skeleton_female.nif"
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr("unrelated.nif", b"bad")
+                archive.writestr("program.exe", b"ignored")
+                archive.writestr(body, nif())
+                archive.writestr(rig, nif(skeleton_only=True))
+            self.assertEqual(picker.members(path)[0], body)
+            self.assertEqual(picker.members(path, skeleton=True), [rig])
+            raw, report = imp.convert(picker.read_member(path, body),
+                                      skeleton=picker.read_member(path, rig))
+            self.assertIn("Maximum pivot gap", picker.summary(report))
+            self.assertEqual(list(folder.iterdir()), [path])
+            dest = folder / "result.bmesh"
+            picker.save_mesh(dest, raw)
+            with self.assertRaises(FileExistsError):
+                picker.save_mesh(dest, b"changed")
+            with self.assertRaises(ValueError):
+                picker.save_mesh(path, raw)
+            self.assertEqual(dest.read_bytes(), raw)
 
     def test_invalid_input(self):
         for label, data in [

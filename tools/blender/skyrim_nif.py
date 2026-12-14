@@ -133,7 +133,7 @@ class Nif:
                 world[j] = matrix
             require(name not in result, f"ambiguous skeleton bone {name}")
             require(np.isfinite(world[i]).all(), "non-finite skeleton bind")
-            result[name] = world[i][:3, 3]
+            result[name] = world[i]
         return result
 
     def mesh(self, shape):
@@ -164,17 +164,16 @@ class Nif:
         to_world = np.linalg.inv(transform(r, skin=True))
         require(r.read() == count, "inconsistent skin bone count")
         has_weights = r.read("B")
-        pivots = {}
+        binds = {}
         for bone in bones:
-            bind = to_world @ np.linalg.inv(transform(r, skin=True))
-            pivots[bone] = bind[:3, 3]
+            binds[bone] = to_world @ np.linalg.inv(transform(r, skin=True))
             r.take(16)  # bound
             n = r.read("H")
             if has_weights:
                 r.take(6 * n)  # redundant NiSkinData weights
         r.done()
         geometry = read_partitions(self.block(partition, "NiSkinPartition"), descriptor, count)
-        return name, to_world, pivots, geometry
+        return name, to_world, binds, geometry
 
 
 def read_partitions(r, descriptor, bone_count):

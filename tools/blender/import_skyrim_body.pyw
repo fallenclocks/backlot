@@ -1,0 +1,168 @@
+"""Double-click on Windows, or run with Python 3.11+ and NumPy installed."""
+
+from pathlib import Path
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+import zipfile
+
+try:
+    from import_skyrim_body import convert
+    from skyrim_nif import Nif, require
+    from skyrim_picker import members, read_member, save_mesh, summary
+except ModuleNotFoundError as error:
+    if __name__ == "__main__":
+        messagebox.showerror("Backlot", f"{error}\nSee tools/blender/skyrim-body.md for setup.")
+    raise
+
+
+class Picker:
+    def __init__(self, root):
+        self.root = root
+        root.title("Backlot  /  Skyrim body import")
+        root.minsize(740, 540)
+        root.columnconfigure(0, weight=1)
+        panel = ttk.Frame(root, padding=24)
+        panel.grid(sticky="nsew")
+        panel.columnconfigure(1, weight=1)
+        ttk.Label(panel, text="Import a Skyrim SE mesh", font=("Segoe UI", 16, "bold")).grid(
+            row=0, columnspan=3, sticky="w")
+        ttk.Label(panel, text="Choose local files or archives. Export one shape with skin weights. "
+                  "Use the CLI for morphs.").grid(row=1, columnspan=3, sticky="w", pady=(4, 16))
+        self.paths = [None, None]
+        self.items = [[], []]
+        self.boxes = []
+        self.mesh = None
+        self.output = None
+        self.status = tk.StringVar(value="Choose a body, hands or feet to start.")
+        for i, title in enumerate(("Mesh", "Skeleton")):
+            row = 2 + 2 * i
+            ttk.Button(panel, text="Choose " + title.lower() + "…", command=lambda i=i: self.browse(i)
+                       ).grid(row=row, column=0, sticky="ew", padx=(0, 10))
+            box = ttk.Combobox(panel, state="readonly", width=66)
+            box.grid(row=row, column=1, sticky="ew")
+            box.bind("<<ComboboxSelected>>", lambda event, i=i: self.run(lambda: self.select(i)))
+            self.boxes.append(box)
+            label = ttk.Label(panel, text="Optional for meshes with a pelvis" if i else "NIF, ZIP, RAR or 7z",
+                              foreground="#526171", wraplength=590)
+            label.grid(row=row + 1, column=1, columnspan=2, sticky="w", pady=(2, 10))
+            if i:
+                self.rig_label = label
+            else:
+                self.mesh_label = label
+        ttk.Button(panel, text="Clear", command=self.clear_rig).grid(row=4, column=2, padx=(6, 0))
+        ttk.Label(panel, text="Shape").grid(row=6, column=0, sticky="w")
+        self.shape = ttk.Combobox(panel, state="readonly")
+        self.shape.grid(row=6, column=1, sticky="ew")
+        self.shape.bind("<<ComboboxSelected>>", lambda event: self.invalidate())
+        self.collapse, self.drop, self.fit = tk.BooleanVar(), tk.BooleanVar(), tk.BooleanVar(value=True)
+        for i, (flag, text) in enumerate((
+            (self.fit, "Fit hands and fingers to the selected skeleton"),
+            (self.collapse, "Merge known helper weights into primary bones (loses helper motion)"),
+            (self.drop, "Remove zero-area faces and keep original vertex numbers"),
+        )):
+            ttk.Checkbutton(panel, text=text, variable=flag, command=self.invalidate).grid(
+                row=7 + i, columnspan=3, sticky="w", pady=(9 if not i else 2, 0))
+        ttk.Separator(panel).grid(row=10, columnspan=3, sticky="ew", pady=14)
+        ttk.Label(panel, textvariable=self.status, wraplength=660, justify="left").grid(
+            row=11, columnspan=3, sticky="nw")
+        panel.rowconfigure(11, minsize=110)
+        actions = ttk.Frame(panel)
+        actions.grid(row=12, columnspan=3, sticky="e", pady=(10, 0))
+        ttk.Button(actions, text="Check import", command=lambda: self.run(self.preview)).pack(side="left")
+        self.save = ttk.Button(actions, text="Save mesh…", state="disabled", command=lambda: self.run(self.export))
+        self.save.pack(side="left", padx=(10, 0))
+
+    def run(self, action):
+        self.root.configure(cursor="watch")
+        self.root.update_idletasks()
+        try:
+            action()
+        except FileExistsError:
+            self.status.set("That file already exists. Choose another filename to keep both meshes.")
+        except (ValueError, OSError, OverflowError, RuntimeError, zipfile.BadZipFile) as error:
+            text = str(error)
+            if "use --collapse" in text:
+                text = "This mesh uses helper bones. Enable “Merge known helper weights” and check again."
+            elif "zero-area faces" in text:
+                text = text.split(" (")[0] + ". Enable “Remove zero-area faces” to omit them."
+            elif "positive pelvis height" in text:
+                text = "This part needs a skeleton to set its scale. Choose the XP32 skeleton or archive."
+            elif "unmapped weighted bones" in text:
+                text = "Unsupported weighted bones. " + text.split(": ", 1)[-1]
+            self.status.set(text[:300])
+        finally:
+            self.root.configure(cursor="")
+
+    def invalidate(self):
+        self.output = None
+        self.save.configure(state="disabled")
+        self.status.set("Check the import to review geometry, joint alignment and any data loss.")
+
+    def browse(self, i):
+        path = filedialog.askopenfilename(parent=self.root, title="Select skeleton" if i else "Select mesh",
+                                          filetypes=[("NIF or archive", "*.nif *.zip *.7z *.rar")])
+        if path:
+            self.run(lambda: self.load(i, Path(path)))
+
+    def load(self, i, path):
+        self.invalidate()
+        names = members(path, skeleton=bool(i))
+        self.paths[i], self.items[i] = path, names
+        self.boxes[i].configure(values=[f"{Path(name).name}   /   {Path(name).parent}" for name in names])
+        self.boxes[i].current(0)
+        self.select(i)
+
+    def select(self, i):
+        self.invalidate()
+        index = self.boxes[i].current()
+        require(index >= 0, "Select a file from the archive.")
+        name = self.items[i][index]
+        label = self.rig_label if i else self.mesh_label
+        label.configure(text=f"{self.paths[i].name}  ·  {name}" if len(self.items[i]) > 1 else name)
+        if not i:
+            self.mesh = None
+            self.shape.set("")
+            self.shape.configure(values=())
+            data = read_member(self.paths[0], name)
+            shapes = [s for _, s in Nif(data).objects("BSTriShape")]
+            require(shapes, "No Skyrim SE BSTriShape found. Select another mesh.")
+            self.mesh = data
+            self.shape.configure(values=shapes)
+            self.shape.current(0)
+
+    def clear_rig(self):
+        self.paths[1], self.items[1] = None, []
+        self.boxes[1].set("")
+        self.boxes[1].configure(values=())
+        self.rig_label.configure(text="Optional for meshes with a pelvis")
+        self.invalidate()
+
+    def preview(self):
+        self.invalidate()
+        require(self.mesh is not None, "Choose a skinned mesh first.")
+        skeleton = None
+        if self.paths[1]:
+            index = self.boxes[1].current()
+            require(index >= 0, "Select a skeleton from the archive.")
+            skeleton = read_member(self.paths[1], self.items[1][index])
+        data, report = convert(self.mesh, shape=self.shape.get(), skeleton=skeleton,
+                               collapse=self.collapse.get(), drop_degenerate=self.drop.get(),
+                               fit_hands=self.fit.get())
+        self.status.set(summary(report))
+        self.output = data
+        self.save.configure(state="normal")
+
+    def export(self):
+        name = Path(self.items[0][self.boxes[0].current()]).stem
+        path = filedialog.asksaveasfilename(parent=self.root, title="Save a new mesh", defaultextension=".bmesh",
+                                            filetypes=[("Backlot mesh", "*.bmesh")], initialfile=name + ".bmesh",
+                                            confirmoverwrite=False)
+        if path:
+            save_mesh(Path(path), self.output)
+            self.status.set(f"Saved {path}")
+
+
+if __name__ == "__main__":
+    window = tk.Tk()
+    Picker(window)
+    window.mainloop()

@@ -48,7 +48,11 @@ for side in "LR":
         HELPERS[f"NPC {side}{suffix}"] = "SKEL_Pelvis"
 
 
-def bind_palette(pivots, used, skeleton, scale, collapse):
+HAND_BONES = {name for name, target in BONES.items()
+              if target.endswith("_Hand") or "_Finger" in target}
+
+
+def bind_palette(binds, used, skeleton, scale, collapse, fit_hands):
     mapping = dict(BONES)
     if collapse:
         mapping.update(HELPERS)
@@ -63,26 +67,92 @@ def bind_palette(pivots, used, skeleton, scale, collapse):
     if skeleton is not None:
         external = Nif(skeleton).skeleton(wanted | {PELVIS})
         require(wanted <= external.keys(), f"missing XP32 bones: {sorted(wanted - external.keys())}")
-    # The mesh's inverse binds remain authoritative, even with an external rig.
-    rest = {**external, **pivots}
+    rest = {**external, **binds}
+    corrections = {}
+    if fit_hands:
+        for source in used & HAND_BONES & external.keys():
+            # Carry the vertex from mesh rest through the local joint into target rest.
+            corrections[source] = external[source] @ np.linalg.inv(binds[source])
+            rest[source] = external[source]
     if scale is None:
-        require(PELVIS in rest and rest[PELVIS][2] > 0,
+        require(PELVIS in rest and rest[PELVIS][2, 3] > 0,
                 "need a positive pelvis height, --skeleton or --meters-per-unit")
-        scale = .95 / rest[PELVIS][2]
+        scale = .95 / rest[PELVIS][2, 3]
     require(np.isfinite(scale) and np.finfo(np.float32).tiny <= scale <= np.finfo(np.float32).max,
             "invalid meters per unit")
-    palette, errors = [], {}
+    palette, errors, reference = [], {}, {}
     for target in targets:
         source = primary[target]
         require(source in rest, f"no bind pivot for {source}")
-        pivot = scale * (AXES @ rest[source])
+        pivot = scale * (AXES @ rest[source][:3, 3])
         palette.append((ids[target], kit._translation_inv_bind_col_major(pivot)))
-        if source in external and source in pivots:
-            errors[target] = float(np.linalg.norm(external[source] - pivots[source]) * scale)
-    return mapping, targets, palette, float(scale), errors
+        if source in external and source in binds:
+            reference[target] = scale * (AXES @ external[source][:3, 3])
+            gap = external[source][:3, 3] - binds[source][:3, 3]
+            errors[target] = float(np.linalg.norm(gap) * scale)
+    return mapping, targets, palette, float(scale), errors, reference, corrections
 
 
-def surface(pos, faces, normals, drop_degenerate):
+def fit_vertices(bones, indices, weights, corrections, pos, normals):
+    # Blend the per-joint bind changes before collapsing helper weights. Unaffected
+    # joints contribute identity, including forearms at a mixed wrist seam.
+    table = np.repeat(np.eye(4)[None, :3], len(bones), axis=0)
+    for source, change in corrections.items():
+        table[bones.index(source)] = change[:3]
+    # Zero-weight padding can contain arbitrary indices in SSE.
+    slots = np.where(weights > 0, indices, 0)
+    affine = np.einsum("vk,vkij->vij", weights, table[slots])
+    linear = affine[:, :, :3]
+    require(np.isfinite(affine).all() and (np.linalg.det(linear) > 1e-10).all(),
+            "singular or reflected hand bind correction")
+    fitted = np.einsum("vij,vj->vi", linear, pos) + affine[:, :, 3]
+    if normals is not None:
+        normals = np.einsum("vji,vj->vi", np.linalg.inv(linear), normals)
+    return fitted, normals, linear
+
+
+def guard_hand_faces(source, fitted, linear, faces):
+    """Limit folds caused by different bind corrections at adjacent vertices.
+
+    Compare signed area to the face transformed with constant (mean) weights,
+    so ordinary hand rotation and uniform scale never trigger the guard.
+    """
+    mean = (linear[faces[:, 0]] + linear[faces[:, 1]] + linear[faces[:, 2]]) / 3
+    a, b, c = source[faces].transpose(1, 0, 2)
+    ref = np.cross(np.einsum("fij,fj->fi", mean, b - a),
+                   np.einsum("fij,fj->fi", mean, c - a))
+    area = np.linalg.norm(ref, axis=1)
+    direction = ref / np.maximum(area[:, None], 1e-20)
+    moved = np.zeros(len(source), dtype=bool)
+    adjusted = fitted.copy()
+    # Project only faces below 8% of reference area toward 12%. The margin
+    # lets neighboring constraints settle without changing weights or topology.
+    for iteration in range(65):
+        a, b, c = adjusted[faces].transpose(1, 0, 2)
+        signed = np.sum(np.cross(b - a, c - a) * direction, axis=1)
+        bad = signed < .08 * area
+        if not iteration:
+            initial = int(bad.sum())
+        if not bad.any():
+            return adjusted, moved, initial
+        require(iteration < 64, "hand fitting could not preserve face orientation")
+        if not iteration:
+            # UV seam duplicates receive the same displacement.
+            group = np.unique(source, axis=0, return_inverse=True)[1].ravel()
+        corners = faces[bad]
+        points = adjusted[corners]
+        gradient = np.cross(points[:, [1, 2, 0]] - points[:, [2, 0, 1]], direction[bad, None])
+        denom = np.sum(gradient ** 2, axis=(1, 2))
+        require((denom > 0).all(), "collapsed hand face")
+        step = (.12 * area[bad] - signed[bad]) / denom
+        delta = np.zeros_like(source)
+        np.add.at(delta, group[corners], gradient * step[:, None, None])
+        count = np.bincount(group[corners].ravel(), minlength=len(source))
+        adjusted += (delta / np.maximum(1, count[:, None]))[group]
+        moved |= count[group] > 0
+
+
+def surface(pos, faces, normals, drop_degenerate, subset=None):
     a, b, c = pos[faces].transpose(1, 0, 2)
     cross = np.cross(b - a, c - a)
     keep = np.any(cross != 0, axis=1)
@@ -97,26 +167,42 @@ def surface(pos, faces, normals, drop_degenerate):
         for corner in range(3):
             np.add.at(normals, faces[:, corner], cross)
     lengths = np.linalg.norm(normals, axis=1)
-    require((lengths > 0).all(), "undefined vertex normal")
-    return faces, normals / lengths[:, None], dropped
+    checked = lengths if subset is None else lengths[subset]
+    require((checked > 0).all(), "undefined vertex normal")
+    return faces, normals / np.where(lengths > 0, lengths, 1.)[:, None], dropped
 
 
 def convert(nif_bytes, shape=None, meters_per_unit=None, skeleton=None, tri=None,
-            morph_map=None, collapse=False, drop_degenerate=False, osd=None):
-    name, world, pivots, geo = Nif(nif_bytes).mesh(shape)
+            morph_map=None, collapse=False, drop_degenerate=False, osd=None, fit_hands=True):
+    name, world, binds, geo = Nif(nif_bytes).mesh(shape)
     pos, uv, normals, weights, indices, faces = geo
-    bones = list(pivots)
+    bones = list(binds)
     used = {bones[i] for i in np.unique(indices[weights > 0])}
-    mapping, targets, palette, scale, errors = bind_palette(
-        pivots, used, skeleton, meters_per_unit, collapse)
-    linear = scale * AXES @ world[:3, :3]
-    pos = pos @ linear.T + scale * (AXES @ world[:3, 3])
+    mapping, targets, palette, scale, errors, reference, corrections = bind_palette(
+        binds, used, skeleton, meters_per_unit, collapse, fit_hands)
+    weights /= weights.sum(axis=1)[:, None]
+    pos = pos @ world[:3, :3].T + world[:3, 3]
+    if normals is not None:
+        normals = normals @ world[:3, :3].T
+    hand_linear = None
+    guarded_faces = 0
+    adjustment_mm = 0.
+    if corrections:
+        fitted, normals, hand_linear = fit_vertices(bones, indices, weights, corrections, pos, normals)
+        pos, moved, guarded_faces = guard_hand_faces(pos, fitted, hand_linear, faces)
+        if guarded_faces:
+            adjustment_mm = float(np.linalg.norm(pos - fitted, axis=1).max() * scale * 1000)
+            if normals is not None:
+                # Refresh the local normal field where the surface changed.
+                changed = np.unique(faces[moved[faces].any(axis=1)])
+                _, geometric, _ = surface(pos, faces, None, drop_degenerate, changed)
+                normals[changed] = geometric[changed]
+    pos = pos @ AXES.T * scale
     normal_source = "area weighted" if normals is None else "packed"
-    faces, normals, dropped = surface(pos, faces, None if normals is None else normals @ linear.T,
+    faces, normals, dropped = surface(pos, faces, None if normals is None else normals @ AXES.T,
                                       drop_degenerate)
 
     lookup = {target: i for i, target in enumerate(targets)}
-    weights /= weights.sum(axis=1)[:, None]
     vertices = []
     projected = np.zeros(len(pos))
     for i, point in enumerate(pos):
@@ -147,18 +233,31 @@ def convert(nif_bytes, shape=None, meters_per_unit=None, skeleton=None, tri=None
         sliders, selected = reader(data, name, len(pos), morph_map)
         for key, (ids, offsets) in selected.items():
             # Position offsets have no authored normal corrections.
-            deltas = [(int(i), d, (0., 0., 0.)) for i, d in zip(ids, offsets @ linear.T)]
+            vectors = offsets @ world[:3, :3].T
+            if hand_linear is not None:
+                vectors = np.einsum("vij,vj->vi", hand_linear[ids], vectors)
+            vectors = vectors @ AXES.T * scale
+            deltas = [(int(i), d, (0., 0., 0.)) for i, d in zip(ids, vectors)]
             morphs.append((morph_map[key], deltas))
 
     raw = kit.export_bmesh_bytes(palette, vertices, faces.ravel(), morphs)
     require(len(raw) <= MAX_BYTES, "output exceeds .bmesh limit")
     decoded = kit.decode_bmesh_bytes(raw)
+    # Measure what the reader actually sees, including f32 quantization.
+    exported = {bone_id: -np.array(matrix[12:15]) for bone_id, matrix in decoded["bones"]}
+    canonical = kit.RAGE9_BIPED_V1_EXTENDED_BONE_IDS
+    residual = {k: float(np.linalg.norm(exported[canonical[k]] - point))
+                for k, point in reference.items()}
     report = {
         "status": "offline-only", "shape": name, "meters_per_unit": scale,
         "vertices": decoded["vertex_count"], "triangles": decoded["index_count"] // 3,
         "dropped_faces": dropped, "unused_vertices": len(pos) - len(np.unique(faces)),
-        "max_xp32_pivot_error_mm": max(errors.values()) * 1000 if errors else None,
-        "normals": normal_source, "palette": targets, "xp32_pivot_error_m": errors,
+        "hand_faces_guarded": guarded_faces, "max_hand_adjustment_mm": adjustment_mm,
+        "fitted_hand_bones": sorted(BONES[k] for k in corrections),
+        "source_pivot_error_m": errors,
+        "max_source_pivot_error_mm": max(errors.values()) * 1000 if errors else None,
+        "max_xp32_pivot_error_mm": max(residual.values()) * 1000 if residual else None,
+        "normals": normal_source, "palette": targets, "xp32_pivot_error_m": residual,
         "collapsed_bones": {k: mapping[k] for k in sorted(used & HELPERS.keys())},
         "vertices_with_collapsed_weights": int(np.count_nonzero(projected)),
         "mean_collapsed_weight": float(projected.mean()),
@@ -183,7 +282,8 @@ def main():
     parser.add_argument("nif", type=Path)
     parser.add_argument("--out", type=Path, help="create a new .bmesh (default: report only)")
     parser.add_argument("--shape", help="exact BSTriShape name, required if ambiguous")
-    parser.add_argument("--skeleton", type=Path, help="XP32 NIF for bind comparison")
+    parser.add_argument("--skeleton", type=Path, help="fit hands and compare pivots against a skeleton NIF")
+    parser.add_argument("--keep-source-hands", action="store_true", help="compare without fitting hands")
     parser.add_argument("--meters-per-unit", type=float, help="default: scale pelvis to 0.95 m")
     parser.add_argument("--collapse", action="store_true", help="merge known helpers into main bones")
     parser.add_argument("--drop-degenerate", action="store_true",
@@ -199,7 +299,7 @@ def main():
         raw, report = convert(
             read_file(args.nif), shape=args.shape, meters_per_unit=args.meters_per_unit,
             skeleton=read_file(args.skeleton), tri=read_file(args.tri), osd=read_file(args.osd),
-            morph_map=mapping, collapse=args.collapse, drop_degenerate=args.drop_degenerate,
+            morph_map=mapping, collapse=args.collapse, drop_degenerate=args.drop_degenerate, fit_hands=not args.keep_source_hands,
         )
         output = json.dumps(report, indent=2, allow_nan=False)
         if args.out:
