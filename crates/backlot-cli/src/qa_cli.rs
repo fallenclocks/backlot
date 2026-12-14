@@ -819,7 +819,21 @@ fn evaluate_with_options(root: &Value, options: &QaOptions<'_>) -> DiagnosticRep
     let path = options.path.display().to_string();
     if options.strict {
         if let Err(message) = strict::validate(root) {
-            return error_report("E1212", message, Some(path));
+            let mut report = error_report("E1212", message, Some(path));
+            if let Some(check) = strict::rejected_window_geometry(root) {
+                let (code, severity, message) = match check {
+                    Ok(()) => ("I1214", Severity::Info, "Recorded fixed boxes clear over the supplied samples only. Full replay failed.".into()),
+                    Err(reason) if reason != report.diagnostics[0].message => (
+                        "E1214", Severity::Error, format!("Fixed-box replay: {reason}"),
+                    ),
+                    Err(_) => return report,
+                };
+                report.push(Diagnostic {
+                    code: code.into(), severity, message, path: None,
+                    field: Some("geometry".into()), hint: None,
+                });
+            }
+            return report;
         }
     } else if options.scenario && root["scenario"].as_str() != Some(strict::SCENE) {
         return error_report(

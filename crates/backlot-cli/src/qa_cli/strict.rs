@@ -130,6 +130,15 @@ fn active_bone_count(sample: &Value) -> Option<u64> {
         .filter(|&n| n == bones.len() as u64)
 }
 
+/// A rejected capture can still expose a separate fixed-box failure. Never
+/// use this partial check as a substitute for full-window validation.
+pub(super) fn rejected_window_geometry(root: &Value) -> Option<Result<(), String>> {
+    if root["scenario"] != SCENE || root["evidence_version"] != 2 || !root["geometry"].is_object() {
+        return None;
+    }
+    Some(replay::validate(root, root["probe_samples"].as_array()?))
+}
+
 pub(super) fn validate(root: &Value) -> Result<(), String> {
     if let Some(error) = root.get("collection_error") {
         return Err(format!("Incomplete collection: {error}"));

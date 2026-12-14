@@ -187,6 +187,8 @@ pub struct IslandActorSolution {
     /// Winning right-arm solve (wrist clamped, absolute forearm twist in degrees).
     /// A solver diagnostic, before engine blending and expression evaluation.
     pub solved_right_arm: Option<(bool, f32)>,
+    /// Left then right, only if all three links of the chain were emitted.
+    pub arms: [Option<backlot_bridge::pose_capture::ArmDiagnostic>; 2],
     /// Diagnostic maximum tip error across solved arms/legs (mm).
     pub max_tip_error_mm: f32,
 }
@@ -385,7 +387,7 @@ struct SolvedRig {
     /// whenever Stage-1 `PRE_EXPR_IK` solves a hand carrying a non-zero prop lever-arm so
     /// attached props track `SKEL_*_Hand` to `0.000°` instead of drifting with native idle socket roll.
     zero_prop_hand_socket: [f32; 2],
-    solved_right_arm: Option<(bool, f32)>,
+    arms: [Option<backlot_bridge::pose_capture::ArmDiagnostic>; 2],
     torso: TorsoEllipsoid,
     /// Clean open-loop `(sp2_loc, sp3_loc, sp2_off, sp3_off)` to persist into
     /// [`IslandTemporalCache::prev_spine_locals`] for the next tick: the live measurement while
@@ -542,7 +544,7 @@ impl SolvedRig {
             touched: [false; RIG_BONE_COUNT],
             bone_weight: [0.0; RIG_BONE_COUNT],
             zero_prop_hand_socket: [0.0; 2],
-            solved_right_arm: None,
+            arms: [None; 2],
             torso: TorsoEllipsoid {
                 actor: input.actor.handle,
                 p0: pelvis_pos,
@@ -877,13 +879,25 @@ fn decompose_swing_twist(q: Quat, twist_axis: Vec3) -> (Quat, f32) {
     (q_swing, twist_rad)
 }
 
+#[derive(Clone, Copy)]
+struct WristExcess {
+    twist: f32,
+    swing: f32,
+}
+
+impl WristExcess {
+    fn total(self) -> f32 {
+        self.twist + self.swing
+    }
+}
+
 /// Project a local wrist quaternion (`SKEL_*_Hand` relative to `SKEL_*_Forearm`) into anatomical
 /// human wrist & pronation/supination bounds. Forearm pronation/supination (`q_twist` around `X`)
 /// happens upstream of the radiocarpal joint, so anatomical wrist flexion/extension (`±65°` around
 /// `Y`) and radial/ulnar deviation (`±38°` around `Z`) are decomposed in the pronated wrist frame
 /// (`q_loc = q_twist * q_swing_hand`). Returns `(clamped_local, twist_rad, swing_rad, excess_rad)`.
 #[inline]
-fn clamp_hand_local_rot(q_loc: Quat, is_left: bool) -> (Quat, f32, f32, f32) {
+fn clamp_hand_local_rot(q_loc: Quat, is_left: bool) -> (Quat, f32, f32, WristExcess) {
     let mut qn = q_loc.normalize();
     if qn.w < 0.0 {
         qn = -qn;
@@ -955,7 +969,7 @@ fn clamp_hand_local_rot(q_loc: Quat, is_left: bool) -> (Quat, f32, f32, f32) {
         q_final,
         twist_effort,
         clamped_sw_ang,
-        twist_excess + swing_excess,
+        WristExcess { twist: twist_excess, swing: swing_excess },
     )
 }
 
@@ -1217,9 +1231,9 @@ fn solve_arm_pre_expression(
     // `.yed` pronation/supination (`SKEL_*_Hand.rx`, `±85°`) and anatomical wrist flexion (`±68°`),
     // gracefully yielding to corridor soft-cone tolerance when `target_ax` is steep instead of
     // inverting the elbow above the shoulder.
-    let compute_hand_rot = |f_rot: Quat| -> (Quat, f32, f32, f32, f32) {
+    let compute_hand_rot = |f_rot: Quat| -> (Quat, f32, f32, WristExcess, f32) {
         let eval_hand_candidate =
-            |cand_world: Quat, desired_ax: Option<Vec3>| -> (f32, Quat, f32, f32, f32, f32) {
+            |cand_world: Quat, desired_ax: Option<Vec3>| -> (f32, Quat, f32, f32, WristExcess, f32) {
                 let h_blended = if ori_w >= 0.999 {
                     cand_world
                 } else {
@@ -1244,7 +1258,7 @@ fn solve_arm_pre_expression(
                     hand_temp_w * d * d
                 });
                 let cost = 22.0 * axis_err * axis_err
-                    + 2.5 * excess_rad * excess_rad
+                    + 2.5 * excess_rad.total() * excess_rad.total()
                     + 1.6 * swing_rad * swing_rad
                     + 0.25 * twist_rad * twist_rad
                     + 0.90 * base_diff * base_diff
@@ -1446,7 +1460,7 @@ fn solve_arm_pre_expression(
                     + 0.20 * twist_rad * twist_rad
                     + 20.0 * axis_err * axis_err
                     + 70.0 * axis_excess * axis_excess
-                    + 2.5 * clamp_excess * clamp_excess;
+                    + 2.5 * clamp_excess.total() * clamp_excess.total();
                 let comfort_cost = 0.85 * psi_rad * psi_rad;
                 let temp_cost = prev_pole
                     .map_or(0.0, |pp| pole_temp_w * (1.0 - pole.dot(pp).clamp(-1.0, 1.0)));
@@ -1519,7 +1533,8 @@ fn solve_arm_pre_expression(
                 }
             }
             // Keep the clamp paired with the pose through lever-arm refinement.
-            (best.1, best.2, best.3, best.4, best.5, best.6, best.7)
+            (best.1, best.2, best.3, best.4, best.5, best.6, best.7,
+                (to_wrist.length() - dist).abs() * 1000.0)
         };
 
     // Fixed-point lever-arm convergence (damped up to 6 micro-steps) so `source_offset_local`
@@ -1560,7 +1575,7 @@ fn solve_arm_pre_expression(
         }
     }
 
-    let (u_solved, _, f_solved, _, h_solved, best_pole, clamp_excess) = solved;
+    let (u_solved, _, f_solved, _, h_solved, best_pole, clamp_excess, reach_excess_mm) = solved;
     cache.prev_arm_poles.insert((rig.actor, is_left), best_pole);
     cache
         .prev_arm_hand_rots
@@ -1591,8 +1606,7 @@ fn solve_arm_pre_expression(
     let tip_pos = rig.pos[hi] + rig.rot[hi] * source_offset_local;
     let tip_err_mm = (tip_pos - target_world).length() * 1000.0;
     let twist_deg = forearm_twist_rad.abs().to_degrees();
-    if !is_left {
-        rig.solved_right_arm = (pos_w > 1e-4
+    rig.arms[usize::from(!is_left)] = (pos_w > 1e-4
             && pos_weight.is_finite()
             && ori_weight.is_finite()
             && source_rot_local.is_normalized()
@@ -1603,9 +1617,18 @@ fn solve_arm_pre_expression(
             && h_solved.is_normalized()
             && tip_err_mm.is_finite()
             && twist_deg.is_finite()
-            && clamp_excess.is_finite())
-            .then_some((clamp_excess > 0.0, twist_deg));
-    }
+            && reach_excess_mm.is_finite()
+            && clamp_excess.total().is_finite())
+        .then_some(backlot_bridge::pose_capture::ArmDiagnostic {
+            position_weight: pos_w,
+            reach_excess_mm,
+            target_world_m: target_world.to_array(),
+            solved_world_m: tip_pos.to_array(),
+            source_offset_local_m: source_offset_local.to_array(),
+            twist_excess_deg: clamp_excess.twist.to_degrees(),
+            swing_excess_deg: clamp_excess.swing.to_degrees(),
+            elbow_twist_deg: twist_deg,
+        });
     (twist_deg, tip_err_mm)
 }
 
@@ -2007,11 +2030,16 @@ pub fn solve_scene_island_with_pelvis(
             }
         }
         if !overrides.is_empty() {
-            let solved_right_arm = rig.solved_right_arm.filter(|_| {
-                [RigBone::RUpperArm, RigBone::RForearm, RigBone::RHand]
-                    .iter()
-                    .all(|bone| solved_set.contains(&bone.canonical_id()))
-            });
+            let mut arms = rig.arms;
+            for (arm, chain) in arms.iter_mut().zip([
+                [RigBone::LUpperArm, RigBone::LForearm, RigBone::LHand],
+                [RigBone::RUpperArm, RigBone::RForearm, RigBone::RHand],
+            ]) {
+                if !chain.iter().all(|b| solved_set.contains(&b.canonical_id())) {
+                    *arm = None;
+                }
+            }
+            let solved_right_arm = arms[1].map(|a| (a.wrist_clamped(), a.elbow_twist_deg));
             cache.prev_solved_bones.insert(rig.actor, solved_set);
             solutions.push(IslandActorSolution {
                 actor: rig.actor,
@@ -2019,6 +2047,7 @@ pub fn solve_scene_island_with_pelvis(
                 solved_limbs_mask: solved_masks[idx],
                 max_forearm_twist_deg: max_twists[idx],
                 solved_right_arm,
+                arms,
                 max_tip_error_mm: max_errs[idx],
             });
         }
@@ -2901,6 +2930,19 @@ mod tests {
     }
 
     #[test]
+    fn wrist_limits_identify_twist_and_swing_independently() {
+        for left in [false, true] {
+            let twist = Quat::from_rotation_x(1.0);
+            let swing = Quat::from_rotation_y(1.4);
+            for (q, tw, sw) in [(Quat::IDENTITY, false, false), (twist, true, false),
+                (swing, false, true), (twist * swing, true, true)] {
+                let (_, _, _, excess) = clamp_hand_local_rot(q, left);
+                assert_eq!((excess.twist > 0.0, excess.swing > 0.0), (tw, sw));
+            }
+        }
+    }
+
+    #[test]
     fn hand_twist_clamp_is_continuous_through_the_half_turn_for_both_hands() {
         // The allowed pronation/supination range is asymmetric (right `[-25, +155]` deg, left
         // mirrored), so a desired twist just past +/-180 deg is still nearest to the supination
@@ -2927,6 +2969,7 @@ mod tests {
                     let desired = (k as f32 * 0.5).to_radians();
                     let q_in = (Quat::from_axis_angle(axis, desired) * swing).normalize();
                     let (q_out, _, _, excess) = clamp_hand_local_rot(q_in, is_left);
+                    let excess = excess.total();
                     if circ_dist(desired, antipode) < 1.0f32.to_radians() {
                         prev = None;
                         continue;

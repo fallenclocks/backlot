@@ -31,6 +31,8 @@ pub struct AuditCliOptions {
     pub canonical_pelvis: bool,
     /// Preview hand clearance on the blended Stage-1 pose offline.
     pub blend_clearance: bool,
+    pub contact_trace: bool,
+    pub fps: u32,
 }
 
 /// Result of running a pack audit programmatically (packs loaded, audit report, and diagnostics).
@@ -42,7 +44,7 @@ pub struct AuditExecution {
     pub exported_sheets: Vec<PathBuf>,
 }
 
-const AUDIT_USAGE: &str = "usage: backlot-cli audit <pack_or_dir> [--scene <id>] [--matrix fast|full] [--profile auto|standoff|strike|grapple|hug|seated|prone] [--out-report <file.json>] [--render-sheet <dir>] [--stage1-ik [--canonical-pelvis] [--blend-clearance]] [--format human|json]";
+const AUDIT_USAGE: &str = "usage: backlot-cli audit <pack_or_dir> [--scene <id>] [--matrix fast|full] [--profile auto|standoff|strike|grapple|hug|seated|prone] [--out-report <file.json> [--contact-trace]] [--fps 30|60|120] [--render-sheet <dir>] [--stage1-ik [--canonical-pelvis] [--blend-clearance]] [--format human|json]";
 
 fn parse_matrix_mode(raw: &str) -> Option<AuditMatrixMode> {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -75,6 +77,8 @@ fn parse_audit_args(args: &[String]) -> Result<AuditCliOptions, Box<Diagnostic>>
     let mut stage1_ik_layer = false;
     let mut canonical_pelvis = false;
     let mut blend_clearance = false;
+    let mut contact_trace = false;
+    let mut fps = None;
     let flag_error = |flag: &str, message: &str| {
         Box::new(Diagnostic {
             code: "E0002".into(),
@@ -120,7 +124,14 @@ fn parse_audit_args(args: &[String]) -> Result<AuditCliOptions, Box<Diagnostic>>
                 *enabled = true;
                 i += 1;
             }
-            "--scene" | "--matrix" | "--profile" | "--out-report" | "--render-sheet"
+            "--contact-trace" => {
+                if contact_trace {
+                    return Err(flag_error(arg, "duplicate --contact-trace"));
+                }
+                contact_trace = true;
+                i += 1;
+            }
+            "--fps" | "--scene" | "--matrix" | "--profile" | "--out-report" | "--render-sheet"
             | "--format" => {
                 let Some(val) = args.get(i + 1) else {
                     return Err(Box::new(Diagnostic {
@@ -133,6 +144,12 @@ fn parse_audit_args(args: &[String]) -> Result<AuditCliOptions, Box<Diagnostic>>
                     }));
                 };
                 match arg {
+                    "--fps" => {
+                        if fps.is_some() || !matches!(val.as_str(), "30" | "60" | "120") {
+                            return Err(flag_error(arg, "provide one simulation rate of 30, 60 or 120 Hz"));
+                        }
+                        fps = val.parse().ok();
+                    }
                     "--scene" => scene = Some(val.clone()),
                     "--matrix" => {
                         matrix = parse_matrix_mode(val).ok_or_else(|| {
@@ -224,7 +241,12 @@ fn parse_audit_args(args: &[String]) -> Result<AuditCliOptions, Box<Diagnostic>>
         }));
     };
 
+    if contact_trace && out_report.is_none() {
+        return Err(flag_error("--contact-trace", "contact traces require --out-report"));
+    }
     Ok(AuditCliOptions {
+        contact_trace,
+        fps: fps.unwrap_or(60),
         target,
         scene,
         matrix,
@@ -778,6 +800,9 @@ pub fn execute_audit(options: &AuditCliOptions) -> AuditExecution {
 
     let mut config = AuditConfig {
         mode: options.matrix,
+        contact_trace: options.contact_trace,
+        fps: options.fps,
+        max_ticks: options.fps as u64 * 10,
         profile: options.profile,
         stage1_ik_layer: options.stage1_ik_layer,
         canonical_pelvis: options.canonical_pelvis,
@@ -2379,6 +2404,8 @@ mod tests {
         let sheets_dir = tmp_dir.join("sheets");
 
         let opts = AuditCliOptions {
+            fps: 60,
+            contact_trace: false,
             target: pack_dir,
             scene: None,
             matrix: AuditMatrixMode::Fast,
@@ -2530,6 +2557,8 @@ duration_sec = 0.6
         .unwrap();
 
         let clean_exec = execute_audit(&AuditCliOptions {
+            fps: 60,
+            contact_trace: false,
             target: clean_dir,
             scene: None,
             matrix: AuditMatrixMode::Fast,
@@ -2616,6 +2645,8 @@ contact_anchor = { source_role = "initiator", target_role = "target", kind = "pe
         fs::write(bad_dir.join("custom_clips/bad.bclip"), bad_clip.to_bytes()).unwrap();
 
         let bad_exec = execute_audit(&AuditCliOptions {
+            fps: 60,
+            contact_trace: false,
             target: bad_dir,
             scene: None,
             matrix: AuditMatrixMode::Fast,
@@ -2675,6 +2706,7 @@ contact_anchor = { source_role = "initiator", target_role = "target", kind = "pe
             blend_clearance: false,
         };
         let pair = AuditPairResult {
+            contact_trace: None,
             initiator_build: "5'0\" Skinny".into(),
             target_build: "5'11\" Heavy".into(),
             passed: false,
@@ -2775,6 +2807,8 @@ duration_sec = 0.5
         .unwrap();
 
         let exec = execute_audit(&AuditCliOptions {
+            fps: 60,
+            contact_trace: false,
             target: tmp.clone(),
             scene: None,
             matrix: AuditMatrixMode::Fast,

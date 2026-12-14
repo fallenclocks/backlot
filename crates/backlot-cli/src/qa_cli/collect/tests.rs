@@ -99,6 +99,7 @@ fn recording() -> Recording {
                     entry_contact: true,
                 }),
                 arm: Some(ArmSolve {
+                    diagnostic: None,
                     tick,
                     wrist_clamped: false,
                     elbow_twist_deg: 0.0,
@@ -512,4 +513,20 @@ fn collector_saves_real_wire_pages_replays_output_and_preserves_prior_file() {
     fs::remove_file(plan).unwrap();
     fs::remove_file(out).unwrap();
     fs::remove_dir(root).unwrap();
+}
+
+#[test]
+fn incomplete_window_still_reports_independent_geometry_failures() {
+    let mut root = check(&recording(), true);
+    root["collection_error"] = serde_json::json!("incomplete approach");
+    let options = QaOptions { path: Path::new("test.json"), scenario: true, strict: true };
+    let result = evaluate_with_options(&root, &options);
+    assert!(!result.ok);
+    assert_eq!(result.diagnostics[1].code, "I1214");
+    root["probe_samples"].as_array_mut().unwrap().remove(2);
+    let result = evaluate_with_options(&root, &options);
+    assert!(!result.ok);
+    assert_eq!(result.diagnostics[0].code, "E1212");
+    assert_eq!(result.diagnostics[1].code, "E1214");
+    assert!(result.diagnostics[1].message.contains("consecutive"));
 }
