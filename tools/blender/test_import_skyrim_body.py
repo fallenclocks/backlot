@@ -1,0 +1,244 @@
+"""In-memory SSE skin and BodySlide fixtures. No Blender installation or game files required."""
+
+import struct
+import subprocess
+import tempfile
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import backlot_body_kit as kit  # noqa: E402
+import import_skyrim_body as imp  # noqa: E402
+
+
+IDENTITY = (1, 0, 0, 0, 1, 0, 0, 0, 1)
+QUARTER_TURN = (0, -1, 0, 1, 0, 0, 0, 0, 1)
+DESC = 0x5B0007065040A
+THIGH = b"NPC L Thigh [LThg]"
+CHANNEL = kit.MORPH_CHANNELS[0]
+
+
+def pack(fmt, *args):
+    return struct.pack("<" + fmt, *args)
+
+
+def sized(data, fmt="I"):
+    return pack(fmt, len(data)) + data
+
+
+def av_object(name, translation):
+    return pack("iIiI3f9ffi", name, 0, -1, 14, *translation, *IDENTITY, 1, -1)
+
+
+def node(name, translation, children=()):
+    return (av_object(name, translation) + pack("I", len(children))
+            + b"".join(pack("i", i) for i in children) + pack("I", 0))
+
+
+def skin_transform(translation, rotation=IDENTITY):
+    return pack("9f3ff", *rotation, *translation, 1)
+
+
+def partition(last_index, bone_index, x, compact, weights):
+    positions = [(x, 5, 95), (10, 5, 95), (0, 15, 95)]
+    desc = 0x4300050000408 if compact else DESC
+    shading = b"" if compact else bytes([128, 128, 255, 128, 255, 128, 128, 128])
+    verts = b"".join(pack("4f2e", *pos, 0, .25, .5) + shading
+                     + pack("4e4B", *weights, 0, bone_index, 0, 0) for pos in positions)
+    # One partition, two palette bones, four slots per vertex.
+    data = pack("IIIQ", 1, len(verts), 32 if compact else 40, desc) + verts
+    data += pack("5H2H", 3, 1, 2, 0, 4, 0, 1)
+    data += pack("B3H", 1, 0, 1, 2)
+    data += pack("B", 1) + pack("4f", .25, .75, 0, 0) * 3
+    data += pack("B3H", 1, 0, 1, 2)
+    data += pack("B", 1) + pack("4B", 0, 1, 0, 0) * 3
+    return data + pack("BBQ3H", 0, 0, desc, 0, 1, last_index)
+
+
+def nif(*, thigh=THIGH, last_index=2, bone_index=1, x=-10, stream=100, skeleton_only=False,
+        detached=False, rotated=False, compact=False, weights=(.25, .75, 0, 0)):
+    names = [b"Scene Root", b"NPC Pelvis [Pelv]", thigh, b"Body"]
+    blocks = [
+        (b"NiNode", node(0, (0, 0, 0), (1,) if skeleton_only else (1, 3))),
+        (b"NiNode", node(1, (0, 0, 95), () if detached else (2,))),
+        (b"NiNode", node(2, (-10, 0, -2))),
+    ]
+    if rotated:
+        # Rotate the pelvis and its child around Z, leaving the scene root fixed.
+        blocks[1] = (b"NiNode", blocks[1][1].replace(pack("9f", *IDENTITY), pack("9f", *QUARTER_TURN)))
+    if not skeleton_only:
+        shape = av_object(3, (0, 0, 0))
+        shape += pack("4f3iQHHII", 0, 10, 95, 20, 4, -1, -1,
+                      0x4300050000408 if compact else DESC, 0, 0, 0, 0)
+        skin = skin_transform((0, 0, 0), QUARTER_TURN if rotated else IDENTITY) + pack("IB", 2, 0)
+        for translation in [(0, 0, -95), (10, 0, -93)]:
+            skin += skin_transform(translation) + pack("4fH", 0, 0, 0, 30, 0)
+        blocks.extend([
+            (b"BSTriShape", shape),
+            (b"NiSkinInstance", pack("iiiIii", 5, 6, 0, 2, 1, 2)),
+            (b"NiSkinData", skin),
+            (b"NiSkinPartition", partition(last_index, bone_index, x, compact, weights)),
+        ])
+
+    types = list(dict.fromkeys(t for t, _ in blocks))
+    header = b"Gamebryo File Format, Version 20.2.0.7\n"
+    header += pack("IBIII", 0x14020007, 1, 12, len(blocks), stream)
+    header += b"\x01\x00" * 3  # author and two export strings
+    header += pack("H", len(types)) + b"".join(sized(t) for t in types)
+    header += b"".join(pack("H", types.index(t)) for t, _ in blocks)
+    header += b"".join(pack("I", len(data)) for _, data in blocks)
+    header += pack("II", len(names), max(map(len, names)))
+    header += b"".join(sized(name) for name in names) + pack("I", 0)
+    return header + b"".join(data for _, data in blocks) + pack("Ii", 1, 0)
+
+
+def trip(vertex=1, delta=(-4, 8, 12)):
+    return (b"PIRT" + pack("H", 1) + sized(b"Body", "B")
+            + pack("H", 1) + sized(b"TestSlider", "B")
+            + pack("fHH3hH", .25, 1, vertex, *delta, 0))
+
+
+class TestSkyrimBody(unittest.TestCase):
+    def decode(self, **options):
+        raw, report = imp.convert(nif(), **options)
+        self.assertIsInstance(report, dict)
+        return kit.decode_bmesh_bytes(raw)
+
+    def assert_vector(self, actual, expected):
+        self.assertEqual(len(actual), len(expected))
+        for a, b in zip(actual, expected):
+            self.assertAlmostEqual(a, b, places=6)
+
+    def test_rest_pose_and_palette(self):
+        mesh = self.decode()
+        self.assertEqual(mesh["indices"], [0, 1, 2])
+        self.assertEqual(mesh["vertex_count"], 3)
+        vertex = mesh["vertices"][0]
+        self.assert_vector(vertex["pos"], (.10, -.05, .95))
+        self.assert_vector(vertex["uv"], (.25, .5))
+        self.assert_vector(vertex["bone_weights"], (.75, .25, 0, 0))
+        pelvis = kit.RAGE9_BIPED_V1_BONE_IDS["SKEL_Pelvis"]
+        left = kit.RAGE9_BIPED_V1_BONE_IDS["SKEL_L_Thigh"]
+        self.assertEqual([mesh["bones"][i][0] for i in vertex["bone_ids"][:2]], [left, pelvis])
+        for bone, pivot in [(pelvis, (0, 0, .95)), (left, (.10, 0, .93))]:
+            inv = dict(mesh["bones"])[bone]
+            self.assert_vector(inv[:12], (1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0))
+            self.assert_vector(inv[12:], (*(-p for p in pivot), 1))
+
+    def test_explicit_units(self):
+        mesh = self.decode(shape="Body", meters_per_unit=.012)
+        self.assert_vector(mesh["vertices"][0]["pos"], (.12, -.06, 1.14))
+        self.assertAlmostEqual(dict(mesh["bones"])[11816][14], -1.14, places=6)
+
+    def test_matching_external_skeleton(self):
+        mesh = self.decode(skeleton=nif(skeleton_only=True))
+        self.assert_vector(mesh["vertices"][0]["pos"], (.10, -.05, .95))
+
+    def test_sparse_slider(self):
+        mesh = self.decode(tri=trip(), morph_map={"TestSlider": CHANNEL})
+        deltas = dict(mesh["morphs"])[CHANNEL]
+        self.assertEqual([v for v, _, _ in deltas], [1])
+        self.assert_vector(deltas[0][1], (.01, -.02, .03))
+        self.assert_vector(mesh["vertices"][1]["pos"], (-.10, -.05, .95))
+
+    def test_rotated_skin_and_external_parent(self):
+        raw, report = imp.convert(nif(rotated=True), skeleton=nif(skeleton_only=True, rotated=True),
+                                  tri=trip(), morph_map={"TestSlider": CHANNEL})
+        mesh = kit.decode_bmesh_bytes(raw)
+        self.assert_vector(mesh["vertices"][0]["pos"], (-.05, -.10, .95))
+        self.assert_vector(mesh["morphs"][0][1][0][1], (-.02, -.01, .03))
+        # Inverse skin and external parent rotate in opposite directions.
+        self.assertAlmostEqual(report["max_xp32_pivot_error_mm"], 200.)
+
+    def test_collapse_is_explicit_and_merges_slots(self):
+        data = nif(thigh=b"NPC L Butt")
+        with self.assertRaises(ValueError):
+            imp.convert(data)
+        raw, report = imp.convert(data, collapse=True)
+        mesh = kit.decode_bmesh_bytes(raw)
+        self.assertEqual(mesh["bone_count"], 1)
+        self.assert_vector(mesh["vertices"][0]["bone_weights"], (1, 0, 0, 0))
+        self.assertAlmostEqual(report["mean_collapsed_weight"], .75)
+        with self.assertRaises(ValueError):
+            imp.convert(nif(thigh=b"unknown"), collapse=True)
+
+    def test_report_does_not_infer_morphs(self):
+        raw, report = imp.convert(nif(), tri=trip())
+        self.assertEqual(report["position_sliders"], ["TestSlider"])
+        self.assertEqual(report["missing_channels"], list(kit.MORPH_CHANNELS))
+        self.assertFalse(kit.decode_bmesh_bytes(raw)["morphs"])
+
+    def test_cli_never_overwrites(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "source.nif"
+            output = Path(tmp) / "result.bmesh"
+            source.write_bytes(nif())
+            command = [sys.executable, "-B", imp.__file__, str(source), "--out", str(output)]
+            subprocess.run(command, check=True, capture_output=True)
+            self.assertEqual(output.read_bytes(), imp.convert(nif())[0])
+            output.write_bytes(b"existing")
+            self.assertNotEqual(subprocess.run(command, capture_output=True).returncode, 0)
+            self.assertEqual(output.read_bytes(), b"existing")
+            self.assertEqual(source.read_bytes(), nif())
+
+    def test_compact_vertices_and_weight_normalization(self):
+        raw, report = imp.convert(nif(compact=True, weights=(.125, .375, 0, 0)))
+        self.assertEqual(report["normals"], "area weighted")
+        for vertex in kit.decode_bmesh_bytes(raw)["vertices"]:
+            self.assert_vector(vertex["normal"], (0, 0, 1))
+            self.assert_vector(vertex["bone_weights"], (.75, .25, 0, 0))
+
+    def test_drop_preserves_indices_and_requires_some_surface(self):
+        import numpy as np
+        pos = np.array([[0., 0., 0.], [0., 0., 0.], [0., 1., 0.], [1., 0., 0.]])
+        faces = np.array([[0, 1, 2], [1, 2, 3]])
+        normals = np.tile([0., 0., -1.], (4, 1))
+        valid, _, count = imp.surface(pos, faces, normals, True)
+        self.assertEqual(valid.tolist(), [[1, 2, 3]])
+        self.assertEqual(count, 1)
+        with self.assertRaises(ValueError):
+            imp.convert(nif(x=10), drop_degenerate=True)
+
+    def test_osd_position_dataset(self):
+        header = b"\0DSO" + pack("II", 1, 1) + sized(b"BodyTest", "B")
+        mapping = {"BodyTest": CHANNEL}
+        data = header + pack("HH3f", 1, 2, 1, 2, 3)
+        mesh = self.decode(osd=data, morph_map=mapping)
+        index, offset, _ = dict(mesh["morphs"])[CHANNEL][0]
+        self.assertEqual(index, 2)
+        self.assert_vector(offset, (-.01, -.02, .03))
+        for bad in [data[:-1], data.replace(b"Body", b"Head"), header + pack("HH3f", 1, 3, 1, 2, 3),
+                    header + pack("HH3f", 1, 0, float("nan"), 0, 0)]:
+            with self.assertRaises(ValueError):
+                imp.convert(nif(), osd=bad, morph_map=mapping)
+        with self.assertRaises(ValueError):
+            imp.convert(nif(), tri=trip(), osd=data)
+
+    def test_invalid_input(self):
+        for label, data in [
+            ("negative", nif(weights=(-.25, 1, 0, 0))), ("unweighted", nif(weights=(0, 0, 0, 0))),
+            ("bad magic", b"invalid"), ("truncated partition", nif()[:-12]),
+            ("unsupported stream", nif(stream=83)), ("unknown bone", nif(thigh=b"Unmapped")),
+            ("degenerate", nif(last_index=1)), ("coincident", nif(x=10)),
+            ("triangle bounds", nif(last_index=3)), ("bone bounds", nif(bone_index=2)),
+            ("nonfinite position", nif(x=float("nan"))),
+        ]:
+            with self.subTest(label=label), self.assertRaises(ValueError):
+                imp.convert(data)
+
+    def test_invalid_options(self):
+        for opts in [
+            dict(shape="Missing"), dict(meters_per_unit=-1), dict(meters_per_unit=float("nan")),
+            dict(skeleton=nif(skeleton_only=True, detached=True)),
+            dict(tri=trip(delta=(0, 0, 0)), morph_map={"TestSlider": CHANNEL}),
+            dict(skeleton=b"broken"), dict(tri=trip(3), morph_map={"TestSlider": CHANNEL}),
+            dict(tri=trip()[:-6], morph_map={"TestSlider": CHANNEL}),
+            dict(tri=trip(), morph_map={"TestSlider": "UnknownChannel"}),
+        ]:
+            with self.subTest(opts=opts), self.assertRaises(ValueError):
+                imp.convert(nif(), **opts)
+
+
+if __name__ == "__main__":
+    unittest.main()
