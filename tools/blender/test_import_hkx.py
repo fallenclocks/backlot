@@ -95,6 +95,37 @@ class ImportTest(unittest.TestCase):
         self.assertEqual(report["duration_ms"], 10000)
         np.testing.assert_allclose(centers["11816"][[0, -1]], [[-.2, -.3, .95], [-.3, -.3, .95]])
 
+    def test_affine_centers_keep_articulated_rotations(self):
+        sk, anim = fixture()
+        anim.tracks[anim.bone_names.index("com")].scales[1] = [2, .5, 1]
+        with self.assertRaisesRegex(ValueError, "nonuniform"):
+            hkx.convert(sk, anim)
+        blob, report, centers = hkx.convert(sk, anim, bake_affine=True, basis="backlot")
+        self.assertTrue(report["bake_affine"])
+        self.assertEqual(report["max_anisotropy"], 4.)
+        # Spine and helper add 15 cm along X before the rotated clavicle
+        # offset. Stretch in COM axes, then turn 90 degrees at the root.
+        angle = np.deg2rad(40)
+        expected = [.30 - .025 * np.sin(angle), .30 + 2 * (.15 + .05 * np.cos(angle)), 1.25]
+        name = "SKEL_L_Clavicle"
+        np.testing.assert_allclose(centers[str(hkx.IDS[name])][1], expected)
+        np.testing.assert_allclose(samples(blob, name)[1].magnitude(), 0, atol=1e-4)
+        self.assertLess(report["joint_mm"], 1.)
+
+    def test_affine_guards(self):
+        with self.assertRaisesRegex(ValueError, "reference mode"):
+            hkx.convert(*fixture(), mode="rotations", bake_affine=True)
+        for value in (-1, 0, 1e-6, 10):
+            sk, anim = fixture()
+            anim.tracks[0].scales[1] = [1, 1, value]
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                hkx.convert(sk, anim, bake_affine=True)
+        sk, anim = fixture()
+        for name in ("root", "com"):
+            sk.reference_pose[sk.bones.index(name)].scale = [.0001, 1, 1]
+        with self.assertRaisesRegex(ValueError, "world transform"):
+            hkx.convert(sk, anim, bake_affine=True)
+
     def test_rotations_transport_only(self):
         sk, anim = fixture()
         anim.tracks[0].scales = [[-1, 2, 1]] * 2

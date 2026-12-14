@@ -161,10 +161,11 @@ def interpolate(t, q, s, count):
     return linear(t), Slerp(old, q)(new), linear(s)
 
 
-def world(sk, order, frames, count, allow_scale_loss):
+def world(sk, order, frames, count, allow_scale_loss, bake_affine):
     """Compose local TRS through all helpers, retaining full affine translations."""
     result = {}
     nonunit = negative = 0
+    max_anisotropy = 1.
     for i, track in order.items():
         ref = sk.reference_pose[i]
         name = sk.bones[i]
@@ -174,8 +175,11 @@ def world(sk, order, frames, count, allow_scale_loss):
         negative += int(np.any(motion[2] < 0))
         if not allow_scale_loss:
             for scale in (rest[2], motion[2]):
-                require(np.min(scale) > 1e-6 and np.max(np.ptp(scale, axis=-1)) < 1e-4,
+                require(np.min(scale) > 1e-6
+                        and (bake_affine or np.max(np.ptp(scale, axis=-1)) < 1e-4),
                         f"nonuniform, negative or singular scale on {name}")
+                ratio = scale.max(axis=-1) / scale.min(axis=-1)
+                max_anisotropy = max(max_anisotropy, float(ratio.max()))
         pair = []
         for k, (t, q, s) in enumerate((rest, interpolate(*motion, count))):
             matrix = q.as_matrix() * s[..., None, :]
@@ -188,9 +192,15 @@ def world(sk, order, frames, count, allow_scale_loss):
             require(np.isfinite(t).all() and np.max(np.abs(t)) < 10000
                     and np.isfinite(matrix).all() and np.max(np.linalg.norm(matrix, axis=-2)) < 10,
                     f"extreme world transform on {name}")
+            if bake_affine:
+                # Check principal stretches even when shear hides collapse or
+                # excessive expansion from the individual column lengths.
+                stretches = np.linalg.svd(matrix, compute_uv=False)
+                require(stretches.min() > 1e-6 and stretches.max() < 10,
+                        f"singular or extreme world transform on {name}")
             pair.append((t, q, matrix))
         result[i] = pair
-    return result, nonunit, negative
+    return result, nonunit, negative, None if allow_scale_loss else max_anisotropy
 
 
 def readback(blob, clip, expected, centers):
@@ -238,15 +248,18 @@ def readback(blob, clip, expected, centers):
 
 
 def convert(skeleton, animation, *, mode="reference", fps=None, mapping=None,
-            basis="skyrim", meters_per_unit=None, allow_scale_loss=False, blender_suffixes=False):
+            basis="skyrim", meters_per_unit=None, allow_scale_loss=False, blender_suffixes=False,
+            bake_affine=False):
     """Convert decoded named tracks and return clip bytes, report and source centers."""
     require(mode in ("reference", "rotations"), "unknown mode")
     require(mode == "rotations" or not allow_scale_loss, "scale loss requires rotations mode")
+    require(mode == "reference" or not bake_affine, "affine baking requires reference mode")
     require(basis in ("skyrim", "backlot"), "unknown basis")
     mapping = SKYRIM if mapping is None else mapping
     rate, count = clock(animation, fps)
     bones, order = binding(skeleton, animation, mapping, blender_suffixes)
-    poses, nonunit, negative = world(skeleton, order, animation.num_frames, count, allow_scale_loss)
+    poses, nonunit, negative, max_anisotropy = world(
+        skeleton, order, animation.num_frames, count, allow_scale_loss, bake_affine)
     axes = Rotation.from_quat([0, 0, 1, 0]) if basis == "skyrim" else Rotation.identity()
     rest_pelvis = poses[bones[mapping[PELVIS]]][0][0]
     require(rest_pelvis[2] > 0, "expected positive bind pelvis height")
@@ -301,6 +314,7 @@ def convert(skeleton, animation, *, mode="reference", fps=None, mapping=None,
                   basis=basis, meters_per_unit=unit, source_pelvis_height_mm=height,
                   initial_pelvis_offset_m=positions[PELVIS][0].tolist(), blender_suffixes=blender_suffixes,
                   nonunit_scales=nonunit, negative_scales=negative, allow_scale_loss=allow_scale_loss,
+                  bake_affine=bake_affine, max_anisotropy=max_anisotropy,
                   clip_sha256=hashlib.sha256(blob).hexdigest(), **metrics)
     return blob, report, centers
 
@@ -354,6 +368,8 @@ def main():
     parser.add_argument("--meters-per-unit", type=float, help="default normalizes bind pelvis to 950 mm")
     parser.add_argument("--fps", type=int, help="explicitly resample to this integer rate")
     parser.add_argument("--blender-suffixes", action="store_true", help="resolve NPC .L and .R track labels")
+    parser.add_argument("--bake-affine", action="store_true",
+                        help="bake positive nonuniform scale into reference joint positions only")
     parser.add_argument("--allow-scale-loss", action="store_true", help="allow lossy scale in rotations mode")
     args = parser.parse_args()
     try:
