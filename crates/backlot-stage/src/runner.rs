@@ -1973,7 +1973,9 @@ fn approach_plant(
         ((speed - FOOT_LOCK_ENTER_VXY_MPS) / (FOOT_LOCK_EXIT_VXY_MPS - FOOT_LOCK_ENTER_VXY_MPS))
             .clamp(0.0, 1.0),
     );
-    let tau = FOOT_LOCK_TAU_LOCK_SEC.min(remaining * 0.5);
+    // Keep the regular response through peak blend velocity. Shortening it
+    // too early forces the foot to catch up during that peak at coarse steps.
+    let tau = FOOT_LOCK_TAU_LOCK_SEC.min(remaining);
     // Never carry more than half the previous correction into this frame.
     let carry = 0.5 * rate * (-dt / tau).exp();
     [current[0] - xy.x * carry, current[1] - xy.y * carry, current[2]]
