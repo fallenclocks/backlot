@@ -38,11 +38,21 @@ struct Playing {
     original_clock: Option<(bool, f32)>,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Pair {
+    #[default]
+    Automatic,
+    Reselect,
+    Selected([bodies::Target; 2]),
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Preview {
     scene: Option<(InternedId, u64)>,
     cast: [Option<Member>; 2],
     playing: Option<Playing>,
+    // Explicit Bodies selection remains pinned across scene cycling and role swaps.
+    body_pair: Pair,
 }
 
 // Support only contracts we can validate from a snapshot. Never bypass a
@@ -163,13 +173,62 @@ impl<B: GameBridge> RuntimeHost<B> {
             });
         if let Some((&id, scene)) = choice {
             self.preview.scene = Some((id, snap.generation));
-            self.preview.cast = [None; 2];
-            self.cycle_role(0, scene);
-            self.cycle_role(1, scene);
+            if self.preview.body_pair == Pair::Automatic {
+                self.preview.cast = [None; 2];
+                self.cycle_role(0, scene);
+                self.cycle_role(1, scene);
+            }
         } else {
             self.preview.scene = None;
             self.preview.cast = [None; 2];
         }
+    }
+
+    pub(super) fn invalidate_body_pair(&mut self) {
+        if self.preview.body_pair != Pair::Automatic {
+            self.preview.body_pair = Pair::Reselect;
+            self.preview.cast = [None; 2];
+        }
+    }
+
+    pub(super) fn select_body_pair(&mut self) -> Result<(), &'static str> {
+        self.reconcile_preview();
+        if self.preview.playing.is_some() {
+            return Err("Cancel the active preview first");
+        }
+        // Suppress automatic casting even if this request fails. A subsequent
+        // Play must never silently substitute a different actor.
+        self.preview.body_pair = Pair::Reselect;
+        self.preview.cast = [None; 2];
+        let pair = self
+            .body_pair()
+            .ok_or("Select an available nearby NPC first")?;
+        if self.preview.scene.is_none() {
+            self.select_scene(false);
+        }
+        if self.preview.scene.is_none() {
+            return Err("Load an open-ground pair scene");
+        }
+        self.preview.body_pair = Pair::Selected(pair);
+        self.preview.cast = pair.map(|target| {
+            self.main_snapshot
+                .actors
+                .iter()
+                .find(|a| target.matches(a))
+                .map(Member::from)
+        });
+        if let Some(index) = self
+            .menu_host
+            .tabs()
+            .iter()
+            .position(|t| t.id_hash == hash_canonical_str(TAB))
+        {
+            self.ui_ctrl.drawer.clear_search();
+            self.ui_ctrl.drawer.selected_tab = index;
+            self.ui_ctrl.drawer.selected_item = 0;
+            self.ui_ctrl.drawer.scroll_offset = 0;
+        }
+        Ok(())
     }
 
     fn play_preview(&mut self) -> Result<SceneInstanceId, &'static str> {
@@ -187,6 +246,11 @@ impl<B: GameBridge> RuntimeHost<B> {
             .get(&hash)
             .filter(|s| generation == snap.generation && supported(s))
             .ok_or("Packs changed. Select the scene again")?;
+        match self.preview.body_pair {
+            Pair::Automatic => {}
+            Pair::Selected(pair) if self.body_pair() == Some(pair) => {}
+            _ => return Err("Reselect the pair in Bodies"),
+        }
         let a = self.member(0).ok_or("Reselect initiator")?;
         let b = self.member(1).ok_or("Reselect target")?;
         if a.handle.raw == b.handle.raw
@@ -332,7 +396,10 @@ impl<B: GameBridge> RuntimeHost<B> {
             self.select_scene(false);
         }
         let snap = self.manifests.current();
-        if self.preview.cast == [None; 2] && self.preview_instance().is_none() {
+        if self.preview.body_pair == Pair::Automatic
+            && self.preview.cast == [None; 2]
+            && self.preview_instance().is_none()
+        {
             if let Some(scene) = self
                 .preview
                 .scene
@@ -417,6 +484,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                     .filter(|(_, g)| *g == snap.generation)
                     .and_then(|(h, _)| snap.scenes.get(&h))
                 {
+                    self.preview.body_pair = Pair::Automatic;
                     self.cycle_role(i - 1, scene);
                 } else {
                     self.push_toast_warning("Preview", "Select a scene first");
