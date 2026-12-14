@@ -530,3 +530,29 @@ fn incomplete_window_still_reports_independent_geometry_failures() {
     assert_eq!(result.diagnostics[1].code, "E1214");
     assert!(result.diagnostics[1].message.contains("consecutive"));
 }
+
+#[test]
+fn batches_live_reads_and_drains_stopped_pages_without_delay() {
+    let mut r = recording();
+    let budget = Duration::from_secs(30);
+    r.plan.max_ticks = 512;
+    let page = r.page.as_mut().unwrap();
+    page.stopped = None;
+    assert_eq!(r.read_delay(budget), Duration::from_secs(1));
+    assert_eq!(
+        r.read_delay(Duration::from_millis(8)),
+        Duration::from_millis(4)
+    );
+    r.page.as_mut().unwrap().latest_seq = 510;
+    assert_eq!(r.read_delay(budget), Duration::from_millis(32));
+    for stop in [
+        CaptureStop::Limit,
+        CaptureStop::Safety,
+        CaptureStop::Requested,
+    ] {
+        r.page.as_mut().unwrap().stopped = Some(stop);
+        assert_eq!(r.read_delay(budget), Duration::ZERO);
+    }
+    r.page = None;
+    assert_eq!(r.read_delay(budget), Duration::ZERO);
+}
