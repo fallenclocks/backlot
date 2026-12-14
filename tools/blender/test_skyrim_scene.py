@@ -50,18 +50,33 @@ class SceneTests(unittest.TestCase):
 
     def test_manifest_and_order(self):
         self.files[PREFIX.replace("BillyysHuman", "Other") + "0.hkx"] = b"wrong"
+        self.source["tags"] = ["adult", "source_tag"]
+        self.source["name"] = "../source_tag"
         result = self.build()
         self.assertEqual([(b"\0", "F"), (b"\1", "M")], [a[:2] for a in self.calls])
         self.assertNotIn("bake_affine", self.calls[0][2])
         self.assertEqual(scene.list_scenes(self.archive, "take_1")[0]["speed"], 1)
         pack = Path(result["pack"])
-        spec = tomllib.loads((pack / "manifest.toml").read_text())["scenes"][0]
+        raw = (pack / "manifest.toml").read_text()
+        self.assertNotIn("source_tag", raw)
+        manifest = tomllib.loads(raw)
+        spec = manifest["scenes"][0]
+        self.assertEqual(manifest["pack"]["content_rating"], "sfw")
+        self.assertEqual(spec["content_rating"], "sfw")
+        mask = manifest["bone_masks"]["shared_origin_full_body"]
+        self.assertEqual(mask["bones"], ["SKEL_ROOT"])
+        self.assertTrue(mask["include_children"])
+        self.assertEqual(mask["mode"], "override")
         self.assertEqual(spec["tags"], ["shared_origin"])
         self.assertNotIn("trigger", spec)
         node, = spec["nodes"]
         self.assertFalse(node["looping"])
         self.assertEqual(node["duration_sec"], 1.0)
         self.assertEqual([c["role"] for c in node["clips"]], list(scene.ROLES))
+        for i, clip in enumerate(node["clips"]):
+            self.assertEqual(clip["bone_mask"], "shared_origin_full_body")
+            self.assertEqual(clip["bclip_path"], f"clips/{result['scene']}_{scene.ROLES[i]}.bclip")
+            self.assertEqual((pack / clip["bclip_path"]).read_bytes(), bytes([i]))
         self.assertEqual([p.name for p in pack.iterdir() if p.is_file()], ["manifest.toml"])
         self.assertTrue(Path(result["report"]).is_file())
         with self.assertRaisesRegex(ValueError, "already exists"):
@@ -70,7 +85,10 @@ class SceneTests(unittest.TestCase):
     def test_explicit_options(self):
         self.build(adult=True, bake_affine=True)
         manifest = (self.out / "pack/manifest.toml").read_text()
-        self.assertEqual(tomllib.loads(manifest)["scenes"][0]["tags"], ["shared_origin", "adult"])
+        parsed = tomllib.loads(manifest)
+        self.assertEqual(parsed["pack"]["content_rating"], "mature")
+        self.assertEqual(parsed["scenes"][0]["content_rating"], "mature")
+        self.assertEqual(parsed["scenes"][0]["tags"], ["shared_origin", "adult"])
         self.assertTrue(all(call[2]["bake_affine"] for call in self.calls))
         self.assertNotIn("garment", manifest)
 
@@ -93,8 +111,16 @@ class SceneTests(unittest.TestCase):
             self.build()
         self.assertFalse(self.calls)
 
+    def test_missing_actors(self):
+        del self.source["actors"]
+        with self.assertRaisesRegex(ValueError, "expected two actors"):
+            self.build()
+        self.assertEqual(scene.list_scenes(self.archive), [])
+        self.assertFalse(self.calls)
+
     def test_unsupported_placement(self):
         for key, value in [("furniture", "chair"), ("offset", [1]), ("tags", ["prop"]),
+                           ("hkxOffset", [1]), ("actors", self.source["actors"][:1]),
                            ("actors", self.source["actors"] * 2), ("speeds", [])]:
             previous = self.source.copy()
             self.source[key] = value
