@@ -56,6 +56,8 @@ pub struct ManifestSnapshot {
     pub scenes: BTreeMap<InternedId, SceneSpec>,
     /// Global scene hash (`<pack.id>:<scene.id>`) -> owning `pack.id`
     pub scene_packs: BTreeMap<InternedId, String>,
+    /// Pack rating pinned with the winning scene, including across reloads.
+    pub scene_pack_ratings: BTreeMap<InternedId, crate::manifest::ContentRating>,
     /// Global scene hash (`<pack.id>:<scene.id>`) -> canonical `"<pack.id>:<scene.id>"`
     pub scene_full_ids: BTreeMap<InternedId, String>,
     /// Global target scene hash (`<pack.id>:<scene.id>`) -> priority-sorted partial overrides.
@@ -95,6 +97,7 @@ pub struct ManifestSnapshot {
 impl ManifestSnapshot {
     pub fn compile(generation: u64, packs: &[PackManifest]) -> Arc<Self> {
         let mut scenes = BTreeMap::new();
+        let mut scene_pack_ratings = BTreeMap::new();
         let mut scene_packs = BTreeMap::new();
         let mut scene_full_ids = BTreeMap::new();
         let mut overrides: BTreeMap<InternedId, Vec<PartialOverrideSpec>> = BTreeMap::new();
@@ -156,6 +159,7 @@ impl ManifestSnapshot {
                         }
                     }
                 }
+                scene_pack_ratings.insert(scene_hash, pack.pack.content_rating);
                 scene_packs.insert(scene_hash, pack.pack.id.clone());
                 scene_full_ids.insert(scene_hash, full_id);
                 scenes.insert(scene_hash, scene.clone());
@@ -235,6 +239,7 @@ impl ManifestSnapshot {
         Arc::new(Self {
             generation,
             scenes,
+            scene_pack_ratings,
             scene_packs,
             scene_full_ids,
             overrides,

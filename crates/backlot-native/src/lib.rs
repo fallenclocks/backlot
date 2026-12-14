@@ -434,6 +434,7 @@ pub fn discover_rdr2_pool_symbols_from_pe(
 pub struct Rdr2ComponentSnapshot {
     pub component_hash: u32,
     pub category_hash: u32,
+    /// Zero means the current state is unknown and must never authorize wardrobe changes.
     pub wearable_state_hash: u32,
     pub drawable_hash: u32,
     pub albedo_hash: u32,
@@ -444,6 +445,14 @@ pub struct Rdr2ComponentSnapshot {
     pub tint1: i32,
     pub tint2: i32,
     pub layer_order: u16,
+}
+
+#[derive(Debug, Clone)]
+struct SavedOutfit {
+    actor: EntityHandle,
+    owner: u64,
+    model: u32,
+    components: Vec<Rdr2ComponentSnapshot>,
 }
 
 /// Sort RDR2 wardrobe component snapshots strictly inside-out (base body -> underwear -> shirts
@@ -4885,8 +4894,8 @@ pub struct Win32Rage9Ops {
     active_skeleton_actors: BTreeMap<EntityHandle, ActiveActorSkeletonState>,
     skeleton_state_dirty: bool,
     in_command_batch: bool,
-    /// Lossless meta-ped component snapshots backing `OutfitPoolHandle` (`handle_id -> (ped, comps)`).
-    live_outfit_snapshots: BTreeMap<u64, (i32, Vec<Rdr2ComponentSnapshot>)>,
+    /// Only complete captures bound to the original actor, owner and model.
+    live_outfit_snapshots: BTreeMap<u64, SavedOutfit>,
     /// Active native `GarmentActionKind::ExpressionSquash` weights keyed by `(ped, expression_hash)`.
     garment_expression_squashes: BTreeMap<(i32, u32), f32>,
     /// Active native `GarmentActionKind::SubMeshMask` chunk masks keyed by `(ped, slot_id)`.
@@ -5122,7 +5131,13 @@ impl Win32Rage9Ops {
         self.pending_anim_plays.retain(|p| p.ped != ped);
         self.pending_prop_attaches.retain(|p| Self::resolve_entity_id(p.actor) != ped);
         self.attached_live_props.retain(|(a, _, _), _| Self::resolve_entity_id(*a) != ped);
-        self.live_outfit_snapshots.retain(|_, (owner, _)| *owner != ped);
+        self.live_outfit_snapshots.retain(|&id, saved| {
+            if Self::resolve_entity_id(saved.actor) != ped {
+                return true;
+            }
+            self.inner.active_outfits.remove(&id);
+            false
+        });
         self.garment_expression_squashes.retain(|(owner, _), _| *owner != ped);
         self.garment_submesh_masks.retain(|(owner, _), _| *owner != ped);
         self.scene_holds.retain(|h| h.ped != ped);
@@ -5156,7 +5171,9 @@ impl Win32Rage9Ops {
                 SceneRelease::Shell => self.set_kinematic_scene_shell(actor, false, false),
                 SceneRelease::AmbientAi => self.set_ambient_ai_lock(actor, false),
                 SceneRelease::Appearance(handle) => {
-                    self.restore_outfit_snapshot(handle);
+                    if !self.restore_outfit_snapshot(handle) {
+                        self.record_native_trace("DEFERRED_OUTFIT_RESTORE", format!("ped={ped}"), false);
+                    }
                 }
                 SceneRelease::StopClip(mask, blend) => self.stop_layered_clip(actor, mask, blend),
                 SceneRelease::Detach(scene, prop) => self.detach_prop(actor, scene, prop),
@@ -6270,6 +6287,11 @@ impl Win32Rage9Ops {
     /// asset GUIDs, material palette/tints, and canonical inside-out layer order).
     #[allow(unsafe_code)]
     fn snapshot_ped_shop_components(&self, ped: i32) -> Vec<Rdr2ComponentSnapshot> {
+        self.read_shop_components(ped, false)
+    }
+
+    /// The diagnostic reader can skip unknown records. Exact captures cannot.
+    fn read_shop_components(&self, ped: i32, exact: bool) -> Vec<Rdr2ComponentSnapshot> {
         if self.mode == LiveBackendMode::StubFallback || ped == 0 {
             return Vec::new();
         }
@@ -6303,6 +6325,9 @@ impl Win32Rage9Ops {
                 .map(|r| r[0] as u32)
                 .unwrap_or(0);
             if comp_hash == 0 || !seen.insert(comp_hash) {
+                if exact {
+                    return Vec::new();
+                }
                 continue;
             }
             let category_hash = self
@@ -6317,7 +6342,7 @@ impl Win32Rage9Ops {
             let mut albedo_slot: u64 = 0;
             let mut normal_slot: u64 = 0;
             let mut material_slot: u64 = 0;
-            let _ = self.call_native_readonly(
+            let guid = self.call_native_readonly(
                 rdr2_natives::GET_META_PED_ASSET_GUID,
                 &[
                     arg_i32(ped),
@@ -6333,7 +6358,7 @@ impl Win32Rage9Ops {
             let mut tint0_slot: u64 = 0;
             let mut tint1_slot: u64 = 0;
             let mut tint2_slot: u64 = 0;
-            let _ = self.call_native_readonly(
+            let tint = self.call_native_readonly(
                 rdr2_natives::GET_META_PED_ASSET_TINT,
                 &[
                     arg_i32(ped),
@@ -6345,10 +6370,15 @@ impl Win32Rage9Ops {
                 ],
             );
 
+            // The list of available variants is not evidence of the active state.
+            let wearable_state_hash = 0;
+            if exact && (category_hash == 0 || guid.is_none() || tint.is_none() || wearable_state_hash == 0) {
+                return Vec::new();
+            }
             snaps.push(Rdr2ComponentSnapshot {
                 component_hash: comp_hash,
                 category_hash,
-                wearable_state_hash: 0,
+                wearable_state_hash,
                 drawable_hash: drawable_slot as u32,
                 albedo_hash: albedo_slot as u32,
                 normal_hash: normal_slot as u32,
@@ -6384,8 +6414,9 @@ impl Win32Rage9Ops {
         }
         let mut ordered = components.to_vec();
         sort_rdr2_components_inside_out(&mut ordered);
+        let mut applied = true;
         for comp in &ordered {
-            let _ = self.call_native_readonly(
+            applied &= self.call_native_readonly(
                 rdr2_natives::APPLY_SHOP_ITEM_TO_PED,
                 &[
                     arg_i32(ped),
@@ -6394,9 +6425,9 @@ impl Win32Rage9Ops {
                     arg_bool(false),
                     arg_bool(true),
                 ],
-            );
+            ).is_some();
             if comp.wearable_state_hash != 0 {
-                let _ = self.call_native_readonly(
+                applied &= self.call_native_readonly(
                     rdr2_natives::UPDATE_SHOP_ITEM_WEARABLE_STATE,
                     &[
                         arg_i32(ped),
@@ -6406,10 +6437,10 @@ impl Win32Rage9Ops {
                         arg_bool(false),
                         arg_bool(false),
                     ],
-                );
+                ).is_some();
             }
             if comp.drawable_hash != 0 || comp.palette_hash != 0 {
-                let _ = self.call_native_readonly(
+                applied &= self.call_native_readonly(
                     rdr2_natives::SET_META_PED_TAG,
                     &[
                         arg_i32(ped),
@@ -6422,10 +6453,12 @@ impl Win32Rage9Ops {
                         arg_i32(comp.tint1),
                         arg_i32(comp.tint2),
                     ],
-                );
+                ).is_some();
             }
         }
-        let ok = self.flush_ped_variation(ped);
+        let ok = self.flush_ped_variation(ped)
+            && applied
+            && self.read_shop_components(ped, true) == ordered;
         self.record_native_trace(
             "RESTORE_PED_COMPONENTS",
             format!("ped={ped} restored={} ok={ok}", ordered.len()),
@@ -8619,23 +8652,53 @@ impl Rage9NativeOps for Win32Rage9Ops {
         actor: EntityHandle,
         scene: SceneInstanceId,
     ) -> Option<OutfitPoolHandle> {
-        let handle = self.inner.alloc_outfit_snapshot(actor, scene)?;
-        if self.mode != LiveBackendMode::StubFallback {
-            let ped = Self::resolve_entity_id(actor);
-            let saved = self.snapshot_ped_shop_components(ped);
-            if !saved.is_empty() {
-                self.live_outfit_snapshots.insert(handle.0, (ped, saved));
-            }
+        if self.mode == LiveBackendMode::StubFallback {
+            return self.inner.alloc_outfit_snapshot(actor, scene);
         }
+        let ped = Self::resolve_entity_id(actor);
+        // No verified current-state reader. Avoid even querying diagnostic components
+        // on ordinary scene starts until exact capture is available.
+        const CAN_READ_CURRENT_WEARABLE: bool = false;
+        if !CAN_READ_CURRENT_WEARABLE {
+            return None;
+        }
+        let owner = self.live_owner(ped).filter(|&owner| owner != 0)?;
+        let model = self.read_ped_model(ped);
+        if model == 0 || self.actor_owner_matches(actor, owner) != Some(true) {
+            return None;
+        }
+        let components = self.read_shop_components(ped, true);
+        if components.is_empty() || self.actor_owner_matches(actor, owner) != Some(true)
+            || self.read_ped_model(ped) != model
+        {
+            return None;
+        }
+        let handle = self.inner.alloc_outfit_snapshot(actor, scene)?;
+        self.live_outfit_snapshots.insert(handle.0, SavedOutfit { actor, owner, model, components });
         Some(handle)
     }
 
     fn restore_outfit_snapshot(&mut self, handle: OutfitPoolHandle) -> bool {
-        if let Some((ped, saved)) = self.live_outfit_snapshots.remove(&handle.0) {
-            self.garment_expression_squashes
-                .retain(|&(p, _), _| p != ped);
+        if self.mode == LiveBackendMode::StubFallback {
+            return self.inner.restore_outfit_snapshot(handle);
+        }
+        let restored = self.live_outfit_snapshots.remove(&handle.0).is_some_and(|saved| {
+            let ped = Self::resolve_entity_id(saved.actor);
+            if !self.inner.active_outfits.get(&handle.0).is_some_and(|&(actor, _)| actor == saved.actor)
+                || self.actor_owner_matches(saved.actor, saved.owner) != Some(true)
+                || self.read_ped_model(ped) != saved.model
+            {
+                return false;
+            }
+            self.garment_expression_squashes.retain(|&(p, _), _| p != ped);
             self.garment_submesh_masks.retain(|&(p, _), _| p != ped);
-            let _ = self.restore_ped_shop_components(ped, &saved);
+            self.restore_ped_shop_components(ped, &saved.components)
+                && self.actor_owner_matches(saved.actor, saved.owner) == Some(true)
+                && self.read_ped_model(ped) == saved.model
+        });
+        if !restored {
+            self.inner.free_outfit_snapshot(handle);
+            return false;
         }
         self.inner.restore_outfit_snapshot(handle)
     }
@@ -12604,7 +12667,8 @@ pub struct Rage9Bridge<O: Rage9NativeOps = StubNativeOps> {
     fiber_ptr: Option<usize>,
     fiber_violations: u64,
     known_generations: BTreeMap<u32, u32>,
-    outfit_pool: BTreeMap<(EntityHandle, SceneInstanceId), OutfitPoolHandle>,
+    // None is an explicit read-only scene lease, never a successful snapshot.
+    outfit_pool: BTreeMap<(EntityHandle, SceneInstanceId), Option<OutfitPoolHandle>>,
     dict_states: BTreeMap<AnimDictHash, AnimDictStatus>,
     active_cameras: BTreeSet<SceneInstanceId>,
     cleared_camera_ticks: BTreeMap<SceneInstanceId, TickId>,
@@ -12744,7 +12808,12 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
 
     /// Number of live pooled outfit snapshots currently held by active scenes.
     pub fn active_outfit_count(&self) -> usize {
-        self.outfit_pool.len()
+        self.outfit_pool.values().flatten().count()
+    }
+
+    /// Number of actor/scene leases where exact appearance recovery is unavailable.
+    pub fn read_only_outfit_count(&self) -> usize {
+        self.outfit_pool.len() - self.active_outfit_count()
     }
 
     /// Number of active cinematic cameras currently tracked.
@@ -12846,7 +12915,7 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
             SetKinematicSceneShell { actor, enabled: false, .. } => (actor, SceneRelease::Shell),
             SetAmbientAiLock { actor, locked: false } => (actor, SceneRelease::AmbientAi),
             RestoreActorAppearance { actor, scene } => {
-                let Some(&handle) = self.outfit_pool.get(&(actor, scene)) else { return false };
+                let Some(&Some(handle)) = self.outfit_pool.get(&(actor, scene)) else { return false };
                 (actor, SceneRelease::Appearance(handle))
             }
             StopLayeredClip { actor, bone_mask, blend_out_sec } =>
@@ -13170,6 +13239,22 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
     }
 
     fn exec_ped_domain(&mut self, cmd: &SceneCommand, dropped: &mut u32) {
+        // These commands have no scene or producer ID. Protect just the leased actor
+        // (and both partners if either lacks a capture), leaving independent actors alone.
+        if let SceneCommand::SwapVariation { actor, .. }
+            | SceneCommand::SetGarmentState { actor, .. }
+            | SceneCommand::ApplyGarmentAction { actor, .. } = cmd
+        {
+            let blocked = self.outfit_pool.iter().any(|(&(owner, scene), saved)| {
+                owner == *actor && (saved.is_none() || self.outfit_pool.iter().any(
+                    |(&(_, other), partner)| other == scene && partner.is_none()))
+            });
+            if blocked {
+                self.note_op_outcome(cmd, OpOutcome::Unsupported);
+                *dropped += 1;
+                return;
+            }
+        }
         match cmd {
             SceneCommand::SnapshotActorAppearance { actor, scene } => {
                 if !self.is_valid_entity(*actor) {
@@ -13177,22 +13262,16 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
                     return;
                 }
                 let key = (*actor, *scene);
-                if !self.outfit_pool.contains_key(&key) {
-                    if let Some(pool_handle) = self.ops.alloc_outfit_snapshot(*actor, *scene) {
-                        self.outfit_pool.insert(key, pool_handle);
-                    }
-                }
+                self.outfit_pool.entry(key)
+                    .or_insert_with(|| self.ops.alloc_outfit_snapshot(*actor, *scene));
             }
             SceneCommand::RestoreActorAppearance { actor, scene } => {
-                let pool_handle = self.outfit_pool.remove(&(*actor, *scene));
-                if self.is_valid_entity(*actor) {
-                    if let Some(pool_handle) = pool_handle {
-                        let _ = self.ops.restore_outfit_snapshot(pool_handle);
-                    }
-                } else {
-                    if let Some(pool_handle) = pool_handle {
-                        let _ = self.ops.free_outfit_snapshot(pool_handle);
-                    }
+                // A read-only lease needs no restoration. Replaying a stop is harmless.
+                let Some(Some(handle)) = self.outfit_pool.remove(&(*actor, *scene)) else { return };
+                if !self.is_valid_entity(*actor) {
+                    self.ops.free_outfit_snapshot(handle);
+                    *dropped += 1;
+                } else if !self.ops.restore_outfit_snapshot(handle) {
                     *dropped += 1;
                 }
             }
@@ -14142,7 +14221,7 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
         if !self.enforce_fiber_affinity() {
             return;
         }
-        if let Some(handle) = self.outfit_pool.remove(&(actor, scene)) {
+        if let Some(Some(handle)) = self.outfit_pool.remove(&(actor, scene)) {
             let _ = self.ops.free_outfit_snapshot(handle);
         }
     }
@@ -14658,6 +14737,15 @@ mod tests {
             stamp(SceneCommand::RestoreActorAppearance { actor, scene: 200 }),
         ];
         assert_eq!(bridge.execute_commands(2, &restore_cmds), 0);
+        assert_eq!(bridge.active_outfit_count(), 0);
+        assert!(bridge.ops().active_outfits().is_empty());
+
+        // Lost backend state drops the first restore. Duplicate stops are idempotent.
+        assert_eq!(bridge.execute_commands(3, &alloc_cmds[..1]), 0);
+        let handle = bridge.outfit_pool[&(actor, 100)].unwrap();
+        assert!(bridge.ops_mut().free_outfit_snapshot(handle));
+        assert_eq!(bridge.execute_commands(4, &restore_cmds[..1]), 1);
+        assert_eq!(bridge.execute_commands(5, &restore_cmds[..1]), 0);
         assert_eq!(bridge.active_outfit_count(), 0);
         assert!(bridge.ops().active_outfits().is_empty());
     }
@@ -17062,8 +17150,13 @@ mod tests {
         let ped = EntityHandle::new(42, 1);
 
         // 1. Snapshot & inside-out restore with SET_META_PED_TAG + single UPDATE_PED_VARIATION!
-        let handle = ops.alloc_outfit_snapshot(ped, 1).expect("outfit snapshot");
-        assert!(ops.restore_outfit_snapshot(handle));
+        assert!(ops.alloc_outfit_snapshot(ped, 1).is_none());
+        assert!(ops.inner.active_outfits().is_empty());
+        assert!(ops.read_shop_components(42, true).is_empty());
+        // Exercise low-level ordering independently. Missing current wearable state
+        // must prevent readback from claiming an exact restoration.
+        let diagnostic = ops.snapshot_ped_shop_components(42);
+        assert!(!ops.restore_ped_shop_components(42, &diagnostic));
         {
             let calls = CALLS.lock().unwrap();
             let applied: Vec<u32> = calls
@@ -21409,6 +21502,17 @@ mod tests {
             assert_eq!(bridge.execute_commands(1, &[stamp(
                 SceneCommand::SnapshotActorAppearance { actor, scene: 8 },
             )]), 0);
+            assert_eq!(bridge.active_outfit_count(), 0);
+            assert_eq!(bridge.read_only_outfit_count(), 1);
+            assert_eq!(bridge.execute_commands(1, &[stamp(SceneCommand::SwapVariation {
+                actor, slot: 1, drawable: 2, texture: 0,
+            })]), 1);
+            let stop = stamp(SceneCommand::RestoreActorAppearance { actor, scene: 8 });
+            assert_eq!(bridge.execute_commands(1, &[stop.clone(), stop]), 0);
+            assert_eq!(bridge.read_only_outfit_count(), 0);
+            // Seed an orphaned handle to exercise deferred cleanup without a native capture.
+            let orphan = bridge.ops_mut().inner.alloc_outfit_snapshot(actor, 8).unwrap();
+            bridge.outfit_pool.insert((actor, 8), Some(orphan));
             if lost_owner {
                 bridge.ops_mut().test_owner = Some((9999, 0x10000));
             } else {
@@ -21441,8 +21545,10 @@ mod tests {
                 assert_eq!(calls.len(), usize::from(original));
                 assert!(calls.iter().all(|args| args[1] == 0));
             }
-            assert_eq!(bridge.ops().inner.recorded_calls().iter().any(|call|
-                matches!(call, RecordedNativeCall::RestoreOutfitSnapshot(_))), original);
+            assert!(bridge.ops().inner.recorded_calls().iter().any(|call|
+                matches!(call, RecordedNativeCall::FreeOutfitSnapshot(_))));
+            assert!(!bridge.ops().inner.recorded_calls().iter().any(|call|
+                matches!(call, RecordedNativeCall::RestoreOutfitSnapshot(_))));
             assert!(bridge.ops().inner.active_outfits().is_empty());
             assert!(bridge.ops().pending_releases.is_empty());
             assert!(!bridge.ops().is_scene_ped(3100));

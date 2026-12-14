@@ -1398,25 +1398,31 @@ const fn posture_state_to_u8(p: PostureState) -> u8 {
     }
 }
 
+pub mod outerwear;
+
 impl ActiveScene {
     /// Only call for an explicitly approved preview pair in manifest role order.
     /// A tag alone grants no permission to modify either actor.
     pub fn outerwear_status(&self, approved_pair: [EntityHandle; 2]) -> Option<&'static str> {
-        let spec = self.snapshot.scenes.get(&self.scene_hash)?;
-        if !spec.shared_origin()
-            || spec.content_rating != crate::manifest::ContentRating::Mature
-            || !spec.tags.iter().any(|tag| tag == "adult")
-            || spec.roles.len() != 2
-            || self.role_bindings.len() != 2
-            || approved_pair[0].raw == approved_pair[1].raw
-            || !spec.roles.iter().zip(approved_pair).all(|(role, actor)| {
+        self.permits_outerwear(approved_pair).then_some(
+            "Outerwear change unsupported. Clothing kept because exact restoration is unavailable.",
+        )
+    }
+
+    fn permits_outerwear(&self, approved_pair: [EntityHandle; 2]) -> bool {
+        let Some(spec) = self.snapshot.scenes.get(&self.scene_hash) else { return false };
+        spec.shared_origin()
+            && self.snapshot.scene_pack_ratings.get(&self.scene_hash)
+                == Some(&crate::manifest::ContentRating::Mature)
+            && spec.content_rating == crate::manifest::ContentRating::Mature
+            && spec.tags.iter().any(|tag| tag == "adult")
+            && spec.roles.len() == 2
+            && self.role_bindings.len() == 2
+            && approved_pair.iter().all(|actor| actor.raw != 0)
+            && approved_pair[0].raw != approved_pair[1].raw
+            && spec.roles.iter().zip(approved_pair).all(|(role, actor)| {
                 self.role_bindings.get(&role.slot) == Some(&actor)
             })
-        {
-            return None;
-        }
-        // The live shop snapshot lacks wearable state and cannot guarantee an exact restore.
-        Some("Outerwear change unsupported. Clothing kept because exact restoration is unavailable.")
     }
 }
 
@@ -15823,13 +15829,15 @@ posture_out = "standing"
     fn shared_origin_wardrobe_status_requires_exact_scene_and_cast() {
         use crate::manifest::ContentRating::{Mature, Sfw};
 
-        for (rating, tag, unsupported) in [
-            (Sfw, "adult", false),
-            (Mature, "adultish", false),
-            (Mature, "adult", true),
+        for (pack_rating, rating, tag, unsupported) in [
+            (Sfw, Mature, "adult", false),
+            (Mature, Sfw, "adult", false),
+            (Mature, Mature, "adultish", false),
+            (Mature, Mature, "", false),
+            (Mature, Mature, "adult", true),
         ] {
             let mut pack = parse_manifest_toml(SHARED_PAIR).unwrap();
-            pack.pack.content_rating = Mature;
+            pack.pack.content_rating = pack_rating;
             pack.pack.tags.push("adult".into());
             pack.scenes[0].tags.push(tag.into());
             pack.scenes[0].content_rating = rating;
@@ -19995,7 +20003,7 @@ looping = true
         assert!(!step_raw(24, 0.035, Vec3::ZERO, &mut live_tip).1);
     }
 
-    const SHARED_PAIR: &str = r#"
+    pub(super) const SHARED_PAIR: &str = r#"
 schema_version = 2
 [pack]
 id = "test.origin"
