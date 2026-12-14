@@ -349,6 +349,89 @@ class TestSkyrimBody(unittest.TestCase):
                 picker.save_mesh(path, raw)
             self.assertEqual(dest.read_bytes(), raw)
 
+    def test_picker_requires_unique_explicit_mappings(self):
+        mapping = {}
+        sources = ["TestSlider", "Other"]
+        picker.add_mapping(mapping, sources, sources[0], CHANNEL)
+        for source, channel in [("", CHANNEL), ("missing", CHANNEL), (sources[1], "Unknown"),
+                                (sources[0], kit.MORPH_CHANNELS[1]), (sources[1], CHANNEL)]:
+            with self.assertRaises(ValueError):
+                picker.add_mapping(mapping, sources, source, channel)
+        self.assertEqual(mapping, {"TestSlider": CHANNEL})
+
+    def test_picker_archive_preview_and_cli_parity(self):
+        osd = b"\0DSO" + pack("II", 1, 1) + sized(b"BodyTest", "B") + pack("HH3f", 1, 1, -1, 2, 3)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            path = folder / "source.zip"
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr("body.nif", nif())
+                archive.writestr("a/body.TRI", trip())
+                archive.writestr("b/body.osd", osd)
+            names = picker.members(path, sliders=True)
+            self.assertEqual(names, ["a/body.TRI", "b/body.osd"])
+            self.assertEqual(list(folder.iterdir()), [path])
+            source = folder / "source.nif"
+            source.write_bytes(nif())
+            for name, key, field in zip(names, ["TestSlider", "BodyTest"], ["position_sliders", "osd_candidates"]):
+                opts = picker.slider_options(path, name)
+                _, report = imp.convert(nif(), **opts)
+                self.assertEqual(report[field], [key])
+                pin = report["slider_pair_sha256"]
+                with self.assertRaises(ValueError):
+                    picker.MorphSelection(path, name, {}, pin).options()
+                selection = picker.MorphSelection(path, name, {key: CHANNEL}, pin)
+                selection, effects = selection.preview(nif())
+                raw, checked = selection.checked_convert(nif())
+                self.assertTrue(checked["slider_pair_checked"])
+                count, peak, vertex, low, high = effects[CHANNEL]
+                self.assertEqual((count, vertex), (1, 1))
+                self.assertAlmostEqual(peak, 1400 ** .5, places=5)
+                for axis in (low, high):
+                    expected = struct.unpack("<3f", pack("3f", .01, -.02, .03))
+                    self.assertEqual(tuple(axis), tuple(v * 1000 for v in expected))
+                side = folder / Path(name).name
+                side.write_bytes(picker.read_member(path, name))
+                self.assertEqual(picker.slider_options(side, side.name), opts)
+                output = folder / (side.name + ".bmesh")
+                cmd = [sys.executable, "-B", imp.__file__, str(source), "--" + side.suffix[1:].lower(),
+                       str(side), "--expect-slider-pair", pin, "--morph", f"{key}={CHANNEL}", "--out", str(output)]
+                self.assertTrue(json.loads(subprocess.check_output(cmd))["slider_pair_checked"])
+                self.assertEqual(raw, output.read_bytes())
+                with self.assertRaisesRegex(ValueError, "slider pair mismatch"):
+                    imp.convert(nif(x=-9), **selection.options())
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr(names[1], osd[:-4] + pack("f", 4))
+            with self.assertRaisesRegex(ValueError, "slider pair mismatch"):
+                imp.convert(nif(), **selection.options())
+            with self.assertRaisesRegex(ValueError, "Slider file changed"):
+                picker.slider_options(path, names[0])
+
+            with self.assertRaisesRegex(ValueError, "member missing"):
+                picker.read_member(path, "body.nif")
+
+    def test_picker_checks_actual_preview_after_rig_or_option_change(self):
+        finger = b"NPC L Finger12 [LF12]"
+        mesh = nif(thigh=finger)
+        original = nif(thigh=finger, skeleton_only=True)
+        fitted = original.replace(pack("3f9ff", -10, 0, -2, *IDENTITY, 1),
+                                  pack("3f9ff", -7, 2, -1, *QUARTER_TURN, .75))
+        pin = imp.convert(mesh, tri=trip())[1]["slider_pair_sha256"]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "source.tri"
+            path.write_bytes(trip())
+            draft = picker.MorphSelection(path, path.name, {"TestSlider": CHANNEL}, pin)
+            with self.assertRaisesRegex(ValueError, "morph preview"):
+                draft.checked_convert(mesh)
+            reviewed, _ = draft.preview(mesh, skeleton=fitted)
+            raw, _ = reviewed.checked_convert(mesh, skeleton=fitted)
+            for options in (dict(skeleton=fitted, fit_hands=False), dict(skeleton=original),
+                            dict(skeleton=fitted, meters_per_unit=.02)):
+                with self.assertRaisesRegex(ValueError, "morph preview"):
+                    reviewed.checked_convert(mesh, **options)
+                updated, _ = reviewed.preview(mesh, **options)
+                self.assertNotEqual(updated.checked_convert(mesh, **options)[0], raw)
+
     def test_invalid_input(self):
         for label, data in [
             ("negative", nif(weights=(-.25, 1, 0, 0))), ("unweighted", nif(weights=(0, 0, 0, 0))),
