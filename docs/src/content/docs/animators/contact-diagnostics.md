@@ -5,13 +5,29 @@ description: Diagnose individual contact errors and compare two builds across th
 
 ## Compare two builds
 
-Build the CLI at both revisions and keep the two binaries in separate locations. Run both against the same packs on the same machine.
+Use Python 3.11 or newer. Build each revision with `cargo build --profile dev-fast -p backlot-cli`, saving the baseline executable separately before building the candidate. Both builds need the audit flags shown below and must run against the same checkout of the showcase packs. The two-argument command runs 390 cases at 60 Hz.
 
 ```powershell
-python tools/dev/contact_matrix.py C:\qa\baseline.exe target\dev-fast\backlot-cli.exe
+python -B tools/dev/contact_matrix.py C:\qa\baseline.exe target\dev-fast\backlot-cli.exe
 ```
 
-The offline suite checks tonic-care, corridor-qa, custom-body-qa and floss-emote in default, canonical Stage 1 and blend-clearance modes. The 390 cases include known failures. Exit zero means no tracked metric got worse and no case lost coverage. Read the candidate failure count separately. A change in tick count, pair identity or audit budgets requires review. For a new solver, check improvements and tradeoffs per pair before accepting a baseline change.
+For a scheduled job or CI step, run this single command from the repository root after building both revisions. Save the JSON alongside the two revision IDs and propagate the command's exit code.
+
+```powershell
+python -B tools/dev/contact_matrix.py C:\qa\baseline.exe target\dev-fast\backlot-cli.exe --fps 30 60 120 --out-report .cache\contact-comparison.json
+```
+
+This offline-only comparison runs 1,170 cases per build. At each rate, tonic-care (25), corridor-qa (25), custom-body-qa (75 across three scenes) and floss-emote (5 solo) run in three modes. All use `--matrix full`. The default mode uses no extra flags, `stage1` adds `--stage1-ik --canonical-pelvis`, and `preview` also adds `--blend-clearance`. The runner checks the requested rate against keyframe tick and time on each pair. It uses repository clips and needs no game installation, captures or private data. Temporary audit files are discarded.
+
+| Exit | Result | Interpretation |
+| --- | --- | --- |
+| 0 | `clean` | All cases compared without a tracked regression or coverage change. Existing audit failures can remain. |
+| 1 | `changed` | At least one case worsened, newly failed, gained a clearance clamp or a new contact-rule failure, changed duration, or gained or lost clearance measurements. |
+| 2 | `invalid` | The comparison could not be verified. Check the error and completed case count. Invalid arguments or report write errors may leave no new file. |
+
+Read `summary.baseline` and `summary.candidate` for passing and failing case counts. A case can count toward both `regression_cases` and `coverage_changes`. Only complete groups contribute to the summary. The report groups cases by pack, rate and mode. Each case identifies the scene and both builds, with separate verdicts, audit issues, tick counts, measurements and reasons for review.
+
+Group metrics show the worst maximum, lowest clearance or summed counts. Each delta is candidate minus baseline. The `measured` array counts baseline and candidate observations in that order. A missing clearance stays `null`. Review cases individually since a group improvement can hide a worse pair. Compare each case at the same rate before accepting a baseline change. Run `python -B tools/dev/test_contact_matrix.py` for synthetic checks without either executable.
 
 ## Trace one scene
 
