@@ -945,7 +945,9 @@ impl PairReference {
         let (a, b) = (&first.1.header, &second.1.header);
         if a.fps == 0 || a.duration_ms == 0 || a.fps != b.fps
             || a.frame_count != b.frame_count || a.duration_ms != b.duration_ms
-            || a.flags.contains(BclipFlags::LOOPING) != b.flags.contains(BclipFlags::LOOPING)
+            || a.flags.contains(BclipFlags::LOOPING) || b.flags.contains(BclipFlags::LOOPING)
+            // Clip headers store integer milliseconds. Permit one millisecond of rounding.
+            || (node.duration_sec - a.duration_ms as f32 / 1000.0 / node.clips.first()?.rate).abs() > 0.001
         {
             return None;
         }
@@ -1043,7 +1045,9 @@ impl SharedOriginExit {
                 let span = end - start;
                 let pos = a.root.position_vec3();
                 let u = ((pos - start).dot(span) / span.length_squared().max(1e-6)).clamp(0.0, 1.0);
-                pos.distance(start + u * span) < 0.20
+                a.health_norm.is_finite() && a.health_norm > 0.0
+                    && !a.flags.intersects(ActorStateFlags::IN_VEHICLE | ActorStateFlags::ATTACHED_TO_PROP)
+                    && pos.distance(start + u * span) < 0.20
             })
         })
     }
@@ -1173,6 +1177,7 @@ struct SceneArmDiagnostics {
 pub struct ActiveScene {
     // Pinned at start so reloads cannot change ownership at teardown.
     preserve_appearance: bool,
+    suppress_wardrobe: bool,
     pub instance_id: SceneInstanceId,
     pub scene_hash: InternedId,
     pub snapshot: Arc<ManifestSnapshot>,
@@ -2572,6 +2577,13 @@ impl SceneRunner {
         self.active.get(&id).map(|s| &s.phase)
     }
 
+    /// Suppress authored clothing changes without changing snapshot ownership.
+    pub fn suppress_wardrobe(&mut self, id: SceneInstanceId) {
+        if let Some(scene) = self.active.get_mut(&id) {
+            scene.suppress_wardrobe = true;
+        }
+    }
+
     /// Borrow the instance and its pinned manifest without cloning role bindings.
     pub fn active_scene(&self, id: SceneInstanceId) -> Option<&ActiveScene> {
         self.active.get(&id)
@@ -3466,6 +3478,7 @@ impl SceneRunner {
             instance_id,
             ActiveScene {
                 preserve_appearance,
+                suppress_wardrobe: preserve_appearance,
                 instance_id,
                 scene_hash,
                 snapshot,
@@ -4912,7 +4925,7 @@ impl SceneRunner {
 
             Self::emit_node_keyframes(
                 id,
-                scene.preserve_appearance,
+                scene.suppress_wardrobe,
                 node,
                 pack_id.unwrap_or(""),
                 active_ov,
@@ -5741,7 +5754,21 @@ impl SceneRunner {
         instance_id: SceneInstanceId,
         out_cmds: &mut Vec<SceneCommand>,
     ) -> bool {
-        let removed = self.end_scene_internal(manager, instance_id, true, false, None, out_cmds);
+        self.abort_scene_with_world(manager, instance_id, None, out_cmds)
+    }
+
+    /// An unverified cast can release its leases but must never move on abort.
+    pub fn abort_scene_with_world(
+        &mut self,
+        manager: &mut ManifestManager,
+        instance_id: SceneInstanceId,
+        world: Option<&WorldSnapshot>,
+        out_cmds: &mut Vec<SceneCommand>,
+    ) -> bool {
+        // Only paired exits need the snapshot. Preserve ordinary abort handoff semantics.
+        let world = world.filter(|_| self.active.get(&instance_id)
+            .is_some_and(|scene| scene.shared_origin_exit.is_some()));
+        let removed = self.end_scene_internal(manager, instance_id, true, false, world, out_cmds);
         manager.gc_retired();
         removed
     }
@@ -5942,9 +5969,8 @@ impl SceneRunner {
         }
 
         // Restore separated roots before releasing either shell or pair collision.
-        // Explicit abort has no snapshot and uses the last checked generation handles.
         if let Some(exit) = scene.shared_origin_exit {
-            if world.is_none_or(|w| exit.still_bound(w) && exit.clear(w, 0.0)) {
+            if !any_actor_emergency && world.is_some_and(|w| exit.still_bound(w) && exit.clear(w, 0.0)) {
                 for (actor, pose) in exit.poses {
                     out_cmds.push(SceneCommand::SetActorRootTransform {
                         actor,
@@ -19647,6 +19673,10 @@ bone_mask = "shared_origin_full_body"
     #[test]
     fn shared_origin_rejects_conflicting_manifest_and_bindings() {
         for (from, to) in [
+            ("looping = false", "looping = true"),
+            ("duration_sec = 0.10", "duration_sec = 0.0"),
+            ("duration_sec = 0.10", "duration_sec = inf"),
+            ("duration_sec = 0.10", "duration_sec = nan"),
             ("pair_align_facing = false", "pair_align_facing = true"),
             ("open_ground", "on_surface"),
             ("allowed_anchors = [\"open_ground\"]", ""),
@@ -19660,6 +19690,8 @@ bone_mask = "shared_origin_full_body"
             assert!(parse_manifest_toml(&SHARED_PAIR.replace(from, to)).is_err());
         }
         let mut cmds = Vec::new();
+        let cyclic = format!("{SHARED_PAIR}\n[[scenes.edges]]\nfrom='take'\nto='take'\ntrigger='on_complete'");
+        assert!(parse_manifest_toml(&cyclic).is_err());
         let mut manager = ManifestManager::new(&[parse_manifest_toml(SHARED_PAIR).unwrap()], &mut cmds);
         let mut runner = SceneRunner::new(1);
         let hash = hash_canonical_str("test.origin:pair");
@@ -19706,7 +19738,10 @@ bone_mask = "shared_origin_full_body"
             let mut clip = make_static_spine_bclip(name, yaw);
             clip.header.flags = BclipFlags::TPOSE_REFERENCE;
             clip.tracks[0].bone_id = SKEL_PELVIS;
-            clip.tracks[0].translations = Some(vec![[0.0, y, -0.15]; 19]);
+            clip.header.frame_count = 4;
+            clip.header.duration_ms = 100;
+            clip.tracks[0].rotations.as_mut().unwrap().truncate(4);
+            clip.tracks[0].translations = Some(vec![[0.0, y, -0.15]; 4]);
             Arc::new(clip)
         };
         let first = pelvis("a", -0.2, std::f32::consts::PI);
@@ -19735,6 +19770,22 @@ bone_mask = "shared_origin_full_body"
             )));
         }
         lib.insert_for_pack("test.origin", "b.bclip", pelvis("b", 0.1, 0.0));
+        let mut take = spec.nodes[0].clone();
+        let valid = |node: &NodeSpec| PairReference::pair(&lib, "test.origin", &spec, node).is_some();
+        assert!(valid(&take));
+        take.duration_sec = 0.05;
+        assert!(!valid(&take));
+        for clip in &mut take.clips {
+            clip.rate = 2.0;
+        }
+        assert!(valid(&take));
+        let mut looping = lib.clone();
+        for (name, y) in [("a", -0.2), ("b", 0.1)] {
+            let mut clip = (*pelvis(name, y, 0.0)).clone();
+            clip.header.flags |= BclipFlags::LOOPING;
+            looping.insert_for_pack("test.origin", &format!("{name}.bclip"), Arc::new(clip));
+        }
+        assert!(PairReference::pair(&looping, "test.origin", &spec, &take).is_none());
         let id = runner.start_scene(
             &mut manager, hash_canonical_str("test.origin:pair"), roles, None, &mut cmds,
         ).unwrap();
@@ -19827,6 +19878,36 @@ bone_mask = "shared_origin_full_body"
             assert!(cmds.iter().any(|c| matches!(c,
                 SceneCommand::SetPedIkControl { actor, disable_leg_ik: false, .. } if *actor == h
             )));
+        }
+
+        // Recreate the captured exit and exercise immediate cancellation independently
+        // of the tick's normal interruption checks.
+        for reason in ["safe", "absent", "moved", "ragdoll", "missing", "wall"] {
+            let mut current = world.clone();
+            match reason {
+                "moved" => current.actors[0].root.position = [8.0, 0.0, 0.0],
+                "ragdoll" => current.actors[1].flags |= ActorStateFlags::RAGDOLL,
+                "missing" => { current.actors.pop(); }
+                "wall" => bridge.capture_snapshot(1, &mut current),
+                _ => {}
+            }
+            let roles = BTreeMap::from([("a".to_string(), a), ("b".to_string(), b)]);
+            let sid = runner.start_scene(
+                &mut manager, hash_canonical_str("test.origin:pair"), roles, None, &mut cmds,
+            ).unwrap();
+            runner.active.get_mut(&sid).unwrap().shared_origin_exit = Some(exit);
+            cmds.clear();
+            assert!(runner.abort_scene_with_world(
+                &mut manager, sid, (reason != "absent").then_some(&current), &mut cmds,
+            ));
+            assert_eq!(cmds.iter().filter(|cmd| matches!(cmd,
+                SceneCommand::SetActorRootTransform { .. }
+            )).count(), if reason == "safe" { 2 } else { 0 }, "{reason}");
+            for h in [a, b] {
+                assert!(cmds.iter().any(|cmd| matches!(cmd,
+                    SceneCommand::SetAmbientAiLock { actor, locked: false } if *actor == h
+                )));
+            }
         }
 
         // Reload while both layers are live. A global fallback and a compatible

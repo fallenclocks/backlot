@@ -928,7 +928,21 @@ mod tests {
             }
             pack.validate().unwrap();
         }
-        selected_preview(&base, &pack)
+        let (mut host, player, npc) = selected_preview(&base, &pack);
+        if shared {
+            // Convert the looping tonic demo to a single take in this fixture only.
+            use backlot_stage::BclipFlags;
+            let lib = host.bclip_library_mut();
+            for binding in &pack.scenes[0].nodes[0].clips {
+                let path = binding.bclip_path.as_deref().unwrap();
+                let mut clip = (**lib.get(&format!("{}:{path}", pack.pack.id)).unwrap()).clone();
+                clip.header.flags = BclipFlags::from_bits_raw(
+                    clip.header.flags.bits() & !BclipFlags::LOOPING.bits(),
+                );
+                lib.insert_for_pack(&pack.pack.id, path, std::sync::Arc::new(clip));
+            }
+        }
+        (host, player, npc)
     }
 
     fn selected_preview(
@@ -1112,9 +1126,33 @@ mod tests {
 
     #[test]
     fn selected_pair_survives_swap_play_cancel_and_natural_end() {
-        let (mut host, player, npc) = preview_fixture();
+        use backlot_stage::manifest::{KeyframeKind, KeyframeSpec};
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../showcase/phase1-pocs/tonic-care/packs/backlot.poc.tonic-care");
+        let mut pack = backlot_stage::parse_manifest_toml(
+            &std::fs::read_to_string(base.join("manifest.toml")).unwrap(),
+        ).unwrap();
+        let node = &mut pack.scenes[0].nodes[0];
+        node.looping = false;
+        for time_sec in [0.0, node.duration_sec - 0.1] {
+            for kind in [KeyframeKind::GarmentState, KeyframeKind::VariationSwap] {
+                node.keyframes.push(KeyframeSpec {
+                    time_sec,
+                    kind,
+                    role: "initiator".into(),
+                    params: BTreeMap::new(),
+                    garment_slot: Some(GarmentSlot::Outerwear),
+                    garment_state: Some(GarmentState::Removed),
+                });
+            }
+        }
+        let (mut host, player, npc) = selected_preview(&base, &pack);
         assert!(host.ui_ctrl.drawer.search_query.is_empty());
         let check = |h: &RuntimeHost<MockBridge>| {
+            assert!(!h.stamped_scratch.iter().any(|s| matches!(s.command,
+                SceneCommand::SetGarmentState { .. } | SceneCommand::SwapVariation { .. }
+                    | SceneCommand::ApplyGarmentAction { .. }
+            )));
             for (handle, scale) in [(player, 1.05), (npc, 0.97)] {
                 let layers = h.bridge.actor_pose_override_layers(handle).unwrap();
                 assert_eq!(
@@ -1133,6 +1171,7 @@ mod tests {
             .runner
             .active_scene(host.preview_instance().unwrap())
             .unwrap();
+        check(&host);
         assert_eq!(scene.role_bindings["initiator"], npc);
         assert_eq!(scene.role_bindings["target"], player);
         for t in 4..90 {
@@ -1150,6 +1189,7 @@ mod tests {
             .activate_item(hash_canonical_str("backlot.sys.preview.play"))
             .unwrap();
         assert!(host.guarded_tick(91));
+        check(&host);
         assert!(host.preview_instance().is_some());
         for t in 92..600 {
             assert!(host.guarded_tick(t));
@@ -1273,6 +1313,12 @@ mod tests {
             } else {
                 a.actor_seed = 0;
             }
+            host.pending_init_cmds.push(SceneCommand::SetActorRootTransform {
+                actor: npc,
+                position: [123.0; 3],
+                rotation: TransformPod::IDENTITY.rotation,
+                no_offset: true,
+            });
             host.reconcile_bodies();
             assert!(host.preview_instance().is_none());
             assert_eq!(host.bodies.fits[1].unwrap().state, FitState::RestorePending);
@@ -1283,6 +1329,9 @@ mod tests {
                 | SceneCommand::SetKinematicSceneShell { actor, .. }
                 | SceneCommand::SetAmbientAiLock { actor, .. } if *actor == npc)));
             assert!(host.guarded_tick(90));
+            assert!(!host.stamped_scratch.iter().any(|s| matches!(s.command,
+                SceneCommand::SetActorRootTransform { actor, .. } if actor == npc
+            )));
             assert!(!host.bridge.is_kinematic_shell_active(npc));
             assert_eq!(host.bridge.ai_locked_count(), 0);
             assert_eq!(host.bridge.unclosed_appearance_snapshots(), 0);

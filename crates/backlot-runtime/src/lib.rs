@@ -7651,9 +7651,14 @@ impl<B: GameBridge> RuntimeHost<B> {
     }
 
     pub fn abort_scene(&mut self, instance_id: SceneInstanceId) -> bool {
-        let removed = self.runner.abort_scene(
+        #[cfg(feature = "menu")]
+        let verified = self.preview_cast_verified(instance_id);
+        #[cfg(not(feature = "menu"))]
+        let verified = true;
+        let removed = self.runner.abort_scene_with_world(
             &mut self.manifests,
             instance_id,
+            verified.then_some(&self.main_snapshot),
             &mut self.pending_init_cmds,
         );
         if removed {

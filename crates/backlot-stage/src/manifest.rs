@@ -1157,9 +1157,13 @@ impl SceneSpec {
             && self.approach.capture_radius_m.is_none_or(|v| (0.25..=2.0).contains(&v))
             && self.approach.warp_duration_sec.is_none_or(|v| (0.05..=1.0).contains(&v))
             && self.allowed_anchors == ["open_ground"]
+            && self.edges.is_empty()
             && self.nodes.len() == 1
             && self.nodes.iter().all(|node| {
-                node.postures.len() == 2
+                !node.looping
+                    && node.duration_sec.is_finite()
+                    && node.duration_sec > 0.0
+                    && node.postures.len() == 2
                     && self.roles.iter().all(|r| node.postures.contains_key(&r.slot))
                     && node.postures.values().all(|p| {
                     p.anchor_slot == AnchorSlotKind::OpenGround
