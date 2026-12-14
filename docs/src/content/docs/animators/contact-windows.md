@@ -1,0 +1,66 @@
+---
+title: Find contact and support windows
+description: Inspect paired joint motion, possible support, and sliding in synchronized BCLP takes.
+---
+
+`backlot-cli motion-events` is **offline-only**. It reports when joint centers stay close and when a joint remains near a horizontal support. It leaves the animation, root settings and IK budgets unchanged.
+
+## Inspect a take
+
+Use an [alignment manifest](/animators/support-alignment/) directly, or provide just one actor and omit `contacts` to inspect support. Paths are relative to the manifest. Use synchronous absolute BCLP tracks in one shared Z-up frame, with root motion already baked into the pelvis. Each role needs a name, a scale and a root support policy. Detection uses the original geometry before applying scale or solving IK.
+
+```json
+{
+  "actors": [
+    {
+      "clip": "lead.bclip",
+      "settings": {"role": "lead", "scale": 1, "support": "fixed"}
+    },
+    {
+      "clip": "follow.bclip",
+      "settings": {"role": "follow", "scale": 1.1, "support": "floor", "max_root_m": 0.06, "max_hand_m": 0.15}
+    }
+  ],
+  "contacts": [
+    {
+      "a": {"role": "lead", "bone": "SKEL_L_Hand"},
+      "b": {"role": "follow", "bone": "SKEL_R_Hand"},
+      "weight": 1
+    }
+  ],
+  "events": {
+    "planes": [
+      {"role": "lead", "bone": "SKEL_Pelvis", "height_m": 0.58}
+    ],
+    "proximity": {
+      "enter_m": 0.15, "exit_m": 0.18,
+      "enter_speed_m_s": 0.25, "exit_speed_m_s": 0.4, "min_ms": 100
+    }
+  }
+}
+```
+
+```powershell
+backlot-cli motion-events take.json --format json
+```
+
+The optional `events` block belongs to this command only. Omit it when passing the manifest to `align-motion`. The report contains the effective settings, clip IDs, observed timing and support tracks. Invalid, missing or mismatched input returns 2. Successful analysis returns 0 even if no candidates were found.
+
+The command accepts baked motion and all-zero root tracks. It rejects nonzero root deltas and additive layers. T-pose tracks use the same arm conversion as the offline audit. A wrap loop keeps its unique keys. Nonlooping clips whose duration is a full frame count divided by the frame rate are sampled through the endpoint, adding one sample. The JSON `sampling` array records these adaptations in actor order. Use the resulting tick indices for annotations.
+
+## Interpret the evidence
+
+Detection starts when both distance and speed are at or below the entry limits. It ends before the first tick that exceeds either exit limit. The clock uses inclusive, zero-based tick indices. Minimum duration measures elapsed time, so a 100 ms window needs four samples at 30 Hz. Each speed uses the incoming segment, with the first outgoing segment reused at tick zero. The last tick never wraps to the first.
+
+| Test | Entry distance | Exit distance | Entry speed | Exit speed | Minimum time |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Pair proximity | 150 mm | 180 mm | 0.25 m/s | 0.40 m/s | 100 ms |
+| Support height | 25 mm | 45 mm | 0.08 m/s | 0.14 m/s | 100 ms |
+
+These defaults are screening heuristics. Replace the complete `events.proximity` or `events.support` object to test other limits.
+
+- **Pair timing** uses the length and speed of the relative vector. Two joints moving together can remain in contact. Fast crossings can be excluded even when the distance is small. Proximity cannot establish intent, skin clearance or pressure.
+- **Annotations** can supply known timing. Set `events.intervals` to one entry per input pair in the same order. For two pairs, `[[[3, 8], [12, 18]], null]` supplies two inclusive windows for the first and uses detection for the second. Ranges must be nonempty, ordered, disjoint and within the clip. The report retains the inferred windows independently under `detected`.
+- **Known supports** take a joint-center height in meters. Include any sole, prop or seat offset. Horizontal motion contributes to speed. A window whose horizontal excursion from its first sample exceeds `events.max_slide_m` (default 0.03 m) is flagged as sliding.
+- **Estimated supports** use the lower fifth percentile of available foot heights pooled per actor. A stationary lifted actor can still produce low-band candidates. Inspect `estimated_height` and `missing_feet` before using the results. A seat requires an explicit pelvis height. No detected support automatically pins or lifts an actor.
+- **Canonical proxies** use the average skeleton wherever position channels are absent. Use them to screen rotation-only takes. They do not measure original body dimensions or establish source contact. Scene placement, support surfaces and the semantics of each declared pair must be verified separately.
