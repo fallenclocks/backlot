@@ -43,7 +43,9 @@ must match uniquely within 0.25 mm and preserve cyclic connectivity.
 If a ring fails, check the part, build, endpoint and units. Matching rings
 alone cannot establish provenance or guarantee closure during motion.
 The meshes stay separate. This command does no welding, endpoint blending,
-morph transfer or complete body pack validation.
+morph transfer or complete body pack validation. Run the
+[body requirements check](body-requirements.md) on the output directory
+to measure each mesh and see which requirements remain unmet.
 
 For Python callers, `skyrim_parts.convert_parts(body, hands, feet, skeleton)`
 takes four NIF byte strings and returns `(meshes, report)`. Keyword options
