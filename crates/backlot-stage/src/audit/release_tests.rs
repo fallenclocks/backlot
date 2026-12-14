@@ -42,6 +42,7 @@ fn simulate(
     clips: &BclipLibrary,
     giver: usize,
     receiver: usize,
+    fps: u32,
 ) -> AuditPairResult {
     let scene = pack
         .scenes
@@ -49,6 +50,7 @@ fn simulate(
         .find(|s| s.id == "tonic_care_feed")
         .unwrap();
     let config = AuditConfig {
+        fps,
         stage1_ik_layer: true,
         canonical_pelvis: true,
         blend_clearance: true,
@@ -69,6 +71,32 @@ fn simulate(
 }
 
 #[test]
+fn blend_preview_keeps_the_first_judged_grip_clear_across_sample_rates() {
+    let (pack, clips) = tonic_fixture(true);
+    // With the shortest giver and tallest receiver the first shoulder
+    // swing brings the grip into tracking range at tick 172 at 120 Hz.
+    // The original approach goal still allowed the hand through the plane.
+    for (fps, first) in [(30, 44), (60, 87), (120, 172)] {
+        let pair = simulate(&pack, &clips, 0, 4, fps);
+        assert!(pair.passed, "{fps} Hz: {:?}", pair.issues);
+        assert!(pair.ticks_simulated > first);
+        assert_eq!(pair.keyframes.len() as u64, pair.ticks_simulated);
+        for tick in first..=pair.ticks_simulated {
+            let frame = &pair.keyframes[tick as usize - 1];
+            assert_eq!(frame.tick, tick);
+            let giver = frame.poses.iter().find(|p| p.role == "initiator").unwrap();
+            assert!(
+                frame
+                    .judged_gaps_mm
+                    .get(&(giver.actor, SKEL_R_HAND))
+                    .is_some_and(|g| *g >= 0.0),
+                "{fps} Hz: missing or negative gap at tick {tick}"
+            );
+        }
+    }
+}
+
+#[test]
 fn blend_preview_preserves_tonic_grip_and_smooths_the_five_affected_reaches() {
     let (pack, clips) = tonic_fixture(true);
     // Regressions from #48. Keep the first judged sample of each hold and
@@ -81,7 +109,7 @@ fn blend_preview_preserves_tonic_grip_and_smooths_the_five_affected_reaches() {
         (0, 4, 87, 10.0),
         (1, 4, 86, 5.5),
     ] {
-        let pair = simulate(&pack, &clips, giver, recipient);
+        let pair = simulate(&pack, &clips, giver, recipient, 60);
         assert!(pair.passed, "{giver}->{recipient}: {:?}", pair.issues);
         let mut positions = Vec::new();
         for frame in &pair.keyframes {
@@ -122,7 +150,7 @@ fn blend_preview_preserves_tonic_grip_and_smooths_the_five_affected_reaches() {
 fn tonic_care_blend_preview_releases_the_grip_smoothly() {
     let (pack, clips) = tonic_fixture(false);
     for (receiver, tail) in [(2, 21), (4, 20)] {
-        let pair = simulate(&pack, &clips, 0, receiver);
+        let pair = simulate(&pack, &clips, 0, receiver, 60);
         let label = &pair.target_build;
         let samples: Vec<_> = pair
             .keyframes
