@@ -2124,7 +2124,7 @@ pub fn solve_corridor_contact_with_funnel(
     funnel: Option<&CorridorFunnelConfig>,
     state: Option<&mut CorridorHysteresisState>,
 ) -> CorridorExtendedOutput {
-    solve_corridor_contact_inner(input, opts, None, funnel, state).0
+    solve_corridor_contact_inner(input, opts, None, funnel, state, true).0
 }
 
 /// Full corridor contact solver with optional tapered probe cross-section (`TaperedProbeSpec`),
@@ -2135,6 +2135,30 @@ pub fn solve_corridor_contact_tapered(
     taper: Option<&TaperedProbeSpec<'_>>,
     funnel: Option<&CorridorFunnelConfig>,
     hyst: Option<&mut CorridorHysteresisState>,
+) -> TaperedCorridorOutput {
+    solve_tapered(input, opts, taper, funnel, hyst, true)
+}
+
+/// The measured pass needs contact, rim radius and approach weight. An SDF samples
+/// the kinematic centerline for strain, so retain the target in that case.
+pub(crate) fn observe_corridor_contact_tapered(
+    input: &CorridorSolveInput,
+    opts: &CorridorExtendedOptions<'_>,
+    taper: Option<&TaperedProbeSpec<'_>>,
+    funnel: Option<&CorridorFunnelConfig>,
+    hyst: Option<&mut CorridorHysteresisState>,
+) -> (CorridorContactTelemetry, f32, f32) {
+    let out = solve_tapered(input, opts, taper, funnel, hyst, opts.corridor_sdf.is_some());
+    (out.base.base.telemetry, out.rim_radius_at_entry_m, out.base.approach_weight)
+}
+
+fn solve_tapered(
+    input: &CorridorSolveInput,
+    opts: &CorridorExtendedOptions<'_>,
+    taper: Option<&TaperedProbeSpec<'_>>,
+    funnel: Option<&CorridorFunnelConfig>,
+    hyst: Option<&mut CorridorHysteresisState>,
+    build_target: bool,
 ) -> TaperedCorridorOutput {
     let active_taper = taper.filter(|t| !t.segment_radii_tip_to_base_m.is_empty());
     let raw_scale = if opts.parent_scale.is_finite() && opts.parent_scale > 0.0 {
@@ -2183,7 +2207,7 @@ pub fn solve_corridor_contact_tapered(
     }
 
     let (base, effective_max_depth_m) =
-        solve_corridor_contact_inner(&effective_input, opts, active_taper, funnel, hyst);
+        solve_corridor_contact_inner(&effective_input, opts, active_taper, funnel, hyst, build_target);
 
     let rim_radius_at_entry_m = if let Some(t) = active_taper {
         let station = base.base.telemetry.depth_m.clamp(0.0, effective_max_depth_m);
@@ -2215,6 +2239,7 @@ fn solve_corridor_contact_inner(
     taper: Option<&TaperedProbeSpec<'_>>,
     funnel: Option<&CorridorFunnelConfig>,
     mut state: Option<&mut CorridorHysteresisState>,
+    build_target: bool,
 ) -> (CorridorExtendedOutput, f32) {
     let active_funnel = funnel.filter(|f| !f.is_legacy_isotropic());
     let raw_scale = if opts.parent_scale.is_finite() && opts.parent_scale > 0.0 {
@@ -2901,20 +2926,24 @@ fn solve_corridor_contact_inner(
         && input.corridor.curve_bend_deg[0].abs() > 1e-4)
         || (input.corridor.curve_bend_deg[1].is_finite()
             && input.corridor.curve_bend_deg[1].abs() > 1e-4);
-    let (c0_local, t0_local) = eval_corridor_centerline_at_depth(
-        opts.waypoints,
-        input.corridor.curve_bend_deg,
-        max_depth,
-        0.0,
-        scale,
-        has_curve_bend,
-    );
+    let (c0_local, t0_local) = if build_target {
+        eval_corridor_centerline_at_depth(
+            opts.waypoints,
+            input.corridor.curve_bend_deg,
+            max_depth,
+            0.0,
+            scale,
+            has_curve_bend,
+        )
+    } else {
+        (Vec3::ZERO, Vec3::Y)
+    };
     let t0_world = (corridor_rot * t0_local).normalize_or(corridor_inward_world);
 
     // Radial offset (meters) of the engaged target from the centerline, i.e. how much of the
     // radial play it is using; bounds the `.bsdf` wall push in 8b.
     let mut kin_radial_offset_m = 0.0_f32;
-    let mut kinematics_target = if approach_hemi_rejected || radial_capture_rejected {
+    let mut kinematics_target = if !build_target || approach_hemi_rejected || radial_capture_rejected {
         KinematicsTarget {
             centerline_world: probe_tip_pos,
             tangent_world: t0_world,
@@ -3137,6 +3166,34 @@ mod tests {
             dt: 1.0 / 60.0,
             probe_yield: 1.0,
             corridor_yield: 0.0,
+        }
+    }
+
+    #[test]
+    fn curved_observation_matches_full_contact_and_rim() {
+        let mut input = base_input();
+        let path = [DepthWaypoint {
+            depth_m: 0.08,
+            offset_local: [0.01, 0.0, 0.015],
+            radius_m: Some(0.025),
+            ..Default::default()
+        }];
+        let opts = CorridorExtendedOptions { waypoints: &path, ..Default::default() };
+        let taper = TaperedProbeSpec {
+            segment_radii_tip_to_base_m: &[0.010, 0.018, 0.026],
+            probe_length_m: 0.12,
+            max_safe_dilation_m: Some(0.024),
+        };
+        let mut full = CorridorHysteresisState::default();
+        let mut observed = CorridorHysteresisState::default();
+        for y in [-0.01, 0.02, 0.08, 0.12, -0.02] {
+            input.probe_tip_world.y = y;
+            let expected = solve_corridor_contact_tapered(&input, &opts, Some(&taper), None, Some(&mut full));
+            let (tel, rim, approach) = observe_corridor_contact_tapered(&input, &opts, Some(&taper), None, Some(&mut observed));
+            assert_eq!(tel, expected.base.base.telemetry);
+            assert_eq!(rim, expected.rim_radius_at_entry_m);
+            assert_eq!(approach, expected.base.approach_weight);
+            input.prev_depth_m = Some(tel.depth_m);
         }
     }
 

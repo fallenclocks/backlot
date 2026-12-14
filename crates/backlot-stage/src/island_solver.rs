@@ -27,6 +27,7 @@ use backlot_bridge::{
 };
 use glam::{Mat3, Quat, Vec3};
 
+use crate::grip_clearance::ProbeGripClearance;
 use crate::ik::EffectorAlignMode;
 
 /// Anatomical elbow flexion bounds (rad): `[2°, 145°]`.
@@ -776,6 +777,38 @@ impl SolvedRig {
         }
     }
 
+    /// Recompose the arm underlay after each emitted local spine blend.
+    /// The clavicle offset already spans any intermediate spine joints.
+    fn blended_shoulder(&self, is_left: bool) -> (Vec3, Quat) {
+        let first = RigBone::Spine1 as usize;
+        let mut pos = self.pos[first];
+        let mut rot = self.rot[first];
+        for bone in [RigBone::Spine2, RigBone::Spine3] {
+            let i = bone as usize;
+            let p = bone.parent().unwrap() as usize;
+            pos += rot * self.parent_local_offset[i];
+            let base = self.base_local_rot[i];
+            let weight = self.bone_weight[i].clamp(0.0, 1.0);
+            let local = if self.touched[i] && weight > 1e-4 {
+                let solved = (self.rot[p].conjugate() * self.rot[i]).normalize();
+                base.slerp(solved, weight).normalize()
+            } else {
+                base
+            };
+            rot = (rot * local).normalize();
+        }
+        let (clavicle, upper) = if is_left {
+            (RigBone::LClavicle, RigBone::LUpperArm)
+        } else {
+            (RigBone::RClavicle, RigBone::RUpperArm)
+        };
+        let ci = clavicle as usize;
+        pos += rot * self.parent_local_offset[ci];
+        let clav = (rot * self.clav_spine_bridge_rot[usize::from(!is_left)]
+            * self.base_local_rot[ci]).normalize();
+        (pos + clav * self.parent_local_offset[upper as usize], clav)
+    }
+
     /// Recompute world positions of children from current `self.rot` preserving exact parent-child
     /// segment offsets (`parent_local_offset`).
     fn enforce_fk_from_world_rots(&mut self) {
@@ -1160,6 +1193,7 @@ fn solve_arm_pre_expression(
     obstacles: &[WorldObstacle],
     cache: &mut IslandTemporalCache,
     tick_scale: f32,
+    grip: Option<&ProbeGripClearance>,
 ) -> (f32, f32) {
     let pos_w = pos_weight.clamp(0.0, 1.0);
     let ori_w = ori_weight.clamp(0.0, 1.0);
@@ -1575,11 +1609,43 @@ fn solve_arm_pre_expression(
         }
     }
 
-    let (u_solved, _, f_solved, _, h_solved, best_pole, clamp_excess, reach_excess_mm) = solved;
+    let (u_solved, _, f_solved, _, mut h_solved, best_pole, mut clamp_excess, reach_excess_mm) = solved;
+    // Free roll can remove a wrist limit violation without changing the
+    // winning elbow or wrist position. Preserve its numerical continuation
+    // seed so the correction never feeds back into the next arm solve.
+    let hand_seed = h_solved;
+    if let (EffectorAlignMode::AlignNormal, Some(target_ax)) = (align_mode, tgt_ax_y) {
+        if ori_w > 1e-4 && clamp_excess.total() > 0.0 {
+            // Recompose the parent rotations at the arm layer's actual
+            // blend weight. The full-strength wrist would be at the goal
+            // even while the emitted hand is still near its starting pose.
+            let grip_frame = grip.map(|plan| {
+                let (shoulder, clav) = rig.blended_shoulder(is_left);
+                let parent = rig.rot[upper.parent().unwrap() as usize];
+                let upper_local = (parent.conjugate() * u_solved).normalize();
+                let upper_world = (clav * rig.base_local_rot[ui].slerp(upper_local, pos_w)).normalize();
+                let fore_local = rig.base_local_rot[fi]
+                    .slerp((u_solved.conjugate() * f_solved).normalize(), pos_w)
+                    .normalize();
+                let fore_world = (upper_world * fore_local).normalize();
+                let wrist = shoulder + upper_world * rig.parent_local_offset[fi]
+                    + fore_world * rig.parent_local_offset[hi];
+                (plan, wrist, fore_world)
+            });
+            if let Some((hand, excess)) = nearby_free_roll(
+                f_solved, hand_seed, loc_ax_y, base_ax_world, target_ax,
+                source_offset_local, target_world - solved.3, rig.base_local_rot[hi],
+                pos_w, ori_w, is_left, grip_frame,
+            ) {
+                h_solved = hand;
+                clamp_excess = excess;
+            }
+        }
+    }
     cache.prev_arm_poles.insert((rig.actor, is_left), best_pole);
     cache
         .prev_arm_hand_rots
-        .insert((rig.actor, is_left), h_solved);
+        .insert((rig.actor, is_left), hand_seed);
 
     // Emit full solved local rotations carrying explicit per-bone blend weights (`pos_w` / `h_w`)
     // so Stage-1 `crFrame` and `MockBridge` slerp smoothly directly over the live idle + base
@@ -1630,6 +1696,142 @@ fn solve_arm_pre_expression(
             elbow_twist_deg: twist_deg,
         });
     (twist_deg, tip_err_mm)
+}
+
+/// Keep the elbow and wrist fixed. Only accept an unclamped hand that
+/// improves the requested axis, minimizing tip and orientation motion.
+#[allow(clippy::too_many_arguments)]
+fn nearby_free_roll(
+    f_solved: Quat,
+    hand_seed: Quat,
+    loc_ax_y: Vec3,
+    base_ax_world: Vec3,
+    target_ax: Vec3,
+    source_offset_local: Vec3,
+    tip_goal: Vec3,
+    base_local: Quat,
+    pos_w: f32,
+    ori_w: f32,
+    is_left: bool,
+    grip: Option<(&ProbeGripClearance, Vec3, Quat)>,
+) -> Option<(Quat, WristExcess)> {
+    let arc = Quat::from_rotation_arc(base_ax_world, target_ax);
+    let primary_tip = hand_seed * source_offset_local;
+    let primary_axis = (hand_seed * loc_ax_y).normalize_or(target_ax);
+    let desired = (Quat::IDENTITY.slerp(arc, ori_w) * base_ax_world).normalize_or(target_ax);
+    let min_dot = desired.dot(primary_axis);
+    // Forearm twist cannot change the angle to X, and no wrist swing
+    // can cover more than the widest radius of its anatomical ellipse.
+    let local_target = f_solved.conjugate() * desired;
+    if (loc_ax_y.angle_between(Vec3::X) - local_target.angle_between(Vec3::X)).abs()
+        > HAND_MAX_FLEX_RAD
+    {
+        return None;
+    }
+    let mut best_cost = f32::INFINITY;
+    let mut best = None;
+    let seed_local = f_solved.conjugate() * hand_seed;
+    let initial_error = primary_tip.distance(tip_goal);
+    // Compare both candidates at the same wrist position and the same
+    // local blend weight as the emitted hand layer.
+    let clearance = |local: Quat| {
+        let (plan, wrist, forearm) = grip?;
+        let blended = base_local.slerp(local, pos_w.max(ori_w)).normalize();
+        plan.clearance_for_hand_pose(wrist, (forearm * blended).normalize())
+    };
+    let seed_clearance = clearance(seed_local);
+    // The lever refinement stops at 0.5 mm. Keep any correction inside
+    // that same budget, including a prop with an off-axis pivot.
+    let tolerance_m = 0.0005;
+    // Local angular gradients point toward better alignment, more hand
+    // clearance, and the interior of each active anatomical limit. Sample
+    // both sides because the excess function is flat inside the limits.
+    let sample = |delta: Vec3| {
+        let local = f_solved.conjugate() * Quat::from_scaled_axis(delta) * hand_seed;
+        let excess = clamp_hand_local_rot(local, is_left).3;
+        Vec3::new(clearance(local).unwrap_or_default(), -excess.twist, -excess.swing)
+    };
+    let mut gradients = [Vec3::ZERO; 4];
+    gradients[0] = primary_axis.cross(desired).try_normalize()?;
+    for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+        let d = axis * 0.001;
+        let slope = sample(d) - sample(-d);
+        for i in 0..3 {
+            gradients[i + 1] += axis * slope[i];
+        }
+    }
+    for g in &mut gradients[1..] {
+        *g = g.normalize_or_zero();
+    }
+    // The center of the common improving cone lies on a normal,
+    // a pair bisector, or the equal-angle axis for three constraints.
+    let mut direction = gradients[0];
+    let mut margin = f32::NEG_INFINITY;
+    let mut consider = |v: Vec3| {
+        let Some(v) = v.try_normalize() else { return };
+        let score = gradients
+            .iter()
+            .filter(|g| **g != Vec3::ZERO)
+            .map(|g| g.dot(v))
+            .fold(1.0_f32, f32::min);
+        if score > margin {
+            margin = score;
+            direction = v;
+        }
+    };
+    for (i, &a) in gradients.iter().enumerate() {
+        consider(a);
+        for (j, &b) in gradients.iter().enumerate().skip(i + 1) {
+            consider(a + b);
+            for &c in &gradients[j + 1..] {
+                let n = (a - b).cross(a - c);
+                consider(n);
+                consider(-n);
+            }
+        }
+    }
+    let lever = primary_tip.normalize_or(primary_axis);
+    for axis in [lever, -lever, direction] {
+        let room = (tolerance_m - initial_error).max(0.25 * tolerance_m);
+        let max_angle = (room / axis.cross(primary_tip).length().max(room))
+            .min(1_f32.to_radians());
+        for fraction in [1.0, 0.5, 0.25] {
+            let hand = (Quat::from_axis_angle(axis, max_angle * fraction) * hand_seed).normalize();
+            let (local, _, _, excess) =
+                clamp_hand_local_rot(f_solved.conjugate() * hand, is_left);
+            if excess.total() != 0.0 {
+                continue;
+            }
+            let candidate = (f_solved * local).normalize();
+            let angle = candidate.angle_between(hand_seed);
+            let signed_local = if seed_local.dot(local) < 0.0 { -local } else { local };
+            if angle > 1.5_f32.to_radians()
+                || signed_local.dot(base_local) * seed_local.dot(base_local) <= 0.0
+                || desired.dot((candidate * loc_ax_y).normalize_or_zero()) <= min_dot
+            {
+                continue;
+            }
+            let tip = candidate * source_offset_local;
+            let error = tip.distance(tip_goal);
+            let delta = tip.distance(primary_tip);
+            if delta > tolerance_m || error > (initial_error + 0.5 * tolerance_m).max(tolerance_m) {
+                continue;
+            }
+            // A position correction as large as the remaining tip error
+            // must not drive the hand through the entry plane.
+            if let Some(before) = seed_clearance {
+                if !clearance(signed_local).is_some_and(|after| after >= before.max(error)) {
+                    continue;
+                }
+            }
+            let cost = delta * delta + source_offset_local.length_squared().max(1e-6) * angle * angle;
+            if cost < best_cost {
+                best_cost = cost;
+                best = Some((candidate, excess));
+            }
+        }
+    }
+    best
 }
 
 // Both pelvis anchors include the same world-space compensation. Keep this
@@ -1774,7 +1976,7 @@ pub fn solve_scene_island_with_pelvis(
     dt_sec: f32,
     pelvis_local: impl Fn(&IslandActorInput<'_>) -> Option<Vec3>,
 ) -> Vec<IslandActorSolution> {
-    solve_scene_island_with_leg_frame(actor_inputs, goals, obstacles, cache, dt_sec, |input| {
+    solve_scene_island_with_leg_frame(actor_inputs, goals, obstacles, cache, dt_sec, |_, _| None, |input| {
         pelvis_local(input).map(|pelvis_local| IslandLegFrame {
             pelvis_local,
             pelvis_rotation: None,
@@ -1785,12 +1987,13 @@ pub fn solve_scene_island_with_pelvis(
 
 /// Resolve a leg pin in the final parent frame. Translation-only callers retain
 /// the measured orientation. Keep the upper body and arm cache in the live frame.
-pub(crate) fn solve_scene_island_with_leg_frame(
+pub(crate) fn solve_scene_island_with_leg_frame<'a>(
     actor_inputs: &[IslandActorInput<'_>],
     goals: &[IslandLimbGoal],
     obstacles: &[WorldObstacle],
     cache: &mut IslandTemporalCache,
     dt_sec: f32,
+    grip_for: impl Fn(EntityHandle, bool) -> Option<&'a ProbeGripClearance>,
     leg_frame: impl Fn(&IslandActorInput<'_>) -> Option<IslandLegFrame>,
 ) -> Vec<IslandActorSolution> {
     let tick_scale = island_tick_scale(dt_sec);
@@ -1904,6 +2107,7 @@ pub(crate) fn solve_scene_island_with_leg_frame(
                         obstacles,
                         cache,
                         tick_scale,
+                        grip_for(actor, is_left),
                     );
                     solved_masks[idx] |= if is_left {
                         SOLVED_LIMB_L_HAND
@@ -1941,6 +2145,7 @@ pub(crate) fn solve_scene_island_with_leg_frame(
                         obstacles,
                         cache,
                         tick_scale,
+                        None,
                     );
                     solved_masks[idx] |= if is_left {
                         SOLVED_LIMB_L_HAND
@@ -2174,6 +2379,62 @@ pub fn eval_open_loop_bone_world_cached(
 mod tests {
     use super::*;
     use backlot_bridge::{ActorStateFlags, AnatomyIdentityKey, WearableFlags};
+
+    #[test]
+    fn grip_frame_blends_each_spine_local_before_the_clavicle_bridge() {
+        let actor = make_actor(1, [0.0; 3], 0.0, SkeletonMetrics::preset_average());
+        let input = IslandActorInput {
+            actor: &actor,
+            base_local_overrides: &[],
+            base_weight: 1.0,
+            live_bones: &[],
+        };
+        let mut rig = SolvedRig::from_input(&input, Vec3::ZERO, None);
+        let s1 = RigBone::Spine1 as usize;
+        let s2 = RigBone::Spine2 as usize;
+        let s3 = RigBone::Spine3 as usize;
+        rig.rot[s1] = Quat::IDENTITY;
+        rig.base_local_rot[s2] = Quat::from_rotation_x(0.1);
+        rig.base_local_rot[s3] = Quat::from_rotation_y(-0.2);
+        rig.rot[s2] = Quat::from_rotation_x(0.5);
+        rig.rot[s3] = rig.rot[s2] * Quat::from_rotation_y(0.2);
+        rig.touched[s2] = true;
+        rig.touched[s3] = true;
+        rig.bone_weight[s2] = 0.25;
+        rig.bone_weight[s3] = 0.75;
+        let r2 = Quat::from_rotation_x(0.2);
+        let r3 = r2 * Quat::from_rotation_y(0.1);
+        let p3 = rig.pos[s1] + rig.parent_local_offset[s2] + r2 * rig.parent_local_offset[s3];
+        for (left, c, u) in [
+            (true, RigBone::LClavicle, RigBone::LUpperArm),
+            (false, RigBone::RClavicle, RigBone::RUpperArm),
+        ] {
+            let bridge = Quat::from_rotation_z(if left { 0.3 } else { -0.3 });
+            rig.clav_spine_bridge_rot[usize::from(!left)] = bridge;
+            let parent = r3 * bridge * rig.base_local_rot[c as usize];
+            let expected = p3 + r3 * rig.parent_local_offset[c as usize]
+                + parent * rig.parent_local_offset[u as usize];
+            let (pos, rot) = rig.blended_shoulder(left);
+            assert!(pos.distance(expected) < 1e-6);
+            assert!(rot.dot(parent).abs() > 0.999999);
+        }
+    }
+
+    #[test]
+    fn nearby_roll_must_improve_alignment_and_reject_impossible_swing() {
+        for left in [false, true] {
+            let solve = |target| nearby_free_roll(
+                Quat::IDENTITY, Quat::IDENTITY, Vec3::X, Vec3::X, target,
+                Vec3::X * 0.15, target * 0.15, Quat::IDENTITY, 1.0, 1.0, left, None,
+            );
+            assert!(solve(Vec3::NEG_X).is_none());
+            assert!(solve(Vec3::X).is_none());
+            let target = Vec3::new(1.0, 0.1, 0.0).normalize();
+            let (hand, excess) = solve(target).expect("reachable axis");
+            assert_eq!(excess.total(), 0.0);
+            assert!(target.dot(hand * Vec3::X) > target.x);
+        }
+    }
 
     /// The 60 Hz reference tick every pre-existing scenario was tuned and verified at.
     const REF_DT: f32 = 1.0 / 60.0;
@@ -2521,7 +2782,7 @@ mod tests {
                 }];
                 let rotation = Quat::IDENTITY.slerp(tilt, weight);
                 let solved = solve_scene_island_with_leg_frame(
-                    &inputs, &goals, &[], &mut cache, REF_DT, |_| Some(IslandLegFrame {
+                    &inputs, &goals, &[], &mut cache, REF_DT, |_, _| None, |_| Some(IslandLegFrame {
                         pelvis_local: current_local_pelvis,
                         pelvis_rotation: Some(rotation),
                         feet_relative: [None; 2],

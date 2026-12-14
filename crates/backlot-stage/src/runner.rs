@@ -1161,9 +1161,22 @@ pub struct SolvedPropContact {
 
 #[derive(Debug)]
 struct CorridorSelection {
+    // Absolute command index and exact source/target socket pair this pass.
+    grip_command: Option<(usize, ProbeGripKey)>,
     name: String,
     solved: Option<SolvedPropContact>,
 }
+
+fn selected_grip_key(
+    selections: &BTreeMap<usize, CorridorSelection>,
+    command: usize,
+) -> Option<ProbeGripKey> {
+    selections.values().find_map(|s| {
+        let (index, key) = s.grip_command?;
+        (index == command).then_some(key)
+    })
+}
+
 #[derive(Debug)]
 struct SceneArmDiagnostics {
     tick: u64,
@@ -1240,7 +1253,7 @@ pub struct ActiveScene {
     active_garment_variants: BTreeMap<(EntityHandle, GarmentSlot), GarmentVariantSpec>,
     active_garment_refit: BTreeMap<(EntityHandle, GarmentSlot), GarmentRefitMode>,
     last_composite_wearables: BTreeMap<EntityHandle, WearableFlags>,
-    corridor_hysteresis: BTreeMap<(EntityHandle, EntityHandle, String), CorridorHysteresisState>,
+    corridor_hysteresis: BTreeMap<(EntityHandle, EntityHandle, String), CorridorHistory>,
     staged_surface_height_m: f32,
     soft_tissue_state: AnatomicalSoftTissueState,
     micro_life_states: BTreeMap<EntityHandle, ActorMicroLifeState>,
@@ -1853,7 +1866,7 @@ pub fn resolve_actor_bone_or_socket_for_actor<'a>(
     actor_garments: Option<&GarmentStateMap>,
     world: &WorldSnapshot,
 ) -> (Vec3, Option<&'a str>, Option<&'a str>) {
-    resolve_actor_bone_or_socket_internal(
+    let (position, bone, part, _) = resolve_actor_bone_or_socket_internal(
         actor,
         bone_or_socket_name,
         pack_id,
@@ -1862,7 +1875,8 @@ pub fn resolve_actor_bone_or_socket_for_actor<'a>(
         actor_garments,
         world,
         false,
-    )
+    );
+    (position, bone, part)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1875,7 +1889,7 @@ fn resolve_actor_pre_ik_bone_or_socket_for_actor<'a>(
     actor_garments: Option<&GarmentStateMap>,
     world: &WorldSnapshot,
 ) -> (Vec3, Option<&'a str>, Option<&'a str>) {
-    resolve_actor_bone_or_socket_internal(
+    let (position, bone, part, _) = resolve_actor_bone_or_socket_internal(
         actor,
         bone_or_socket_name,
         pack_id,
@@ -1884,7 +1898,8 @@ fn resolve_actor_pre_ik_bone_or_socket_for_actor<'a>(
         actor_garments,
         world,
         true,
-    )
+    );
+    (position, bone, part)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1897,7 +1912,7 @@ fn resolve_actor_bone_or_socket_internal<'a>(
     actor_garments: Option<&GarmentStateMap>,
     world: &WorldSnapshot,
     use_pre_ik: bool,
-) -> (Vec3, Option<&'a str>, Option<&'a str>) {
+) -> (Vec3, Option<&'a str>, Option<&'a str>, [f32; 3]) {
     let bones = if use_pre_ik {
         world.pre_ik_bones_for(actor)
     } else {
@@ -1917,6 +1932,7 @@ fn resolve_actor_bone_or_socket_internal<'a>(
             world_pos,
             Some(socket.parent_bone.as_str()),
             socket.proxy_part.as_deref(),
+            socket.offset_local,
         );
     }
     if bone_or_socket_name.starts_with("garment:") {
@@ -1945,11 +1961,12 @@ fn resolve_actor_bone_or_socket_internal<'a>(
                 world_pos,
                 static_garment_bone_name(&socket.parent_bone),
                 socket.proxy_part.as_deref().and_then(static_garment_proxy_part),
+                socket.offset_local,
             );
         }
     }
     let world_pos = lookup_actor_bone_world_pos_with_slice(bones, actor, bone_or_socket_name);
-    (world_pos, Some(bone_or_socket_name), None)
+    (world_pos, Some(bone_or_socket_name), None, [0.0; 3])
 }
 
 fn euler_deg_to_quat(deg: [f32; 3]) -> Quat {
@@ -5574,6 +5591,8 @@ impl SceneRunner {
             // single Stage-1 `PRE_EXPR_IK_CLIP_HASH` layer per solved actor.
             scene.player_arm_solve = Self::emit_pre_expression_island_ik(
                 &mut scene.arm_diagnostics,
+                &scene.probe_grip_plans,
+                &scene.corridor_selected_targets,
                 canonical,
                 &scene.role_bindings,
                 &scene.last_emitted_bclips,
@@ -7950,6 +7969,8 @@ impl SceneRunner {
     #[allow(clippy::too_many_arguments)]
     fn emit_pre_expression_island_ik(
         diagnostics: &mut Vec<SceneArmDiagnostics>,
+        grip_plans: &BTreeMap<ProbeGripKey, ProbeGripClearance>,
+        selections: &BTreeMap<usize, CorridorSelection>,
         canonical: Option<CanonicalClips<'_>>,
         roles: &BTreeMap<String, EntityHandle>,
         last_emitted_bclips: &BTreeMap<(EntityHandle, InternedId), EmittedBclipLayer>,
@@ -7972,12 +7993,12 @@ impl SceneRunner {
             return None;
         }
 
-        let mut arm_6dof: BTreeMap<(EntityHandle, bool), IslandLimbGoal> = BTreeMap::new();
+        let mut arm_6dof = BTreeMap::new();
         let mut arm_pins: BTreeMap<(EntityHandle, bool), IslandLimbGoal> = BTreeMap::new();
         let mut leg_pins: BTreeMap<(EntityHandle, bool), IslandLimbGoal> = BTreeMap::new();
         let mut pelvis_offs: BTreeMap<EntityHandle, IslandLimbGoal> = BTreeMap::new();
 
-        for cmd in &out_cmds[scene_ik_cmds_start..] {
+        for (index, cmd) in out_cmds.iter().enumerate().skip(scene_ik_cmds_start) {
             match cmd {
                 SceneCommand::SetSixDofEffector {
                     actor,
@@ -8009,20 +8030,18 @@ impl SceneRunner {
                             .map(Quat::from_array)
                             .filter(|q| q.is_finite() && q.length_squared() > 1e-6)
                             .map(|q| q.normalize());
-                        arm_6dof.insert(
-                            (*actor, is_left),
-                            IslandLimbGoal::Arm6DoF {
-                                actor: *actor,
-                                is_left,
-                                source_offset_local: Vec3::from_array(*source_offset_local),
-                                source_rot_local: src_rot,
-                                target_world: Vec3::from_array(*target_world),
-                                target_rot_world: tgt_rot,
-                                align_mode: mode,
-                                position_weight: *position_weight,
-                                orientation_weight: *orientation_weight,
-                            },
-                        );
+                        let goal = IslandLimbGoal::Arm6DoF {
+                            actor: *actor,
+                            is_left,
+                            source_offset_local: Vec3::from_array(*source_offset_local),
+                            source_rot_local: src_rot,
+                            target_world: Vec3::from_array(*target_world),
+                            target_rot_world: tgt_rot,
+                            align_mode: mode,
+                            position_weight: *position_weight,
+                            orientation_weight: *orientation_weight,
+                        };
+                        arm_6dof.insert((*actor, is_left), (goal, index));
                     } else {
                         arm_6dof.remove(&(*actor, is_left));
                     }
@@ -8105,7 +8124,7 @@ impl SceneRunner {
             let requested = [true, false].map(|left| {
                 let key = (actor, left);
                 match arm_6dof.get(&key) {
-                    Some(IslandLimbGoal::Arm6DoF { position_weight, .. }) => *position_weight > 1e-4,
+                    Some((IslandLimbGoal::Arm6DoF { position_weight, .. }, _)) => *position_weight > 1e-4,
                     _ => arm_pins.contains_key(&key),
                 }
             });
@@ -8114,7 +8133,7 @@ impl SceneRunner {
             });
         }
         goals.extend(pelvis_offs.into_values());
-        goals.extend(arm_6dof.into_values());
+        goals.extend(arm_6dof.values().map(|&(goal, _)| goal));
         goals.extend(arm_pins.into_values());
         goals.extend(leg_pins.into_values());
 
@@ -8153,6 +8172,15 @@ impl SceneRunner {
                 &world.world_perception.obstacles,
                 island_cache,
                 island_dt_sec,
+                |actor, left| {
+                    let (_, command) = arm_6dof.get(&(actor, left))?;
+                    let key = selected_grip_key(selections, *command)?;
+                    let grip = grip_plans.get(&key)?;
+                    let hand = if left { SKEL_L_HAND } else { SKEL_R_HAND };
+                    (key.0 == actor && grip.source_bone_id == hand
+                        && grip.last_hand_entry_clearance_m.is_finite())
+                        .then_some(grip)
+                },
                 |input| canonical.as_ref()?.pelvis(input.actor, roles, out_cmds),
             );
             for sol in solutions {
@@ -8589,7 +8617,7 @@ impl SceneRunner {
                 )
             };
 
-            if (tel.entry_contact || tel.depth_m > 1e-4) && vel_mps.abs() > 0.05 {
+            if tel.entry_contact && vel_mps.abs() > 0.05 {
                 let recoil_mag = (vel_mps * 0.35).clamp(-3.0, 3.0);
                 let imp = Vec3::new(0.0, recoil_mag, 0.0);
                 let cheek_lat = (vel_mps * 0.25).clamp(-1.5, 1.5);
@@ -8980,9 +9008,18 @@ impl SceneRunner {
                 safe_dt,
             );
             let mut active_region_mask = 0u32;
-            for &(a_h, b_h, region, _) in corridor_owners.values() {
-                if a_h == actor || b_h == actor {
-                    active_region_mask |= deform_region_mask_for_corridor_region(region);
+            let mut corridor_speed_boost = 0.0_f32;
+            for (key, tel) in corridor_telemetry {
+                // A measured miss or vetoed exit can have substantial velocity,
+                // but it supplies neither a touched region nor friction heat.
+                if !tel.entry_contact && !tel.is_sliding {
+                    continue;
+                }
+                if let Some(&(a_h, b_h, region, _)) = corridor_owners.get(key) {
+                    if a_h == actor || b_h == actor {
+                        active_region_mask |= deform_region_mask_for_corridor_region(region);
+                        corridor_speed_boost = corridor_speed_boost.max(tel.axial_velocity_mps.abs());
+                    }
                 }
             }
             if let Some(parts) = per_actor_part_contacts.get(&actor) {
@@ -8990,15 +9027,6 @@ impl SceneRunner {
                     active_region_mask |= deform_region_mask_for_part(part_name);
                 }
             }
-            let corridor_speed_boost: f32 = corridor_telemetry
-                .iter()
-                .filter_map(|(k, tel)| {
-                    corridor_owners
-                        .get(k)
-                        .filter(|&&(a_h, b_h, _, _)| a_h == actor || b_h == actor)
-                        .map(|_| tel.axial_velocity_mps.abs())
-                })
-                .fold(0.0, f32::max);
             let contact_friction_power = (own_speed_mps + corridor_speed_boost)
                 .clamp(0.0, 2.0)
                 * if active_region_mask != 0 { 1.0 } else { 0.25 };
@@ -10487,7 +10515,7 @@ impl SceneRunner {
         prev_corridor_depths: &mut BTreeMap<(EntityHandle, EntityHandle, String), f32>,
         corridor_hysteresis: &mut BTreeMap<
             (EntityHandle, EntityHandle, String),
-            CorridorHysteresisState,
+            CorridorHistory,
         >,
         soft_tissue_state: &mut AnatomicalSoftTissueState,
         contact_friction_states: &mut BTreeMap<(EntityHandle, String), LuGreFrictionState>,
@@ -10501,6 +10529,9 @@ impl SceneRunner {
         pre_ik_hint: Option<&MicroSolvePreIkHint>,
         out_cmds: &mut Vec<SceneCommand>,
     ) {
+        for selection in corridor_selected_targets.values_mut() {
+            selection.grip_command = None;
+        }
         let corridor_anchors: Vec<(usize, std::borrow::Cow<'_, ContactAnchorSpec>)> = node
             .all_contact_anchors()
             .enumerate()
@@ -11019,8 +11050,10 @@ impl SceneRunner {
             let src_profile = actor_profiles.get(&src_h).map(Arc::as_ref);
             let dst_profile = actor_profiles.get(&dst_h).map(Arc::as_ref);
 
-            let (mut probe_tip_pos, resolved_src_bone, _) =
-                resolve_actor_pre_ik_bone_or_socket_for_actor(
+            // Keep the exact local point, including procedural garment
+            // thickness, for both authored FK and the live source transform.
+            let (mut probe_tip_pos, resolved_src_bone, _, mut source_offset_local) =
+                resolve_actor_bone_or_socket_internal(
                     src_actor,
                     src_name,
                     pack_id,
@@ -11028,6 +11061,7 @@ impl SceneRunner {
                     src_profile,
                     actor_garments.get(&src_h),
                     world,
+                    true,
                 );
             probe_tip_pos += probe_pred_delta;
             let probe_socket = snapshot.resolve_socket_for_actor(pack_id, src_name, src_profile);
@@ -11037,7 +11071,6 @@ impl SceneRunner {
                 lookup_actor_pre_ik_bone_world_pos(world, src_actor, probe_bone_name);
             let mut probe_parent_rot =
                 lookup_actor_pre_ik_bone_world_rot(world, src_actor, probe_bone_name);
-            let mut source_offset_local = probe_socket.map_or([0.0; 3], |s| s.offset_local);
             let mut source_rot_local = probe_socket.map_or([0.0, 0.0, 0.0, 1.0], |s| {
                 euler_deg_to_quat(s.rotation_deg).to_array()
             });
@@ -11664,6 +11697,7 @@ impl SceneRunner {
             corridor_selected_targets.insert(
                 anchor_idx,
                 CorridorSelection {
+                    grip_command: None,
                     name: chosen_dst_owned.clone(),
                     solved: None,
                 },
@@ -11787,9 +11821,8 @@ impl SceneRunner {
             }
 
             let pair_corridor_key = (src_h, dst_h, dst_name.to_string());
-            let hyst_state = corridor_hysteresis
-                .entry(pair_corridor_key.clone())
-                .or_default();
+            let history = corridor_hysteresis.entry(pair_corridor_key.clone()).or_default();
+            let hyst_state = &mut history.authored;
             hyst_state.last_applied_axial_assist_m = 0.0;
 
             let dt_eff = if world.delta_sec.is_finite() && world.delta_sec > 1e-6 {
@@ -11883,7 +11916,7 @@ impl SceneRunner {
             // authored `.bclip` probe axially short of `C(0)`, bridge the exact physical deficit
             // smoothly and strictly monotonically during active approach (zero shift when withdrawn
             // `pre_raw_local_y <= -0.22 m` so withdrawal never latches).
-            let geom_setback_m = if is_limb_or_head_effector
+            let (geom_setback_m, clip_shift_m) = if is_limb_or_head_effector
                 && corridor.min_depth_m >= 0.0
                 && !corridor_garment_blocked
             {
@@ -11912,14 +11945,25 @@ impl SceneRunner {
                 } else {
                     0.0
                 };
-                (sep_excess_m + arm_deficit_m).clamp(0.0, 0.16)
+                let total = (sep_excess_m + arm_deficit_m).clamp(0.0, 0.16);
+                let clip_shift = if has_open_loop_base_bclip {
+                    sep_excess_m.min(total)
+                } else {
+                    0.0
+                };
+                (total, clip_shift)
             } else {
-                0.0
+                (0.0, 0.0)
             };
             let setback_rise =
                 smootherstep01(((pre_raw_local_y + 0.22) / 0.12).clamp(0.0, 1.0));
-            let effective_setback_m =
-                geom_setback_m * setback_rise * capture_hemi_w * radial_capture_w * reach_gate;
+            // Restore the pair spacing in which a base clip was authored.
+            // Pre-IK probes already use the staged frame. Any additional arm
+            // extension is limited to the distance still missing at entry.
+            let gated = |m| m * setback_rise * capture_hemi_w * radial_capture_w * reach_gate;
+            let clip_shift = gated(clip_shift_m);
+            let remaining = (target_entry_depth - pre_raw_local_y).max(0.0);
+            let effective_setback_m = gated(geom_setback_m).min(remaining.max(clip_shift));
             let pre_eff_local_y = pre_raw_local_y + effective_setback_m;
             let pre_entry_r = (corridor.entry_radius_m * corridor_parent_scale).max(1e-4);
             let pre_funnel_m = funnel_cfg
@@ -12331,7 +12375,7 @@ impl SceneRunner {
                 probe_tip_world: solve_probe_tip_pos,
                 probe_radius_m,
                 chain,
-                prev_depth_m: prev_corridor_depths.get(&pair_corridor_key).copied(),
+                prev_depth_m: history.authored_depth_m,
                 dt: world.delta_sec,
                 probe_yield: solve_probe_yield,
                 corridor_yield: solve_corridor_yield,
@@ -12362,6 +12406,8 @@ impl SceneRunner {
                 probe_length_m,
                 max_safe_dilation_m: max_safe_dilation_override,
             });
+            let mut has_observation = true;
+            let mut measured_weight = 0.0;
             let mut taper_out = solve_corridor_contact_tapered(
                 &solve_input,
                 &ext_opts,
@@ -12369,58 +12415,77 @@ impl SceneRunner {
                 funnel_cfg.as_ref(),
                 Some(hyst_state),
             );
-            // Cross-height truthful contact telemetry: when the open-loop `.bclip` is radially
-            // offset from a taller/shorter partner's orifice, verify whether the actual solved
-            // post-IK probe (`world.bones_for`, combined with open-loop axial depth `open_loc.y`)
-            // physically achieved `entry_contact`, updating ONLY telemetry & rim dilation (never
-            // `kinematics_target` or `hyst_state`).
-            if (has_open_loop_base_bclip || effective_setback_m > 1e-4)
-                && !corridor_garment_blocked
-                && !taper_out.base.base.telemetry.entry_contact
-            {
-                let live_pos =
-                    lookup_actor_bone_world_pos(world, src_actor, probe_bone_name)
-                        + src_pelvis_delta;
-                let live_rot = lookup_actor_bone_world_rot(world, src_actor, probe_bone_name);
-                let src_rot_q = Quat::from_array(source_rot_local);
-                let src_rot_norm = if src_rot_q.is_finite() && src_rot_q.length_squared() > 1e-6 {
-                    src_rot_q.normalize()
-                } else {
-                    Quat::IDENTITY
-                };
-                let live_tip = live_pos
-                    + live_rot * Vec3::from_array(source_offset_local)
-                    + probe_pred_delta;
-                let c_inv = corridor_rot.inverse();
-                let open_loc = c_inv * (solve_probe_tip_pos - corridor_pos);
-                let live_loc = c_inv * (live_tip - corridor_pos);
-                if open_loc.is_finite() && live_loc.is_finite() {
-                    let hybrid_tip =
-                        corridor_pos + corridor_rot * Vec3::new(live_loc.x, open_loc.y, live_loc.z);
-                    let live_base_rot = (live_rot * src_rot_norm).normalize();
-                    let live_axis = probe_axis_world
-                        .map(|_| (live_base_rot * Vec3::Y).normalize_or(Vec3::Y));
-                    let actual_input = CorridorSolveInput {
-                        probe_base_world: TransformPod::from_glam(live_pos, live_base_rot),
-                        probe_tip_world: hybrid_tip,
-                        ..solve_input.clone()
+            history.authored_depth_m = Some(taper_out.base.base.telemetry.depth_m);
+            // Measure the post-IK source tip against the predicted receiver
+            // frame on every tick, including zero-setback and clip-free solves.
+            // Neither authored depth nor a native fallback rig is evidence.
+            // Keep measuring during withdrawal, but a lingering live hand
+            // cannot reacquire contact after the authored probe withdraws.
+            let withdrawing =
+                pre_eff_local_y < 0.0 && !taper_out.base.base.telemetry.entry_contact;
+            // TransformPod::rotation_quat substitutes identity for invalid
+            // data. Validate raw rotations before using them as evidence.
+            let measured = (!src_actor.flags.contains(backlot_bridge::ActorStateFlags::BONES_REFERENCE_FALLBACK))
+                .then(|| world.bones_for(src_actor))
+                .into_iter()
+                .flatten()
+                .find(|(id, _)| *id == source_bone_id)
+                .and_then(|(_, tf)| {
+                    let q = Quat::from_array(tf.rotation);
+                    let src = Quat::from_array(source_rot_local);
+                    let valid = |r: Quat| {
+                        let n = r.length_squared();
+                        n.is_finite() && n > 1e-6
                     };
-                    let actual_opts = CorridorExtendedOptions {
-                        probe_axis_world: live_axis,
-                        ..ext_opts.clone()
-                    };
-                    let actual_out = solve_corridor_contact_tapered(
-                        &actual_input,
-                        &actual_opts,
-                        taper_spec.as_ref(),
-                        funnel_cfg.as_ref(),
-                        None,
-                    );
-                    if actual_out.base.base.telemetry.entry_contact {
-                        taper_out.base.base.telemetry = actual_out.base.base.telemetry;
-                        taper_out.rim_radius_at_entry_m = actual_out.rim_radius_at_entry_m;
+                    if !valid(q) || !valid(src) {
+                        return None;
                     }
+                    let pos = tf.position_vec3();
+                    let rot = q.normalize();
+                    let tip = pos + rot * Vec3::from_array(source_offset_local);
+                    tip.is_finite().then_some((pos, tip, rot * src.normalize()))
+                });
+            if let Some((live_pos, live_tip, live_base_rot)) = measured {
+                let live_axis = probe_axis_world
+                    .map(|_| (live_base_rot * Vec3::Y).normalize_or(Vec3::Y));
+                let actual_input = CorridorSolveInput {
+                    probe_base_world: TransformPod::from_glam(live_pos, live_base_rot),
+                    probe_tip_world: live_tip,
+                    prev_depth_m: prev_corridor_depths.get(&pair_corridor_key).copied(),
+                    // This pass consumes telemetry only. The options already
+                    // carry segment radii, so skip chain cloning and conformance.
+                    chain: None,
+                    corridor: solve_input.corridor.clone(),
+                    ..solve_input
+                };
+                let actual_opts = CorridorExtendedOptions {
+                    probe_axis_world: live_axis,
+                    ..ext_opts.clone()
+                };
+                let (observed, rim, approach) = crate::corridor::observe_corridor_contact_tapered(
+                    &actual_input,
+                    &actual_opts,
+                    taper_spec.as_ref(),
+                    funnel_cfg.as_ref(),
+                    Some(&mut history.observed),
+                );
+                measured_weight = approach;
+                let approaching_entry = observed.depth_m < 0.0
+                    && observed.axial_velocity_mps >= 0.0
+                    && observed.capture_state == crate::corridor::CorridorCaptureState::Approaching;
+                taper_out.base.base.telemetry = observed;
+                taper_out.rim_radius_at_entry_m = rim;
+                if withdrawing && !approaching_entry {
+                    veto_corridor_contact(
+                        &mut taper_out.base.base.telemetry,
+                        crate::corridor::CorridorCaptureState::Disengaged,
+                    );
+                    history.observed.reset();
                 }
+            } else {
+                history.observed.reset();
+                has_observation = false;
+                taper_out.base.base.telemetry = Default::default();
             }
             if corridor_garment_blocked {
                 taper_out.base.approach_weight = 0.0;
@@ -12429,14 +12494,31 @@ impl SceneRunner {
                 taper_out.base.base.corridor_position_correction_world = Vec3::ZERO;
                 taper_out.base.base.kinematics_target.kinematic_weight = 0.0;
                 taper_out.base.base.kinematics_target.is_engaged = false;
-                taper_out.base.base.telemetry.entry_contact = false;
-                taper_out.base.base.telemetry.radial_strain = 0.0;
-                taper_out.base.base.telemetry.anticipated_radial_strain = 0.0;
-                taper_out.base.base.telemetry.capture_state =
-                    crate::corridor::CorridorCaptureState::Missed;
+                veto_corridor_contact(
+                    &mut taper_out.base.base.telemetry,
+                    crate::corridor::CorridorCaptureState::Missed,
+                );
                 hyst_state.capture_state = crate::corridor::CorridorCaptureState::Missed;
+                history.observed.reset();
             }
-            let ext_out = taper_out.base;
+            let mut ext_out = taper_out.base;
+            // Preserve the authored guide for IK. Reactions use only the live
+            // sample. A probe near the rim can prompt anticipatory opening,
+            // but a radial miss must not supply wall depth or contact pressure.
+            let guide_weight = ext_out.approach_weight;
+            let tel = &mut ext_out.base.telemetry;
+            let release = !tel.entry_contact;
+            let anticipating = tel.capture_state == crate::corridor::CorridorCaptureState::Approaching
+                && tel.axial_velocity_mps >= 0.0;
+            let residual = release.then(|| std::mem::take(tel));
+            if let Some(sample) = residual.as_ref().filter(|_| anticipating) {
+                tel.anticipated_radial_strain = sample.anticipated_radial_strain;
+                tel.effective_probe_radius_m = sample.effective_probe_radius_m;
+            }
+            let reaction_weight = if release { 0.0 } else { measured_weight };
+            let opening_weight = if anticipating { measured_weight } else { reaction_weight };
+            ext_out.approach_weight = opening_weight;
+            ext_out.base.clamped_depth_m = tel.depth_m.max(0.0);
             let eff_rim_radius_m = if taper_out.rim_radius_at_entry_m.is_finite()
                 && taper_out.rim_radius_at_entry_m > 1e-5
             {
@@ -12495,7 +12577,7 @@ impl SceneRunner {
                         available_bone_ids,
                         corridor_world,
                         telemetry: &ext_out.base.telemetry,
-                        approach_weight: ext_out.approach_weight,
+                        approach_weight: opening_weight,
                         probe_radius_m: eff_rim_radius_m,
                         dt: world.delta_sec,
                     },
@@ -12516,7 +12598,7 @@ impl SceneRunner {
                     _ => None,
                 };
                 if let Some(m_region) = morph_region {
-                    if !corridor_garment_blocked {
+                    if !release {
                         let rest_r = corridor_socket
                             .and_then(|s| s.entry_radius_m)
                             .unwrap_or(0.014)
@@ -12544,17 +12626,19 @@ impl SceneRunner {
             }
 
             if let Some(actor_slot) = active_deform_buffer.register_actor(dst_h, tier1_mask) {
-                emit_corridor_deform_fields(
-                    active_deform_buffer,
-                    corridor_world,
-                    &solve_input.corridor,
-                    &resolved_waypoints,
-                    &ext_out,
-                    eff_rim_radius_m,
-                    region_mask,
-                    actor_slot,
-                    tier1_coverage,
-                );
+                if !release || anticipating {
+                    emit_corridor_deform_fields(
+                        active_deform_buffer,
+                        corridor_world,
+                        &solve_input.corridor,
+                        &resolved_waypoints,
+                        &ext_out,
+                        eff_rim_radius_m,
+                        region_mask,
+                        actor_slot,
+                        tier1_coverage,
+                    );
+                }
                 if let Some(ref so) = soft_out {
                     for intent in &so.deform_intents {
                         let mut pod = intent.pod;
@@ -12573,7 +12657,7 @@ impl SceneRunner {
             // with strict unity-scale invariant (`local_scale: None`).
             if let Some(so) = soft_out {
                 if !so.bone_overrides.is_empty()
-                    && (ext_out.approach_weight > 1e-3 || so.effective_opening > 1e-3)
+                    && (opening_weight > 1e-3 || so.effective_opening > 1e-3)
                 {
                     let (clip_key, mask_key) =
                         if so.resolved_preset == SoftTissueRegionPreset::Oral {
@@ -12608,6 +12692,7 @@ impl SceneRunner {
             if let Some(archetype) = probe_socket
                 .and_then(|s| s.contact_archetype)
                 .or_else(|| corridor_socket.and_then(|s| s.contact_archetype))
+                .filter(|_| !release)
             {
                 let dst_vol = build_actor_body_volume(
                     &anchor.target_role,
@@ -12662,7 +12747,7 @@ impl SceneRunner {
                         [solve_input.corridor.entry_radius_m; 2],
                         |(rx, rz)| [rx, rz],
                     );
-                cs_in.pressure = (0.35 * ext_out.approach_weight
+                cs_in.pressure = (0.35 * reaction_weight
                     + 0.65 * out.telemetry.normalized_depth)
                     .clamp(0.0, 1.0);
                 cs_in.effector_radius_m = probe_radius_m;
@@ -12677,7 +12762,7 @@ impl SceneRunner {
                 let mut cs_out = ContactSynthOutput::default();
                 synthesize_body_contact_into(&cs_in, Some(fric_state), &mut cs_out);
 
-                if !cs_out.bone_overrides.is_empty() && ext_out.approach_weight > 1e-3 {
+                if !cs_out.bone_overrides.is_empty() && reaction_weight > 1e-3 {
                     let cs_clip_hash = hash_canonical_str("__backlot_corridor_contact_synth:clip");
                     let cs_mask_hash = hash_canonical_str("__backlot_corridor_contact_synth");
                     let layer_key = (src_h, cs_clip_hash, cs_mask_hash);
@@ -12690,7 +12775,7 @@ impl SceneRunner {
                         clip_hash: cs_clip_hash,
                         bone_mask: cs_mask_hash,
                         additive: false,
-                        weight: ext_out.approach_weight.clamp(0.0, 1.0),
+                        weight: reaction_weight.clamp(0.0, 1.0),
                         overrides: cs_out.bone_overrides,
                     });
                 }
@@ -12704,7 +12789,6 @@ impl SceneRunner {
                 }
             }
 
-            next_pair_telemetry.insert(pair_corridor_key.clone(), out.telemetry.clone());
             let telemetry_key = if !next_telemetry.contains_key(dst_name) {
                 dst_name.to_string()
             } else {
@@ -12715,26 +12799,32 @@ impl SceneRunner {
                     format!("{}->{}:{dst_name}", anchor.source_role, anchor.target_role)
                 }
             };
-            next_telemetry.insert(telemetry_key.clone(), out.telemetry.clone());
-            next_owners.insert(telemetry_key, (src_h, dst_h, region, dst_bone_id));
-            if let (Some(selected), Some(model)) = (
-                corridor_selected_targets.get_mut(&anchor_idx),
-                probe_socket.and_then(|s| s.prop_model.as_deref()),
-            ) {
-                selected.solved = Some(SolvedPropContact {
-                    sample: backlot_bridge::pose_capture::SolverContact {
-                        tick: world.tick,
-                        depth_m: out.telemetry.depth_m,
-                        radial_offset_m: out.telemetry.radial_offset_m,
-                        entry_contact: out.telemetry.entry_contact,
-                    },
-                    source: src_h,
-                    target: dst_h,
-                    prop_hash: hash_canonical_str(model),
-                    target_bone: dst_bone_id,
-                });
+            if has_observation {
+                let sample = residual.as_ref().unwrap_or(&out.telemetry);
+                next_pair_telemetry.insert(pair_corridor_key.clone(), sample.clone());
+                next_telemetry.insert(telemetry_key.clone(), sample.clone());
+                next_owners.insert(telemetry_key, (src_h, dst_h, region, dst_bone_id));
+                if let (Some(selected), Some(model)) = (
+                    corridor_selected_targets.get_mut(&anchor_idx),
+                    probe_socket.and_then(|s| s.prop_model.as_deref()),
+                ) {
+                    selected.solved = Some(SolvedPropContact {
+                        sample: backlot_bridge::pose_capture::SolverContact {
+                            tick: world.tick,
+                            depth_m: sample.depth_m,
+                            radial_offset_m: sample.radial_offset_m,
+                            entry_contact: sample.entry_contact,
+                        },
+                        source: src_h,
+                        target: dst_h,
+                        prop_hash: hash_canonical_str(model),
+                        target_bone: dst_bone_id,
+                    });
+                }
+                prev_corridor_depths.insert(pair_corridor_key, sample.depth_m);
+            } else {
+                prev_corridor_depths.remove(&pair_corridor_key);
             }
-            prev_corridor_depths.insert(pair_corridor_key, out.telemetry.depth_m);
 
             if allow_pelvis_split
                 && raw_probe_yield > 1e-4
@@ -12754,7 +12844,7 @@ impl SceneRunner {
             let eff_guide_w = if corridor_garment_blocked {
                 0.0
             } else {
-                ext_out.approach_weight.max(contact_capture_w)
+                guide_weight.max(contact_capture_w)
             };
             let raw_eff_w = (clip_w * eff_guide_w * align_gate).clamp(0.0, 1.0);
             let eff_w = if blend_in > 1e-4 && world.delta_sec.is_finite() && world.delta_sec > 1e-6
@@ -12836,6 +12926,9 @@ impl SceneRunner {
 
                 // Where the commanded tip pose puts the holding hand relative to the opening.
                 if let Some(plan) = probe_grip_plans.get_mut(&grip_key) {
+                    if let Some(selection) = corridor_selected_targets.get_mut(&anchor_idx) {
+                        selection.grip_command = Some((out_cmds.len() - 1, grip_key));
+                    }
                     let src_rot = Quat::from_array(source_rot_local);
                     let src_rot = if src_rot.is_finite() && src_rot.length_squared() > 1e-6 {
                         src_rot.normalize()
@@ -14477,6 +14570,33 @@ impl SceneRunner {
                 && eval_conditions(&edge.conditions, roles, ctx)
         })
     }
+}
+
+/// Retain measured motion and the exit state for observers, without
+/// replaying the rejected contact's deformation, foley or impact wave.
+fn veto_corridor_contact(
+    telemetry: &mut CorridorContactTelemetry,
+    state: crate::corridor::CorridorCaptureState,
+) {
+    telemetry.entry_contact = false;
+    telemetry.capture_state = state;
+    telemetry.radial_strain = 0.0;
+    telemetry.anticipated_radial_strain = 0.0;
+    telemetry.is_sliding = false;
+    telemetry.stroke_drag_m = 0.0;
+    telemetry.follow_through_m = 0.0;
+    telemetry.rub_intensity = 0.0;
+    telemetry.impact_impulse = 0.0;
+    telemetry.deep_bulge_factor = 0.0;
+}
+
+/// The authored solve drives targets. Observations have separate continuity
+/// so absent or delayed live samples cannot change the next target.
+#[derive(Debug, Clone, Default)]
+struct CorridorHistory {
+    authored: CorridorHysteresisState,
+    authored_depth_m: Option<f32>,
+    observed: CorridorHysteresisState,
 }
 
 #[cfg(test)]
@@ -19524,6 +19644,26 @@ looping = true
     }
 
     #[test]
+    fn grip_binding_uses_only_the_winning_command_in_this_pass() {
+        let actor = EntityHandle::new(1, 1);
+        let first = (actor, EntityHandle::new(2, 1), 10, 20);
+        let last = (actor, EntityHandle::new(3, 1), 10, 30);
+        let selection = |index, key| CorridorSelection {
+            name: "entry".to_owned(),
+            solved: None,
+            grip_command: Some((index, key)),
+        };
+        let mut selections = BTreeMap::from([(0, selection(4, first)), (1, selection(5, last))]);
+        assert_eq!(selected_grip_key(&selections, 5), Some(last));
+        // A later non-corridor command supersedes both grips.
+        assert_eq!(selected_grip_key(&selections, 6), None);
+        for s in selections.values_mut() {
+            s.grip_command = None;
+        }
+        assert_eq!(selected_grip_key(&selections, 5), None);
+    }
+
+    #[test]
     fn geometry_setback_bridges_heavy_pair_separation_without_withdrawal_latch() {
         use backlot_bridge::{GameBridge, MockBridge, StampedCommand};
 
@@ -19667,6 +19807,7 @@ looping = true
         let mut world = WorldSnapshot::with_capacity(2, 64, 1, 1);
 
         let mut live_tip = mouth_center + Vec3::new(0.05, -0.105, -0.04);
+        let observed_rotation = std::cell::Cell::new(Some(Quat::IDENTITY.to_array()));
         let mut step_raw = |tick: u64, raw_depth_m: f32, rad_off: Vec3, cur_live_tip: &mut Vec3| {
             let raw_tip = mouth_center + Vec3::new(rad_off.x, raw_depth_m, rad_off.z);
             let mut post_ib = base_init_bones.clone();
@@ -19676,7 +19817,13 @@ looping = true
                     *tf = TransformPod::from_glam(shoulder_pos, Quat::IDENTITY);
                 } else if *id == SKEL_R_HAND {
                     *tf = TransformPod::from_glam(*cur_live_tip - tip_off, Quat::IDENTITY);
+                    if let Some(rotation) = observed_rotation.get() {
+                        tf.rotation = rotation;
+                    }
                 }
+            }
+            if observed_rotation.get().is_none() {
+                post_ib.retain(|(id, _)| *id != SKEL_R_HAND);
             }
             for (id, tf) in &mut pre_ib {
                 if *id == SKEL_R_UPPER_ARM {
@@ -19695,6 +19842,15 @@ looping = true
                 if actor.handle == h_init {
                     actor.flags.insert(backlot_bridge::ActorStateFlags::BONES_LIVE_WORLD_SPACE);
                     actor.pre_ik_bone_slice = (pre_start, pre_len);
+                    if tick >= 20 {
+                        // Match the authored separation. There is no base bclip
+                        // or arm deficit to trigger a fallback observation.
+                        actor.root.position[1] = 0.13;
+                        if tick == 22 {
+                            actor.flags.remove(backlot_bridge::ActorStateFlags::BONES_LIVE_WORLD_SPACE);
+                            actor.flags.insert(backlot_bridge::ActorStateFlags::BONES_REFERENCE_FALLBACK);
+                        }
+                    }
                 }
             }
             let mut cmds = Vec::new();
@@ -19715,9 +19871,48 @@ looping = true
                 Some((tw, pw)) if pw > 1e-4 => raw_tip.lerp(tw, pw.clamp(0.0, 1.0)),
                 _ => raw_tip,
             };
-            let entry_contact = runner
-                .corridor_telemetry(sid, "mouth_entry")
-                .is_some_and(|t| t.entry_contact);
+            let sample = runner.corridor_telemetry(sid, "mouth_entry");
+            let pair = runner.corridor_telemetry_for_pair(sid, h_init, h_recv, "mouth_entry");
+            assert_eq!(sample, pair);
+            if (20..=24).contains(&tick) {
+                // Same authored +35 mm target throughout. Only the recovered
+                // live sample should drive a traveling bulge at that station.
+                let wall = runner.active_deform_buffer().primitives_for_actor(h_recv);
+                let at_target = wall.iter().any(|p| {
+                    p.primitive_kind() == crate::deform_field::DeformPrimitiveKind::CorridorBulge
+                        && (p.center_world[1] - mouth_center.y - raw_depth_m).abs() < 0.001
+                });
+                assert_eq!(at_target, tick == 23, "tick {tick}: {wall:?}");
+            }
+            if tick == 21 {
+                let observed = sample.as_ref().unwrap();
+                assert!((observed.depth_m + 0.04).abs() < 1e-5);
+                assert_eq!(observed.axial_velocity_mps, 0.0);
+            }
+            if tick == 19 {
+                let exit = sample.as_ref().unwrap();
+                assert!((exit.depth_m - 0.063).abs() < 0.001);
+                assert!(exit.axial_velocity_mps > 1.0);
+                assert_eq!(exit.capture_state, crate::corridor::CorridorCaptureState::Disengaged);
+                assert!(!exit.is_sliding);
+                assert_eq!(exit.impact_impulse, 0.0);
+                assert_eq!(exit.rub_intensity, 0.0);
+                assert_eq!(exit.stroke_drag_m, 0.0);
+                assert_eq!(exit.follow_through_m, 0.0);
+                assert_eq!(exit.deep_bulge_factor, 0.0);
+            }
+            if (14..=17).contains(&tick) || matches!(tick, 20 | 22) {
+                assert!(sample.is_none(), "invalid sample at tick {tick}");
+                let scene = runner.active_scene(sid).unwrap();
+                let key = (h_init, h_recv, "mouth_entry".to_owned());
+                assert!(!scene.prev_corridor_depths.contains_key(&key));
+                let history = &scene.corridor_hysteresis[&key];
+                assert_eq!(history.observed, CorridorHysteresisState::default());
+                assert!((history.authored_depth_m.unwrap() - raw_depth_m).abs() < 0.001);
+                let target = eff.expect("authored target survives observation loss").0;
+                assert!((target.y - mouth_center.y - raw_depth_m).abs() < 0.001);
+            }
+            let entry_contact = sample.is_some_and(|t| t.entry_contact);
             (eff, entry_contact)
         };
 
@@ -19742,13 +19937,62 @@ looping = true
             "expected positive mouth entry depth in [5, 45] mm, got {depth_mm:.2} mm"
         );
 
-        // 2. Withdrawn at `-0.26 m`: zero latch and zero effector pull.
-        let (w_eff, w_contact) = step_raw(11, -0.26, Vec3::ZERO, &mut live_tip);
+        // An authored tip already inside the corridor needs no extra reach,
+        // even at the same wide separation. A centered live hand held short
+        // must not inherit positive depth from the open-loop tip.
+        live_tip = mouth_center - 0.04 * Vec3::Y;
+        let (inside, premature) =
+            step_raw(11, 0.035, Vec3::new(0.05, 0.0, -0.04), &mut live_tip);
+        assert!(!premature);
+        let (tip, _) = inside.expect("in-range effector");
+        assert!(((tip.y - mouth_center.y) - 0.035).abs() < 0.001, "{tip:?}");
+        let (_, aligned) = step_raw(12, 0.035, Vec3::new(0.05, 0.0, -0.04), &mut live_tip);
+        assert!(aligned);
+
+        // A centered authored tip already passes the open-loop test.
+        // A short, invalid or missing measured tip must still veto contact.
+        live_tip = mouth_center - 0.04 * Vec3::Y;
+        assert!(!step_raw(13, 0.035, Vec3::ZERO, &mut live_tip).1);
+        for (tick, rotation) in [
+            (14, Some([0.0; 4])),
+            (15, Some([f32::NAN; 4])),
+            (16, Some([f32::MAX; 4])),
+            (17, None),
+        ] {
+            observed_rotation.set(rotation);
+            live_tip = mouth_center + 0.035 * Vec3::Y;
+            assert!(!step_raw(tick, 0.035, Vec3::ZERO, &mut live_tip).1, "tick {tick}");
+        }
+        observed_rotation.set(Some(Quat::IDENTITY.to_array()));
+
+        let (recovered, contact) = step_raw(18, 0.035, Vec3::ZERO, &mut live_tip);
+        assert!(contact);
+        let target = recovered.expect("recovered effector").0;
+        assert!((target.y - mouth_center.y - 0.035).abs() < 0.001);
+
+        // The live hand still overlaps while the authored clip withdraws.
+        // Keep its real depth but never latch or pull on that residual.
+        live_tip = mouth_center + 0.063 * Vec3::Y;
+        let (w_eff, w_contact) = step_raw(19, -0.26, Vec3::ZERO, &mut live_tip);
+
         assert!(!w_contact, "withdrawn probe must not report entry_contact");
         assert!(
             !w_eff.is_some_and(|(_, p)| p > 1e-4),
             "withdrawn probe at -0.26 m must not latch: {w_eff:?}"
         );
+
+        observed_rotation.set(None);
+        assert!(!step_raw(20, 0.035, Vec3::ZERO, &mut live_tip).1);
+        observed_rotation.set(Some(Quat::IDENTITY.to_array()));
+        live_tip = mouth_center - 0.04 * Vec3::Y;
+        assert!(!step_raw(21, 0.035, Vec3::ZERO, &mut live_tip).1);
+        live_tip = mouth_center + 0.035 * Vec3::Y;
+        assert!(!step_raw(22, 0.035, Vec3::ZERO, &mut live_tip).1);
+        live_tip = mouth_center + 0.035 * Vec3::Y;
+        assert!(step_raw(23, 0.035, Vec3::ZERO, &mut live_tip).1);
+        // Positive axial depth alone must not drive the wall on a radial miss.
+        live_tip = mouth_center + Vec3::new(0.20, 0.035, 0.0);
+        assert!(!step_raw(24, 0.035, Vec3::ZERO, &mut live_tip).1);
     }
 
     const SHARED_PAIR: &str = r#"
@@ -21288,11 +21532,7 @@ target_bone = "mouth_entry"
         let _self_hits = crate::body_proxy::check_actor_self_collisions(&vol);
     }
 
-    #[test]
-    fn wave3_f13_worn_garment_gates_pelvic_corridor_until_removed() {
-        use backlot_bridge::GameBridge;
-        let skel = SkeletonMetrics::preset_average();
-        let toml = r#"
+    const GARMENT_GATE_SCENE: &str = r#"
 schema_version = 1
 [pack]
 id = "acme.wave3-garment-gate"
@@ -21338,6 +21578,59 @@ source_bone = "SKEL_Pelvis"
 target_role = "receiver"
 target_bone = "pelvis_corridor"
 "#;
+
+    #[test]
+    fn generated_garment_probe_measures_rotated_live_zipper_point() {
+        use backlot_bridge::GameBridge;
+        let skel = SkeletonMetrics::preset_average();
+        let toml = GARMENT_GATE_SCENE.replace("source_bone = \"SKEL_Pelvis\"", "source_bone = \"garment:zipper\"");
+        let pack = crate::manifest::parse_manifest_toml(&toml).expect("valid pack");
+        let mut cmds = Vec::new();
+        let mut manager = crate::snapshot::ManifestManager::new(&[pack], &mut cmds);
+        let mut bridge = backlot_bridge::MockBridge::new(1.0 / 30.0);
+        let src = bridge.spawn_actor(1, TransformPod::IDENTITY, skel, true);
+        let dst = bridge.spawn_actor(2, TransformPod::IDENTITY, skel, false);
+        let mut runner = SceneRunner::default();
+        let sid = runner
+            .start_scene(
+                &mut manager,
+                hash_canonical_str("acme.wave3-garment-gate:garment_gate_scene"),
+                BTreeMap::from([("initiator".to_string(), src), ("receiver".to_string(), dst)]),
+                None,
+                &mut cmds,
+            )
+            .expect("scene starts");
+
+        let point = standard_garment_socket("garment:zipper", skel, 0.0).unwrap();
+        let spine = resolve_bone_id(&point.parent_bone);
+        let offset = Vec3::from_array(point.offset_local);
+        let entry = Vec3::new(0.0, -0.05, 1.0);
+        let live_rot = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let live = entry + 0.04 * Vec3::Y - live_rot * offset;
+        let authored = entry + 0.02 * Vec3::Y - offset;
+        bridge.set_actor_bones(src, vec![(spine, TransformPod::from_glam(live, live_rot))]);
+        bridge.set_actor_bones(dst, vec![(resolve_bone_id("SKEL_Pelvis"), TransformPod::from_glam(Vec3::Z, Quat::IDENTITY))]);
+        let mut world = WorldSnapshot::with_capacity(2, 64, 0, 0);
+        bridge.capture_snapshot(1, &mut world);
+        let start = world.pre_ik_bones.len() as u32;
+        world.pre_ik_bones.push((spine, TransformPod::from_glam(authored, Quat::IDENTITY)));
+        for actor in &mut world.actors {
+            actor.flags.insert(backlot_bridge::ActorStateFlags::BONES_LIVE_WORLD_SPACE);
+            if actor.handle == src {
+                actor.pre_ik_bone_slice = (start, 1);
+            }
+        }
+        runner.tick(&mut manager, &world, &Stage2DummyCtx, &mut cmds);
+        let tel = runner.corridor_telemetry_for_pair(sid, src, dst, "pelvis_corridor").unwrap();
+        assert!(tel.entry_contact && (tel.depth_m - 0.04).abs() < 1e-5, "{tel:?}");
+        assert!(tel.radial_offset_m.iter().all(|v| v.abs() < 1e-5));
+    }
+
+    #[test]
+    fn wave3_f13_worn_garment_gates_pelvic_corridor_until_removed() {
+        use backlot_bridge::GameBridge;
+        let skel = SkeletonMetrics::preset_average();
+        let toml = GARMENT_GATE_SCENE;
         let pack = crate::manifest::parse_manifest_toml(toml).expect("valid pack");
         let mut init_cmds = Vec::new();
         let mut manager = crate::snapshot::ManifestManager::new(&[pack], &mut init_cmds);
@@ -21387,6 +21680,9 @@ target_bone = "pelvis_corridor"
             .expect("telemetry emitted while blocked");
         assert!(
             !blocked_tel.entry_contact
+                && !blocked_tel.is_sliding
+                && blocked_tel.impact_impulse == 0.0
+                && blocked_tel.rub_intensity == 0.0
                 && blocked_tel.radial_strain == 0.0
                 && blocked_tel.capture_state == crate::corridor::CorridorCaptureState::Missed,
             "Worn Bottom garment must gate PelvisLower corridor engagement, got {:?}",
