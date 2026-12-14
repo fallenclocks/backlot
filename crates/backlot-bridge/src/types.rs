@@ -1072,6 +1072,9 @@ bitflags! {
         /// The native fit is published for this actor's current skeleton. Costume changes
         /// can clear this flag while the runtime retains the user's selected fit.
         const BODY_FIT_ACTIVE = 1 << 11;
+        /// Actor bone rotations use the canonical T-pose basis. World-space positions
+        /// alone do not imply this basis (e.g. hanging-arm fallback FK).
+        const BONES_CANONICAL_ROTATIONS = 1 << 12;
     }
 }
 

@@ -36,6 +36,7 @@ struct Playing {
     id: SceneInstanceId,
     leases: [u64; 2],
     pinned: Option<[bodies::Target; 2]>,
+    shared_origin: bool,
     original_clock: Option<(bool, f32)>,
 }
 
@@ -245,6 +246,32 @@ impl<B: GameBridge> RuntimeHost<B> {
         Ok(())
     }
 
+    fn measured_biped(&self, actor: &ActorSnapshot) -> bool {
+        // Check the raw rotation before rotation_quat can substitute identity.
+        let usable = |t: &TransformPod| {
+            let norm_sq = t.rotation.iter().map(|q| q * q).sum::<f32>();
+            t.position_vec3().is_finite() && norm_sq.is_finite() && norm_sq > 1e-8
+        };
+        let bones = self.main_snapshot.bones_for(actor);
+        actor
+            .flags
+            .contains(ActorStateFlags::BONES_LIVE_WORLD_SPACE)
+            && !actor.flags.intersects(
+                ActorStateFlags::DEAD | ActorStateFlags::DOWNED | ActorStateFlags::RAGDOLL,
+            )
+            && actor.health_norm.is_finite()
+            && actor.health_norm > 0.0
+            && actor.skeleton.arm_span_mm > 0
+            && actor.skeleton.pelvis_height_mm > 0
+            && usable(&actor.root)
+            && backlot_bridge::RAGE9_BIPED_V1_BONES.iter().all(|&(_, id)| {
+                bones
+                    .iter()
+                    .find(|(bone, _)| *bone == id)
+                    .is_some_and(|(_, t)| usable(t))
+            })
+    }
+
     fn play_preview(&mut self) -> Result<SceneInstanceId, &'static str> {
         self.reconcile_preview();
         if self.preview.cleanup.pair.is_some() {
@@ -263,7 +290,9 @@ impl<B: GameBridge> RuntimeHost<B> {
             .get(&hash)
             .filter(|s| generation == snap.generation && supported(s))
             .ok_or("Packs changed. Select the scene again")?;
+        let shared_origin = scene.tags.iter().any(|tag| tag == "shared_origin");
         let pinned = match self.preview.body_pair {
+            Pair::Automatic if shared_origin => return Err("Choose Use selected pair in Bodies"),
             Pair::Automatic => None,
             Pair::Selected(pair) if self.body_pair() == Some(pair) => Some(pair),
             _ => return Err("Reselect the pair in Bodies"),
@@ -279,6 +308,9 @@ impl<B: GameBridge> RuntimeHost<B> {
             return Err("Choose two available actors nearby on open ground");
         }
 
+        if shared_origin && (!self.measured_biped(a) || !self.measured_biped(b)) {
+            return Err("Wait for both full-body poses and reselect the pair");
+        }
         let actors = [a.handle, b.handle];
         let mut leases = [0; 2];
         for (i, actor) in actors.into_iter().enumerate() {
@@ -299,7 +331,13 @@ impl<B: GameBridge> RuntimeHost<B> {
             leases[i] = id;
         }
         let bindings = ROLES.map(String::from).into_iter().zip(actors).collect();
-        let Some(id) = self.start_scene(hash, bindings, None) else {
+        let started = self.runner.start_preview(
+            &mut self.manifests,
+            hash,
+            bindings,
+            &mut self.pending_init_cmds,
+        );
+        let Some(id) = started.and_then(|sid| self.dispatch_scene_start(sid, hash)) else {
             for held in leases {
                 self.leases.release(held, &mut self.pending_init_cmds);
             }
@@ -309,9 +347,18 @@ impl<B: GameBridge> RuntimeHost<B> {
             id,
             leases,
             pinned,
+            shared_origin,
             original_clock: None,
         });
         Ok(id)
+    }
+
+    // A matching engine handle alone cannot establish ownership of a pinned pair.
+    pub(super) fn preview_cast_verified(&self, id: SceneInstanceId) -> bool {
+        self.preview.playing.as_ref()
+            .filter(|playing| playing.id == id)
+            .and_then(|playing| playing.pinned)
+            .is_none_or(|pair| pair.into_iter().enumerate().all(|(i, t)| self.pair_member_current(t, i)))
     }
 
     // Validate the bindings captured at Play, independent of subsequent menu
@@ -328,7 +375,18 @@ impl<B: GameBridge> RuntimeHost<B> {
             self.pair_member_current(pair[0], 0),
             self.pair_member_current(pair[1], 1),
         ];
-        if valid == [true; 2] {
+        // Pose loss still permits cleanup on the original actor. Only identity
+        // loss should suppress the release commands below.
+        if valid == [true; 2]
+            && (!playing.shared_origin
+                || pair.iter().all(|target| {
+                    self.main_snapshot
+                        .actors
+                        .iter()
+                        .find(|a| target.matches(a))
+                        .is_some_and(|a| self.measured_biped(a))
+                }))
+        {
             return;
         }
         self.invalidate_body_pair();
@@ -359,6 +417,12 @@ impl<B: GameBridge> RuntimeHost<B> {
         // A pairwise release may outlive either owner. Check both again before
         // replay, but never block a proven actor's independent shell/AI release.
         cleanup.commands.retain(|cmd| {
+            // Movement is valid for one snapshot only, even if the original owner returns.
+            if matches!(cmd, SceneCommand::SetActorRootTransform { .. }
+                | SceneCommand::NavigateToAnchor { .. }
+                | SceneCommand::SetEuphoriaVelocityHandoff { .. }) {
+                return false;
+            }
             let retired = pair.iter().enumerate().any(|(i, t)| {
                 owners[i] == Some(false) && targets_actor(cmd, t.handle)
             });
@@ -583,7 +647,25 @@ impl<B: GameBridge> RuntimeHost<B> {
                 }
             }
             _ => match self.play_preview() {
-                Ok(id) => self.push_toast_info("Preview", format!("Playing #{id}")),
+                Ok(id) => {
+                    let status = self.preview.playing.as_ref().and_then(|playing| {
+                        playing.pinned?;
+                        let [Some(a), Some(b)] = self.preview.cast else {
+                            return None;
+                        };
+                        let active = self.runner.active_scene(id)?;
+                        let spec = active.snapshot.scenes.get(&active.scene_hash)?;
+                        let mut ordered = [a.handle, b.handle];
+                        if spec.roles.first()?.slot != ROLES[0] {
+                            ordered.swap(0, 1);
+                        }
+                        active.outerwear_status(ordered)
+                    });
+                    match status {
+                        Some(reason) => self.push_toast_info("Preview", format!("Playing #{id}. {reason}")),
+                        None => self.push_toast_info("Preview", format!("Playing #{id}")),
+                    }
+                }
                 Err(reason) => self.push_toast_warning("Preview", reason),
             },
         }
@@ -752,6 +834,7 @@ mod tests {
             h.bridge.ai_locked_count(),
             h.bridge.unclosed_appearance_snapshots(),
         );
+        assert_eq!(baseline.1, 1); // Only the ordinary solo scene owns an outfit.
         let mut previous = None;
         for start in [65, 166] {
             let before = h.runner.node_elapsed_sec(other).unwrap();
@@ -763,6 +846,7 @@ mod tests {
             assert_ne!(Some(id), previous);
             previous = Some(id);
             assert_eq!(h.leases.active_count(), 2);
+            assert_eq!(h.bridge.unclosed_appearance_snapshots(), 1);
             h.sync_creator_overlay_timeline();
             assert_eq!(h.ui_ctrl.creator.timeline.active_scene_id, Some(id));
             for action in [
@@ -807,6 +891,12 @@ mod tests {
                 baseline
             );
         }
+        assert!(h.abort_scene(other));
+        assert!(h.guarded_tick(267));
+        assert!(h.stamped_scratch.iter().any(|s| matches!(s.command,
+            SceneCommand::RestoreActorAppearance { actor, scene } if actor == extra && scene == other
+        )));
+        assert_eq!(h.bridge.unclosed_appearance_snapshots(), 0);
     }
 
     #[test]
