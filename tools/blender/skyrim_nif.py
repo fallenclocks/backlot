@@ -179,7 +179,8 @@ class Nif:
 def read_partitions(r, descriptor, bone_count):
     count, size, stride, desc = r.read("IIIQ")
     # Standard SSE full position + UV, optional normal/tangent and color, four skin slots.
-    layouts = {0x4300050000408: 32, 0x5B0007065040A: 40, 0x7B0008765040B: 44}
+    layouts = {0x4300050000408: 32, 0x6300065000409: 36,
+               0x5B0007065040A: 40, 0x7B0008765040B: 44}
     require(desc == descriptor and stride == layouts.get(desc) and size % stride == 0,
             f"unsupported skin vertex layout {desc:#x}, stride {stride}")
     n = size // stride
@@ -191,7 +192,8 @@ def read_partitions(r, descriptor, bone_count):
 
     pos = field(0, 3, "<f4").astype(float)
     uv = field(16, 2, "<f2")
-    normals = field(20, 3, "u1") / 127.5 - 1 if stride > 32 else None
+    # In the 36-byte layout the four bytes after UV are color, not a normal.
+    normals = field(20, 3, "u1") / 127.5 - 1 if desc & (1 << 47) else None
     weights = field(stride - 12, 4, "<f2").astype(float)
     ids = field(stride - 4, 4, "u1")
     require(np.isfinite(pos).all() and np.isfinite(uv).all(), "non-finite vertex")

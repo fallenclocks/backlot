@@ -87,7 +87,7 @@ def main():
             sources = {role: recipe.source(paths[role], data) for role, data in inputs.items()}
             recipe.save(args.save_settings, recipe.settings(sources, report, meshes, **flags))
         if args.out:
-            save_parts(args.out.resolve(), meshes)
+            save_parts(args.out, meshes)
         print(output)
     except (OSError, ValueError, OverflowError, np.linalg.LinAlgError) as error:
         parser.error(str(error))
