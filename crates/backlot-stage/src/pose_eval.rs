@@ -15,6 +15,7 @@ use crate::{
         solve_bone_space_ik_with_pole, solve_multi_chain_ik, BoneSpaceIkInput, EffectorTarget,
         MultiChainIkConfig,
     },
+    island_solver::IslandLegFrame,
     manifest::PostureState,
 };
 
@@ -747,18 +748,19 @@ pub(crate) fn normalize_pelvis_translation(t: [f32; 3], rest_z: f32, scale: f32)
     }
 }
 
-/// Actor-local pelvis for offline canonical playback of one override layer.
+/// Actor-local leg frame for offline canonical playback of one override layer.
 /// A native animation underlay cannot be inferred from the declared posture.
 pub(crate) fn canonical_clip_pelvis(
     skel: SkeletonMetrics,
     posture: PostureState,
     overrides: &[BonePoseOverride],
     layer_weight: f32,
-) -> Option<Vec3> {
+) -> Option<IslandLegFrame> {
     if skel.pelvis_height_mm == 0 || !layer_weight.is_finite() || layer_weight <= 0.0 {
         return None;
     }
     let mut channel = None;
+    let mut rotation = None;
     for ov in overrides {
         if !matches!(ov.bone_id, SKEL_ROOT | SKEL_PELVIS) {
             continue;
@@ -771,6 +773,9 @@ pub(crate) fn canonical_clip_pelvis(
             if !norm.is_finite() || norm <= 1e-8
                 || (ov.bone_id == SKEL_ROOT && q.xyz() != Vec3::ZERO)
             {
+                return None;
+            }
+            if ov.bone_id == SKEL_PELVIS && rotation.replace((q.normalize(), ov.weight)).is_some() {
                 return None;
             }
         }
@@ -795,12 +800,53 @@ pub(crate) fn canonical_clip_pelvis(
     if base.iter().any(|ov| ov.bone_id == SKEL_ROOT) {
         return None;
     }
-    let underlay = base.iter().find(|ov| ov.bone_id == SKEL_PELVIS)
-        .and_then(|ov| ov.local_translation)
+    let pelvis = base.iter().find(|ov| ov.bone_id == SKEL_PELVIS);
+    let underlay = pelvis.and_then(|ov| ov.local_translation)
         .map_or(Vec3::Z * rest_z, Vec3::from_array);
     let target = Vec3::from_array(normalize_pelvis_translation(t, rest_z, scale));
     let blended = underlay.lerp(target, w);
-    blended.is_finite().then_some(blended)
+    // Match solve_fk_world_bones_layered, blending once from the declared posture.
+    // The live snapshot may already contain last tick's partially blended pitch.
+    let mut q = pelvis.and_then(|ov| ov.local_rotation)
+        .map_or(Quat::IDENTITY, |v| Quat::from_array(v).normalize());
+    if let Some((target, weight)) = rotation {
+        let w = (layer_weight.clamp(0.0, 1.0) * weight).clamp(0.0, 1.0);
+        q = q.slerp(target, w).normalize();
+    }
+    if !blended.is_finite() || !q.is_normalized() {
+        return None;
+    }
+    // Compose the leg from the same posture as the pelvis. Reblending
+    // last tick's solved locals here can pitch the toe through the floor
+    // even when the ankle is exactly on its pin.
+    let foot_relative = |chain: [u16; 3]| {
+        let mut relative = Quat::IDENTITY;
+        for bone in chain {
+            let mut local = base.iter().find(|ov| ov.bone_id == bone)
+                .and_then(|ov| ov.local_rotation)
+                .map_or(Quat::IDENTITY, Quat::from_array);
+            for ov in overrides.iter().filter(|ov| ov.bone_id == bone) {
+                if let Some(rot) = ov.local_rotation {
+                    let target = Quat::from_array(rot);
+                    if !ov.weight.is_finite() || !target.is_finite() || target.length_squared() <= 1e-8 {
+                        return None;
+                    }
+                    let w = (layer_weight.clamp(0.0, 1.0) * ov.weight).clamp(0.0, 1.0);
+                    local = local.slerp(target.normalize(), w).normalize();
+                }
+            }
+            relative = (relative * local).normalize();
+        }
+        Some(relative)
+    };
+    Some(IslandLegFrame {
+        pelvis_local: blended,
+        pelvis_rotation: Some(q),
+        feet_relative: [
+            foot_relative([SKEL_L_THIGH, SKEL_L_CALF, SKEL_L_FOOT]),
+            foot_relative([SKEL_R_THIGH, SKEL_R_CALF, SKEL_R_FOOT]),
+        ],
+    })
 }
 
 fn normalize_layers_into(
@@ -1325,8 +1371,13 @@ mod tests {
                         overrides: vec![BonePoseOverride {
                             local_translation: Some([0.06, -0.03, z]),
                             weight,
-                            ..rot_override(SKEL_PELVIS, Quat::IDENTITY)
-                        }],
+                            ..rot_override(SKEL_PELVIS, Quat::from_rotation_y(0.19))
+                        },
+                            rot_override(SKEL_L_THIGH, Quat::from_rotation_z(0.11)),
+                            rot_override(SKEL_L_CALF, Quat::from_rotation_x(0.24)),
+                            rot_override(SKEL_L_FOOT, Quat::from_rotation_y(-0.17)),
+                            rot_override(SKEL_R_FOOT, Quat::from_rotation_x(-0.12)),
+                        ],
                     };
                     let local = canonical_clip_pelvis(skel, posture, &layer.overrides, layer_weight)
                         .expect("valid canonical pelvis track");
@@ -1340,7 +1391,13 @@ mod tests {
                         [0.0; 3],
                         &[],
                     );
-                    assert!(local.distance(get_pos(&pose, SKEL_PELVIS)) < 1e-6,
+                    let parent = local.pelvis_rotation.unwrap();
+                    assert!(parent.dot(get_rot(&pose, SKEL_PELVIS)).abs() > 0.999999);
+                    for (side, id) in [SKEL_L_FOOT, SKEL_R_FOOT].into_iter().enumerate() {
+                        let foot = parent * local.feet_relative[side].unwrap();
+                        assert!(foot.dot(get_rot(&pose, id)).abs() > 0.999999);
+                    }
+                    assert!(local.pelvis_local.distance(get_pos(&pose, SKEL_PELVIS)) < 1e-6,
                         "posture {posture:?}, z {z}, weights {weight} x {layer_weight}");
                 }
             }
@@ -1359,6 +1416,7 @@ mod tests {
         };
         assert!(resolve(&[], 1.0).is_none());
         assert!(resolve(&[track, track], 1.0).is_none());
+        assert!(resolve(&[track, rot_override(SKEL_PELVIS, Quat::IDENTITY)], 1.0).is_none());
         assert!(resolve(&[track, rot_override(SKEL_ROOT, Quat::from_rotation_z(0.1))], 1.0).is_none());
         assert!(canonical_clip_pelvis(skel, PostureState::Elevated, &[track], 1.0).is_none());
         for w in [0.0, -1.0, f32::NAN, f32::INFINITY] {
