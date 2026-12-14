@@ -122,6 +122,22 @@ fn composed_motion_keeps_the_same_verdict_at_every_traced_tick() {
                     );
                     assert!(trace.worst().is_some());
                 }
+                if dir == "floss-emote" {
+                    // Worst slide on 3aa7211 for the (rate, build) rows above.
+                    // This moving stance still fails the original 85 mm/s gate.
+                    // Guard improvements even where the overall verdict is red.
+                    let previous = match (fps, i) {
+                        (30, 0) => 727.1885,
+                        (60, 1) => 864.0546,
+                        (120, 4) => 963.4603,
+                        _ => unreachable!("missing moving-stance baseline"),
+                    };
+                    assert!(
+                        recording.max_foot_skate_mm_s <= previous,
+                        "foot slide regressed at {fps} Hz to {} mm/s",
+                        recording.max_foot_skate_mm_s
+                    );
+                }
                 if fps == 60 && dir == "corridor-qa" {
                     let control = run(false, false);
                     assert!(
