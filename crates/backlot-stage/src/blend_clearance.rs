@@ -130,7 +130,7 @@ pub fn refine_blended_arm(
     let x = (initial.miss - SEATED_REACH_M).max(0.0);
     let h = x.min(TRANSITION_M);
     let residual = 0.90 * (x - h + h * h / (2.0 * TRANSITION_M));
-    let entry_goal = initial.entry.map_or(0.0, |gap| {
+    let approach_goal = initial.entry.map_or(0.0, |gap| {
         let depth = SURFACE_MARGIN_M - gap;
         let radius = ONSET_M.min(depth);
         let need = depth - residual;
@@ -151,6 +151,12 @@ pub fn refine_blended_arm(
     const SURFACE_MARGIN_M: f32 = 0.0002;
     for _ in 0..3 {
         let chest = !allowed && current.chest < -1e-5;
+        // The first swing can bring the grip within reach while its
+        // approach goal still allows overlap. Fade out that allowance
+        // only as the distance inside the seated reach exceeds the
+        // original overshoot, to avoid a sudden second swing.
+        let seated = ease((SEATED_REACH_M - current.miss - x) / TRANSITION_M);
+        let entry_goal = approach_goal + seated * (SURFACE_MARGIN_M - approach_goal).max(0.0);
         let entry = current
             .entry
             .is_some_and(|gap| gap < 0.0 && gap < entry_goal);
