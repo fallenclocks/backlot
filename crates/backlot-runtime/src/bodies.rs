@@ -18,7 +18,7 @@ const ACTIONS: [&str; 7] = [
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Target {
-    handle: EntityHandle,
+    pub(super) handle: EntityHandle,
     seed: u64,
     model: u64,
     binding: Option<Binding>,
@@ -36,8 +36,10 @@ impl std::fmt::Debug for Binding {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FitState {
-    Sent,
+    Sent(TickId),
     Active,
+    Waiting,
+    RecoverySent(TickId),
     RecoveryFailed,
     RestoreFailed,
 }
@@ -114,10 +116,35 @@ impl<B: GameBridge> RuntimeHost<B> {
     }
 
     pub(super) fn body_pair(&self) -> Option<[Target; 2]> {
-        Some([
+        let pair = [
             self.fit_target(self.fit_actor(0)?),
             self.fit_target(self.fit_actor(1)?),
-        ])
+        ];
+        pair.iter().all(|t| t.binding.is_some()).then_some(pair)
+    }
+
+    pub(super) fn pair_member_current(&self, target: Target, slot: usize) -> bool {
+        // A missing snapshot, recycled handle or changed player must stop the
+        // scene before the runner emits another command for this participant.
+        self.main_snapshot.actors.iter().any(|a| {
+            target.matches(a)
+                && (a.handle == self.main_snapshot.player_handle) == (slot == 0)
+                && target.binding.is_some()
+                && target.binding == self.fit_binding(target.handle)
+        })
+    }
+
+    pub(super) fn retire_pair_member(&mut self, target: Target, slot: usize) {
+        if self.retained_actor(slot, target).is_some() {
+            // A transient missing binding suspends the fit while the rig rebuilds.
+            return;
+        }
+        if self.bodies.fits[slot].is_some_and(|fit| fit.target == target) {
+            self.bodies.fits[slot] = None;
+        }
+        if slot == 1 && self.bodies.npc == Some(target) {
+            self.bodies.npc = None;
+        }
     }
 
     fn retained_actor(&self, slot: usize, target: Target) -> Option<&ActorSnapshot> {
@@ -292,7 +319,12 @@ impl<B: GameBridge> RuntimeHost<B> {
         }
         let report = self.bridge.take_op_report();
         self.note_op_report(report);
-        dropped == 0
+        // A release of an absent handle is counted as dropped after native
+        // forgets the vanished actor. An op failure on a live actor is distinct.
+        let retired = choice.is_none()
+            && dropped != 0
+            && !self.main_snapshot.actors.iter().any(|a| a.handle == actor);
+        (dropped == 0 || retired)
             && !report.is_failed(BridgeOp::BonePoseOverrides)
             && !report.is_unsupported(BridgeOp::BonePoseOverrides)
     }
@@ -325,13 +357,20 @@ impl<B: GameBridge> RuntimeHost<B> {
         self.bodies.fits[slot] = Some(Fit {
             target: actor,
             choice,
-            state: FitState::Sent,
+            state: FitState::Sent(self.last_tick),
         });
         Ok(())
     }
 
     fn restore_fit(&mut self, slot: usize) -> Result<(), &'static str> {
         if let Some(mut fit) = self.bodies.fits[slot] {
+            if matches!((fit.target.binding, self.fit_binding(fit.target.handle)),
+                (Some(old), Some(now)) if old != now)
+            {
+                // Never issue a release against a replacement CPed.
+                self.bodies.fits[slot] = None;
+                return Ok(());
+            }
             if !self.dispatch_fit(fit.target.handle, None) {
                 fit.state = FitState::RestoreFailed;
                 self.bodies.fits[slot] = Some(fit);
@@ -357,17 +396,21 @@ impl<B: GameBridge> RuntimeHost<B> {
     }
 
     // Called under LiveBootstrapSession's confirmed gate after snapshot capture.
-    // Only a published layer arms recovery. A failed or unacknowledged submission
-    // cannot send again until a new publication or an explicit user action.
+    // Allow one recovery per loss, including a replacement rig before the first
+    // acknowledgement. Repeated menu actions can see the same pre-command snapshot.
     pub(super) fn reconcile_bodies(&mut self) {
+        self.validate_playing_pair();
         for slot in 0..2 {
             let Some(mut fit) = self.bodies.fits[slot] else {
                 continue;
             };
+            let target = fit.target;
             if fit.state == FitState::RestoreFailed {
+                if !self.main_snapshot.actors.iter().any(|a| target.matches(a)) {
+                    let _ = self.restore_fit(slot);
+                }
                 continue;
             }
-            let target = fit.target;
             let Some(a) = self.retained_actor(slot, target) else {
                 let _ = self.restore_fit(slot);
                 continue;
@@ -377,20 +420,29 @@ impl<B: GameBridge> RuntimeHost<B> {
                 let _ = self.restore_fit(slot);
                 continue;
             }
-            if a.flags.contains(ActorStateFlags::BODY_FIT_ACTIVE) {
-                fit.state = FitState::Active;
-            } else if fit.state == FitState::Active
-                && target.binding.is_some()
-                && self.fit_binding(target.handle) == target.binding
-                && self.fit_distance(a).is_some()
-                && self.live_capabilities().contains(Capability::GameCommands)
+            if matches!(fit.state, FitState::Sent(t) | FitState::RecoverySent(t) if t == self.last_tick)
             {
-                fit.state = if self.dispatch_fit(target.handle, Some(fit.choice)) {
-                    FitState::Sent
-                } else {
-                    FitState::RecoveryFailed
-                };
+                continue;
             }
+            fit.state = if a.flags.contains(ActorStateFlags::BODY_FIT_ACTIVE) {
+                FitState::Active
+            } else if target.binding.is_none()
+                || matches!(
+                    fit.state,
+                    FitState::RecoverySent(_) | FitState::RecoveryFailed
+                )
+            {
+                FitState::RecoveryFailed
+            } else if self.fit_binding(target.handle) != target.binding
+                || self.fit_distance(a).is_none()
+                || !self.live_capabilities().contains(Capability::GameCommands)
+            {
+                FitState::Waiting
+            } else if self.dispatch_fit(target.handle, Some(fit.choice)) {
+                FitState::RecoverySent(self.last_tick)
+            } else {
+                FitState::RecoveryFailed
+            };
             self.bodies.fits[slot] = Some(fit);
         }
         if self
@@ -422,7 +474,9 @@ impl<B: GameBridge> RuntimeHost<B> {
                 || "No fit".to_owned(),
                 |fit| {
                     let status = match fit.state {
-                        FitState::Sent => "Sent",
+                        FitState::Sent(_) => "Sent",
+                        FitState::Waiting => "Waiting",
+                        FitState::RecoverySent(_) => "Recovering",
                         FitState::Active => "Active",
                         FitState::RecoveryFailed => "Reapply",
                         FitState::RestoreFailed => "Retry restore",
@@ -918,5 +972,88 @@ mod tests {
         }
         assert!(host.preview_instance().is_none());
         assert!(host.bodies.npc.is_none());
+    }
+
+    #[test]
+    fn retired_npc_does_not_block_selecting_another() {
+        let (mut host, _, npc) = fixture();
+        host.next_fit_npc().unwrap();
+        host.apply_fit(1).unwrap();
+        assert!(host.guarded_tick(2));
+        assert!(host.bridge.despawn_actor(npc));
+        assert!(host.guarded_tick(3));
+        assert!(host.bodies.fits[1].is_none());
+        host.next_fit_npc().unwrap();
+        host.apply_fit(1).unwrap();
+        let other = host.bodies.npc.unwrap().handle;
+        assert_ne!(other, npc);
+        assert!(host.bridge.last_pose_overrides(other).is_some());
+    }
+
+    #[test]
+    fn lost_before_first_snapshot_waits_for_rig_then_recovers_only_once() {
+        let (mut host, _, npc) = fixture();
+        host.next_fit_npc().unwrap();
+        host.apply_fit(1).unwrap();
+        host.bridge.set_actor_native_binding(npc, 0, 0);
+        assert!(host.dispatch_fit(npc, None));
+        assert!(host.guarded_tick(2));
+        assert_eq!(host.bodies.fits[1].unwrap().state, FitState::Waiting);
+        host.bridge.set_actor_native_binding(npc, 103, 55);
+        assert!(host.guarded_tick(3));
+        assert_eq!(
+            host.bodies.fits[1].unwrap().state,
+            FitState::RecoverySent(3)
+        );
+        assert!(host.dispatch_fit(npc, None));
+        for tick in 4..10 {
+            assert!(host.guarded_tick(tick));
+            assert_eq!(host.bodies.fits[1].unwrap().state, FitState::RecoveryFailed);
+        }
+        assert_eq!(host.bridge.pose_override_apply_count(), 2);
+    }
+
+    #[test]
+    fn playback_stops_before_posing_or_restoring_a_replacement() {
+        for replace_player in [false, true] {
+            let (mut host, player, npc) = preview_fixture();
+            let replaced = if replace_player { player } else { npc };
+            let other = if replace_player { npc } else { player };
+            for key in ["swap", "play"] {
+                host.handle_builtin_system_action(hash_canonical_str(&format!(
+                    "backlot.sys.preview.{key}"
+                )));
+            }
+            for tick in 3..90 {
+                assert!(host.guarded_tick(tick));
+            }
+            assert!(host.preview_instance().is_some());
+            host.bridge.set_actor_native_binding(replaced, 900, 1);
+            assert!(host.bridge.set_actor_outfit_hash(replaced, 98765));
+            assert!(host.guarded_tick(90));
+            assert!(host.preview_instance().is_none());
+            assert_eq!(host.leases.active_count(), 0);
+            let sent = |actor| {
+                host.stamped_scratch.iter().any(|s| {
+                    matches!(s.command,
+                SceneCommand::RestoreActorAppearance {actor:a, ..}
+                | SceneCommand::SetActorRootTransform {actor:a, ..}
+                | SceneCommand::ApplyBonePoseOverrides {actor:a, ..}
+                | SceneCommand::SetAmbientAiLock {actor:a, ..} if a == actor)
+                })
+            };
+            assert!(!sent(replaced));
+            assert!(sent(other));
+            assert!(host.guarded_tick(91));
+            let actor = host
+                .main_snapshot
+                .actors
+                .iter()
+                .find(|a| a.handle == replaced)
+                .unwrap();
+            assert_eq!(actor.outfit_hash, 98765);
+            host.handle_builtin_system_action(hash_canonical_str("backlot.sys.preview.play"));
+            assert!(host.preview_instance().is_none());
+        }
     }
 }
