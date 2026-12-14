@@ -63,18 +63,33 @@ pub(super) fn load(user_dir: &Path) -> Vec<Preset> {
         if !metadata(&dir).is_some_and(|m| m.is_dir()) {
             continue;
         }
-        // A legacy standalone has no other package files. Even a broken
-        // manifest symlink or orphan map must fail closed.
-        let standalone = fs::read_dir(&dir).is_ok_and(|mut entries| {
-            matches!(entries.next(),Some(Ok(entry)) if entry.file_name()=="body.bmesh")
-                && entries.next().is_none()
+        // Before manifests, the picker wrote exactly three meshes. Only
+        // body supplies proportions. Never ignore a manifest or orphan map.
+        let standalone = fs::read_dir(&dir).is_ok_and(|entries| {
+            let mut parts = 0;
+            for entry in entries {
+                let Ok(entry) = entry else { return false };
+                let bit = match entry.file_name().to_str() {
+                    Some("body.bmesh") => 1,
+                    Some("hands.bmesh") => 2,
+                    Some("feet.bmesh") => 4,
+                    _ => return false,
+                };
+                if parts & bit != 0
+                    || !metadata(&entry.path()).is_some_and(|m| {
+                        m.is_file() && (1..=MAX_BMESH_BYTES as u64).contains(&m.len())
+                    })
+                {
+                    return false;
+                }
+                parts |= bit;
+            }
+            matches!(parts, 1 | 7)
         });
         if standalone {
-            if let Ok(bytes) = package::read(
-                &dir.join("body.bmesh"),
-                MAX_BMESH_BYTES as u64,
-                &mut legacy,
-            ) {
+            if let Ok(bytes) =
+                package::read(&dir.join("body.bmesh"), MAX_BMESH_BYTES as u64, &mut legacy)
+            {
                 if let Some(scales) = BodyMeshAsset::from_bytes(&bytes)
                     .ok()
                     .and_then(|mesh| fit(&mesh))
@@ -243,7 +258,22 @@ pub(super) mod tests {
             };
             fs::write(folder.join("body.bmesh"), data).unwrap();
         }
+        let old = dir.join("bodies/Z");
+        for name in ["hands.bmesh", "feet.bmesh"] {
+            fs::write(old.join(name), &bytes).unwrap();
+        }
         let presets = load(&dir);
+        assert!(presets[1].package.is_none() && presets[1].error.is_none());
+        assert_eq!(presets[1].scales, [1.; 3]);
+        for extra in ["body-set.json", "body-normal.dds", "extra.txt"] {
+            fs::write(old.join(extra), b"invalid").unwrap();
+            assert!(load(&dir)[1].error.is_some());
+            fs::remove_file(old.join(extra)).unwrap();
+        }
+        fs::remove_file(old.join("hands.bmesh")).unwrap();
+        assert!(load(&dir)[1].error.is_some());
+        fs::create_dir(old.join("hands.bmesh")).unwrap();
+        assert!(load(&dir)[1].error.is_some());
         fs::remove_dir_all(dir).unwrap();
         assert_eq!(
             presets.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
