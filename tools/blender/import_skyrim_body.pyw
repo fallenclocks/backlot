@@ -30,6 +30,9 @@ class Picker:
             row=0, columnspan=3, sticky="w")
         ttk.Label(panel, text="Choose local files or archives. Export one shape with skin weights. "
                   "Morphs are optional.").grid(row=1, columnspan=3, sticky="w", pady=(4, 16))
+        from skyrim_parts_picker import PartsPicker
+        ttk.Button(panel, text="Import body set...", command=lambda: PartsPicker(root)).grid(
+            row=0, column=1, columnspan=2, sticky="e")
         self.paths = [None, None]
         self.items = [[], []]
         self.boxes = []

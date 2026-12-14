@@ -27,25 +27,32 @@ def convert_parts(body, hands, feet, skeleton, *, body_shape=None, hand_shape=No
         except ValueError as error:
             flag = {"body": "--body-shape", "hands": "--hand-shape", "feet": "--foot-shape"}[role]
             raise ValueError(f"{role}: {str(error).replace('--shape', flag)}") from error
-        return importer.kit.decode_bmesh_bytes(meshes[role])["indices"]
+        return importer.kit.decode_bmesh_bytes(meshes[role])
 
-    body_faces = convert("body", body, body_shape, meters_per_unit)
+    base = convert("body", body, body_shape, meters_per_unit)
+    gaps = {}
     scale = reports["body"]["meters_per_unit"]
     for role, data, shape, joints in (
         ("hands", hands, hand_shape, seams.WRIST),
         ("feet", feet, foot_shape, ("Calf", "Foot")),
     ):
-        faces = convert(role, data, shape, scale)
+        part = convert(role, data, shape, scale)
         try:
             pairs = seams.match_boundaries(
                 body, data, scale, body_shape, shape, joints=joints,
-                body_faces=body_faces, part_faces=faces)
+                body_faces=base["indices"], part_faces=part["indices"])
         except ValueError as error:
             raise ValueError(f"body and {role}: {error}. Check build and weight endpoint.") from error
         matches[role] = {side: len(rows) for side, rows in pairs.items()}
+        # match_boundaries includes every combination of split vertex copies.
+        gaps[role] = {}
+        for side, rows in pairs.items():
+            a = np.array([base["vertices"][i]["pos"] for i, _ in rows])
+            b = np.array([part["vertices"][j]["pos"] for _, j in rows])
+            gaps[role][side] = float(np.linalg.norm(a - b, axis=1).max() * 1000)
 
     return meshes, dict(status="offline-only", meters_per_unit=scale, parts=reports,
-                        match_mm=seams.MATCH_MM, boundary_pairs=matches)
+                        match_mm=seams.MATCH_MM, boundary_pairs=matches, exported_rest_max_mm=gaps)
 
 
 def save_parts(directory, meshes):
@@ -87,7 +94,7 @@ def main():
             sources = {role: recipe.source(paths[role], data) for role, data in inputs.items()}
             recipe.save(args.save_settings, recipe.settings(sources, report, meshes, **flags))
         if args.out:
-            save_parts(args.out.resolve(), meshes)
+            save_parts(args.out, meshes)
         print(output)
     except (OSError, ValueError, OverflowError, np.linalg.LinAlgError) as error:
         parser.error(str(error))
