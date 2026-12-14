@@ -124,6 +124,75 @@ fn capsule(a: Vec3, b: Vec3, radius: f32) -> OrientedCapsule {
     }
 }
 
+/// After entry interpolation, lift only by the depth of the lowest sole.
+/// Keep both leg chains, relative swing height and the authored XY unchanged.
+pub(crate) fn clear_floor(poses: &mut [BonePoseOverride], metrics: SkeletonMetrics) {
+    let Some((t, rotation)) = pose(poses, SKEL_PELVIS) else {
+        return;
+    };
+    let Some(rig) = Rig::new(metrics, Vec3::ZERO, 0, poses) else {
+        return;
+    };
+    let rest = rig.rest;
+    let position = |id| rest.iter().find(|p| p.0 == id).map(|p| p.1);
+    let heel = metrics.heel_offset_mm as f32 / 1000.0;
+    // Standing labels can also occur on kneeling or prone imports. Fade
+    // out at the vertical cosine and leg ratios used by grounding.rs.
+    let pelvis = rig.spine[0].native;
+    let up = (rig.chest.native - pelvis).normalize_or_zero().z;
+    let lower = metrics.lower_leg_mm as f32 * 0.001;
+    let leg = lower + metrics.upper_leg_mm as f32 * 0.001;
+    let mut support = smootherstep01((up - 0.45) / 0.25)
+        * smootherstep01((pelvis.z / leg - 0.72) / 0.18);
+    let mut lift = 0.0_f32;
+    for chain in [
+        [SKEL_L_THIGH, SKEL_L_CALF, SKEL_L_FOOT],
+        [SKEL_R_THIGH, SKEL_R_CALF, SKEL_R_FOOT],
+    ] {
+        let mut p = pelvis;
+        let mut q = rotation;
+        let mut parent = SKEL_PELVIS;
+        for id in chain {
+            let Some(local) = poses
+                .iter()
+                .find(|o| o.bone_id == id)
+                .and_then(|o| o.local_rotation)
+                .map(Quat::from_array)
+                .filter(|q| q.is_normalized())
+            else {
+                return;
+            };
+            let (Some(child), Some(base)) = (position(id), position(parent)) else {
+                return;
+            };
+            // T-pose leg offsets point down before native rest-basis conversion.
+            let offset = if parent == SKEL_PELVIS {
+                child - base
+            } else {
+                Vec3::NEG_Z * child.distance(base)
+            };
+            p += q * offset;
+            if matches!(id, SKEL_L_CALF | SKEL_R_CALF) {
+                support = support.min(smootherstep01((p.z / lower - 0.30) / 0.20));
+            }
+            q = (q * local).normalize();
+            parent = id;
+        }
+        let sole = crate::body_proxy::foot_capsule(p, q, heel);
+        lift = lift.max(sole.radius - sole.start[2].min(sole.end[2]));
+    }
+    // A foot capsule spans 18 cm. Release corrections between half and
+    // one footprint of penetration and before either relative-Z boundary.
+    let depth = smootherstep01((0.18 - lift) / 0.09);
+    let z_room = (t.z + 1.20).min(0.45 - t.z - lift);
+    let correction = lift * support * depth * smootherstep01(z_room / 0.09);
+    if correction > 0.0 {
+        if let Some(p) = poses.iter_mut().find(|o| o.bone_id == SKEL_PELVIS) {
+            p.local_translation = Some((t + Vec3::Z * correction).to_array());
+        }
+    }
+}
+
 pub(crate) fn fit(
     poses: &mut [BonePoseOverride],
     actor: Actor<'_>,
@@ -513,6 +582,99 @@ mod tests {
             .find(|p| p.0 == SKEL_L_HAND)
             .unwrap()
             .1
+    }
+
+    #[test]
+    fn tilted_toe_clears_floor_without_flattening_swing_or_destroying_xy() {
+        let m = SkeletonMetrics::preset_average();
+        let mut poses = [
+            SKEL_PELVIS,
+            SKEL_SPINE0,
+            SKEL_SPINE1,
+            SKEL_SPINE2,
+            SKEL_SPINE3,
+            SKEL_L_THIGH,
+            SKEL_L_CALF,
+            SKEL_L_FOOT,
+            SKEL_R_THIGH,
+            SKEL_R_CALF,
+            SKEL_R_FOOT,
+        ]
+        .map(|id| {
+            let q = match id {
+                SKEL_L_FOOT => Quat::from_rotation_x(0.1),
+                SKEL_R_THIGH => Quat::from_rotation_x(0.5),
+                _ => Quat::IDENTITY,
+            };
+            BonePoseOverride::new(
+                id,
+                (id == SKEL_PELVIS).then_some([0.08, -0.02, 0.0]),
+                Some(q.to_array()),
+                1.0,
+            )
+        });
+        let original = poses;
+        clear_floor(&mut poses, m);
+        let [x, y, z] = poses[0].local_translation.unwrap();
+        assert_eq!([x, y], [0.08, -0.02]);
+        assert!(z > 0.0);
+        assert_eq!(poses[1..], original[1..]);
+        let mut applied = poses;
+        applied[0].local_translation.as_mut().unwrap()[2] += m.pelvis_height_mm as f32 / 1000.;
+        crate::pose_eval::retarget_pre_expr_ik_overrides_to_default_biped(m, &mut applied);
+        let bones = solve_fk_world_bones(TransformPod::IDENTITY, m, &applied);
+        let ankle = bones.iter().find(|b| b.0 == SKEL_L_FOOT).unwrap().1;
+        let sole = crate::body_proxy::foot_capsule(
+            ankle.position_vec3(),
+            ankle.rotation_quat(),
+            m.heel_offset_mm as f32 / 1000.,
+        );
+        assert!((sole.end[2] - sole.radius).abs() < 1e-5);
+        poses[0].local_translation.as_mut().unwrap()[2] = 0.1;
+        let airborne = poses;
+        clear_floor(&mut poses, m);
+        assert_eq!(poses, airborne);
+    }
+
+    #[test]
+    fn deep_or_nonstanding_poses_release_floor_correction_continuously() {
+        let m = SkeletonMetrics::preset_average();
+        let lift = |z: f32, bend: f32| {
+            let mut poses = [
+                SKEL_PELVIS,
+                SKEL_SPINE0,
+                SKEL_SPINE1,
+                SKEL_SPINE2,
+                SKEL_SPINE3,
+                SKEL_L_THIGH,
+                SKEL_L_CALF,
+                SKEL_L_FOOT,
+                SKEL_R_THIGH,
+                SKEL_R_CALF,
+                SKEL_R_FOOT,
+            ]
+            .map(|id| {
+                let q = if id == SKEL_SPINE0 {
+                    Quat::from_rotation_x(bend)
+                } else {
+                    Quat::IDENTITY
+                };
+                BonePoseOverride::new(
+                    id,
+                    (id == SKEL_PELVIS).then_some([0., 0., z]),
+                    Some(q.to_array()),
+                    1.0,
+                )
+            });
+            clear_floor(&mut poses, m);
+            poses[0].local_translation.unwrap()[2] - z
+        };
+        assert!(lift(-0.04, 0.) > 0.039);
+        assert_eq!(lift(-0.04, std::f32::consts::FRAC_PI_2), 0.);
+        assert_eq!(lift(-0.19, 0.), 0.);
+        for z in [-1.20, -0.18, -0.09, 0.45] {
+            assert!((lift(z - 0.0001, 0.) - lift(z + 0.0001, 0.)).abs() < 0.001);
+        }
     }
 
     #[test]

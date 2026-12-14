@@ -7204,6 +7204,12 @@ impl SceneRunner {
                 }
             }
 
+            if let Some([own, _]) = pair.filter(|_| {
+                node.posture_for_role(&clip.role) == Some(PostureState::Standing)
+            }) {
+                crate::shared_fit::clear_floor(&mut inertialized_overrides, own.metrics);
+            }
+
             // Hold full weight at the end of a non-looping node that transitions into a successor
             // stage so the pose never dips toward the game's base pose before the edge fires.
             let effective_blend_out_sec = if !node.looping && has_outgoing_edge {
