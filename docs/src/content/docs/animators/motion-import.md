@@ -30,6 +30,18 @@ Run the generated two-take regression from the repository root with Blender on P
 blender --background --factory-startup --python-exit-code 1 --python tools/blender/check_paired_glb.py
 ```
 
+## Exercise the importer with real motion
+
+Download the GLB archive from [KinemIQ v1.0](https://github.com/Kinemiq/free-game-animations/releases/tag/v1.0) and keep it outside source control. These motions originate in the Quaternius Universal Animation Library and are distributed under CC0. The optional check verifies the archive hash and licence notice before reading eight motion-only takes. Run it with a built CLI and Blender in background mode.
+
+```powershell
+blender --background --factory-startup --python-exit-code 1 --python tools/blender/check_motion_corpus.py -- C:\motions\KinemIQ_Free_Animations_CC0_GLB.zip --cli target/dev-fast/backlot-cli.exe
+```
+
+Blender samples the animated nodes at 30 fps. The test maps 20 body joints relative to each take's first frame. It compares the Python and Rust encoders to the sampled rotations and pelvis positions, then separately checks that normal import processing retains arm and leg motion. It rejects a deliberately frozen control. It writes temporary clips beside the archive and removes them after the run.
+
+This check covers walking, carrying, crouching, dancing, a pickup, sitting, standing and landing. It does not evaluate visual retargeting, fingers, toes or motion in a game. For Skyrim animations, use the [HKX conversion steps](#import-a-named-hkx-take-offline) with the matching bind skeleton.
+
 ## Import a named HKX take offline
 
 Use ordinary Python with NumPy and SciPy. Supply a trusted, separately installed [PyNifly HKX reader](https://github.com/BadDogSkyrim/PyNifly/tree/c100d12c2226c3662764f2a54e25785c7969865e/io_scene_nifly/hkx) and your own motion and bind skeleton. The reader directory must contain `anim_skyrim.py` and its dependencies. The adapter runs its public loaders in a separate Python process and receives JSON. That process executes local Python code with your permissions. Backlot includes no decoder or game assets.
