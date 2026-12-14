@@ -11890,6 +11890,8 @@ impl SceneRunner {
                 probe_length_m,
                 max_safe_dilation_m: max_safe_dilation_override,
             });
+            let mut observed_state = *hyst_state;
+            let mut has_observation = true;
             let mut taper_out = solve_corridor_contact_tapered(
                 &solve_input,
                 &ext_opts,
@@ -11904,24 +11906,27 @@ impl SceneRunner {
             if (has_open_loop_base_bclip || geom_setback_m > 1e-4)
                 && pre_eff_local_y >= 0.0
                 && !corridor_garment_blocked
-                && !taper_out.base.base.telemetry.entry_contact
             {
-                let src_rot = Quat::from_array(source_rot_local);
-                let live_bone = world.bones_for(src_actor).iter().find_map(|&(id, tf)| {
-                    (id == source_bone_id
-                        && tf.position_vec3().is_finite()
-                        && tf.rotation_quat().is_finite()
-                        && tf.rotation_quat().length_squared() > 1e-6
-                        && src_rot.is_finite()
-                        && src_rot.length_squared() > 1e-6)
-                        .then_some(tf)
-                });
-                if let Some(bone) = live_bone {
-                    let live_pos = bone.position_vec3();
-                    let live_rot = bone.rotation_quat().normalize();
-                    let src_rot_norm = src_rot.normalize();
-                    let live_tip = live_pos + live_rot * Vec3::from_array(source_offset_local);
-                    let live_base_rot = (live_rot * src_rot_norm).normalize();
+                // TransformPod::rotation_quat substitutes identity for invalid
+                // data. Validate raw rotations before using them as evidence.
+                let measured = world.bones_for(src_actor).iter()
+                    .find(|(id, _)| *id == source_bone_id)
+                    .and_then(|(_, tf)| {
+                        let q = Quat::from_array(tf.rotation);
+                        let src = Quat::from_array(source_rot_local);
+                        let valid = |r: Quat| {
+                            let n = r.length_squared();
+                            n.is_finite() && n > 1e-6
+                        };
+                        if !valid(q) || !valid(src) {
+                            return None;
+                        }
+                        let pos = tf.position_vec3();
+                        let rot = q.normalize();
+                        let tip = pos + rot * Vec3::from_array(source_offset_local);
+                        tip.is_finite().then_some((pos, tip, rot * src.normalize()))
+                    });
+                if let Some((live_pos, live_tip, live_base_rot)) = measured {
                     let live_axis = probe_axis_world
                         .map(|_| (live_base_rot * Vec3::Y).normalize_or(Vec3::Y));
                     let actual_input = CorridorSolveInput {
@@ -11938,12 +11943,14 @@ impl SceneRunner {
                         &actual_opts,
                         taper_spec.as_ref(),
                         funnel_cfg.as_ref(),
-                        None,
+                        Some(&mut observed_state),
                     );
-                    if actual_out.base.base.telemetry.entry_contact {
-                        taper_out.base.base.telemetry = actual_out.base.base.telemetry;
-                        taper_out.rim_radius_at_entry_m = actual_out.rim_radius_at_entry_m;
-                    }
+                    // A measured miss must also veto a positive authored pose.
+                    taper_out.base.base.telemetry = actual_out.base.base.telemetry;
+                    taper_out.rim_radius_at_entry_m = actual_out.rim_radius_at_entry_m;
+                } else {
+                    has_observation = false;
+                    taper_out.base.base.telemetry = Default::default();
                 }
             }
             if corridor_garment_blocked {
@@ -12228,7 +12235,6 @@ impl SceneRunner {
                 }
             }
 
-            next_pair_telemetry.insert(pair_corridor_key.clone(), out.telemetry.clone());
             let telemetry_key = if !next_telemetry.contains_key(dst_name) {
                 dst_name.to_string()
             } else {
@@ -12239,26 +12245,31 @@ impl SceneRunner {
                     format!("{}->{}:{dst_name}", anchor.source_role, anchor.target_role)
                 }
             };
-            next_telemetry.insert(telemetry_key.clone(), out.telemetry.clone());
-            next_owners.insert(telemetry_key, (src_h, dst_h, region, dst_bone_id));
-            if let (Some(selected), Some(model)) = (
-                corridor_selected_targets.get_mut(&anchor_idx),
-                probe_socket.and_then(|s| s.prop_model.as_deref()),
-            ) {
-                selected.solved = Some(SolvedPropContact {
-                    sample: backlot_bridge::pose_capture::SolverContact {
-                        tick: world.tick,
-                        depth_m: out.telemetry.depth_m,
-                        radial_offset_m: out.telemetry.radial_offset_m,
-                        entry_contact: out.telemetry.entry_contact,
-                    },
-                    source: src_h,
-                    target: dst_h,
-                    prop_hash: hash_canonical_str(model),
-                    target_bone: dst_bone_id,
-                });
+            if has_observation {
+                next_pair_telemetry.insert(pair_corridor_key.clone(), out.telemetry.clone());
+                next_telemetry.insert(telemetry_key.clone(), out.telemetry.clone());
+                next_owners.insert(telemetry_key, (src_h, dst_h, region, dst_bone_id));
+                if let (Some(selected), Some(model)) = (
+                    corridor_selected_targets.get_mut(&anchor_idx),
+                    probe_socket.and_then(|s| s.prop_model.as_deref()),
+                ) {
+                    selected.solved = Some(SolvedPropContact {
+                        sample: backlot_bridge::pose_capture::SolverContact {
+                            tick: world.tick,
+                            depth_m: out.telemetry.depth_m,
+                            radial_offset_m: out.telemetry.radial_offset_m,
+                            entry_contact: out.telemetry.entry_contact,
+                        },
+                        source: src_h,
+                        target: dst_h,
+                        prop_hash: hash_canonical_str(model),
+                        target_bone: dst_bone_id,
+                    });
+                }
+                prev_corridor_depths.insert(pair_corridor_key, out.telemetry.depth_m);
+            } else {
+                prev_corridor_depths.remove(&pair_corridor_key);
             }
-            prev_corridor_depths.insert(pair_corridor_key, out.telemetry.depth_m);
 
             if allow_pelvis_split
                 && raw_probe_yield > 1e-4
@@ -19030,6 +19041,7 @@ looping = true
         let mut world = WorldSnapshot::with_capacity(2, 64, 1, 1);
 
         let mut live_tip = mouth_center + Vec3::new(0.05, -0.105, -0.04);
+        let observed_rotation = std::cell::Cell::new(Some(Quat::IDENTITY.to_array()));
         let mut step_raw = |tick: u64, raw_depth_m: f32, rad_off: Vec3, cur_live_tip: &mut Vec3| {
             let raw_tip = mouth_center + Vec3::new(rad_off.x, raw_depth_m, rad_off.z);
             let mut post_ib = base_init_bones.clone();
@@ -19039,7 +19051,13 @@ looping = true
                     *tf = TransformPod::from_glam(shoulder_pos, Quat::IDENTITY);
                 } else if *id == SKEL_R_HAND {
                     *tf = TransformPod::from_glam(*cur_live_tip - tip_off, Quat::IDENTITY);
+                    if let Some(rotation) = observed_rotation.get() {
+                        tf.rotation = rotation;
+                    }
                 }
+            }
+            if observed_rotation.get().is_none() {
+                post_ib.retain(|(id, _)| *id != SKEL_R_HAND);
             }
             for (id, tf) in &mut pre_ib {
                 if *id == SKEL_R_UPPER_ARM {
@@ -19078,9 +19096,13 @@ looping = true
                 Some((tw, pw)) if pw > 1e-4 => raw_tip.lerp(tw, pw.clamp(0.0, 1.0)),
                 _ => raw_tip,
             };
-            let entry_contact = runner
-                .corridor_telemetry(sid, "mouth_entry")
-                .is_some_and(|t| t.entry_contact);
+            let sample = runner.corridor_telemetry(sid, "mouth_entry");
+            let pair = runner.corridor_telemetry_for_pair(sid, h_init, h_recv, "mouth_entry");
+            assert_eq!(sample, pair);
+            if (14..=17).contains(&tick) {
+                assert!(sample.is_none(), "invalid sample at tick {tick}");
+            }
+            let entry_contact = sample.is_some_and(|t| t.entry_contact);
             (eff, entry_contact)
         };
 
@@ -19117,8 +19139,24 @@ looping = true
         let (_, aligned) = step_raw(12, 0.035, Vec3::new(0.05, 0.0, -0.04), &mut live_tip);
         assert!(aligned);
 
+        // A centered authored tip already passes the open-loop test.
+        // A short, invalid or missing measured tip must still veto contact.
+        live_tip = mouth_center - 0.04 * Vec3::Y;
+        assert!(!step_raw(13, 0.035, Vec3::ZERO, &mut live_tip).1);
+        for (tick, rotation) in [
+            (14, Some([0.0; 4])),
+            (15, Some([f32::NAN; 4])),
+            (16, Some([f32::MAX; 4])),
+            (17, None),
+        ] {
+            observed_rotation.set(rotation);
+            live_tip = mouth_center + 0.035 * Vec3::Y;
+            assert!(!step_raw(tick, 0.035, Vec3::ZERO, &mut live_tip).1, "tick {tick}");
+        }
+        observed_rotation.set(Some(Quat::IDENTITY.to_array()));
+
         // Withdrawn at `-0.26 m`: zero latch and zero effector pull.
-        let (w_eff, w_contact) = step_raw(13, -0.26, Vec3::ZERO, &mut live_tip);
+        let (w_eff, w_contact) = step_raw(18, -0.26, Vec3::ZERO, &mut live_tip);
         assert!(!w_contact, "withdrawn probe must not report entry_contact");
         assert!(
             !w_eff.is_some_and(|(_, p)| p > 1e-4),
