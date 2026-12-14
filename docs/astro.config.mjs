@@ -42,6 +42,7 @@ export default defineConfig({
           label: 'Start Here',
           items: [
             { label: 'Player & Modpack Guide', slug: 'start/player-guide' },
+            { label: 'Skyrim Preview in Story Mode', slug: 'start/skyrim-preview' },
             { label: 'Player Troubleshooting', slug: 'start/troubleshooting' },
             { label: 'Your First Mod in 5 Minutes', slug: 'start/quickstart-first-mod' },
             { label: 'Packaging & Publishing Your Mod', slug: 'start/packaging-your-mod' },

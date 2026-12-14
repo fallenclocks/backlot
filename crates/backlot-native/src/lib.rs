@@ -8252,7 +8252,9 @@ impl Rage9NativeOps for Win32Rage9Ops {
             }
             let (bones, skel_metrics) = match (&cached_skel, live_bones) {
                 (Some(cached), Some(lb)) => {
-                    flags.insert(ActorStateFlags::BONES_LIVE_WORLD_SPACE);
+                    flags.insert(
+                        ActorStateFlags::BONES_LIVE_WORLD_SPACE | ActorStateFlags::BONES_CANONICAL_ROTATIONS,
+                    );
                     (lb, cached.rest_metrics)
                 }
                 (Some(cached), None) => (default_biped_bones(root, cached.rest_metrics), cached.rest_metrics),
@@ -9856,6 +9858,22 @@ impl Rage9NativeOps for Win32Rage9Ops {
             None
         };
 
+        let shared_origin = bone_mask == backlot_bridge::hash_canonical_str("shared_origin_full_body");
+        if shared_origin {
+            // Imported pair motion needs a real root and the resolved worker path. A raw
+            // Mat34 fallback cannot retain the native offsets for rotation-only tracks.
+            let Some(skel) = &cached_skel else {
+                return self.pose_outcome(false);
+            };
+            if additive
+                || skel.cr_skeleton_ptr == 0
+                || skel.root_bone.is_none()
+                || !(skel.skel_scale > 0.1 && skel.skel_scale < 10.0)
+            {
+                return self.pose_outcome(false);
+            }
+        }
+
         // Without a resolved live skeleton the layer is still queued by bone name, but the
         // worker hook has no `crSkeleton*` to match it to: reported as failed, not applied.
         let skeleton_resolved = cached_skel.is_some();
@@ -9941,7 +9959,7 @@ impl Rage9NativeOps for Win32Rage9Ops {
                 }
 
                 // A matrix cannot express a scale-only write without replacing native pose channels.
-                if !body_fit {
+                if !body_fit && !shared_origin {
                     // Push resolved `live_bone.bone_index` (not canonical bone tag e.g. `57005`) into
                     // the Mat34V fallback batch so `try_apply_for_actor` indexes valid skeleton slots.
                     let mat = CrBoneMatrix3x4::from_transform_pod(TransformPod {
@@ -9956,10 +9974,20 @@ impl Rage9NativeOps for Win32Rage9Ops {
                     );
                 }
 
-                // Handle canonical rest-relative deltas smoothly with zero threshold jumps.
-                let adjusted_translation = ov
+                let mut adjusted_translation = ov
                     .local_translation
                     .filter(|t| t.iter().all(|v| v.is_finite()));
+                if shared_origin {
+                    // Imported child offsets include the whole bind length. Keep native lengths.
+                    // Pair placement is already in metres. Both worker stages apply skel_scale
+                    // after the usual canonical translation safety checks.
+                    adjusted_translation = match ov.bone_id {
+                        backlot_bridge::bones::SKEL_PELVIS | backlot_bridge::bones::SKEL_ROOT => {
+                            adjusted_translation.map(|t| t.map(|v| v / skel.skel_scale))
+                        }
+                        _ => None,
+                    };
+                }
                 let adjusted_scale = ov
                     .local_scale
                     .filter(|s| s.iter().all(|v| v.is_finite()));
@@ -21059,6 +21087,67 @@ mod tests {
         assert!(ops.active_skeleton_actors.contains_key(&b));
         ops.forget_scene_ped(88);
         assert!(ops.active_skeleton_actors.is_empty());
+    }
+
+    #[test]
+    fn shared_origin_preserves_pair_metres_and_native_child_lengths_in_both_workers() {
+        use backlot_bridge::bones::{SKEL_PELVIS, SKEL_SPINE0};
+        let mut ops = Win32Rage9Ops::new_stub_fallback();
+        let actor = EntityHandle::new(42, 1);
+        let mask = hash_canonical_str("shared_origin_full_body");
+        let pose = [SKEL_PELVIS, SKEL_SPINE0].map(|bone_id| BonePoseOverride {
+            bone_id,
+            local_rotation: Some(glam::Quat::from_rotation_x(0.3).to_array()),
+            local_translation: Some(if bone_id == SKEL_PELVIS {
+                [0.0, -0.3, 0.0]
+            } else {
+                [0.0, 0.0, 0.15]
+            }),
+            local_scale: None,
+            weight: 1.0,
+        });
+        ops.apply_bone_pose_overrides(actor, 901, mask, false, 1.0, &pose);
+        assert!(!ops.active_skeleton_actors.contains_key(&actor));
+
+        let mut skel = cached_test_skeleton(&ops, 42, 0);
+        skel.skel_scale = 1.2;
+        ops.live_skeleton_cache.insert(42, skel);
+        ops.apply_bone_pose_overrides(actor, 901, mask, false, 1.0, &pose);
+        let frame = ops.skeleton_queue().consume_latest(|f, _| f.clone()).unwrap();
+        let a = &frame.actors[0];
+        assert!(a.batch.post_anim_pre_skinning.is_empty());
+        let pass = CrSkeletonPassOrder::PostAnimPreSkinning;
+        let mut locals = [RageTransformV::IDENTITY; 3];
+        locals[2].translation[2] = 0.10;
+        apply_resolved_pose_layers_to_transform_v(
+            &a.resolved_layers, pass, a.skel_scale, false, &mut locals,
+        );
+        assert!((locals[0].translation[1] - 0.3).abs() < 1e-5);
+        assert_eq!(locals[2].translation[2], 0.10);
+        assert!(locals[2].rotation_quat().angle_between(glam::Quat::IDENTITY) > 0.2);
+
+        // Stage 1 uses separate read/write slots for position and rotation.
+        let layout = CrFrameLayoutSpec::rdr2_rage8();
+        let mut entries = vec![0u8; 3 * layout.pose_entry_stride];
+        let mut buf = [0u8; 0x80];
+        for (i, entry) in entries.chunks_mut(layout.pose_entry_stride).enumerate() {
+            let t = i as u16 * 0x20;
+            for (slot, off) in [t, t + 16, 0x60, t, t + 16, 0x60].iter().enumerate() {
+                entry[slot * 2..slot * 2 + 2].copy_from_slice(&off.to_le_bytes());
+            }
+            buf[i * 32 + 28..i * 32 + 32].copy_from_slice(&1f32.to_le_bytes());
+        }
+        buf[0x48..0x4c].copy_from_slice(&0.10f32.to_le_bytes());
+        let mut rotations = [0; cr_skeleton::STAGE1_BONE_MASK_WORDS];
+        let mut translations = [0; cr_skeleton::STAGE1_BONE_MASK_WORDS];
+        apply_resolved_pose_layers_to_cr_frame_buffer(
+            &a.resolved_layers, a.skel_scale, false, false, &layout, &mut buf,
+            Some(&entries), None, 0, &mut rotations, &mut translations,
+        );
+        assert_eq!(translations[0], 1);
+        assert_ne!(rotations[0] & 4, 0);
+        assert!((f32::from_le_bytes(buf[4..8].try_into().unwrap()) - 0.3).abs() < 1e-5);
+        assert_eq!(&buf[0x48..0x4c], &0.10f32.to_le_bytes());
     }
 
     /// Put `actor` into the state a running scene leaves it in: shell on, AI locked and held,

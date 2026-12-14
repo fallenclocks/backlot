@@ -57,6 +57,79 @@ def samples(blob, name):
 
 
 class ImportTest(unittest.TestCase):
+    def test_tpose_rebases_bent_limbs_without_moving_source_centers(self):
+        sk, anim = fixture()
+        def track(name):
+            return anim.tracks[anim.bone_names.index(hkx.SKYRIM[name])]
+        track("SKEL_L_Forearm").translations = [[12, -1, -28], [13, -2, -27]]
+        track("SKEL_L_Forearm").rotations[1] = Rotation.from_euler("x", .9).as_quat().tolist()
+        track("SKEL_R_Foot").translations = [[0, 3, -32], [1, 4, -32]]
+        gold, _, centers = hkx.convert(sk, anim)
+        blob, report, rebased = hkx.convert(sk, anim, tpose_reference=True)
+        self.assertEqual(hkx.be.verify_bclip_bytes(gold)["flags"], 0)
+        self.assertEqual(hkx.be.verify_bclip_bytes(blob)["flags"], 8)
+        self.assertLess(report["joint_mm"], 2)
+        for key in centers:
+            np.testing.assert_array_equal(rebased[key], centers[key])
+        for side, sign in (("L", 1), ("R", -1)):
+            for name in ("Forearm", "Hand", "Calf", "Foot"):
+                t, _ = samples(blob, f"SKEL_{side}_{name}")
+                axis = [sign, 0, 0] if name in ("Forearm", "Hand") else [0, 0, -1]
+                np.testing.assert_allclose(t, np.linalg.norm(t, axis=1)[:, None] * axis)
+        for name in (hkx.PELVIS, "SKEL_Head", "SKEL_L_Clavicle", "SKEL_L_Hand", "SKEL_R_Foot"):
+            def world(data, bone):
+                q = Rotation.identity()
+                while bone:
+                    q = samples(data, bone)[1] * q
+                    bone = hkx.PARENT[bone]
+                return q
+            self.assertLess((world(gold, name).inv() * world(blob, name)).magnitude().max(), .001)
+        np.testing.assert_array_equal(samples(gold, hkx.PELVIS)[0], samples(blob, hkx.PELVIS)[0])
+
+    def test_native_spine_uses_shoulders_then_head_without_child_translations(self):
+        sk, anim = fixture()
+        for name, offset in (("SKEL_Spine0", [0, 7, 10]), ("SKEL_Neck_1", [0, -8, 30])):
+            anim.tracks[anim.bone_names.index(hkx.SKYRIM[name])].translations = [offset, offset]
+        blob, _, centers = hkx.convert(sk, anim, tpose_reference=True)
+        def center(name):
+            return centers[str(hkx.IDS[name])]
+        shoulder = (center("SKEL_L_UpperArm") + center("SKEL_R_UpperArm")) / 2
+        pelvis, q = samples(blob, hkx.PELVIS)
+        pivot = pelvis + [0, 0, .95] + q.apply([0, 0, .102])
+        for chain, goal in (((("Spine0", .1275), ("Spine1", .1275), ("Spine2", .153)), shoulder),
+                            ((("Spine3", .08), ("Neck_1", .11)), center("SKEL_Head"))):
+            reach = np.zeros_like(pivot)
+            for name, length in chain:
+                q = q * samples(blob, "SKEL_" + name)[1]
+                reach += q.apply([0, 0, length])
+            def unit(v):
+                return v / np.linalg.norm(v, axis=1)[:, None]
+            np.testing.assert_allclose(unit(reach), unit(goal - pivot), atol=.001)
+            pivot += reach
+
+    def test_ambiguous_spine_swing_is_rejected(self):
+        rotations = {name: Rotation.identity(2) for name in hkx.PARENT}
+        shoulders = np.array([[.0001, 0, -.306], [0, .0001, -.306]])
+        positions = {hkx.PELVIS: np.zeros((2, 3)), "SKEL_L_UpperArm": shoulders,
+                     "SKEL_R_UpperArm": shoulders, "SKEL_Head": shoulders}
+        with self.assertRaisesRegex(ValueError, "ambiguous spine"):
+            hkx.align_native_spine(positions, rotations, 950)
+
+    def test_undefined_spine_swing_keeps_orientation(self):
+        dirs = np.array([[0., 0., 0.], [0., 0., 1.]])
+        np.testing.assert_allclose(hkx.shortest_swing(dirs, dirs[::-1]).magnitude(), 0)
+
+    def test_tpose_smooth_across_antipode_and_rejects_zero_length(self):
+        sk, anim = fixture()
+        arm = anim.tracks[anim.bone_names.index(hkx.SKYRIM["SKEL_L_Forearm"])]
+        arm.translations = [[-30, .01, 0], [-30, 0, .01]]
+        blob, _, _ = hkx.convert(sk, anim, basis="backlot", tpose_reference=True)
+        _, q = samples(blob, "SKEL_L_UpperArm")
+        self.assertLess((q[0].inv() * q[1]).magnitude(), .001)
+        arm.translations[0] = [0, 0, 0]
+        with self.assertRaisesRegex(ValueError, "degenerate segment"):
+            hkx.convert(sk, anim, tpose_reference=True)
+
     def test_reference_preserves_role_origin_and_reparents_spine(self):
         blob, report, centers = hkx.convert(*fixture())
         self.assertEqual(set(centers), {str(hkx.IDS[k]) for k in hkx.SKYRIM})
@@ -94,6 +167,37 @@ class ImportTest(unittest.TestCase):
         self.assertEqual(report["frames"], 301)
         self.assertEqual(report["duration_ms"], 10000)
         np.testing.assert_allclose(centers["11816"][[0, -1]], [[-.2, -.3, .95], [-.3, -.3, .95]])
+
+    def test_affine_centers_keep_articulated_rotations(self):
+        sk, anim = fixture()
+        anim.tracks[anim.bone_names.index("com")].scales[1] = [2, .5, 1]
+        with self.assertRaisesRegex(ValueError, "nonuniform"):
+            hkx.convert(sk, anim)
+        blob, report, centers = hkx.convert(sk, anim, bake_affine=True, basis="backlot")
+        self.assertTrue(report["bake_affine"])
+        self.assertEqual(report["max_anisotropy"], 4.)
+        # Spine and helper add 15 cm along X before the rotated clavicle
+        # offset. Stretch in COM axes, then turn 90 degrees at the root.
+        angle = np.deg2rad(40)
+        expected = [.30 - .025 * np.sin(angle), .30 + 2 * (.15 + .05 * np.cos(angle)), 1.25]
+        name = "SKEL_L_Clavicle"
+        np.testing.assert_allclose(centers[str(hkx.IDS[name])][1], expected)
+        np.testing.assert_allclose(samples(blob, name)[1].magnitude(), 0, atol=1e-4)
+        self.assertLess(report["joint_mm"], 1.)
+
+    def test_affine_guards(self):
+        with self.assertRaisesRegex(ValueError, "reference mode"):
+            hkx.convert(*fixture(), mode="rotations", bake_affine=True)
+        for value in (-1, 0, 1e-6, 10):
+            sk, anim = fixture()
+            anim.tracks[0].scales[1] = [1, 1, value]
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                hkx.convert(sk, anim, bake_affine=True)
+        sk, anim = fixture()
+        for name in ("root", "com"):
+            sk.reference_pose[sk.bones.index(name)].scale = [.0001, 1, 1]
+        with self.assertRaisesRegex(ValueError, "world transform"):
+            hkx.convert(sk, anim, bake_affine=True)
 
     def test_rotations_transport_only(self):
         sk, anim = fixture()

@@ -646,7 +646,8 @@ fn biped_v1_index(bone_id: u16) -> Option<usize> {
     BIPED_V1_PARENTS.iter().position(|&(id, _)| id == bone_id)
 }
 
-fn default_biped_rest_positions(skel: SkeletonMetrics) -> [(u16, Vec3); 22] {
+/// Canonical rest centers in actor space, without heap allocation.
+pub fn default_biped_rest_positions(skel: SkeletonMetrics) -> [(u16, Vec3); 22] {
     let pelvis_z = skel.pelvis_height_mm as f32 / 1000.0;
     let shoulder_z = skel.shoulder_height_mm as f32 / 1000.0;
     let spine_span = (shoulder_z - pelvis_z).max(0.15);

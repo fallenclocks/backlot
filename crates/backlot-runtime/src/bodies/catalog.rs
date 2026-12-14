@@ -110,7 +110,7 @@ impl Spread {
     }
 }
 
-fn fit(mesh: &BodyMeshAsset) -> Option<[f32; 3]> {
+pub(super) fn fit(mesh: &BodyMeshAsset) -> Option<[f32; 3]> {
     let mut regions: [Spread; 5] = Default::default();
     let (mut bottom, mut top) = (f32::INFINITY, f32::NEG_INFINITY);
     for v in &mesh.vertices {
