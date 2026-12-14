@@ -6409,6 +6409,11 @@ impl<B: GameBridge> RuntimeHost<B> {
                 }
             }
             for (_cid, tel) in self.runner.all_corridor_telemetry(sid) {
+                // Raw velocity remains measurable on misses and vetoed exits.
+                // Only contact or a still-active slide drives friction audio.
+                if !tel.entry_contact && !tel.is_sliding {
+                    continue;
+                }
                 let effective_vel = if tel.smoothed_axial_vel_mps.is_finite()
                     && (tel.is_sliding
                         || (tel.entry_contact && tel.smoothed_axial_vel_mps.abs() > 1e-4))
@@ -13304,7 +13309,7 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
         if let Some(server) = &self.ipc {
             let pending_nudges = server.state().try_lock().ok().map(|mut guard| {
                 guard.reconcile_capture();
-                capture_plan = guard.pose_capture.as_ref().and_then(|c| c.active_plan());
+                capture_plan = guard.pose_capture.as_mut().and_then(|c| c.plan_for_tick(self.tick));
                 if self.host.main_snapshot.actors.is_empty() {
                     return BTreeMap::new();
                 }
@@ -13450,8 +13455,8 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                                 Some(&self.capture_scratch.bindings),
                             );
                         }
-                        // Includes a stop/start between locks. Publishing to
-                        // the matching window has already advanced its tick.
+                        // Count missed snapshots only after arming. A new
+                        // window between locks waits for its first snapshot.
                         window.missed_through(self.tick);
                     }
                 }
@@ -19798,6 +19803,17 @@ bone_mask = "full"
             "disengaged corridor must reset VoiceParamUpdate back to quiet"
         );
         assert_eq!(host.last_voice_param_update().friction_velocity_mps, 0.0);
+
+        // Keep moving after exit. The measured speed must survive for diagnostics
+        // without sustaining friction audio or delaying the quiet transition.
+        tick += 1;
+        set_probe_depth(&mut host, -0.30);
+        assert!(host.guarded_tick(tick));
+        let samples = host.runner.all_corridor_telemetry(sid);
+        let (_, exit) = samples.first().expect("measured exit");
+        assert!(!exit.entry_contact && !exit.is_sliding);
+        assert!(exit.axial_velocity_mps.abs() > 0.1);
+        assert_eq!(host.last_voice_param_update(), VoiceParamUpdate::default());
     }
 
     #[cfg(feature = "menu")]

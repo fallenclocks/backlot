@@ -1075,6 +1075,9 @@ bitflags! {
         /// Actor bone rotations use the canonical T-pose basis. World-space positions
         /// alone do not imply this basis (e.g. hanging-arm fallback FK).
         const BONES_CANONICAL_ROTATIONS = 1 << 12;
+        /// Native capture substituted a reference skeleton for missing live
+        /// transforms. These bones are usable for planning only.
+        const BONES_REFERENCE_FALLBACK = 1 << 13;
     }
 }
 
