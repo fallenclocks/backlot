@@ -1053,7 +1053,7 @@ pub struct ActiveScene {
     active_garment_variants: BTreeMap<(EntityHandle, GarmentSlot), GarmentVariantSpec>,
     active_garment_refit: BTreeMap<(EntityHandle, GarmentSlot), GarmentRefitMode>,
     last_composite_wearables: BTreeMap<EntityHandle, WearableFlags>,
-    corridor_hysteresis: BTreeMap<(EntityHandle, EntityHandle, String), CorridorHysteresisState>,
+    corridor_hysteresis: BTreeMap<(EntityHandle, EntityHandle, String), CorridorHistory>,
     staged_surface_height_m: f32,
     soft_tissue_state: AnatomicalSoftTissueState,
     micro_life_states: BTreeMap<EntityHandle, ActorMicroLifeState>,
@@ -5257,6 +5257,7 @@ impl SceneRunner {
             // single Stage-1 `PRE_EXPR_IK_CLIP_HASH` layer per solved actor.
             scene.player_arm_solve = Self::emit_pre_expression_island_ik(
                 &mut scene.arm_diagnostics,
+                &scene.probe_grip_plans,
                 canonical,
                 &scene.role_bindings,
                 &scene.last_emitted_bclips,
@@ -7561,6 +7562,7 @@ impl SceneRunner {
     #[allow(clippy::too_many_arguments)]
     fn emit_pre_expression_island_ik(
         diagnostics: &mut Vec<SceneArmDiagnostics>,
+        grip_plans: &BTreeMap<ProbeGripKey, ProbeGripClearance>,
         canonical: Option<CanonicalClips<'_>>,
         roles: &BTreeMap<String, EntityHandle>,
         last_emitted_bclips: &BTreeMap<(EntityHandle, InternedId), EmittedBclipLayer>,
@@ -7764,6 +7766,7 @@ impl SceneRunner {
                 &world.world_perception.obstacles,
                 island_cache,
                 island_dt_sec,
+                Some(grip_plans),
                 |input| canonical.as_ref()?.pelvis(input.actor, roles, out_cmds),
             );
             for sol in solutions {
@@ -10098,7 +10101,7 @@ impl SceneRunner {
         prev_corridor_depths: &mut BTreeMap<(EntityHandle, EntityHandle, String), f32>,
         corridor_hysteresis: &mut BTreeMap<
             (EntityHandle, EntityHandle, String),
-            CorridorHysteresisState,
+            CorridorHistory,
         >,
         soft_tissue_state: &mut AnatomicalSoftTissueState,
         contact_friction_states: &mut BTreeMap<(EntityHandle, String), LuGreFrictionState>,
@@ -11398,9 +11401,8 @@ impl SceneRunner {
             }
 
             let pair_corridor_key = (src_h, dst_h, dst_name.to_string());
-            let hyst_state = corridor_hysteresis
-                .entry(pair_corridor_key.clone())
-                .or_default();
+            let history = corridor_hysteresis.entry(pair_corridor_key.clone()).or_default();
+            let hyst_state = &mut history.authored;
             hyst_state.last_applied_axial_assist_m = 0.0;
 
             let dt_eff = if world.delta_sec.is_finite() && world.delta_sec > 1e-6 {
@@ -11494,7 +11496,7 @@ impl SceneRunner {
             // authored `.bclip` probe axially short of `C(0)`, bridge the exact physical deficit
             // smoothly and strictly monotonically during active approach (zero shift when withdrawn
             // `pre_raw_local_y <= -0.22 m` so withdrawal never latches).
-            let geom_setback_m = if is_limb_or_head_effector
+            let (geom_setback_m, clip_shift_m) = if is_limb_or_head_effector
                 && corridor.min_depth_m >= 0.0
                 && !corridor_garment_blocked
             {
@@ -11523,20 +11525,25 @@ impl SceneRunner {
                 } else {
                     0.0
                 };
-                (sep_excess_m + arm_deficit_m).clamp(0.0, 0.16)
+                let total = (sep_excess_m + arm_deficit_m).clamp(0.0, 0.16);
+                let clip_shift = if has_open_loop_base_bclip {
+                    sep_excess_m.min(total)
+                } else {
+                    0.0
+                };
+                (total, clip_shift)
             } else {
-                0.0
+                (0.0, 0.0)
             };
             let setback_rise =
                 smootherstep01(((pre_raw_local_y + 0.22) / 0.12).clamp(0.0, 1.0));
-            // Compensate only for missing reach. Adding the full staging
-            // displacement to a tip already in range can drive it through
-            // the end of the corridor, falsely rejecting legitimate entry.
-            let remaining_reach_m = (target_entry_depth - pre_raw_local_y).max(0.0);
-            let taper = smootherstep01((remaining_reach_m / target_entry_depth).clamp(0.0, 1.0));
-            let effective_setback_m =
-                (geom_setback_m * setback_rise * capture_hemi_w * radial_capture_w * reach_gate * taper)
-                    .min(remaining_reach_m);
+            // Restore the pair spacing in which a base clip was authored.
+            // Pre-IK probes already use the staged frame. Any additional arm
+            // extension is limited to the distance still missing at entry.
+            let gated = |m| m * setback_rise * capture_hemi_w * radial_capture_w * reach_gate;
+            let clip_shift = gated(clip_shift_m);
+            let remaining = (target_entry_depth - pre_raw_local_y).max(0.0);
+            let effective_setback_m = gated(geom_setback_m).min(remaining.max(clip_shift));
             let pre_eff_local_y = pre_raw_local_y + effective_setback_m;
             let pre_entry_r = (corridor.entry_radius_m * corridor_parent_scale).max(1e-4);
             let pre_funnel_m = funnel_cfg
@@ -11948,7 +11955,7 @@ impl SceneRunner {
                 probe_tip_world: solve_probe_tip_pos,
                 probe_radius_m,
                 chain,
-                prev_depth_m: prev_corridor_depths.get(&pair_corridor_key).copied(),
+                prev_depth_m: history.authored_depth_m,
                 dt: world.delta_sec,
                 probe_yield: solve_probe_yield,
                 corridor_yield: solve_corridor_yield,
@@ -11979,7 +11986,6 @@ impl SceneRunner {
                 probe_length_m,
                 max_safe_dilation_m: max_safe_dilation_override,
             });
-            let mut observed_state = *hyst_state;
             let mut has_observation = true;
             let mut taper_out = solve_corridor_contact_tapered(
                 &solve_input,
@@ -11988,16 +11994,16 @@ impl SceneRunner {
                 funnel_cfg.as_ref(),
                 Some(hyst_state),
             );
+            history.authored_depth_m = Some(taper_out.base.base.telemetry.depth_m);
             // Check the post-IK tip in all three axes. Mixing the measured
             // transverse position with authored depth can invent contact or
             // hide a successful reach. Keep the withdrawal gate and leave the
             // open-loop target and hysteresis independent of this observation.
-            if (has_open_loop_base_bclip || geom_setback_m > 1e-4)
-                // Cooperative target rotation may move the entry plane past
-                // the probe after the initial approach depth was computed.
-                && (pre_eff_local_y >= 0.0 || taper_out.base.base.telemetry.entry_contact)
-                && !corridor_garment_blocked
-            {
+            if has_open_loop_base_bclip || geom_setback_m > 1e-4 {
+                // Keep measuring during withdrawal, but a lingering live hand
+                // cannot reacquire contact after the authored probe withdraws.
+                let withdrawing =
+                    pre_eff_local_y < 0.0 && !taper_out.base.base.telemetry.entry_contact;
                 // TransformPod::rotation_quat substitutes identity for invalid
                 // data. Validate raw rotations before using them as evidence.
                 let measured = world.bones_for(src_actor).iter()
@@ -12023,6 +12029,7 @@ impl SceneRunner {
                     let actual_input = CorridorSolveInput {
                         probe_base_world: TransformPod::from_glam(live_pos, live_base_rot),
                         probe_tip_world: live_tip,
+                        prev_depth_m: prev_corridor_depths.get(&pair_corridor_key).copied(),
                         ..solve_input.clone()
                     };
                     let actual_opts = CorridorExtendedOptions {
@@ -12034,12 +12041,19 @@ impl SceneRunner {
                         &actual_opts,
                         taper_spec.as_ref(),
                         funnel_cfg.as_ref(),
-                        Some(&mut observed_state),
+                        Some(&mut history.observed),
                     );
                     // A measured miss must also veto a positive authored pose.
                     taper_out.base.base.telemetry = actual_out.base.base.telemetry;
                     taper_out.rim_radius_at_entry_m = actual_out.rim_radius_at_entry_m;
+                    if withdrawing {
+                        taper_out.base.base.telemetry.entry_contact = false;
+                        taper_out.base.base.telemetry.capture_state =
+                            crate::corridor::CorridorCaptureState::Disengaged;
+                        history.observed.reset();
+                    }
                 } else {
+                    history.observed.reset();
                     has_observation = false;
                     taper_out.base.base.telemetry = Default::default();
                 }
@@ -12057,6 +12071,7 @@ impl SceneRunner {
                 taper_out.base.base.telemetry.capture_state =
                     crate::corridor::CorridorCaptureState::Missed;
                 hyst_state.capture_state = crate::corridor::CorridorCaptureState::Missed;
+                history.observed.reset();
             }
             let ext_out = taper_out.base;
             let eff_rim_radius_m = if taper_out.rim_radius_at_entry_m.is_finite()
@@ -14007,6 +14022,15 @@ impl SceneRunner {
                 && eval_conditions(&edge.conditions, roles, ctx)
         })
     }
+}
+
+/// The authored solve drives targets. Observations have separate continuity
+/// so absent or delayed live samples cannot change the next target.
+#[derive(Debug, Clone, Default)]
+struct CorridorHistory {
+    authored: CorridorHysteresisState,
+    authored_depth_m: Option<f32>,
+    observed: CorridorHysteresisState,
 }
 
 #[cfg(test)]
@@ -19215,6 +19239,14 @@ looping = true
             assert_eq!(sample, pair);
             if (14..=17).contains(&tick) {
                 assert!(sample.is_none(), "invalid sample at tick {tick}");
+                let scene = runner.active_scene(sid).unwrap();
+                let key = (h_init, h_recv, "mouth_entry".to_owned());
+                assert!(!scene.prev_corridor_depths.contains_key(&key));
+                let history = &scene.corridor_hysteresis[&key];
+                assert_eq!(history.observed, CorridorHysteresisState::default());
+                assert!((history.authored_depth_m.unwrap() - raw_depth_m).abs() < 0.001);
+                let target = eff.expect("authored target survives observation loss").0;
+                assert!((target.y - mouth_center.y - raw_depth_m).abs() < 0.001);
             }
             let entry_contact = sample.is_some_and(|t| t.entry_contact);
             (eff, entry_contact)
@@ -19269,8 +19301,17 @@ looping = true
         }
         observed_rotation.set(Some(Quat::IDENTITY.to_array()));
 
-        // Withdrawn at `-0.26 m`: zero latch and zero effector pull.
-        let (w_eff, w_contact) = step_raw(18, -0.26, Vec3::ZERO, &mut live_tip);
+        let (recovered, contact) = step_raw(18, 0.035, Vec3::ZERO, &mut live_tip);
+        assert!(contact);
+        let target = recovered.expect("recovered effector").0;
+        assert!((target.y - mouth_center.y - 0.035).abs() < 0.001);
+
+        // The live hand still overlaps while the authored clip withdraws.
+        // Keep its real depth but never latch or pull on that residual.
+        live_tip = mouth_center + 0.02 * Vec3::Y;
+        let (w_eff, w_contact) = step_raw(19, -0.26, Vec3::ZERO, &mut live_tip);
+        let sample = runner.corridor_telemetry(sid, "mouth_entry").unwrap();
+        assert!((sample.depth_m - 0.02).abs() < 0.001);
         assert!(!w_contact, "withdrawn probe must not report entry_contact");
         assert!(
             !w_eff.is_some_and(|(_, p)| p > 1e-4),
