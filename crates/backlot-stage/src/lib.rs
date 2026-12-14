@@ -19,6 +19,8 @@ pub mod contact_driver;
 pub mod contact_synth;
 pub mod contact_windows;
 pub mod motion_events;
+pub mod reach_bounds;
+pub mod reach_diagnostics;
 pub mod corridor;
 pub mod deform_field;
 pub mod direct_clip;

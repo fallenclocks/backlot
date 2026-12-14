@@ -249,6 +249,15 @@ pub fn motion_events(
     contacts: &[Contact],
     options: &Options,
 ) -> Result<Events, String> {
+    evaluate(roles, clips, contacts, options).map(|(events, _)| events)
+}
+
+pub(crate) fn evaluate(
+    roles: &[Role],
+    clips: &[Bclip],
+    contacts: &[Contact],
+    options: &Options,
+) -> Result<(Events, Vec<Paths>), String> {
     validate_take(roles, clips)?;
     if contacts.len() > 64
         || options.planes.len() > 64
@@ -308,12 +317,15 @@ pub fn motion_events(
             i,
         )?);
     }
-    Ok(Events {
-        fps,
-        frames,
-        actors,
-        contacts: result,
-    })
+    Ok((
+        Events {
+            fps,
+            frames,
+            actors,
+            contacts: result,
+        },
+        paths,
+    ))
 }
 
 #[cfg(test)]
@@ -476,5 +488,113 @@ mod tests {
             &Options::default()
         )
         .is_err());
+    }
+
+    #[test]
+    fn strict_reach_keeps_the_full_take_even_when_all_active_samples_pass() {
+        let mut a = role("a");
+        a.scale = 1.1;
+        a.pivot_m[2] = 0.95;
+        let roles = [a, role("b")];
+        let clips = [clip(&[0., 0., 1.]), clip(&[0.; 3])];
+        let run = |o: &Options| {
+            crate::reach_diagnostics::diagnose(&roles, &clips, &[pair()], o, 5.)
+                .unwrap()
+                .1
+        };
+        let mut options = Options::default();
+        let d = run(&options);
+        assert_eq!(d.active_passed, Some(true));
+        assert_eq!(d.full_passed, Some(false));
+        assert_eq!(d.pairs[0].full.budget_misses, 1);
+        let w = d.pairs[0].full.shared_root.as_ref().unwrap();
+        assert_eq!(w.ticks, [0, 2]);
+        assert!((w.minimum_peak_mm - 50.).abs() < 0.001);
+        assert!(d.pairs[0].active.as_ref().unwrap().shared_root.is_none());
+        assert_eq!(d.pairs[0].full.peak.as_ref().unwrap().tick, 2);
+        assert_eq!(d.pairs[0].active.as_ref().unwrap().samples, 2);
+        options.intervals = vec![Some(vec![[0, 0], [2, 2]])];
+        let labeled = run(&options);
+        assert_eq!(labeled.active_passed, Some(false));
+        assert_eq!(
+            labeled.pairs[0]
+                .active
+                .as_ref()
+                .unwrap()
+                .shared_root
+                .as_ref()
+                .unwrap()
+                .ticks,
+            [0, 2]
+        );
+        assert_eq!(labeled.pairs[0].active.as_ref().unwrap().budget_misses, 1);
+        assert_eq!(labeled.pairs[0].full.samples, 3);
+    }
+
+    #[test]
+    fn missing_timing_and_unpaired_roles_have_no_active_verdict() {
+        let roles = [role("a"), role("b")];
+        let clips = [clip(&[0.; 3]), clip(&[1.; 3])];
+        let (_, d) =
+            crate::reach_diagnostics::diagnose(&roles, &clips, &[pair()], &Options::default(), 5.)
+                .unwrap();
+        assert_eq!(d.full_passed, Some(true));
+        assert_eq!(d.active_passed, None);
+        assert_eq!(d.active_pairs, 0);
+        assert!(d.pairs[0].active.is_none());
+        let (_, d) = crate::reach_diagnostics::diagnose(
+            &roles[..1],
+            &clips[..1],
+            &[],
+            &Options::default(),
+            5.,
+        )
+        .unwrap();
+        assert_eq!(d.full_passed, None);
+        assert!(d.limbs.is_empty());
+        assert_eq!(d.missing_chains.len(), 4);
+        assert!(crate::reach_diagnostics::diagnose(
+            &roles,
+            &clips,
+            &[pair()],
+            &Options::default(),
+            f32::NAN
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn scaled_straight_arm_reports_extension_limit_even_with_spare_wrist_budget() {
+        let mut a = role("a");
+        a.scale = 0.9;
+        a.max_hand_m = 1.;
+        let mut c = clip(&[0.; 3]);
+        for (bone, x) in [
+            (SKEL_L_UPPER_ARM, 1.),
+            (SKEL_L_FOREARM, 0.25),
+            (SKEL_L_HAND, 0.25),
+        ] {
+            c.tracks.push(BclipTrack {
+                bone_id: bone,
+                translations: Some(vec![[x, 0., 0.]; 3]),
+                rotations: None,
+            });
+        }
+        c.header.bone_count = 4;
+        let mut contact = pair();
+        contact.a.bone = "SKEL_L_Hand".into();
+        let (_, r) = crate::reach_diagnostics::diagnose(
+            &[a, role("b")],
+            &[c, clip(&[0.; 3])],
+            &[contact],
+            &Options::default(),
+            5.,
+        )
+        .unwrap();
+        assert_eq!(r.limbs.len(), 1);
+        assert!(r.limbs[0].least_extension_slack_mm < 0.001);
+        assert_eq!(r.pairs[0].full.arm_reach_misses, 3);
+        assert!(r.pairs[0].full.shared_root.is_none());
+        assert_eq!(r.pairs[0].full.budget_misses, 0);
     }
 }

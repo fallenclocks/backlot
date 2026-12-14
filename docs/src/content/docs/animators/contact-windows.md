@@ -64,3 +64,27 @@ These defaults are screening heuristics. Replace the complete `events.proximity`
 - **Known supports** take a joint-center height in meters. Include any sole, prop or seat offset. Horizontal motion contributes to speed. A window whose horizontal excursion from its first sample exceeds `events.max_slide_m` (default 0.03 m) is flagged as sliding.
 - **Estimated supports** use the lower fifth percentile of available foot heights pooled per actor. A stationary lifted actor can still produce low-band candidates. Inspect `estimated_height` and `missing_feet` before using the results. A seat requires an explicit pelvis height. No detected support automatically pins or lifts an actor.
 - **Canonical proxies** use the average skeleton wherever position channels are absent. Use them to screen rotation-only takes. They do not measure original body dimensions or establish source contact. Scene placement, support surfaces and the semantics of each declared pair must be verified separately.
+
+## Diagnose reachability
+
+Add `--reach` to compute limb slack and, when contacts are present, compare the alignment plan with independent geometric lower bounds. The command uses the same configured pivots and scale as `align-motion`. It never infers new movement budgets from the support candidates. Contact windows select a second set of measurements from the same plan, so annotations cannot improve the full-take verdict.
+
+```powershell
+backlot-cli motion-events take.json --reach --format json
+backlot-cli motion-events take.json --reach --max-error-mm 5 --format json
+```
+
+For one actor, inspect the least extension and flexion slack and the associated ticks for each tracked arm and leg. These are distances to the outer and inner radii of the two-segment chain. Straight limbs can have zero extension slack. Missing chains are listed separately. A single actor has no pair verdict.
+
+With contacts, `reach.pairs` follows input order. Each `full` and `active` summary counts each sample once, identifies the peak residual and records its lower bounds. No timing evidence produces a null active result. Check `active_pairs` for coverage. An active verdict describes only pairs with covered ticks.
+
+1. A residual within the limit counts toward `within_limit`.
+2. A `budget_misses` sample exceeds the limit even if both roots and wrists can spend their entire permitted displacements on this pair. Floor roots can only translate horizontally. Free roots can also adjust vertically.
+3. An `arm_reach_misses` sample clears the budget test but exceeds the limit when accounting for the distance between a shoulder and the wrist. The bound uses segment lengths, including the minimum distance when folded. It checks both arms together and each arm against the other endpoint's movement cap.
+4. Other misses remain in `unresolved_misses`. A low bound cannot prove that a feasible shared pose exists. One root offset must work for the whole take and different contacts can compete for one arm. Inspect `limited_roots` and `rejected_hands` for evidence of these constraints.
+
+Also check `shared_root`. Two ticks can each be reachable independently yet require incompatible root placements. Subtracting their drift vectors cancels the constant root translation. After allowing both samples to spend their full joint budgets, half the remaining distance is a lower bound on the peak error. The report gives the two witness ticks and the bound. It checks six coordinate extrema per pair and per window selection. An absent witness does not establish feasibility. This is a separate test of the peak, so it does not change individual sample counts.
+
+The per-sample bound calculations allow more freedom than the planner. They ignore collisions, surface shapes, joint-angle limits and temporal coupling. A rounding guard of 0.01 mm or eight times float32 machine epsilon times the magnitude, whichever is larger, applies only to attributing misses and checking consistency. The pass threshold is exact.
+
+Without `--max-error-mm` the diagnostic uses 5 mm for reporting and returns 0 on successful analysis. An explicit nonnegative finite limit requires `--reach` and at least one contact. It returns 1 if the full-take peak exceeds that limit, even if all active intervals pass. For full-period nonlooping clips the CLI independently evaluates all original keys as well, so interpolation cannot hide a peak. The optional `source_keys` summary uses original indices. The `gate_passed` field combines both checks, while `reach.full_passed` describes the sampled grid alone. Invalid or contradictory evidence returns 2.
