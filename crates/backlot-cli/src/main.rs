@@ -152,6 +152,87 @@ fn autofix_manifest_toml(raw: &str) -> (String, Vec<String>) {
     (out, fixes)
 }
 
+fn manifest_parse_diagnostic(
+    source: &str,
+    path: String,
+    error: backlot_stage::ManifestParseError,
+) -> (Diagnostic, Option<diagnostics::SourceSpan>) {
+    use backlot_stage::ManifestParseError as Error;
+    let (field, span, hint) = match &error {
+        Error::Toml(e) => {
+            let span = e.span().and_then(|range| {
+                let len = source.get(range.clone())?.chars().count();
+                extract_source_span_from_offset(source, range.start, len)
+            });
+            (None, span, "Check the highlighted TOML and the field type in schemas/manifest.schema.json.")
+        }
+        Error::UnsupportedSchemaVersion(_) => (
+            Some("schema_version".to_owned()),
+            None,
+            "Use schema_version = 1 or 2 after checking the pack against schemas/manifest.schema.json.",
+        ),
+        Error::InvalidIntensityRateRange { field, .. } => (
+            Some(field.clone()),
+            None,
+            "Set intensity_rate_range to [minimum, maximum] in ascending order within 0.1 to 4.0.",
+        ),
+    };
+    (
+        Diagnostic {
+            code: "E0200".into(),
+            severity: Severity::Error,
+            path: Some(path),
+            field,
+            message: match &error {
+                Error::Toml(e) if span.is_some() => format!("failed to parse manifest.toml: {}", e.message()),
+                _ => error.to_string(),
+            },
+            hint: Some(hint.into()),
+        },
+        span,
+    )
+}
+
+#[cfg(test)]
+mod manifest_diagnostics_tests {
+    use super::*;
+
+    #[test]
+    fn type_errors_keep_the_original_toml_location_and_character_width() {
+        let source = "# pack\r\nschema_version = \"é\" # type mismatch\r\n";
+        let error = parse_manifest_toml(source).unwrap_err();
+        let (diag, span) = manifest_parse_diagnostic(source, "manifest.toml".into(), error);
+        let span = span.unwrap();
+        assert_eq!(diag.code, "E0200");
+        assert_eq!((span.line, span.col, span.len), (2, 18, 3));
+        assert!(!span.source_line.ends_with('\r'));
+        assert!(diag.hint.as_ref().unwrap().contains("field type"));
+        let mut report = DiagnosticReport::new("lint");
+        report.push_with_span(diag, Some(span));
+        let text = report.render_with_color(OutputFormat::Human, false);
+        assert_eq!(text.matches('^').count(), 3);
+        let line = text.lines().find(|s| s.contains("schema_version =")).unwrap();
+        let marker = text.lines().find(|s| s.contains("^^^")).unwrap();
+        assert_eq!(line.find('"'), marker.find('^'));
+    }
+
+    #[test]
+    fn semantic_errors_offer_field_specific_repairs_without_guessing_lines() {
+        use backlot_stage::ManifestParseError as Error;
+        let (diag, span) = manifest_parse_diagnostic("", "manifest.toml".into(), Error::UnsupportedSchemaVersion(3));
+        assert_eq!(diag.field.as_deref(), Some("schema_version"));
+        assert!(diag.hint.unwrap().contains("1 or 2"));
+        assert!(span.is_none());
+        let field = "scenes[1].intensity_rate_range";
+        let error = Error::InvalidIntensityRateRange {
+            field: field.into(), lo: 2., hi: 1., reason: "minimum exceeds maximum",
+        };
+        let (diag, _) = manifest_parse_diagnostic("", "manifest.toml".into(), error);
+        assert_eq!(diag.field.as_deref(), Some(field));
+        assert!(diag.hint.unwrap().contains("ascending"));
+    }
+}
+
 fn cmd_lint(args: &[String], format: OutputFormat) -> ExitCode {
     let mut report = DiagnosticReport::new("lint");
     let fix_mode = args.iter().any(|a| a == "--fix");
@@ -286,27 +367,8 @@ fn cmd_lint(args: &[String], format: OutputFormat) -> ExitCode {
     let manifest = match parse_manifest_toml(&content) {
         Ok(m) => m,
         Err(e) => {
-            let span = toml::from_str::<toml::Value>(&content)
-                .err()
-                .and_then(|te| te.span())
-                .and_then(|s| {
-                    extract_source_span_from_offset(
-                        &content,
-                        s.start,
-                        s.end.saturating_sub(s.start).max(1),
-                    )
-                });
-            report.push_with_span(
-                Diagnostic {
-                    code: "E0200".into(),
-                    severity: Severity::Error,
-                    path: Some(path_str),
-                    field: None,
-                    message: e.to_string(),
-                    hint: Some("Check TOML syntax or run with `--fix` for safe formatting/schema repairs.".into()),
-                },
-                span,
-            );
+            let (diag, span) = manifest_parse_diagnostic(&content, path_str, e);
+            report.push_with_span(diag, span);
             println!("{}", report.render(format));
             return ExitCode::FAILURE;
         }

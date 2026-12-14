@@ -180,7 +180,7 @@ impl DiagnosticReport {
                     out.push('\n');
                     if let Some(span) = self.spans.get(&idx) {
                         let line_num = span.line.to_string();
-                        let gutter = " ".repeat(line_num.len() + 2);
+                        let gutter = " ".repeat(line_num.len() + 1);
                         let pad = " ".repeat(span.col.saturating_sub(1));
                         let carets = "^".repeat(span.len.max(1));
                         out.push_str(&format!("  {cyan}{line_num} |{reset} {}\n", span.source_line));
