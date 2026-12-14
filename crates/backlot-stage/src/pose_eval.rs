@@ -18,6 +18,19 @@ use crate::{
     manifest::PostureState,
 };
 
+/// Pair the emitted local poses with physical roots already applied by the mock.
+/// Capturing a second snapshot would advance navigation and streaming again.
+pub fn refresh_mock_pose_roots(
+    bridge: &backlot_bridge::MockBridge,
+    snapshot: &mut backlot_bridge::WorldSnapshot,
+) {
+    for actor in &mut snapshot.actors {
+        if let Some(root) = bridge.actor_root(actor.handle) {
+            actor.root = root;
+        }
+    }
+}
+
 /// Diagnostic record for an active Two-Bone IK pin evaluated on an [`ActorRigPose`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EvaluatedIkPin {

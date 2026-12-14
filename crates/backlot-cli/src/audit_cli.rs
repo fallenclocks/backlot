@@ -2716,6 +2716,7 @@ contact_anchor = { source_role = "initiator", target_role = "target", kind = "pe
             max_hovering_pin_gap_mm: 80.0,
             max_foot_ground_penetration_mm: 12.0,
             max_ik_error_mm: 50.0,
+            judged_ik_pin_samples: 1,
             pole_flips: 2,
             max_angular_velocity_deg_s: 900.0,
             max_loop_seam_deg: 45.0,

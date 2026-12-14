@@ -254,6 +254,9 @@ pub struct AuditPairResult {
     pub max_hovering_pin_gap_mm: f32,
     pub max_foot_ground_penetration_mm: f32,
     pub max_ik_error_mm: f32,
+    /// Pin observations that contributed to max_ik_error_mm. Zero means no tracking evidence.
+    #[serde(default)]
+    pub judged_ik_pin_samples: u64,
     pub pole_flips: u32,
     pub max_angular_velocity_deg_s: f32,
     pub max_loop_seam_deg: f32,
@@ -1011,6 +1014,7 @@ fn build_missing_scene_pair_result(
         max_hovering_pin_gap_mm: 0.0,
         max_foot_ground_penetration_mm: 0.0,
         max_ik_error_mm: 0.0,
+        judged_ik_pin_samples: 0,
         pole_flips: 0,
         max_angular_velocity_deg_s: 0.0,
         max_loop_seam_deg: 0.0,
@@ -1023,6 +1027,35 @@ fn build_missing_scene_pair_result(
         issues: vec![msg],
         min_hand_to_entry_clearance_mm: None,
         hand_clearance_depth_clamped: false,
+    }
+}
+
+#[derive(Default)]
+struct SharedPlayback {
+    previous: f32,
+    completed: bool,
+    first_gap: Option<TickId>,
+}
+
+impl SharedPlayback {
+    fn observe(&mut self, tick: TickId, elapsed: Option<f32>, duration: f32, step: f32,
+               looping: bool, fresh_pair: bool) {
+        let Some(now) = elapsed.filter(|v| v.is_finite() && *v >= 0.0) else {
+            self.first_gap.get_or_insert(tick);
+            return;
+        };
+        // Pair alignment deliberately holds time and blend weight at zero.
+        if self.previous == 0.0 && now == 0.0 && !self.completed {
+            return;
+        }
+        let expected = self.previous + step;
+        let wrapped = looping && expected >= duration;
+        let next = if wrapped { expected % duration } else { expected };
+        if !fresh_pair || (now - next).abs() > 1e-5 {
+            self.first_gap.get_or_insert(tick);
+        }
+        self.completed |= wrapped;
+        self.previous = now;
     }
 }
 
@@ -1144,6 +1177,7 @@ fn audit_single_pair(
     let mut max_hover_gap_mm = 0.0f32;
     let mut max_ground_pen_mm = 0.0f32;
     let mut max_ik_err_mm = 0.0f32;
+    let mut judged_ik_pin_samples = 0;
     let mut pole_flips = 0u32;
     let mut max_ang_vel_deg_s = 0.0f32;
     let mut max_foot_skate_mm_s = 0.0f32;
@@ -1199,7 +1233,12 @@ fn audit_single_pair(
     let shared_take = scene.shared_origin().then(|| {
         scene.nodes.iter().find(|node| node.id == scene.entry_node)
     }).flatten();
-    let mut shared_playback = false;
+    let mut shared_playback = SharedPlayback::default();
+    let shared_step = shared_take.map_or(dt, |take| {
+        let range = take.intensity_rate_range.or(scene.intensity_rate_range)
+            .unwrap_or(crate::manifest::DEFAULT_INTENSITY_RATE_RANGE);
+        dt * crate::runner::intensity_rate_scale_for_range(0.5, range)
+    });
     let mut releases = release::Releases::default();
 
     for tick in 1..=total_ticks {
@@ -1367,12 +1406,20 @@ fn audit_single_pair(
             })
             .collect();
         bridge.execute_commands(tick, &stamped);
+        if shared_take.is_some() {
+            crate::pose_eval::refresh_mock_pose_roots(&bridge, &mut snap);
+        }
 
         let is_playing = matches!(phase, Some(ScenePhase::Playing));
         if is_playing {
             entered_playing = true;
         }
         if phase.is_none() && (entered_playing || scene.shared_origin()) {
+            // The runner removes a terminal scene on the tick crossing its duration.
+            if let Some(take) = shared_take {
+                shared_playback.completed |= !take.looping && shared_playback.previous > 0.0
+                    && shared_playback.previous + shared_step >= take.duration_sec;
+            }
             break;
         }
 
@@ -1384,23 +1431,23 @@ fn audit_single_pair(
                 .to_string(),
             _ => "idle".to_string(),
         };
-        let node_elapsed = runner.node_elapsed_sec(scene_id).unwrap_or(0.0);
-        // Require fresh commands for both actors near the end of a non-looping
-        // take. Cached layers can outlive a failed approach or a dropped track.
-        if let Some(take) = shared_take {
-            if is_playing && node_elapsed > 0.0
-                && (take.looping || node_elapsed + 2.0 * dt >= take.duration_sec)
-                && role_handles.len() == 2
-                && role_handles.values().all(|handle| stamped.iter().any(|cmd| matches!(
+        let elapsed = runner.node_elapsed_sec(scene_id);
+        let node_elapsed = elapsed.unwrap_or(0.0);
+        if let Some(take) = shared_take.filter(|_| is_playing) {
+            let mask = backlot_bridge::hash_canonical_str(crate::manifest::SHARED_ORIGIN_MASK);
+            let fresh_pair = role_handles.len() == 2 && role_handles.iter().all(|(role, handle)| {
+                let Some(path) = take.clips.iter().find(|c| c.role == *role)
+                    .and_then(|c| c.bclip_path.as_deref()) else { return false };
+                let hash = backlot_bridge::hash_canonical_str(path);
+                stamped.iter().any(|cmd| matches!(
                     &cmd.command,
                     SceneCommand::ApplyBonePoseOverrides {
-                        actor, bone_mask, weight, overrides, additive: false, ..
-                    } if actor == handle && *weight > 0.0 && !overrides.is_empty()
-                        && *bone_mask == backlot_bridge::hash_canonical_str(crate::manifest::SHARED_ORIGIN_MASK)
-                )))
-            {
-                shared_playback = true;
-            }
+                        actor, bone_mask, clip_hash, weight, overrides, additive: false,
+                    } if actor == handle && *clip_hash == hash && *bone_mask == mask
+                        && weight.is_finite() && *weight > 1e-4 && !overrides.is_empty()
+                ))
+            });
+            shared_playback.observe(tick, elapsed, take.duration_sec, shared_step, take.looping, fresh_pair);
         }
         let node_spec = if is_playing {
             scene.nodes.iter().find(|n| n.id == node_id)
@@ -1648,6 +1695,7 @@ fn audit_single_pair(
                     // Only enforce strict pin tracking error once the weight curve reaches contact
                     // (ramp-in/ramp-out ticks intentionally blend away from the target).
                     if pin_tracking_error_judged(pin) {
+                        judged_ik_pin_samples += 1;
                         tick_max_ik_err = tick_max_ik_err.max(pin.error_mm);
                         max_ik_err_mm = max_ik_err_mm.max(pin.error_mm);
                     }
@@ -1950,7 +1998,10 @@ fn audit_single_pair(
 
     let b = &config.budgets;
     let mut issues = Vec::new();
-    if scene.shared_origin() && !shared_playback {
+    if let Some(tick) = shared_playback.first_gap {
+        issues.push(format!("shared_origin missing fresh paired poses or clock gap at tick {tick}"));
+    }
+    if scene.shared_origin() && !shared_playback.completed {
         issues.push("shared_origin pair did not play both motion tracks through the take".to_string());
     }
     if max_unexpected_pen_mm > b.max_unexpected_penetration_mm {
@@ -2050,6 +2101,7 @@ fn audit_single_pair(
         max_hovering_pin_gap_mm: max_hover_gap_mm,
         max_foot_ground_penetration_mm: max_ground_pen_mm,
         max_ik_error_mm: max_ik_err_mm,
+        judged_ik_pin_samples,
         pole_flips,
         max_angular_velocity_deg_s: max_ang_vel_deg_s,
         max_loop_seam_deg,
@@ -2522,6 +2574,41 @@ mod tests {
         pose_eval::evaluate_actor_rig_pose_with_effectors,
     };
     use backlot_bridge::bones::SKEL_SPINE3 as BONE_SPINE3;
+
+    #[test]
+    fn shared_origin_coverage_latches_a_missing_pose_or_clock_even_after_recovery() {
+        for (clock, fresh) in [(Some(0.2), false), (None, true), (Some(0.3), true)] {
+            let mut coverage = SharedPlayback::default();
+            coverage.observe(1, Some(0.0), 0.4, 0.1, false, false);
+            coverage.observe(2, Some(0.1), 0.4, 0.1, false, true);
+            assert_eq!(coverage.first_gap, None);
+            coverage.observe(3, clock, 0.4, 0.1, false, fresh);
+            coverage.observe(4, Some(0.3), 0.4, 0.1, false, true);
+            assert_eq!(coverage.first_gap, Some(3));
+        }
+    }
+
+    #[test]
+    fn shared_origin_refresh_uses_last_applied_root_without_advancing_time() {
+        let mut bridge = MockBridge::new(1.0 / 60.0);
+        let actor = bridge.spawn_actor(1, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+        let mut snap = WorldSnapshot::with_capacity(1, 64, 1, 1);
+        bridge.capture_snapshot(1, &mut snap);
+        let clock = snap.sim_time_sec;
+        let moves = [0.1, 0.2].map(|x| StampedCommand {
+            issued_tick: 1,
+            command: SceneCommand::SetActorRootTransform {
+                actor, position: [x, 0.0, 0.0], rotation: Quat::from_rotation_z(x).to_array(),
+                no_offset: true,
+            },
+        });
+        bridge.execute_commands(1, &moves);
+        assert_ne!(snap.actors[0].root, bridge.actor_root(actor).unwrap());
+        crate::pose_eval::refresh_mock_pose_roots(&bridge, &mut snap);
+        assert_eq!(snap.actors[0].root, bridge.actor_root(actor).unwrap());
+        assert_eq!(snap.actors[0].root.position[0], 0.2);
+        assert_eq!(snap.sim_time_sec, clock);
+    }
 
     #[test]
     fn canonical_builds_and_matrix_counts_match_spec() {
@@ -3056,6 +3143,7 @@ contact_rules = [
         assert!(!off.stage1_ik_layer);
         assert_eq!(off, off_again, "default mode must stay deterministic");
         let off_pins = keyframe_pins(&off);
+        assert!(off.pairs.iter().any(|pair| pair.judged_ik_pin_samples > 0));
         assert!(!off_pins.is_empty(), "the hand pin must be evaluated");
         assert!(
             off_pins.iter().all(|p| !p.pre_expr_ik),
