@@ -63,8 +63,8 @@ impl Clothing {
 impl<B: GameBridge> RuntimeHost<B> {
     // The existing save worker drains on shutdown. Retry transient contention
     // next tick without allocating, blocking, or touching the log file here.
-    pub(super) fn flush_clothing_logs(&mut self) {
-        if self.bodies.clothing_logs.is_empty() {
+    pub(super) fn flush_body_logs(&mut self) {
+        if self.bodies.body_logs.is_empty() {
             return;
         }
         let Some(logger) = &self.logger else { return };
@@ -72,29 +72,35 @@ impl<B: GameBridge> RuntimeHost<B> {
             return;
         };
         while ctrl.pending_requests.len() < ctrl.pending_requests.capacity() {
-            let Some((actor, result)) = self.bodies.clothing_logs.pop_front() else {
+            let Some(event) = self.bodies.body_logs.pop_front() else {
                 break;
             };
             ctrl.pending_requests
-                .push_back(WorkerRequest::SaveFit(Save::Clothing(
-                    logger.clone(),
-                    actor,
-                    result,
-                )));
+                .push_back(WorkerRequest::SaveFit(Save::Event(logger.clone(), event)));
         }
         self.worker_shared.wake.notify_all();
     }
 
     pub(super) fn log_clothing(&mut self, actor: &'static str, result: &'static str) {
+        self.log_body_event(Event::new(
+            "fitting_clothes",
+            actor,
+            result,
+            [EntityHandle::INVALID; 2],
+            "",
+        ));
+    }
+
+    pub(crate) fn log_body_event(&mut self, event: Event) {
         if self.logger.is_none() {
             return;
         }
-        let queue = &mut self.bodies.clothing_logs;
+        let queue = &mut self.bodies.body_logs;
         if queue.len() == queue.capacity() {
             queue.pop_front();
         }
-        queue.push_back((actor, result));
-        self.flush_clothing_logs();
+        queue.push_back(event);
+        self.flush_body_logs();
     }
 
     pub(super) fn clothing_result(&mut self, slot: usize, reason: &'static str) {

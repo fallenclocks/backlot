@@ -43,7 +43,13 @@ Use **Tab** and **Shift+Tab** or **[** and **]** to switch F4 tabs. Press **Ente
 2. Cycle **Next fit** to **Broad**, **Lean**, **Athletic** or a saved set. Choose **Apply to player**. The signed percentages show the selected fit. **Requested** means the command went out. **Queued** means the native layer is published. **Scales written** means the animation worker checked all five bone scales on the current skeleton. This does not confirm a visible change or a mesh swap.
 3. Cycle **Next NPC** and check the displayed number and distance. Choose **Next fit** again for a different build, then **Apply to NPC**.
 
+For a temporary partner in Story Mode, stand on open ground. In **Bodies**, scroll to **Spawn woman** or **Spawn man** and press **Enter**. Restore any existing NPC fit first. Backlot requests one generic adult townsperson, places them in front of you and asks them to stand still between scenes. Wait for **Selected** and a number on **Remove test actor**. Backlot selects the spawned actor for **Apply to NPC** and **Use selected pair**. **Next NPC** stays locked until you remove the test actor.
+
+After playback ends or you cancel it, choose **Remove test actor**. This action also cancels a pending spawn. It checks the actor's identity before deleting anything. If it reports a busy actor, wait for the scene to release the actor and try again. If Backlot cannot verify ownership, it will refuse to delete the NPC. Remove the actor before saving or reloading. These controls require the DirectRage backend and remain **wired-but-unverified**.
+
 Once **Scales written** appears, select **Remove player clothing** or **Remove NPC clothing** and press **Enter**. The row shows how many items came off or why Backlot stopped. The local log records the result under `fitting_clothes`. **Check outfits** runs a read-only check. To request removal with the next fit instead, press **Enter** on **Remove clothing on Apply** before applying the fit. The request expires after one use.
+
+The local `logs/backlot.log` file also records `test_actor`, `body_fit`, `outfit_capture` and `preview_scene` events. These can contain fit and scene names. Review them before sharing.
 
 **Dress player** and **Dress NPC** put back each actor's original outfit while keeping their fit. Preview requests dressing before playback. Manual fitting is independent of a scene's rating.
 

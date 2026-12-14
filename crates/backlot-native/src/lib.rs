@@ -18,6 +18,8 @@ pub mod overlay_tessellator;
 mod pose_capture;
 pub mod ragdoll_bounds;
 pub mod rdr2_natives;
+mod test_actor;
+use backlot_bridge::bridge::{TestActorCommand, TestActorStatus};
 pub mod safety_gate;
 pub mod scripthook_rdr2;
 pub mod seh;
@@ -767,6 +769,10 @@ pub struct SixDofEffectorParams {
 /// The skeleton pose and garment methods return an [`OpOutcome`]: what the backend did with
 /// the request, so a request it cannot carry out is never mistaken for one it applied.
 pub trait Rage9NativeOps: Send + std::fmt::Debug + 'static {
+    fn test_actor(&mut self, _command: TestActorCommand) -> Result<TestActorStatus, &'static str> {
+        Err("Unavailable")
+    }
+
     /// What this backend supports. `live` must be computed from the backend's real state on
     /// every call; the default claims no live capability.
     fn capabilities(&self) -> BridgeCapabilities {
@@ -4903,6 +4909,7 @@ const SESSION_PROBE_NATIVES: [u64; 3] = [
 /// `StubFallback` execution. All live native calls execute inside MSVC SEH + script-fiber guards.
 #[derive(Debug)]
 pub struct Win32Rage9Ops {
+    test_actor: test_actor::Slot,
     mode: LiveBackendMode,
     /// When bound, every live native call is refused unless this gate allows it.
     safety_gate: Option<&'static SafetyGate>,
@@ -5037,6 +5044,7 @@ impl Win32Rage9Ops {
         Self {
             mode: LiveBackendMode::StubFallback,
             safety_gate: None,
+            test_actor: test_actor::Slot::default(),
             inner: StubNativeOps::default(),
             scripthook: None,
             direct_natives: LiveNativeHandlerTable::new(),
@@ -7416,6 +7424,10 @@ fn ground_normal_from_surface_hit(hit: Option<SurfaceHit>) -> [f32; 3] {
 }
 
 impl Rage9NativeOps for Win32Rage9Ops {
+    fn test_actor(&mut self, command: TestActorCommand) -> Result<TestActorStatus, &'static str> {
+        self.advance_test_actor(command)
+    }
+
     fn capabilities(&self) -> BridgeCapabilities {
         BridgeCapabilities {
             live: self.live_capabilities(),
@@ -8390,8 +8402,12 @@ impl Rage9NativeOps for Win32Rage9Ops {
         let retired = self.retired_peds;
         let omitted = tracked.into_iter().take_while(|&ped| ped != 0)
             .filter(|ped| !peds.contains(ped) && !retired.contains(ped));
-        let ordered = peds[..front].iter().copied().chain(omitted)
-            .chain(peds[front..].iter().copied());
+        let test_ped = self.verified_test_ped().filter(|p| !retired.contains(p));
+        let ordered = peds[..front].iter().copied().filter(|&p| p == player_ped)
+            .chain(test_ped)
+            .chain(peds[..front].iter().copied().chain(omitted)
+                .chain(peds[front..].iter().copied())
+                .filter(|&p| p != player_ped && Some(p) != test_ped));
         for ped_id in ordered.take(64) {
             if ped_id == 0 {
                 continue;
@@ -9117,11 +9133,22 @@ impl Rage9NativeOps for Win32Rage9Ops {
             use crate::rdr2_natives;
             use crate::scripthook_rdr2::{arg_bool, arg_f32, arg_i32, decode_vec3};
 
+            let is_test_actor = self.test_actor.matches_handle(ped);
+            if is_test_actor && self.verified_test_ped() != Some(ped) {
+                return;
+            }
+
             // Fail-safe guard: unlocking ambient AI always guarantees any active Layer-1
             // kinematic shell on this ped (including the player!) is released BEFORE task
             // handoff so `FREEZE_ENTITY_POSITION` is cleared prior to ambient locomotion.
             if !locked && self.kinematic_shell_peds.contains(&ped) {
                 self.set_kinematic_scene_shell(actor, false, false);
+            }
+
+            if !locked && is_test_actor {
+                self.scene_holds.retain(|h| h.ped != ped);
+                let _ = self.stand_test_actor(ped);
+                return;
             }
 
             let _ = self.call_native_readonly(
@@ -14492,6 +14519,13 @@ impl<'a, O: Rage9NativeOps> crate::world_perception::WorldProbeBackend for OpsPr
 }
 
 impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
+    fn test_actor(&mut self, command: TestActorCommand) -> Result<TestActorStatus, &'static str> {
+        if !self.enforce_fiber_affinity() {
+            return Err("Wrong fiber");
+        }
+        self.ops.test_actor(command)
+    }
+
     fn capabilities(&self) -> BridgeCapabilities {
         self.ops.capabilities()
     }

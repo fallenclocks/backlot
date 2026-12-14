@@ -6909,6 +6909,10 @@ impl<B: GameBridge> RuntimeHost<B> {
             .stop_all(Some(&mut self.manifests.ledger), &mut self.cmd_scratch);
         self.leases.clear_all(&mut self.cmd_scratch);
         self.flush_pending_and_scratch_commands(tick);
+        #[cfg(feature = "menu")]
+        if let Err(reason) = self.remove_test_actor() {
+            self.push_toast_warning("Test actor removal pending", reason);
+        }
         self.flush_cast_worker();
         self.discard_stale_cast_outputs();
         if torn_down > 0 {
@@ -10124,7 +10128,10 @@ impl<B: GameBridge> RuntimeHost<B> {
             let t_brg = std::time::Instant::now();
             self.bridge.capture_snapshot(tick, &mut self.main_snapshot);
             #[cfg(feature = "menu")]
-            self.reconcile_bodies();
+            {
+                self.reconcile_bodies();
+                self.poll_test_actor();
+            }
             timing.bridge_us = timing
                 .bridge_us
                 .saturating_add(t_brg.elapsed().as_micros() as u64);

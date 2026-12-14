@@ -66,6 +66,7 @@ impl From<&ActorSnapshot> for Member {
 
 #[derive(Debug)]
 struct Playing {
+    event: bodies::Event,
     id: SceneInstanceId,
     leases: [u64; 2],
     pinned: Option<[bodies::Target; 2]>,
@@ -244,6 +245,12 @@ impl<B: GameBridge> RuntimeHost<B> {
         }
     }
 
+    pub(super) fn require_explicit_pair(&mut self) {
+        self.preview.coats_requested = false;
+        self.preview.body_pair = Pair::Reselect;
+        self.preview.cast = [None; 2];
+    }
+
     pub(super) fn invalidate_body_pair(&mut self) {
         self.preview.coats_requested = false;
         if self.preview.body_pair != Pair::Automatic {
@@ -259,9 +266,7 @@ impl<B: GameBridge> RuntimeHost<B> {
         }
         // Suppress automatic casting even if this request fails. A subsequent
         // Play must never silently substitute a different actor.
-        self.preview.coats_requested = false;
-        self.preview.body_pair = Pair::Reselect;
-        self.preview.cast = [None; 2];
+        self.require_explicit_pair();
         let pair = self
             .body_pair()
             .ok_or("Select an available nearby NPC first")?;
@@ -330,6 +335,30 @@ impl<B: GameBridge> RuntimeHost<B> {
 
     fn play_preview(&mut self) -> Result<SceneInstanceId, &'static str> {
         self.reconcile_preview();
+        let snap = self.manifests.current();
+        let name = self
+            .preview
+            .scene
+            .filter(|(_, g)| *g == snap.generation)
+            .and_then(|(key, _)| snap.scenes.get(&key))
+            .map_or("", |scene| scene.display_name.as_str());
+        let actors = self
+            .preview
+            .cast
+            .map(|m| m.map_or(EntityHandle::INVALID, |a| a.handle));
+        let event = bodies::Event::new("preview_scene", "Preview", "Started", actors, name);
+        let result = self.start_preview_cast(event);
+        self.log_body_event(match result {
+            Ok(_) => event,
+            Err(reason) => bodies::Event::new("preview_scene", "Rejected", reason, actors, name),
+        });
+        result
+    }
+
+    fn start_preview_cast(
+        &mut self,
+        event: bodies::Event,
+    ) -> Result<SceneInstanceId, &'static str> {
         let requested = std::mem::take(&mut self.preview.coats_requested);
         if self.preview.recovery.is_some() {
             return Err("Retry outfit restoration before playing");
@@ -339,6 +368,9 @@ impl<B: GameBridge> RuntimeHost<B> {
         }
         if self.safe_mode_active || self.preview.playing.is_some() {
             return Err("Exit safe mode or cancel the current preview");
+        }
+        if self.has_test_actor() && !matches!(self.preview.body_pair, Pair::Selected(_)) {
+            return Err("Choose Use selected pair in Bodies");
         }
         self.dress_before_scene()?;
         let snap = self.manifests.current();
@@ -429,6 +461,7 @@ impl<B: GameBridge> RuntimeHost<B> {
         let last_restore = coats.as_ref().filter(|tx| tx.status() == Status::Pending)
             .map(|_| self.last_tick);
         self.preview.playing = Some(Playing {
+            event,
             coats,
             last_restore,
             id,
@@ -634,6 +667,7 @@ impl<B: GameBridge> RuntimeHost<B> {
         }
         if ended {
             let playing = self.preview.playing.take().unwrap();
+            self.log_body_event(playing.event.outcome("Ended"));
             // Retries can outlive the original abort's ownership filter. Check
             // even delayed AI unlocks against the pinned identities again.
             if let Some(pair) = playing.pinned.filter(|_| playing.last_restore.is_some()) {
@@ -809,6 +843,9 @@ impl<B: GameBridge> RuntimeHost<B> {
         match i {
             4 => {
                 if let Some(id) = self.preview_instance() {
+                    if let Some(playing) = self.preview.playing.as_ref() {
+                        self.log_body_event(playing.event.outcome("Cancel requested"));
+                    }
                     self.abort_scene(id);
                 } else {
                     self.recover_coats(true);
@@ -828,6 +865,9 @@ impl<B: GameBridge> RuntimeHost<B> {
             6 => {
                 self.preview.coats_requested = false;
                 self.push_toast_warning("Preview", "Choose a selected pair and a configured adult scene");
+            }
+            1 | 2 if self.has_test_actor() => {
+                self.push_toast_warning("Preview", "Use selected pair in Bodies, then Swap")
             }
             1 | 2 => {
                 let snap = self.manifests.current();
@@ -871,7 +911,7 @@ impl<B: GameBridge> RuntimeHost<B> {
 
 // Actor-scoped commands from SceneRunner start/abort and lease release must
 // not reach an entity that inherited the previous cast member's raw handle.
-fn targets_actor(cmd: &SceneCommand, retired: EntityHandle) -> bool {
+pub(super) fn targets_actor(cmd: &SceneCommand, retired: EntityHandle) -> bool {
     use SceneCommand::*;
     match cmd {
         SnapshotActorAppearance { actor, .. }

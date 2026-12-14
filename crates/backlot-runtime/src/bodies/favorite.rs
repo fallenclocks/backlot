@@ -27,19 +27,79 @@ struct Store {
     completed: AtomicU8,
 }
 
+/// Keep labels inline until the save worker can format and write the event.
+/// IDs are public snapshot handles, never native bindings.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Event {
+    tag: &'static str,
+    role: &'static str,
+    result: &'static str,
+    actors: [EntityHandle; 2],
+    name: [u8; 72],
+}
+
+impl Event {
+    pub(crate) fn new(
+        tag: &'static str,
+        role: &'static str,
+        result: &'static str,
+        actors: [EntityHandle; 2],
+        name: &str,
+    ) -> Self {
+        let mut label = [0; 72];
+        let mut n = name.len().min(label.len());
+        while !name.is_char_boundary(n) {
+            n -= 1;
+        }
+        label[..n].copy_from_slice(&name.as_bytes()[..n]);
+        Self {
+            tag,
+            role,
+            result,
+            actors,
+            name: label,
+        }
+    }
+
+    pub(crate) fn outcome(mut self, result: &'static str) -> Self {
+        self.result = result;
+        self
+    }
+
+    fn write(self, logger: &StructuredFileLogger) {
+        use std::fmt::Write;
+        let mut msg = format!("{}: {}", self.role, self.result);
+        let name = std::str::from_utf8(&self.name)
+            .unwrap_or("")
+            .trim_end_matches(char::from(0));
+        if !name.is_empty() {
+            let _ = write!(msg, " name={name:?}");
+        }
+        for (i, actor) in self.actors.into_iter().enumerate() {
+            if actor.is_valid() {
+                let label = if self.tag == "preview_scene" {
+                    ["initiator", "target"][i]
+                } else {
+                    "actor"
+                };
+                let _ = write!(msg, " {label}=#{}:{}", actor.raw, actor.gen);
+            }
+        }
+        let _ = logger.log("INFO", self.tag, &msg);
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum Save {
     Favorite(FavoriteWrite),
-    Clothing(Arc<StructuredFileLogger>, &'static str, &'static str),
+    Event(Arc<StructuredFileLogger>, Event),
 }
 
 impl Save {
     pub(crate) fn run(self) {
         match self {
             Self::Favorite(write) => write.run(),
-            Self::Clothing(logger, actor, result) => {
-                let _ = logger.log("INFO", "fitting_clothes", &format!("{actor}: {result}"));
-            }
+            Self::Event(logger, event) => event.write(&logger),
         }
     }
 }
