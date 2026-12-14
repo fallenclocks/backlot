@@ -6400,6 +6400,11 @@ impl<B: GameBridge> RuntimeHost<B> {
                 }
             }
             for (_cid, tel) in self.runner.all_corridor_telemetry(sid) {
+                // Raw velocity remains measurable on misses and vetoed exits.
+                // Only contact or a still-active slide drives friction audio.
+                if !tel.entry_contact && !tel.is_sliding {
+                    continue;
+                }
                 let effective_vel = if tel.smoothed_axial_vel_mps.is_finite()
                     && (tel.is_sliding
                         || (tel.entry_contact && tel.smoothed_axial_vel_mps.abs() > 1e-4))
@@ -19770,6 +19775,17 @@ bone_mask = "full"
             "disengaged corridor must reset VoiceParamUpdate back to quiet"
         );
         assert_eq!(host.last_voice_param_update().friction_velocity_mps, 0.0);
+
+        // Keep moving after exit. The measured speed must survive for diagnostics
+        // without sustaining friction audio or delaying the quiet transition.
+        tick += 1;
+        set_probe_depth(&mut host, -0.30);
+        assert!(host.guarded_tick(tick));
+        let samples = host.runner.all_corridor_telemetry(sid);
+        let (_, exit) = samples.first().expect("measured exit");
+        assert!(!exit.entry_contact && !exit.is_sliding);
+        assert!(exit.axial_velocity_mps.abs() > 0.1);
+        assert_eq!(host.last_voice_param_update(), VoiceParamUpdate::default());
     }
 
     #[cfg(feature = "menu")]
