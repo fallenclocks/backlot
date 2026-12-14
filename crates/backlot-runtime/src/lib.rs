@@ -4346,17 +4346,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                     .map(|p| p.pack.id.clone())
                     .collect();
             }
-            let pack_dirs: BTreeMap<String, std::path::PathBuf> = qset
-                .loaded
-                .packs
-                .iter()
-                .zip(&qset.loaded.manifest_paths)
-                .filter_map(|(p, mpath)| {
-                    mpath
-                        .parent()
-                        .map(|dir| (p.pack.id.clone(), dir.to_path_buf()))
-                })
-                .collect();
+            let pack_dirs = Self::pack_dirs_from_manifests(&qset.loaded);
             let filtered = apply_user_overrides(qset.loaded.packs, &merged_overrides);
             self.apply_loaded_packs_with_dirs(&filtered, &pack_dirs, tick)
                 .map_err(|e| e.to_string())?;
@@ -5132,19 +5122,36 @@ impl<B: GameBridge> RuntimeHost<B> {
         }
         if let Some(pack_id) = self.builtin_pack_toggle_map.get(&item_id_hash).cloned() {
             let enabled = self.menu_host.get_toggle(item_id_hash).unwrap_or(true);
+            let Some(paths) = self.last_backlot_paths.clone() else {
+                self.push_toast_error("Pack Toggle Failed", "Pack directory unavailable");
+                self.sync_builtin_system_tabs();
+                return;
+            };
+            let previous = self.user_overrides.disabled_packs.clone();
             if enabled {
                 self.user_overrides.disabled_packs.remove(&pack_id);
             } else {
                 self.user_overrides.disabled_packs.insert(pack_id.clone());
             }
-            if let Some(paths) = self.last_backlot_paths.clone() {
-                let _ =
-                    save_user_overrides_atomic(&paths.user_overrides_path(), &self.user_overrides);
-                let _ = self.reload_packs_from_paths_with_skip(
-                    &paths,
-                    &BTreeSet::new(),
-                    self.last_tick,
+            if let Err(err) = self.reload_packs_from_paths_with_skip(
+                &paths,
+                &BTreeSet::new(),
+                self.last_tick,
+            ) {
+                self.user_overrides.disabled_packs = previous;
+                self.push_toast_error("Pack Toggle Failed", format!("{pack_id}: {err}"));
+                self.sync_builtin_system_tabs();
+                return;
+            }
+            if let Err(err) =
+                save_user_overrides_atomic(&paths.user_overrides_path(), &self.user_overrides)
+            {
+                self.push_toast_error(
+                    "Pack Setting Not Saved",
+                    format!("{pack_id} changed for this session only: {err}"),
                 );
+                self.sync_builtin_system_tabs();
+                return;
             }
             self.push_toast_success(
                 "Pack Toggled",
@@ -6717,6 +6724,26 @@ impl<B: GameBridge> RuntimeHost<B> {
         }
     }
 
+    fn pack_dirs_from_manifests(
+        loaded: &backlot_stage::LoadedPackSet,
+    ) -> BTreeMap<String, std::path::PathBuf> {
+        loaded.packs.iter().zip(&loaded.manifest_paths)
+            .filter_map(|(pack, path)| {
+                path.parent().map(|dir| (pack.pack.id.clone(), dir.to_path_buf()))
+            })
+            .collect()
+    }
+
+    fn preload_issue(err: backlot_vfs::VfsError) -> backlot_stage::PackLoadIssue {
+        backlot_stage::PackLoadIssue {
+            code: "vfs_preload",
+            pack_id: None,
+            path: None,
+            message: err.to_string(),
+            hint: Some("Previous pack generation retained".into()),
+        }
+    }
+
     /// Poll a pack directory watcher and hot-swap active packs when manifests change.
     pub fn poll_pack_watcher(
         &mut self,
@@ -6724,7 +6751,14 @@ impl<B: GameBridge> RuntimeHost<B> {
         tick: TickId,
     ) -> Option<Result<u64, Vec<backlot_stage::PackLoadIssue>>> {
         match watcher.poll_reload()? {
-            Ok(loaded) => Some(Ok(self.swap_packs(&loaded.packs, tick))),
+            Ok(loaded) => {
+                let dirs = Self::pack_dirs_from_manifests(&loaded);
+                let packs = apply_user_overrides(loaded.packs, &self.user_overrides);
+                match self.rebuild_vfs_from_packs(&packs, &dirs) {
+                    Ok(()) => Some(Ok(self.commit_packs(&packs, tick))),
+                    Err(err) => Some(Err(vec![Self::preload_issue(err)])),
+                }
+            }
             Err(issues) => Some(Err(issues)),
         }
     }
@@ -6760,27 +6794,11 @@ impl<B: GameBridge> RuntimeHost<B> {
                 .map(|p| p.pack.id.clone())
                 .collect();
         }
-        let pack_dirs: BTreeMap<String, std::path::PathBuf> = qset
-            .loaded
-            .packs
-            .iter()
-            .zip(&qset.loaded.manifest_paths)
-            .filter_map(|(p, mpath)| {
-                mpath
-                    .parent()
-                    .map(|dir| (p.pack.id.clone(), dir.to_path_buf()))
-            })
-            .collect();
+        let pack_dirs = Self::pack_dirs_from_manifests(&qset.loaded);
         let filtered = apply_user_overrides(qset.loaded.packs, &self.user_overrides);
         let gen = match self.apply_loaded_packs_with_dirs(&filtered, &pack_dirs, tick) {
             Ok(gen) => gen,
-            Err(err) => return Some(Err(backlot_stage::PackLoadIssue {
-                code: "vfs_preload",
-                pack_id: None,
-                path: None,
-                message: err.to_string(),
-                hint: Some("Previous pack generation retained".into()),
-            })),
+            Err(err) => return Some(Err(Self::preload_issue(err))),
         };
         if let Some(paths) = self.last_backlot_paths.clone() {
             self.load_user_body_profiles_from_dir(&paths.user_dir);
@@ -14116,6 +14134,12 @@ mod tests {
         let _ = std::fs::remove_file(&nudge_path);
     }
 
+    const TEST_MOUNT: &str = r#"
+[[vfs_mounts]]
+virtual_path = "common:/control.bin"
+source_path = "control.bin"
+"#;
+
     #[test]
     fn runtime_host_poll_pack_watcher_hot_reloads_and_isolates_invalid_edits() {
         struct TempDirGuard(std::path::PathBuf);
@@ -14138,7 +14162,10 @@ mod tests {
         let _guard = TempDirGuard(root.clone());
 
         let base_manifest = root.join("base_pack").join("manifest.toml");
-        std::fs::write(&base_manifest, SAMPLE_PACK).unwrap();
+        let source = root.join("base_pack/control.bin");
+        std::fs::write(&source, b"first").unwrap();
+        let mounted = format!("{SAMPLE_PACK}\n{TEST_MOUNT}");
+        std::fs::write(&base_manifest, &mounted).unwrap();
 
         let mut host = RuntimeHost::<backlot_native::Rage9Bridge<backlot_native::StubNativeOps>>::new(
             backlot_native::Rage9Bridge::default(),
@@ -14156,6 +14183,17 @@ mod tests {
         assert!(host.manifests.current().overrides.is_empty());
 
         assert!(host.poll_pack_watcher(&mut watcher, 2).is_none());
+
+        let previous = Arc::clone(&host.vfs_snapshot);
+        std::fs::remove_file(&source).unwrap();
+        std::fs::write(&base_manifest, format!("{mounted}\n# trigger reload")).unwrap();
+        let issues = host.poll_pack_watcher(&mut watcher, 2).unwrap().unwrap_err();
+        assert_eq!(issues[0].code, "vfs_preload");
+        assert_eq!(host.manifests.current().generation, gen1);
+        assert!(Arc::ptr_eq(&previous, &host.vfs_snapshot));
+        assert_eq!(previous.read_virtual("common:/control.bin").unwrap(), Some(b"first".to_vec()));
+        assert!(host.fi_device.has_override_or_patch("common:/control.bin"));
+        std::fs::write(&source, b"next").unwrap();
 
         std::fs::create_dir_all(root.join("override_pack")).unwrap();
         let override_manifest = root.join("override_pack").join("manifest.toml");
@@ -18675,6 +18713,21 @@ end
         let overrides = load_user_overrides(&session.paths.user_overrides_path()).unwrap();
         assert!(overrides.disabled_packs.contains("acme.grappling-core"));
 
+        // An invalid preload must leave the pack disabled both on disk and in F4.
+        std::fs::write(sample_dir.join("manifest.toml"), format!("{SAMPLE_PACK}\n{TEST_MOUNT}")).unwrap();
+        let generation = session.host.manifests.current().generation;
+        session.host.menu_host.set_toggle(pack_toggle_id, true).unwrap();
+        session.step_once();
+        assert_eq!(session.host.manifests.current().generation, generation);
+        assert_eq!(session.host.menu_host.get_toggle(pack_toggle_id), Some(false));
+        assert!(session.host.user_overrides.disabled_packs.contains("acme.grappling-core"));
+        let saved = load_user_overrides(&session.paths.user_overrides_path()).unwrap();
+        assert!(saved.disabled_packs.contains("acme.grappling-core"));
+        assert!(session.host.toasts.active().iter().any(|t|
+            t.severity == ToastSeverity::Error && t.title == "Pack Toggle Failed"
+        ));
+        std::fs::write(sample_dir.join("manifest.toml"), SAMPLE_PACK).unwrap();
+
         // Re-enable pack via same toggle -> reloads back to 1 pack!
         session.host.menu_host.set_toggle(pack_toggle_id, true).unwrap();
         session.step_once();
@@ -20987,7 +21040,7 @@ looping = true
                 &cand,
                 &snap
             ),
-            backlot_native::GBufferDeformDecision::DispatchComputeAndRebind(_)
+            backlot_native::GBufferDeformDecision::SkipBackgroundPed
         ));
         assert!(matches!(
             cache.evaluate_draw(
@@ -20995,7 +21048,7 @@ looping = true
                 &cand,
                 &snap
             ),
-            backlot_native::GBufferDeformDecision::ReuseTransientVb { actor_slot: 0, .. }
+            backlot_native::GBufferDeformDecision::SkipBackgroundPed
         ));
     }
 
