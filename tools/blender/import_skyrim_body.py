@@ -111,7 +111,7 @@ def fit_vertices(bones, indices, weights, corrections, pos, normals):
     return fitted, normals, linear
 
 
-def guard_hand_faces(source, fitted, linear, faces):
+def guard_hand_faces(source, fitted, linear, faces, preview=None):
     """Limit folds caused by different bind corrections at adjacent vertices.
 
     Compare signed area to the face transformed with constant (mean) weights,
@@ -133,6 +133,8 @@ def guard_hand_faces(source, fitted, linear, faces):
         bad = signed < .08 * area
         if not iteration:
             initial = int(bad.sum())
+            if preview is not None:
+                preview["guarded"] = np.flatnonzero(bad)
         if not bad.any():
             return adjusted, moved, initial
         require(iteration < 64, "hand fitting could not preserve face orientation")
@@ -173,7 +175,8 @@ def surface(pos, faces, normals, drop_degenerate, subset=None):
 
 
 def convert(nif_bytes, shape=None, meters_per_unit=None, skeleton=None, tri=None,
-            morph_map=None, collapse=False, drop_degenerate=False, osd=None, fit_hands=True):
+            morph_map=None, collapse=False, drop_degenerate=False, osd=None, fit_hands=True,
+            hand_preview=None):
     name, world, binds, geo = Nif(nif_bytes).mesh(shape)
     pos, uv, normals, weights, indices, faces = geo
     bones = list(binds)
@@ -189,7 +192,10 @@ def convert(nif_bytes, shape=None, meters_per_unit=None, skeleton=None, tri=None
     adjustment_mm = 0.
     if corrections:
         fitted, normals, hand_linear = fit_vertices(bones, indices, weights, corrections, pos, normals)
-        pos, moved, guarded_faces = guard_hand_faces(pos, fitted, hand_linear, faces)
+        if hand_preview is not None:
+            require(not drop_degenerate, "preview requires stable face IDs")
+            hand_preview.update(source=pos @ AXES.T * scale, weighted=fitted @ AXES.T * scale)
+        pos, moved, guarded_faces = guard_hand_faces(pos, fitted, hand_linear, faces, hand_preview)
         if guarded_faces:
             adjustment_mm = float(np.linalg.norm(pos - fitted, axis=1).max() * scale * 1000)
             if normals is not None:
