@@ -1990,11 +1990,11 @@ struct CanonicalClips<'a> {
 impl CanonicalClips<'_> {
     fn pelvis(
         &self,
-        input: &IslandActorInput<'_>,
+        snapshot: &ActorSnapshot,
         roles: &BTreeMap<String, EntityHandle>,
         commands: &[SceneCommand],
     ) -> Option<crate::island_solver::IslandLegFrame> {
-        let handle = input.actor.handle;
+        let handle = snapshot.handle;
         let mut matches = roles.iter().filter(|(_, h)| **h == handle);
         let (role, _) = matches.next()?;
         if matches.next().is_some() {
@@ -2033,7 +2033,7 @@ impl CanonicalClips<'_> {
         }
         let (bones, weight) = writer?;
         let mut frame = crate::pose_eval::canonical_clip_pelvis(
-            input.actor.skeleton,
+            snapshot.skeleton,
             canonical_posture(self.node, role, self.elapsed),
             bones,
             weight,
@@ -5224,7 +5224,7 @@ impl SceneRunner {
                     .unwrap_or(0.0)
             };
             Self::emit_level0_grounding_and_ik_control(
-                self.canonical_pelvis,
+                canonical.as_ref(),
                 node,
                 active_ov,
                 &scene.snapshot,
@@ -7116,7 +7116,7 @@ impl SceneRunner {
 
     #[allow(clippy::too_many_arguments)]
     fn emit_level0_grounding_and_ik_control(
-        canonical: bool,
+        canonical: Option<&CanonicalClips<'_>>,
         node: &NodeSpec,
         ov: Option<&PartialOverrideSpec>,
         snapshot: &ManifestSnapshot,
@@ -7238,7 +7238,16 @@ impl SceneRunner {
                 } else {
                     None
                 };
-                let sol = state.solve(
+                // Use the same fresh clip frame as Stage 1. The pre-IK snapshot
+                // can still carry the previous tick's solved ankle rotation.
+                let feet = canonical
+                    .and_then(|clips| clips.pelvis(actor_snap, roles, out_cmds))
+                    .and_then(|frame| {
+                        let parent = actor_snap.root.rotation_quat() * frame.pelvis_rotation?;
+                        Some(frame.feet_relative.map(|foot| foot.map(|q| parent * q)))
+                    })
+                    .unwrap_or_default();
+                let sol = state.solve_with_foot_rotations(
                     actor_snap,
                     bones,
                     posture,
@@ -7246,6 +7255,7 @@ impl SceneRunner {
                     actor_probes,
                     Some(world),
                     delta_sec,
+                    feet,
                 );
                 let kneel_sol = (posture == PostureState::Kneeling)
                     .then(|| world.world_perception.terrain_for(actor_h))
@@ -7282,7 +7292,7 @@ impl SceneRunner {
                     _ => (0.0, 0.0),
                 };
                 let approach = |limb: LimbSlot, goal, latched: bool, was_pinned: bool| {
-                    if !canonical || !was_pinned || latched || pair_align_active
+                    if canonical.is_none() || !was_pinned || latched || pair_align_active
                         || state.blend_in_completed || actor_probes.is_some() || kneel_sol.is_some()
                     {
                         return goal;
@@ -7754,7 +7764,7 @@ impl SceneRunner {
                 &world.world_perception.obstacles,
                 island_cache,
                 island_dt_sec,
-                |input| canonical.as_ref()?.pelvis(input, roles, out_cmds),
+                |input| canonical.as_ref()?.pelvis(input.actor, roles, out_cmds),
             );
             for sol in solutions {
                 if sol.overrides.is_empty() {
@@ -14138,7 +14148,7 @@ posture_out = "standing"
         for &elapsed in &[0.016f32, 0.050, 0.100, 0.140] {
             cmds.clear();
             SceneRunner::emit_level0_grounding_and_ik_control(
-                false,
+                None,
                 &node,
                 None,
                 &snapshot,
@@ -14187,7 +14197,7 @@ posture_out = "standing"
         ] {
             cmds.clear();
             SceneRunner::emit_level0_grounding_and_ik_control(
-                false,
+                None,
                 &node,
                 None,
                 &snapshot,
@@ -14246,7 +14256,7 @@ posture_out = "standing"
         //    locked at full 1.0 weight with zero loop-boundary release!
         cmds.clear();
         SceneRunner::emit_level0_grounding_and_ik_control(
-            false,
+            None,
             &node,
             None,
             &snapshot,
@@ -14294,7 +14304,7 @@ posture_out = "standing"
         grounding_foot_pins.clear();
         cmds.clear();
         SceneRunner::emit_level0_grounding_and_ik_control(
-            false,
+            None,
             &node,
             None,
             &snapshot,
@@ -14346,7 +14356,7 @@ posture_out = "standing"
 
         let world = make_world_with_foot_spread(actor_h, skel, 0.24);
         SceneRunner::emit_level0_grounding_and_ik_control(
-            false,
+            None,
             &node,
             None,
             &snapshot,
@@ -14413,7 +14423,7 @@ posture_out = "standing"
     ) {
         let mut cmds = pre_cmds.to_vec();
         SceneRunner::emit_level0_grounding_and_ik_control(
-            false,
+            None,
             node,
             None,
             snapshot,
