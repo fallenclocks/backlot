@@ -172,6 +172,7 @@ Press **`F4`** (supports mouse, scroll wheel, `/` search filter, and controller 
 - If the game crashes, Backlot writes a readable report to `%LOCALAPPDATA%\Backlot\logs\crash_<timestamp>.json` (and `.dmp`).
 - Open the newest `crash_*.json` file in Notepad and look at **`"blamed_source"`** — it names the mod or module that was active when the crash happened so you can disable that mod in `[F4]` or remove its folder.
 - **Automatic Safe Mode:** After **3 crashes in a row on startup**, Backlot boots into **Safe Mode** (skipping all third-party packs and plugins so you can reach Story Mode). Once you've removed the bad mod, turn Safe Mode off in **`[F4]` -> Health & Diagnostics** (or delete the `safe_mode` flag file under `%LOCALAPPDATA%\Backlot\user\`).
+- **Check an installation.** Run `backlot-cli doctor --game-root "<GAME_ROOT>"`. Check that `Backlot.asi` and `BacklotCore.dll` come from the same release and sit together in `Backlot/`. The loader hint is advisory if you use another ASI loader. File presence alone cannot establish compatibility. A missing runtime reply leaves session state unknown, even if the game is running.
 - **Getting help:** When reporting a bug, zip the recent logs inside `%LOCALAPPDATA%\Backlot\logs\` (plus `<GAME_ROOT>\BacklotLoader.log` if the game crashed before Story Mode) and attach them to your issue. *(If you have `backlot-cli` installed, `backlot-cli doctor --game-root "<GAME_ROOT>" --bundle support.zip` automates this with paths redacted.)*
 
 ### Complete Uninstall
