@@ -1575,11 +1575,27 @@ fn solve_arm_pre_expression(
         }
     }
 
-    let (u_solved, _, f_solved, _, h_solved, best_pole, clamp_excess, reach_excess_mm) = solved;
+    let (u_solved, _, f_solved, _, mut h_solved, best_pole, mut clamp_excess, reach_excess_mm) = solved;
+    // Free roll can remove a wrist limit violation without changing the
+    // winning elbow or wrist position. Preserve its numerical continuation
+    // seed so the correction never feeds back into the next arm solve.
+    let hand_seed = h_solved;
+    if let (EffectorAlignMode::AlignNormal, Some(target_ax)) = (align_mode, tgt_ax_y) {
+        if ori_w > 1e-4 && clamp_excess.total() > 0.0 {
+            if let Some((hand, excess)) = nearby_free_roll(
+                f_solved, hand_seed, loc_ax_y, base_ax_world, target_ax,
+                source_offset_local, target_world - solved.3, rig.base_local_rot[hi],
+                pos_w, ori_w, is_left,
+            ) {
+                h_solved = hand;
+                clamp_excess = excess;
+            }
+        }
+    }
     cache.prev_arm_poles.insert((rig.actor, is_left), best_pole);
     cache
         .prev_arm_hand_rots
-        .insert((rig.actor, is_left), h_solved);
+        .insert((rig.actor, is_left), hand_seed);
 
     // Emit full solved local rotations carrying explicit per-bone blend weights (`pos_w` / `h_w`)
     // so Stage-1 `crFrame` and `MockBridge` slerp smoothly directly over the live idle + base
@@ -1630,6 +1646,100 @@ fn solve_arm_pre_expression(
             elbow_twist_deg: twist_deg,
         });
     (twist_deg, tip_err_mm)
+}
+
+/// Keep the elbow and wrist fixed. Only accept an unclamped hand that
+/// improves the requested axis, minimizing tip and orientation motion.
+#[allow(clippy::too_many_arguments)]
+fn nearby_free_roll(
+    f_solved: Quat,
+    hand_seed: Quat,
+    loc_ax_y: Vec3,
+    base_ax_world: Vec3,
+    target_ax: Vec3,
+    source_offset_local: Vec3,
+    tip_goal: Vec3,
+    base_local: Quat,
+    pos_w: f32,
+    ori_w: f32,
+    is_left: bool,
+) -> Option<(Quat, WristExcess)> {
+    let arc = Quat::from_rotation_arc(base_ax_world, target_ax);
+    let relative_w = ori_w / pos_w.max(ori_w);
+    let primary_tip = hand_seed * source_offset_local;
+    let steps = if relative_w > ori_w { 4 } else { 0 };
+    let primary_axis = (hand_seed * loc_ax_y).normalize_or(target_ax);
+    let desired = (Quat::IDENTITY.slerp(arc, ori_w) * base_ax_world).normalize_or(target_ax);
+    let min_dot = desired.dot(primary_axis);
+    let local_target = f_solved.conjugate() * desired;
+    if (loc_ax_y.angle_between(Vec3::X) - local_target.angle_between(Vec3::X)).abs()
+        > HAND_MAX_FLEX_RAD
+    {
+        return None;
+    }
+    // Aim the search into the improving half of the tangent plane.
+    let x = (desired - primary_axis * min_dot).try_normalize()?;
+    let y = primary_axis.cross(x);
+    let mut best_cost = f32::INFINITY;
+    let mut best = None;
+    let seed_local = f_solved.conjugate() * hand_seed;
+    let initial_error = primary_tip.distance(tip_goal);
+    // The lever refinement stops at 0.5 mm. Keep any correction inside
+    // that same budget, including a prop with an off-axis pivot.
+    let tolerance_m = 0.0005;
+    let radius = 0.01;
+    for step in -15..=steps {
+        let axis = if step < 0 {
+            let phi = (step + 8) as f32 * std::f32::consts::PI / 14.5;
+            (primary_axis + radius * (phi.cos() * x + phi.sin() * y)).normalize()
+        } else {
+            let weight = ori_w + (relative_w - ori_w) * (step as f32 / 4.0);
+            (Quat::IDENTITY.slerp(arc, weight) * base_ax_world).normalize_or(target_ax)
+        };
+        if desired.dot(axis) <= min_dot {
+            continue;
+        }
+        let aligned = Quat::from_rotation_arc(primary_axis, axis) * hand_seed;
+        for roll_deg in [0.0_f32, -5.0, 5.0, -20.0, 20.0] {
+            let mut hand = (Quat::from_axis_angle(axis, roll_deg.to_radians()) * aligned).normalize();
+            if hand_seed.dot(hand) < 0.0 {
+                hand = -hand;
+            }
+            // Stay on the primary branch and scale the motion along its
+            // shortest arc to fit the available positional error budget.
+            let lever_move = (hand * source_offset_local).distance(primary_tip);
+            let room = (tolerance_m - initial_error).max(0.25 * tolerance_m);
+            let fraction = (room / lever_move.max(room))
+                .min(1_f32.to_radians() / hand.angle_between(hand_seed).max(1_f32.to_radians()));
+            let hand = hand_seed.slerp(hand, fraction).normalize();
+            let (local, _, _, excess) =
+                clamp_hand_local_rot(f_solved.conjugate() * hand, is_left);
+            if excess.total() != 0.0 {
+                continue;
+            }
+            let candidate = (f_solved * local).normalize();
+            let angle = candidate.angle_between(hand_seed);
+            let signed_local = if seed_local.dot(local) < 0.0 { -local } else { local };
+            if angle > 1.5_f32.to_radians()
+                || signed_local.dot(base_local) * seed_local.dot(base_local) <= 0.0
+                || desired.dot((candidate * loc_ax_y).normalize_or_zero()) <= min_dot
+            {
+                continue;
+            }
+            let tip = candidate * source_offset_local;
+            let error = tip.distance(tip_goal);
+            let delta = tip.distance(primary_tip);
+            if delta > tolerance_m || error > (initial_error + 0.5 * tolerance_m).max(tolerance_m) {
+                continue;
+            }
+            let cost = delta * delta + source_offset_local.length_squared().max(1e-6) * angle * angle;
+            if cost < best_cost {
+                best_cost = cost;
+                best = Some((candidate, excess));
+            }
+        }
+    }
+    best
 }
 
 // Both pelvis anchors include the same world-space compensation. Keep this
@@ -2174,6 +2284,22 @@ pub fn eval_open_loop_bone_world_cached(
 mod tests {
     use super::*;
     use backlot_bridge::{ActorStateFlags, AnatomyIdentityKey, WearableFlags};
+
+    #[test]
+    fn nearby_roll_must_improve_alignment_and_reject_impossible_swing() {
+        for left in [false, true] {
+            let solve = |target| nearby_free_roll(
+                Quat::IDENTITY, Quat::IDENTITY, Vec3::X, Vec3::X, target,
+                Vec3::X * 0.15, target * 0.15, Quat::IDENTITY, 1.0, 1.0, left,
+            );
+            assert!(solve(Vec3::NEG_X).is_none());
+            assert!(solve(Vec3::X).is_none());
+            let target = Vec3::new(1.0, 0.1, 0.0).normalize();
+            let (hand, excess) = solve(target).expect("reachable axis");
+            assert_eq!(excess.total(), 0.0);
+            assert!(target.dot(hand * Vec3::X) > target.x);
+        }
+    }
 
     /// The 60 Hz reference tick every pre-existing scenario was tuned and verified at.
     const REF_DT: f32 = 1.0 / 60.0;

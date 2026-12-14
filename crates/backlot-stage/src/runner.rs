@@ -11529,8 +11529,14 @@ impl SceneRunner {
             };
             let setback_rise =
                 smootherstep01(((pre_raw_local_y + 0.22) / 0.12).clamp(0.0, 1.0));
+            // Compensate only for missing reach. Adding the full staging
+            // displacement to a tip already in range can drive it through
+            // the end of the corridor, falsely rejecting legitimate entry.
+            let remaining_reach_m = (target_entry_depth - pre_raw_local_y).max(0.0);
+            let taper = smootherstep01((remaining_reach_m / target_entry_depth).clamp(0.0, 1.0));
             let effective_setback_m =
-                geom_setback_m * setback_rise * capture_hemi_w * radial_capture_w * reach_gate;
+                (geom_setback_m * setback_rise * capture_hemi_w * radial_capture_w * reach_gate * taper)
+                    .min(remaining_reach_m);
             let pre_eff_local_y = pre_raw_local_y + effective_setback_m;
             let pre_entry_r = (corridor.entry_radius_m * corridor_parent_scale).max(1e-4);
             let pre_funnel_m = funnel_cfg
@@ -11973,6 +11979,8 @@ impl SceneRunner {
                 probe_length_m,
                 max_safe_dilation_m: max_safe_dilation_override,
             });
+            let mut observed_state = *hyst_state;
+            let mut has_observation = true;
             let mut taper_out = solve_corridor_contact_tapered(
                 &solve_input,
                 &ext_opts,
@@ -11980,40 +11988,41 @@ impl SceneRunner {
                 funnel_cfg.as_ref(),
                 Some(hyst_state),
             );
-            // Cross-height truthful contact telemetry: when the open-loop `.bclip` is radially
-            // offset from a taller/shorter partner's orifice, verify whether the actual solved
-            // post-IK probe (`world.bones_for`, combined with open-loop axial depth `open_loc.y`)
-            // physically achieved `entry_contact`, updating ONLY telemetry & rim dilation (never
-            // `kinematics_target` or `hyst_state`).
-            if (has_open_loop_base_bclip || effective_setback_m > 1e-4)
+            // Check the post-IK tip in all three axes. Mixing the measured
+            // transverse position with authored depth can invent contact or
+            // hide a successful reach. Keep the withdrawal gate and leave the
+            // open-loop target and hysteresis independent of this observation.
+            if (has_open_loop_base_bclip || geom_setback_m > 1e-4)
+                // Cooperative target rotation may move the entry plane past
+                // the probe after the initial approach depth was computed.
+                && (pre_eff_local_y >= 0.0 || taper_out.base.base.telemetry.entry_contact)
                 && !corridor_garment_blocked
-                && !taper_out.base.base.telemetry.entry_contact
             {
-                let live_pos =
-                    lookup_actor_bone_world_pos(world, src_actor, probe_bone_name)
-                        + src_pelvis_delta;
-                let live_rot = lookup_actor_bone_world_rot(world, src_actor, probe_bone_name);
-                let src_rot_q = Quat::from_array(source_rot_local);
-                let src_rot_norm = if src_rot_q.is_finite() && src_rot_q.length_squared() > 1e-6 {
-                    src_rot_q.normalize()
-                } else {
-                    Quat::IDENTITY
-                };
-                let live_tip = live_pos
-                    + live_rot * Vec3::from_array(source_offset_local)
-                    + probe_pred_delta;
-                let c_inv = corridor_rot.inverse();
-                let open_loc = c_inv * (solve_probe_tip_pos - corridor_pos);
-                let live_loc = c_inv * (live_tip - corridor_pos);
-                if open_loc.is_finite() && live_loc.is_finite() {
-                    let hybrid_tip =
-                        corridor_pos + corridor_rot * Vec3::new(live_loc.x, open_loc.y, live_loc.z);
-                    let live_base_rot = (live_rot * src_rot_norm).normalize();
+                // TransformPod::rotation_quat substitutes identity for invalid
+                // data. Validate raw rotations before using them as evidence.
+                let measured = world.bones_for(src_actor).iter()
+                    .find(|(id, _)| *id == source_bone_id)
+                    .and_then(|(_, tf)| {
+                        let q = Quat::from_array(tf.rotation);
+                        let src = Quat::from_array(source_rot_local);
+                        let valid = |r: Quat| {
+                            let n = r.length_squared();
+                            n.is_finite() && n > 1e-6
+                        };
+                        if !valid(q) || !valid(src) {
+                            return None;
+                        }
+                        let pos = tf.position_vec3();
+                        let rot = q.normalize();
+                        let tip = pos + rot * Vec3::from_array(source_offset_local);
+                        tip.is_finite().then_some((pos, tip, rot * src.normalize()))
+                    });
+                if let Some((live_pos, live_tip, live_base_rot)) = measured {
                     let live_axis = probe_axis_world
                         .map(|_| (live_base_rot * Vec3::Y).normalize_or(Vec3::Y));
                     let actual_input = CorridorSolveInput {
                         probe_base_world: TransformPod::from_glam(live_pos, live_base_rot),
-                        probe_tip_world: hybrid_tip,
+                        probe_tip_world: live_tip,
                         ..solve_input.clone()
                     };
                     let actual_opts = CorridorExtendedOptions {
@@ -12025,12 +12034,14 @@ impl SceneRunner {
                         &actual_opts,
                         taper_spec.as_ref(),
                         funnel_cfg.as_ref(),
-                        None,
+                        Some(&mut observed_state),
                     );
-                    if actual_out.base.base.telemetry.entry_contact {
-                        taper_out.base.base.telemetry = actual_out.base.base.telemetry;
-                        taper_out.rim_radius_at_entry_m = actual_out.rim_radius_at_entry_m;
-                    }
+                    // A measured miss must also veto a positive authored pose.
+                    taper_out.base.base.telemetry = actual_out.base.base.telemetry;
+                    taper_out.rim_radius_at_entry_m = actual_out.rim_radius_at_entry_m;
+                } else {
+                    has_observation = false;
+                    taper_out.base.base.telemetry = Default::default();
                 }
             }
             if corridor_garment_blocked {
@@ -12315,7 +12326,6 @@ impl SceneRunner {
                 }
             }
 
-            next_pair_telemetry.insert(pair_corridor_key.clone(), out.telemetry.clone());
             let telemetry_key = if !next_telemetry.contains_key(dst_name) {
                 dst_name.to_string()
             } else {
@@ -12326,26 +12336,31 @@ impl SceneRunner {
                     format!("{}->{}:{dst_name}", anchor.source_role, anchor.target_role)
                 }
             };
-            next_telemetry.insert(telemetry_key.clone(), out.telemetry.clone());
-            next_owners.insert(telemetry_key, (src_h, dst_h, region, dst_bone_id));
-            if let (Some(selected), Some(model)) = (
-                corridor_selected_targets.get_mut(&anchor_idx),
-                probe_socket.and_then(|s| s.prop_model.as_deref()),
-            ) {
-                selected.solved = Some(SolvedPropContact {
-                    sample: backlot_bridge::pose_capture::SolverContact {
-                        tick: world.tick,
-                        depth_m: out.telemetry.depth_m,
-                        radial_offset_m: out.telemetry.radial_offset_m,
-                        entry_contact: out.telemetry.entry_contact,
-                    },
-                    source: src_h,
-                    target: dst_h,
-                    prop_hash: hash_canonical_str(model),
-                    target_bone: dst_bone_id,
-                });
+            if has_observation {
+                next_pair_telemetry.insert(pair_corridor_key.clone(), out.telemetry.clone());
+                next_telemetry.insert(telemetry_key.clone(), out.telemetry.clone());
+                next_owners.insert(telemetry_key, (src_h, dst_h, region, dst_bone_id));
+                if let (Some(selected), Some(model)) = (
+                    corridor_selected_targets.get_mut(&anchor_idx),
+                    probe_socket.and_then(|s| s.prop_model.as_deref()),
+                ) {
+                    selected.solved = Some(SolvedPropContact {
+                        sample: backlot_bridge::pose_capture::SolverContact {
+                            tick: world.tick,
+                            depth_m: out.telemetry.depth_m,
+                            radial_offset_m: out.telemetry.radial_offset_m,
+                            entry_contact: out.telemetry.entry_contact,
+                        },
+                        source: src_h,
+                        target: dst_h,
+                        prop_hash: hash_canonical_str(model),
+                        target_bone: dst_bone_id,
+                    });
+                }
+                prev_corridor_depths.insert(pair_corridor_key, out.telemetry.depth_m);
+            } else {
+                prev_corridor_depths.remove(&pair_corridor_key);
             }
-            prev_corridor_depths.insert(pair_corridor_key, out.telemetry.depth_m);
 
             if allow_pelvis_split
                 && raw_probe_yield > 1e-4
@@ -19140,6 +19155,7 @@ looping = true
         let mut world = WorldSnapshot::with_capacity(2, 64, 1, 1);
 
         let mut live_tip = mouth_center + Vec3::new(0.05, -0.105, -0.04);
+        let observed_rotation = std::cell::Cell::new(Some(Quat::IDENTITY.to_array()));
         let mut step_raw = |tick: u64, raw_depth_m: f32, rad_off: Vec3, cur_live_tip: &mut Vec3| {
             let raw_tip = mouth_center + Vec3::new(rad_off.x, raw_depth_m, rad_off.z);
             let mut post_ib = base_init_bones.clone();
@@ -19149,7 +19165,13 @@ looping = true
                     *tf = TransformPod::from_glam(shoulder_pos, Quat::IDENTITY);
                 } else if *id == SKEL_R_HAND {
                     *tf = TransformPod::from_glam(*cur_live_tip - tip_off, Quat::IDENTITY);
+                    if let Some(rotation) = observed_rotation.get() {
+                        tf.rotation = rotation;
+                    }
                 }
+            }
+            if observed_rotation.get().is_none() {
+                post_ib.retain(|(id, _)| *id != SKEL_R_HAND);
             }
             for (id, tf) in &mut pre_ib {
                 if *id == SKEL_R_UPPER_ARM {
@@ -19188,9 +19210,13 @@ looping = true
                 Some((tw, pw)) if pw > 1e-4 => raw_tip.lerp(tw, pw.clamp(0.0, 1.0)),
                 _ => raw_tip,
             };
-            let entry_contact = runner
-                .corridor_telemetry(sid, "mouth_entry")
-                .is_some_and(|t| t.entry_contact);
+            let sample = runner.corridor_telemetry(sid, "mouth_entry");
+            let pair = runner.corridor_telemetry_for_pair(sid, h_init, h_recv, "mouth_entry");
+            assert_eq!(sample, pair);
+            if (14..=17).contains(&tick) {
+                assert!(sample.is_none(), "invalid sample at tick {tick}");
+            }
+            let entry_contact = sample.is_some_and(|t| t.entry_contact);
             (eff, entry_contact)
         };
 
@@ -19215,8 +19241,36 @@ looping = true
             "expected positive mouth entry depth in [5, 45] mm, got {depth_mm:.2} mm"
         );
 
-        // 2. Withdrawn at `-0.26 m`: zero latch and zero effector pull.
-        let (w_eff, w_contact) = step_raw(11, -0.26, Vec3::ZERO, &mut live_tip);
+        // An authored tip already inside the corridor needs no extra reach,
+        // even at the same wide separation. A centered live hand held short
+        // must not inherit positive depth from the open-loop tip.
+        live_tip = mouth_center - 0.04 * Vec3::Y;
+        let (inside, premature) =
+            step_raw(11, 0.035, Vec3::new(0.05, 0.0, -0.04), &mut live_tip);
+        assert!(!premature);
+        let (tip, _) = inside.expect("in-range effector");
+        assert!(((tip.y - mouth_center.y) - 0.035).abs() < 0.001, "{tip:?}");
+        let (_, aligned) = step_raw(12, 0.035, Vec3::new(0.05, 0.0, -0.04), &mut live_tip);
+        assert!(aligned);
+
+        // A centered authored tip already passes the open-loop test.
+        // A short, invalid or missing measured tip must still veto contact.
+        live_tip = mouth_center - 0.04 * Vec3::Y;
+        assert!(!step_raw(13, 0.035, Vec3::ZERO, &mut live_tip).1);
+        for (tick, rotation) in [
+            (14, Some([0.0; 4])),
+            (15, Some([f32::NAN; 4])),
+            (16, Some([f32::MAX; 4])),
+            (17, None),
+        ] {
+            observed_rotation.set(rotation);
+            live_tip = mouth_center + 0.035 * Vec3::Y;
+            assert!(!step_raw(tick, 0.035, Vec3::ZERO, &mut live_tip).1, "tick {tick}");
+        }
+        observed_rotation.set(Some(Quat::IDENTITY.to_array()));
+
+        // Withdrawn at `-0.26 m`: zero latch and zero effector pull.
+        let (w_eff, w_contact) = step_raw(18, -0.26, Vec3::ZERO, &mut live_tip);
         assert!(!w_contact, "withdrawn probe must not report entry_contact");
         assert!(
             !w_eff.is_some_and(|(_, p)| p > 1e-4),
