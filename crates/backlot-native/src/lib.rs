@@ -6638,6 +6638,85 @@ impl Win32Rage9Ops {
         }
     }
 
+    fn start_surface_ray(&self, origin: [f32; 3], end: [f32; 3], ignore_ent: i32) -> Option<i32> {
+        use crate::scripthook_rdr2::{arg_f32, arg_i32};
+
+        self.call_native_readonly(
+            rdr2_natives::START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE,
+            &[
+                arg_f32(origin[0]),
+                arg_f32(origin[1]),
+                arg_f32(origin[2]),
+                arg_f32(end[0]),
+                arg_f32(end[1]),
+                arg_f32(end[2]),
+                arg_i32(WorldProbeMask::GROUND_DEFAULT.bits() as i32),
+                arg_i32(ignore_ent),
+                arg_i32(7),
+            ],
+        )
+        .map(|r| r[0] as i32)
+    }
+
+    fn finish_surface_ray(
+        &self,
+        sh_handle: i32,
+        origin: [f32; 3],
+        fallback_normal: Option<[f32; 3]>,
+    ) -> Option<SurfaceHit> {
+        use crate::scripthook_rdr2::arg_i32;
+
+        // Rig evidence requires complete outputs, including an explicit
+        // world hit (entity 0). Preserve the general raycast defaults.
+        let strict = fallback_normal.is_none();
+        let initial = if strict { f32::NAN } else { 0.0 };
+        let mut hit_slot: u64 = 0;
+        let mut end_coords = ScrVector3::from_array([initial; 3]);
+        let mut surface_normal = ScrVector3::from_array([initial; 3]);
+        let mut entity_hit_slot: u64 = if strict { u64::MAX } else { 0 };
+        let ret = self.call_native_readonly(
+            rdr2_natives::GET_SHAPE_TEST_RESULT,
+            &[
+                arg_i32(sh_handle),
+                (&raw mut hit_slot) as usize as u64,
+                (&raw mut end_coords) as usize as u64,
+                (&raw mut surface_normal) as usize as u64,
+                (&raw mut entity_hit_slot) as usize as u64,
+            ],
+        )?;
+        // RAGE `GET_SHAPE_TEST_RESULT` returns status `2` (`SHAPETEST_STATUS_RESULTS_READY`).
+        let status = ret[0] as i32;
+        let hit = hit_slot as i32;
+        if status != 2 || hit == 0 || (strict && (hit != 1 || (entity_hit_slot as i32) < 0)) {
+            return None;
+        }
+        let hit_pos = [end_coords.x, end_coords.y, end_coords.z];
+        let raw_n = [surface_normal.x, surface_normal.y, surface_normal.z];
+        if !hit_pos.iter().all(|v| v.is_finite()) || !raw_n.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let n_len = (raw_n[0] * raw_n[0] + raw_n[1] * raw_n[1] + raw_n[2] * raw_n[2]).sqrt();
+        let normal = if n_len.is_finite() && n_len > 1e-5 {
+            [raw_n[0] / n_len, raw_n[1] / n_len, raw_n[2] / n_len]
+        } else {
+            fallback_normal?
+        };
+        let dx = hit_pos[0] - origin[0];
+        let dy = hit_pos[1] - origin[1];
+        let dz = hit_pos[2] - origin[2];
+        let hit_dist = (dx * dx + dy * dy + dz * dz).sqrt();
+        if !hit_dist.is_finite() {
+            return None;
+        }
+        let entity_hit = entity_hit_slot as i32;
+        Some(SurfaceHit {
+            position: hit_pos,
+            normal,
+            distance: hit_dist,
+            hit_entity: (entity_hit != 0).then(|| EntityHandle::new(entity_hit as u32, 1)),
+        })
+    }
+
     fn push_cstr_ptr(&mut self, s: &str) -> u64 {
         self.string_arena.push_cstr(s) as usize as u64
     }
@@ -8249,6 +8328,9 @@ impl Rage9NativeOps for Win32Rage9Ops {
                         }
                     }
                 }
+            }
+            if live_bones.is_none() {
+                flags.insert(ActorStateFlags::BONES_REFERENCE_FALLBACK);
             }
             let (bones, skel_metrics) = match (&cached_skel, live_bones) {
                 (Some(cached), Some(lb)) => {
@@ -11195,9 +11277,6 @@ impl Rage9NativeOps for Win32Rage9Ops {
         if self.mode == LiveBackendMode::StubFallback {
             return self.inner.raycast_surface(origin, dir, max_dist, ignore);
         }
-        use crate::rdr2_natives;
-        use crate::scripthook_rdr2::{arg_f32, arg_i32};
-
         let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
         if !len.is_finite() || len <= 1e-6 {
             return None;
@@ -11210,73 +11289,11 @@ impl Rage9NativeOps for Win32Rage9Ops {
             origin[2] + d[2] * dist,
         ];
         let ignore_ent = ignore.first().copied().map(Self::resolve_entity_id).unwrap_or(0);
-
-        let sh_handle = self
-            .call_native_readonly(
-                rdr2_natives::START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE,
-                &[
-                    arg_f32(origin[0]),
-                    arg_f32(origin[1]),
-                    arg_f32(origin[2]),
-                    arg_f32(end[0]),
-                    arg_f32(end[1]),
-                    arg_f32(end[2]),
-                    arg_i32(WorldProbeMask::GROUND_DEFAULT.bits() as i32),
-                    arg_i32(ignore_ent),
-                    arg_i32(7),
-                ],
-            )
-            .map(|r| r[0] as i32)
-            .unwrap_or(0);
-        if sh_handle == 0 {
+        let handle = self.start_surface_ray(origin, end, ignore_ent)?;
+        if handle == 0 {
             return None;
         }
-
-        let mut hit_slot: u64 = 0;
-        let mut end_coords = ScrVector3::default();
-        let mut surface_normal = ScrVector3::default();
-        let mut entity_hit_slot: u64 = 0;
-        let ret = self.call_native_readonly(
-            rdr2_natives::GET_SHAPE_TEST_RESULT,
-            &[
-                arg_i32(sh_handle),
-                (&raw mut hit_slot) as usize as u64,
-                (&raw mut end_coords) as usize as u64,
-                (&raw mut surface_normal) as usize as u64,
-                (&raw mut entity_hit_slot) as usize as u64,
-            ],
-        )?;
-        // RAGE `GET_SHAPE_TEST_RESULT` returns status `2` (`SHAPETEST_STATUS_RESULTS_READY`).
-        let status = ret[0] as i32;
-        let hit = hit_slot as i32;
-        if status != 2 || hit == 0 {
-            return None;
-        }
-        let hit_pos = [end_coords.x, end_coords.y, end_coords.z];
-        let raw_n = [surface_normal.x, surface_normal.y, surface_normal.z];
-        if !hit_pos.iter().all(|v| v.is_finite()) || !raw_n.iter().all(|v| v.is_finite()) {
-            return None;
-        }
-        let n_len = (raw_n[0] * raw_n[0] + raw_n[1] * raw_n[1] + raw_n[2] * raw_n[2]).sqrt();
-        let normal = if n_len.is_finite() && n_len > 1e-5 {
-            [raw_n[0] / n_len, raw_n[1] / n_len, raw_n[2] / n_len]
-        } else {
-            [0.0, 0.0, 1.0]
-        };
-        let dx = hit_pos[0] - origin[0];
-        let dy = hit_pos[1] - origin[1];
-        let dz = hit_pos[2] - origin[2];
-        let hit_dist = (dx * dx + dy * dy + dz * dz).sqrt();
-        if !hit_dist.is_finite() {
-            return None;
-        }
-        let entity_hit = entity_hit_slot as i32;
-        Some(SurfaceHit {
-            position: hit_pos,
-            normal,
-            distance: hit_dist,
-            hit_entity: (entity_hit != 0).then(|| EntityHandle::new(entity_hit as u32, 1)),
-        })
+        self.finish_surface_ray(handle, origin, Some([0.0, 0.0, 1.0]))
     }
 
     fn observe_capture_pose(&self, query: &PoseQuery) -> Option<ObservedPose> {

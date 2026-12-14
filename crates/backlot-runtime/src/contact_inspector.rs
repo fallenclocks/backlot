@@ -33,6 +33,15 @@ impl Default for Inspector {
     }
 }
 
+fn hand_observation(snapshot: &WorldSnapshot, actor: EntityHandle, bone: u16) -> Option<Observation> {
+    let owner = snapshot.actors.iter().find(|a| a.handle == actor)?;
+    if owner.flags.contains(ActorStateFlags::BONES_REFERENCE_FALLBACK) {
+        return None;
+    }
+    let (_, frame) = snapshot.bones_for(owner).iter().find(|(id, _)| *id == bone)?;
+    Some(Observation { actor, tick: snapshot.tick, frame: *frame })
+}
+
 impl<B: GameBridge> RuntimeHost<B> {
     pub(super) fn record_preview_contacts(&mut self, tick: u64) {
         let Some(id) = self.preview_instance() else {
@@ -50,16 +59,7 @@ impl<B: GameBridge> RuntimeHost<B> {
             let bone = if left { SKEL_L_HAND } else { SKEL_R_HAND };
             inactive[i] = self.runner.arm_requested(id, actor, tick, left) == Some(false);
             let arm = self.runner.arm_diagnostic(id, actor, tick, left)?;
-            let obs = snapshot
-                .actors
-                .iter()
-                .find(|a| a.handle == actor)
-                .and_then(|a| snapshot.bones_for(a).iter().find(|(b, _)| *b == bone))
-                .map(|(_, frame)| Observation {
-                    actor,
-                    tick: snapshot.tick,
-                    frame: *frame,
-                });
+            let obs = hand_observation(snapshot, actor, bone);
             let m = Goal {
                 actor,
                 tick,
@@ -246,6 +246,23 @@ mod tests {
             hands: [Some((a, m)), None, None, None],
         }
     }
+    #[test]
+    fn hand_observation_excludes_reference_fallback_and_recovers_on_live_sample() {
+        let mut bridge = backlot_bridge::MockBridge::default();
+        let actor = bridge.spawn_actor(1, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+        let mut snapshot = WorldSnapshot::with_capacity(1, 64, 0, 0);
+        bridge.capture_snapshot(7, &mut snapshot);
+        let hand = hand_observation(&snapshot, actor, SKEL_R_HAND).unwrap();
+        assert_eq!(hand.actor, actor);
+        assert_eq!(hand.tick, 7);
+        snapshot.actors[0].flags.insert(ActorStateFlags::BONES_REFERENCE_FALLBACK);
+        assert!(hand_observation(&snapshot, actor, SKEL_R_HAND).is_none());
+        snapshot.actors[0].flags.remove(ActorStateFlags::BONES_REFERENCE_FALLBACK);
+        snapshot.actors[0].flags.insert(ActorStateFlags::BONES_LIVE_WORLD_SPACE);
+        let live = hand_observation(&snapshot, actor, SKEL_R_HAND).unwrap();
+        assert_eq!(live.frame, hand.frame);
+    }
+
     #[test]
     fn recording_is_bounded_and_navigation_never_changes_input() {
         let mut i = Inspector::default();

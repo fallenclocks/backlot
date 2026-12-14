@@ -1,0 +1,427 @@
+{
+  "date_local": "2026-12-13",
+  "game": "RDR2 Story Mode",
+  "build": "1.0.1491.50",
+  "profile": "dev-fast",
+  "core_revision": "25c96c6183cfdbc4f8d7337cb8c03c54ff9bb521",
+  "batched_collector_revision": "dcc092878ca0d11d4fcf5431cebe54310e250bc0",
+  "batched_cli_sha256": "2e48f4c0567c9c6f9d26d58e32c4a566fa9fe99dee8a2d38b8958a799509bc34",
+  "core_sha256": "04148fe6eebf43269bd8aecc383d4fb6073e3bdc62edc8fc2a792a46d8d7f32d",
+  "single_player_safe": true,
+  "smoke_checks_passed": 5,
+  "calibration": {
+    "model_name": "p_bottlemedicine01x",
+    "model_hash": 2375735792,
+    "min_local": [
+      -0.033704,
+      -0.031851,
+      0.0
+    ],
+    "max_local": [
+      0.033704,
+      0.033953,
+      0.216901
+    ],
+    "half_extents": [
+      0.033704,
+      0.032902002,
+      0.1084505
+    ],
+    "pivot_offset_local": [
+      0.0,
+      0.0010509994,
+      0.1084505
+    ],
+    "principal_axis_local": [
+      0.0,
+      0.0,
+      1.0
+    ],
+    "radius_m": 0.033303,
+    "length_m": 0.216901,
+    "default_grasp": "cylinder_wrap"
+  },
+  "fixture": {
+    "fixed_boxes": 1,
+    "model_hash": 78404028,
+    "unresolved_general_survey_handles": 4
+  },
+  "runs": [
+    {
+      "run": "run01",
+      "sha256": "2d57c5cd7baa0639d4be07f5f68274075b07be4602f6ef51a01d5e180cc7c3e5",
+      "batched": false,
+      "first_tick": 7629,
+      "last_tick": 8048,
+      "max_ticks": 420,
+      "samples": 418,
+      "first_sequence": 1,
+      "missing_sequences": [
+        177,
+        273
+      ],
+      "failed": 0,
+      "stale": 0,
+      "measured_rig_samples": 418,
+      "wrist_clamps": 109,
+      "solver_entry_contact": 418,
+      "axial_depth_mm": {
+        "min": 7.07962,
+        "mean": 17.084767,
+        "max": 28.18484
+      },
+      "terrain_error_mm": {
+        "min": 5.578308,
+        "mean": 6.083673,
+        "max": 6.570129
+      },
+      "tip_error_mm": {
+        "min": 1.840682,
+        "mean": 7.850912,
+        "max": 15.207689
+      },
+      "peak_tick": 7991,
+      "grip_error_mm": {
+        "min": 2.252522,
+        "mean": 2.303281,
+        "max": 2.361519
+      },
+      "min_fixed_box_clearance_mm": 949.16481,
+      "strict_exit": 1,
+      "strict_ok": false,
+      "strict_error": "incomplete window (Some(Limit), 418 attempts, 0 failed, 0 stale, 2 dropped, 2 gaps)"
+    },
+    {
+      "run": "run02",
+      "sha256": "56b90fca599d8a349e6f8f89dbb2ba54ca1fb17ad470d972bb59a926a84429ee",
+      "batched": false,
+      "first_tick": 8808,
+      "last_tick": 9127,
+      "max_ticks": 320,
+      "samples": 319,
+      "first_sequence": 1,
+      "missing_sequences": [
+        9
+      ],
+      "failed": 0,
+      "stale": 0,
+      "measured_rig_samples": 319,
+      "wrist_clamps": 19,
+      "solver_entry_contact": 319,
+      "axial_depth_mm": {
+        "min": 1.881601,
+        "mean": 17.311135,
+        "max": 28.413592
+      },
+      "terrain_error_mm": {
+        "min": 5.593567,
+        "mean": 6.086368,
+        "max": 6.570129
+      },
+      "tip_error_mm": {
+        "min": 2.512454,
+        "mean": 8.057775,
+        "max": 15.270849
+      },
+      "peak_tick": 8909,
+      "grip_error_mm": {
+        "min": 2.25951,
+        "mean": 2.302942,
+        "max": 2.346643
+      },
+      "min_fixed_box_clearance_mm": 998.7984,
+      "strict_exit": 1,
+      "strict_ok": false,
+      "strict_error": "incomplete window (Some(Limit), 319 attempts, 0 failed, 0 stale, 1 dropped, 1 gaps)"
+    },
+    {
+      "run": "run03",
+      "sha256": "b72da2b08402d7abc4a63062c2077657cb6f8e4b19c5d81e8daed48e4343e3e3",
+      "batched": false,
+      "first_tick": 9256,
+      "last_tick": 9405,
+      "max_ticks": 150,
+      "samples": 149,
+      "first_sequence": 1,
+      "missing_sequences": [
+        107
+      ],
+      "failed": 0,
+      "stale": 0,
+      "measured_rig_samples": 149,
+      "wrist_clamps": 0,
+      "solver_entry_contact": 149,
+      "axial_depth_mm": {
+        "min": 10.033615,
+        "mean": 19.246154,
+        "max": 27.339421
+      },
+      "terrain_error_mm": {
+        "min": 5.646973,
+        "mean": 6.082053,
+        "max": 6.509094
+      },
+      "tip_error_mm": {
+        "min": 4.262236,
+        "mean": 7.459678,
+        "max": 14.736943
+      },
+      "peak_tick": 9256,
+      "grip_error_mm": {
+        "min": 2.264773,
+        "mean": 2.304794,
+        "max": 2.337952
+      },
+      "min_fixed_box_clearance_mm": 1012.76783,
+      "strict_exit": 1,
+      "strict_ok": false,
+      "strict_error": "incomplete window (Some(Limit), 149 attempts, 0 failed, 0 stale, 1 dropped, 1 gaps)"
+    },
+    {
+      "run": "run04",
+      "sha256": "7fe7709aef218f40b48fb913bce0de2a0b24cbb29da63c6599c10e08117b568b",
+      "batched": false,
+      "first_tick": 10690,
+      "last_tick": 10809,
+      "max_ticks": 120,
+      "samples": 120,
+      "first_sequence": 1,
+      "missing_sequences": [],
+      "failed": 0,
+      "stale": 0,
+      "measured_rig_samples": 120,
+      "wrist_clamps": 20,
+      "solver_entry_contact": 120,
+      "axial_depth_mm": {
+        "min": 11.881583,
+        "mean": 20.853777,
+        "max": 29.781993
+      },
+      "terrain_error_mm": {
+        "min": 5.601196,
+        "mean": 6.083501,
+        "max": 6.570129
+      },
+      "tip_error_mm": {
+        "min": 5.766753,
+        "mean": 8.145135,
+        "max": 13.533172
+      },
+      "peak_tick": 10742,
+      "grip_error_mm": {
+        "min": 2.258321,
+        "mean": 2.302825,
+        "max": 2.332183
+      },
+      "min_fixed_box_clearance_mm": 1014.77619,
+      "strict_exit": 1,
+      "strict_ok": false,
+      "strict_error": "window must begin before contact and continue through release"
+    },
+    {
+      "run": "run05",
+      "sha256": "9db6ca51cb7080caf2a3e29ba6f1be7394f4bc53cffca99c8c1a8a9f36101016",
+      "batched": true,
+      "first_tick": 19755,
+      "last_tick": 20174,
+      "max_ticks": 420,
+      "samples": 420,
+      "first_sequence": 1,
+      "missing_sequences": [],
+      "failed": 0,
+      "stale": 0,
+      "measured_rig_samples": 420,
+      "wrist_clamps": 229,
+      "solver_entry_contact": 420,
+      "axial_depth_mm": {
+        "min": 7.492903,
+        "mean": 16.553882,
+        "max": 25.54712
+      },
+      "terrain_error_mm": {
+        "min": 5.616455,
+        "mean": 6.074219,
+        "max": 6.570129
+      },
+      "tip_error_mm": {
+        "min": 2.897881,
+        "mean": 7.715135,
+        "max": 14.519972
+      },
+      "peak_tick": 20132,
+      "grip_error_mm": {
+        "min": 2.250666,
+        "mean": 2.303647,
+        "max": 2.357859
+      },
+      "min_fixed_box_clearance_mm": 967.88725,
+      "strict_exit": 1,
+      "strict_ok": false,
+      "strict_error": "window must begin before contact and continue through release"
+    },
+    {
+      "run": "run06",
+      "sha256": "81c8975c963af64f0fbde8d1d73200844e1ff224d7541c8e57951a19742968bb",
+      "batched": true,
+      "first_tick": 20348,
+      "last_tick": 20667,
+      "max_ticks": 320,
+      "samples": 320,
+      "first_sequence": 1,
+      "missing_sequences": [],
+      "failed": 0,
+      "stale": 0,
+      "measured_rig_samples": 320,
+      "wrist_clamps": 79,
+      "solver_entry_contact": 320,
+      "axial_depth_mm": {
+        "min": 6.54003,
+        "mean": 18.786714,
+        "max": 27.996549
+      },
+      "terrain_error_mm": {
+        "min": 5.639343,
+        "mean": 6.081181,
+        "max": 6.547241
+      },
+      "tip_error_mm": {
+        "min": 2.450906,
+        "mean": 21.932434,
+        "max": 80.004051
+      },
+      "peak_tick": 20649,
+      "grip_error_mm": {
+        "min": 2.262463,
+        "mean": 2.303848,
+        "max": 2.340245
+      },
+      "min_fixed_box_clearance_mm": 948.59339,
+      "strict_exit": 1,
+      "strict_ok": false,
+      "strict_error": "window must begin before contact and continue through release"
+    },
+    {
+      "run": "run07",
+      "sha256": "10fa345884c1f34c63aa7c80750b07cb0bea2f29319271a6ce1af4afb9ab6de2",
+      "batched": true,
+      "first_tick": 20795,
+      "last_tick": 20944,
+      "max_ticks": 150,
+      "samples": 150,
+      "first_sequence": 1,
+      "missing_sequences": [],
+      "failed": 0,
+      "stale": 0,
+      "measured_rig_samples": 150,
+      "wrist_clamps": 12,
+      "solver_entry_contact": 150,
+      "axial_depth_mm": {
+        "min": 8.103169,
+        "mean": 20.346264,
+        "max": 28.266809
+      },
+      "terrain_error_mm": {
+        "min": 5.654602,
+        "mean": 6.088053,
+        "max": 6.554871
+      },
+      "tip_error_mm": {
+        "min": 2.595395,
+        "mean": 7.909442,
+        "max": 13.816392
+      },
+      "peak_tick": 20940,
+      "grip_error_mm": {
+        "min": 2.249653,
+        "mean": 2.3036,
+        "max": 2.355392
+      },
+      "min_fixed_box_clearance_mm": 1023.18313,
+      "strict_exit": 1,
+      "strict_ok": false,
+      "strict_error": "window must begin before contact and continue through release"
+    }
+  ],
+  "separate_wrist_observations": [
+    {
+      "view": "side",
+      "samples": 48,
+      "twist_magnitude_deg": {
+        "min": 143.237122,
+        "mean": 145.588711,
+        "max": 151.875175
+      },
+      "at_155_deg": 0
+    },
+    {
+      "view": "front",
+      "samples": 48,
+      "twist_magnitude_deg": {
+        "min": 124.697442,
+        "mean": 141.127962,
+        "max": 151.973473
+      },
+      "at_155_deg": 0
+    },
+    {
+      "view": "extra",
+      "samples": 68,
+      "twist_magnitude_deg": {
+        "min": 143.467593,
+        "mean": 148.061024,
+        "max": 155.000044
+      },
+      "at_155_deg": 2
+    }
+  ],
+  "cancel_stable_sequence": 16,
+  "teardown": {
+    "active": 0,
+    "leases": [],
+    "corridors": [],
+    "cams": [
+      0,
+      0
+    ],
+    "prop_exists": 0
+  },
+  "scene_trace": [
+    {
+      "tick": 7560,
+      "op": "PROP_ATTACH",
+      "ok": true
+    },
+    {
+      "tick": 7560,
+      "op": "PROP_REATTACH",
+      "ok": true
+    },
+    {
+      "tick": 23674,
+      "op": "PROP_DETACH",
+      "ok": true
+    },
+    {
+      "tick": 23674,
+      "op": "AI_RELEASE",
+      "ok": true
+    }
+  ],
+  "geometry_only": [
+    "run01-report.json: Err(\"samples[176] requires consecutive ticks\")",
+    "run02-report.json: Err(\"samples[8] requires consecutive ticks\")",
+    "run03-report.json: Err(\"samples[106] requires consecutive ticks\")",
+    "run04-report.json: Ok(())",
+    "run05-report.json: Ok(())",
+    "run06-report.json: Ok(())",
+    "run07-report.json: Ok(())",
+    "overlap.json: Err(\"samples[0] touches or overlaps obstacle 118822\")",
+    "drop.json: Err(\"samples[75] requires consecutive ticks\")",
+    "stale.json: Err(\"samples[74] requires complete coverage and matching pose_tick, obstacle_scan_tick and tick\")"
+  ],
+  "post_workspace_replay": {
+    "cli_sha256": "9ad459cf66e0a62594c5f978857d40cea4cb126eeca397b4b2c81e764863331e",
+    "identical_rejections": 7,
+    "report_hashes_unchanged": true
+  }
+}

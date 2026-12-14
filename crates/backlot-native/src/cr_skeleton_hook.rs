@@ -470,6 +470,16 @@ pub(crate) fn live_identity(
     }
 }
 
+/// A missing rotation cannot be measured as identity. Keep the transform
+/// accessor's degeneracy cutoff, and reject overflow before normalization.
+#[cfg(any(target_os = "windows", test))]
+#[inline]
+fn sampled_object_rotation(raw: [f32; 4]) -> Option<glam::Quat> {
+    let q = glam::Quat::from_array(raw);
+    let norm_sq = q.length_squared();
+    (norm_sq.is_finite() && norm_sq > 1e-12).then(|| q.normalize())
+}
+
 /// Fast per-tick sampler reading ONLY the requested `(canonical_bone_id, live_bone_index, live_rest_obj_rot)`
 /// tuples from a live entity's `crSkeleton` `m_ObjectTransforms` + `m_ParentMatrix` (< 2 us per ped)
 /// so `WorldSnapshot` reflects real live RAGE skeletons for IK, alignment, and anti-clipping.
@@ -1452,8 +1462,11 @@ mod win32 {
                     let wy = pm.right[1] * ox + pm.forward[1] * oy + pm.up[1] * oz + pm.pos[1];
                     let wz = pm.right[2] * ox + pm.forward[2] * oy + pm.up[2] * oz + pm.pos[2];
                     if wx.is_finite() && wy.is_finite() && wz.is_finite() {
+                        let Some(rotation) = super::sampled_object_rotation(tf.rotation) else {
+                            continue;
+                        };
                         let wq = super::live_object_rot_to_canonical_world_rot(
-                            tf.rotation_quat(),
+                            rotation,
                             live_rest_obj_arr,
                             canon_root_q,
                         );
@@ -2730,6 +2743,16 @@ mod win32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sampled_object_rotation_skips_invalid_bones_without_inventing_identity() {
+        for raw in [[0.0; 4], [1e-8; 4], [f32::NAN; 4], [f32::INFINITY; 4], [f32::MAX; 4]] {
+            assert!(sampled_object_rotation(raw).is_none());
+        }
+        assert_eq!(sampled_object_rotation([0., 0., 0., 1.]), Some(glam::Quat::IDENTITY));
+        let q = glam::Quat::from_rotation_x(0.7);
+        assert!(sampled_object_rotation((q * 2.0).to_array()).unwrap().abs_diff_eq(q, 1e-6));
+    }
 
     #[test]
     fn composite_parent_index_resolves_multi_sub_skeleton_offsets_and_attachments() {
