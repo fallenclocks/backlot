@@ -13,6 +13,16 @@ $options = @("--skeleton", ".cache/body/rig.nif", "--body-shape", "3BA", "--hand
 python -B tools/blender/skyrim_parts.py @files @options
 ```
 
+To repeat the checked selection, save
+[private local settings](skyrim-body.md#save-and-replay-local-settings) and
+replay into a new directory. All three shapes use the saved body scale and
+skeleton. Replay verifies all three mesh hashes before creating the directory.
+
+```powershell
+python -B tools/blender/skyrim_parts.py @files @options --save-settings .cache/body/parts.json
+python -B tools/blender/skyrim_recipe.py .cache/body/parts.json --out .cache/body/repeated-parts
+```
+
 Review the JSON under `parts` for each shape's fitted pivots, helper weights
 merged by `--collapse`, and surface changes. Add `--drop-degenerate` only
 if omitting zero-area faces is acceptable. Use `--keep-source-hands` to
