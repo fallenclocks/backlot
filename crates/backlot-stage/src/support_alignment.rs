@@ -34,14 +34,14 @@ pub struct Role {
     pub max_hand_m: f32,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Anchor {
     pub role: String,
     pub bone: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Contact {
     pub a: Anchor,
@@ -144,9 +144,9 @@ fn arm(bone: u16) -> Option<(u16, u16)> {
     }
 }
 
-type Pose = BTreeMap<u16, Vec3>;
+pub(crate) type Pose = BTreeMap<u16, Vec3>;
 
-fn sample(clip: &Bclip, tick: u32) -> Pose {
+pub(crate) fn sample(clip: &Bclip, tick: u32) -> Pose {
     let span = clip.header.frame_count.saturating_sub(1).max(1);
     let t = (clip.header.duration_ms as f32 / 1000.) * (tick as f32 / span as f32);
     let mut pose = clip.sample_with_looping(t, false).bone_poses;
@@ -170,6 +170,13 @@ fn validate(roles: &[Role], clips: &[Bclip], contacts: &[Contact]) -> Result<(),
         || !(1..=64).contains(&contacts.len())
     {
         return Err("expected 2..16 roles with one clip each and 1..64 contacts".into());
+    }
+    validate_take(roles, clips)
+}
+
+pub(crate) fn validate_take(roles: &[Role], clips: &[Bclip]) -> Result<(), String> {
+    if roles.len() != clips.len() || !(1..=16).contains(&roles.len()) {
+        return Err("expected 1..16 roles with one clip each".into());
     }
     let first = &clips[0].header;
     let mut seen = BTreeSet::new();

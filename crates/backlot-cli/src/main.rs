@@ -4,6 +4,7 @@ mod conformance;
 mod devtools_cli;
 mod diagnostics;
 mod align_motion_cli;
+mod motion_events_cli;
 mod import_motion_cli;
 mod live_cli;
 mod live_cycle;
@@ -1845,6 +1846,11 @@ The key spacing is detected from the clip when `--key-stride` is omitted. `--out
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// Diagnose contact timing and possible support from synchronized absolute clips.
+    MotionEvents {
+        /// One take in the align-motion manifest format with optional event settings.
+        input: PathBuf,
+    },
     /// Plan support-constrained offsets and reachable hand targets for synchronized clips.
     AlignMotion {
         /// JSON with actors, support limits and weighted contact anchors.
@@ -2097,6 +2103,9 @@ fn main() -> ExitCode {
         Some(Commands::Profile { args }) => {
             let fmt = resolve_cli_format(cli.format, &args);
             cmd_profile(&args, fmt)
+        }
+        Some(Commands::MotionEvents { input }) => {
+            motion_events_cli::run(&input, resolve_cli_format(cli.format, &[]))
         }
         Some(Commands::AlignMotion { input, max_error_mm }) => {
             align_motion_cli::run(&input, max_error_mm, resolve_cli_format(cli.format, &[]))
