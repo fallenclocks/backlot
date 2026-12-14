@@ -439,6 +439,19 @@ pub(crate) struct SkeletonIdentity {
     pub signature: u64,
 }
 
+/// Read only the owner, even while the drawable or skeleton is being rebuilt.
+pub(crate) fn live_owner(va: u64, ped: i32) -> Option<u64> {
+    #[cfg(target_os = "windows")]
+    {
+        win32::live_owner(va, ped)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (va, ped);
+        None
+    }
+}
+
 /// Validate a persistent fit independently of the 30-tick pose cache.
 pub(crate) fn live_identity(
     handle_to_entity_va: u64,
@@ -1251,12 +1264,18 @@ mod win32 {
         }
     }
 
+    pub(super) fn live_owner(va: u64, ped: i32) -> Option<u64> {
+        if va == 0 || ped == 0 {
+            return None;
+        }
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            seh::try_seh(|| unsafe { resolve_owner(va, ped) })
+        }));
+        res.ok().and_then(Result::ok).flatten().map(|p| p as u64)
+    }
+
     // Call only from within the SEH guard on the script fiber.
-    unsafe fn resolve_live_skeleton(
-        handle_to_entity_va: u64,
-        entity_id: i32,
-        layout: &SkeletonLayoutSpec,
-    ) -> Option<(usize, usize)> {
+    unsafe fn resolve_owner(handle_to_entity_va: u64, entity_id: i32) -> Option<usize> {
         let handle_to_entity: unsafe extern "C" fn(i32) -> *mut c_void =
             core::mem::transmute::<usize, unsafe extern "C" fn(i32) -> *mut c_void>(
                 handle_to_entity_va as usize,
@@ -1265,6 +1284,16 @@ mod win32 {
         if !is_plausible_user_ptr(entity_ptr) {
             return None;
         }
+        Some(entity_ptr)
+    }
+
+    // Call only from within the SEH guard on the script fiber.
+    unsafe fn resolve_live_skeleton(
+        handle_to_entity_va: u64,
+        entity_id: i32,
+        layout: &SkeletonLayoutSpec,
+    ) -> Option<(usize, usize)> {
+        let entity_ptr = resolve_owner(handle_to_entity_va, entity_id)?;
         let mut skel_ptr = 0usize;
         let vtable = *(entity_ptr as *const usize);
         if is_plausible_user_ptr(vtable) {
