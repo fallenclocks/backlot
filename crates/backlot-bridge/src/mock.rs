@@ -2705,6 +2705,19 @@ impl GameBridge for MockBridge {
         }
     }
 
+    fn discard_appearance_snapshot(&mut self, actor: EntityHandle, scene: SceneInstanceId) {
+        self.active_appearance_snapshots.remove(&(actor, scene));
+    }
+
+    fn discard_actor_scene_state(&mut self, actor: EntityHandle) {
+        self.last_pose_overrides.remove(&actor);
+        if let Some(a) = self.actors.get_mut(&actor.raw).filter(|a| a.snapshot.handle == actor) {
+            a.pose_override_layers.clear();
+            a.pose_override_layer_clips.clear();
+            a.snapshot.flags.remove(ActorStateFlags::BODY_FIT_ACTIVE);
+        }
+    }
+
     fn actor_owner_matches(&self, actor: EntityHandle, owner: u64) -> Option<bool> {
         if !self.is_valid_actor(actor) {
             return Some(false);

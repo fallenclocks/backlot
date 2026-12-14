@@ -335,8 +335,13 @@ impl<B: GameBridge> RuntimeHost<B> {
         // Discard pending playback first. Only abort/lease output can be retried.
         for (slot, target) in pair.iter().enumerate() {
             if !valid[slot] {
-                self.pending_init_cmds.retain(|cmd| !targets_actor(cmd, target.handle));
-                self.cmd_scratch.retain(|cmd| !targets_actor(cmd, target.handle));
+                for pending in [&mut self.pending_init_cmds, &mut self.cmd_scratch] {
+                    self.preview.cleanup.commands.extend(pending.extract_if(.., |cmd| {
+                        matches!(cmd, SceneCommand::RestoreActorAppearance { actor, .. }
+                            if *actor == target.handle)
+                    }));
+                    pending.retain(|cmd| !targets_actor(cmd, target.handle));
+                }
             }
         }
         self.abort_scene(id);
@@ -354,9 +359,15 @@ impl<B: GameBridge> RuntimeHost<B> {
         // A pairwise release may outlive either owner. Check both again before
         // replay, but never block a proven actor's independent shell/AI release.
         cleanup.commands.retain(|cmd| {
-            !pair.iter().enumerate().any(|(i, t)| {
+            let retired = pair.iter().enumerate().any(|(i, t)| {
                 owners[i] == Some(false) && targets_actor(cmd, t.handle)
-            })
+            });
+            if retired {
+                if let SceneCommand::RestoreActorAppearance { actor, scene } = cmd {
+                    self.bridge.discard_appearance_snapshot(*actor, *scene);
+                }
+            }
+            !retired
         });
         self.pending_init_cmds.extend(cleanup.commands.extract_if(.., |cmd| {
             pair.iter().enumerate().all(|(i, t)| {
@@ -370,7 +381,11 @@ impl<B: GameBridge> RuntimeHost<B> {
 
     pub(super) fn forget_preview_cleanup(&mut self) {
         self.preview.cleanup.pair = None;
-        self.preview.cleanup.commands.clear();
+        for cmd in self.preview.cleanup.commands.drain(..) {
+            if let SceneCommand::RestoreActorAppearance { actor, scene } = cmd {
+                self.bridge.discard_appearance_snapshot(actor, scene);
+            }
+        }
     }
 
     pub(super) fn reconcile_preview(&mut self) {

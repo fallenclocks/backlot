@@ -135,7 +135,19 @@ impl<B: GameBridge> RuntimeHost<B> {
         })
     }
 
-    pub(super) fn same_body_owner(&self, target: Target) -> Option<bool> {
+    pub(super) fn same_body_owner(&mut self, target: Target) -> Option<bool> {
+        // A proven identity change outranks an equal (possibly reused) CPed address.
+        // An omitted actor, in contrast, can still be released by its original owner.
+        if let Some(actor) = self.main_snapshot.actors.iter()
+            .find(|a| a.handle.raw == target.handle.raw)
+        {
+            if !target.matches(actor) {
+                if actor.handle == target.handle {
+                    self.bridge.discard_actor_scene_state(target.handle);
+                }
+                return Some(false);
+            }
+        }
         self.bridge.actor_owner_matches(target.handle, target.binding?.0)
     }
 
@@ -356,19 +368,17 @@ impl<B: GameBridge> RuntimeHost<B> {
 
     fn restore_fit(&mut self, slot: usize) -> Result<(), &'static str> {
         if let Some(mut fit) = self.bodies.fits[slot] {
-            if fit.target.binding.is_some() {
-                match self.same_body_owner(fit.target) {
-                    Some(false) => {
-                        self.bodies.fits[slot] = None;
-                        return Ok(());
-                    }
-                    None => {
-                        fit.state = FitState::RestorePending;
-                        self.bodies.fits[slot] = Some(fit);
-                        return Err("Waiting for actor ownership");
-                    }
-                    Some(true) => {}
+            match self.same_body_owner(fit.target) {
+                Some(false) => {
+                    self.bodies.fits[slot] = None;
+                    return Ok(());
                 }
+                None if fit.target.binding.is_some() => {
+                    fit.state = FitState::RestorePending;
+                    self.bodies.fits[slot] = Some(fit);
+                    return Err("Waiting for actor ownership");
+                }
+                _ => {}
             }
             if !self.dispatch_fit(fit.target.handle, None) {
                 fit.state = FitState::RestoreFailed;
@@ -1054,7 +1064,43 @@ mod tests {
             host.bridge.set_actor_native_binding(npc, owner, 2);
             assert!(host.guarded_tick(91));
             assert_eq!(host.bridge.is_kinematic_shell_active(npc), owner != 103);
+            assert_eq!(host.bridge.unclosed_appearance_snapshots(), 0);
             assert_eq!(host.bodies.fits[1].is_some(), owner == 103);
+        }
+    }
+
+    #[test]
+    fn changed_seed_or_model_at_same_address_discards_cleanup_and_fit() {
+        for deferred in [false, true] {
+            let (mut host, _, npc) = preview_fixture();
+            host.handle_builtin_system_action(hash_canonical_str("backlot.sys.preview.play"));
+            for tick in 3..90 {
+                assert!(host.guarded_tick(tick));
+            }
+            assert!(host.bridge.unclosed_appearance_snapshots() > 0);
+            if deferred {
+                host.bridge.set_actor_native_binding(npc, 0, 0);
+                assert!(host.guarded_tick(90));
+                assert!(host.bridge.unclosed_appearance_snapshots() > 0);
+                host.bridge.set_actor_native_binding(npc, 103, 1);
+            }
+            let a = host.main_snapshot.actors.iter_mut().find(|a| a.handle == npc).unwrap();
+            if deferred {
+                a.archetype_hash ^= 1;
+            } else {
+                a.actor_seed += 1;
+            }
+            host.reconcile_bodies();
+            assert!(host.preview_instance().is_none());
+            assert!(host.bodies.fits[1].is_none());
+            assert!(host.bridge.last_pose_overrides(npc).is_none());
+            assert!(host.guarded_tick(91));
+            assert_eq!(host.bridge.unclosed_appearance_snapshots(), 0);
+            assert!(!host.stamped_scratch.iter().any(|s| matches!(s.command,
+                SceneCommand::RestoreActorAppearance { actor, .. }
+                | SceneCommand::SetKinematicSceneShell { actor, .. }
+                | SceneCommand::ApplyBonePoseOverrides { actor, .. }
+                | SceneCommand::SetAmbientAiLock { actor, .. } if actor == npc)));
         }
     }
 
@@ -1088,6 +1134,7 @@ mod tests {
                 })
             };
             assert!(!sent(replaced));
+            assert_eq!(host.bridge.unclosed_appearance_snapshots(), 0);
             assert!(sent(other));
             assert!(host.guarded_tick(91));
             let actor = host

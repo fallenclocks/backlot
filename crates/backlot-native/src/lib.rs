@@ -4832,6 +4832,8 @@ pub struct Win32Rage9Ops {
     /// Optional synthetic `LiveEntitySkeletonSnapshot` overrides for deterministic unit tests of
     /// `export_rig_calibration` without a live game process.
     test_skeleton_snapshots: BTreeMap<i32, LiveEntitySkeletonSnapshot>,
+    #[cfg(test)]
+    test_owner: Option<(i32, u64)>,
     /// Last measured capsule-center-to-ground offset per ped (`GET_ENTITY_HEIGHT_ABOVE_GROUND`)
     /// so `set_actor_root_transform` is the exact vertical inverse of `capture_snapshot`.
     last_ground_offset_m: BTreeMap<i32, f32>,
@@ -4957,6 +4959,8 @@ impl Win32Rage9Ops {
             handle_to_entity_va: 0,
             live_skeleton_cache: BTreeMap::new(),
             test_skeleton_snapshots: BTreeMap::new(),
+            #[cfg(test)]
+            test_owner: None,
             last_ground_offset_m: BTreeMap::new(),
             last_player_ped_id: 0,
             scene_holds: Vec::new(),
@@ -5394,17 +5398,33 @@ impl Win32Rage9Ops {
         }
     }
 
+    fn live_owner(&self, ped: i32) -> Option<u64> {
+        #[cfg(test)]
+        if let Some((id, owner)) = self.test_owner {
+            return (ped == id).then_some(owner);
+        }
+        cr_skeleton_hook::live_owner(self.handle_to_entity_va, ped)
+    }
+
+    fn owner_resolver_available(&self) -> bool {
+        #[cfg(test)]
+        if self.test_owner.is_some() {
+            return true;
+        }
+        self.handle_to_entity_va != 0
+    }
+
     fn cached_owner_status(&self, ped: i32) -> Option<bool> {
         if !self.gate_allows_native(rdr2_natives::DOES_ENTITY_EXIST) {
             return None;
         }
         let Some(owner) = self.cached_owner(ped) else { return Some(true) };
-        if self.handle_to_entity_va == 0 {
+        if !self.owner_resolver_available() {
             // Synthetic fixtures can carry a cached skeleton without a resolver.
             // A suspended live binding cannot be proven without one.
             return self.live_skeleton_cache.contains_key(&ped).then_some(true);
         }
-        cr_skeleton_hook::live_owner(self.handle_to_entity_va, ped).map(|now| now == owner)
+        self.live_owner(ped).map(|now| now == owner)
     }
 
     fn cached_owner_current(&self, ped: i32) -> bool {
@@ -5465,6 +5485,11 @@ impl Win32Rage9Ops {
     }
 
     fn resolve_or_refresh_cached_skeleton(&mut self, entity_id: i32) -> Option<CachedLiveSkeleton> {
+        #[cfg(test)]
+        if self.test_owner.is_some() {
+            return self.cached_owner_current(entity_id)
+                .then(|| self.live_skeleton_cache.get(&entity_id).cloned()).flatten();
+        }
         if entity_id == 0 || self.handle_to_entity_va == 0 || !self.skeleton_layout.is_verified() {
             return None;
         }
@@ -8025,7 +8050,7 @@ impl Rage9NativeOps for Win32Rage9Ops {
                 || ped_id == focused_ped
                 || out.actors.len() < 12
                 || self.is_scene_ped(ped_id))
-                && self.handle_to_entity_va != 0
+                && self.owner_resolver_available()
             {
                 self.resolve_or_refresh_cached_skeleton(ped_id)
             } else {
@@ -11488,7 +11513,7 @@ impl Rage9NativeOps for Win32Rage9Ops {
         if exists[0] & 1 == 0 {
             return Some(false);
         }
-        cr_skeleton_hook::live_owner(self.handle_to_entity_va, ped).map(|now| now == owner)
+        self.live_owner(ped).map(|now| now == owner)
     }
 
     fn resolve_actor_native_binding(&self, actor: EntityHandle) -> Option<(u64, u64)> {
@@ -13905,6 +13930,23 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
         self.ops.resolve_actor_native_binding(actor)
     }
 
+    fn discard_appearance_snapshot(&mut self, actor: EntityHandle, scene: SceneInstanceId) {
+        if !self.enforce_fiber_affinity() {
+            return;
+        }
+        if let Some(handle) = self.outfit_pool.remove(&(actor, scene)) {
+            let _ = self.ops.free_outfit_snapshot(handle);
+        }
+    }
+
+    fn discard_actor_scene_state(&mut self, actor: EntityHandle) {
+        if self.enforce_fiber_affinity()
+            && self.known_generations.get(&actor.raw).is_none_or(|&gen| gen == actor.gen)
+        {
+            self.ops.forget_vanished_actor(actor);
+        }
+    }
+
     fn actor_owner_matches(&self, actor: EntityHandle, owner: u64) -> Option<bool> {
         if !self.check_fiber_affinity() {
             return None;
@@ -14493,6 +14535,31 @@ mod tests {
         .unwrap();
 
         assert_eq!(bridge.fiber_violations(), 1);
+    }
+
+    #[test]
+    fn discarded_appearance_frees_only_the_exact_actor_scene_without_restore() {
+        let mut bridge = Rage9Bridge::default();
+        let mut spawn = |seed| bridge.ops_mut().spawn_actor(
+            seed, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), false,
+        );
+        let a = spawn(77);
+        let b = spawn(88);
+        bridge.capture_snapshot(1, &mut WorldSnapshot::default());
+        for (actor, scene) in [(a, 11), (a, 12), (b, 11)] {
+            assert_eq!(bridge.execute_commands(1, &[stamp(
+                SceneCommand::SnapshotActorAppearance { actor, scene },
+            )]), 0);
+        }
+        bridge.discard_appearance_snapshot(a, 11);
+        bridge.discard_appearance_snapshot(a, 11);
+        assert_eq!(bridge.active_outfit_count(), 2);
+        let active = bridge.ops().active_outfits();
+        assert_eq!(active.len(), 2);
+        assert!(active.values().any(|v| *v == (a, 12)));
+        assert!(active.values().any(|v| *v == (b, 11)));
+        assert!(!bridge.ops().recorded_calls().iter().any(|call|
+            matches!(call, RecordedNativeCall::RestoreOutfitSnapshot(_))));
     }
 
     #[test]
@@ -20970,10 +21037,7 @@ mod tests {
         assert!(snap.actors.iter().any(|a| a.handle == unlisted));
         // Simulate a later snapshot dropping the actor at the hard cap.
         bridge.known_generations.remove(&unlisted.raw);
-        extern "C" fn live_unlisted(id: i32) -> *mut core::ffi::c_void {
-            if id == 4000 { 0x10000 as *mut _ } else { core::ptr::null_mut() }
-        }
-        bridge.ops_mut().handle_to_entity_va = live_unlisted as *const () as usize as u64;
+        bridge.ops_mut().test_owner = Some((4000, 0x10000));
         let ops = bridge.ops();
         assert!(!ops.kinematic_shell_peds.contains(&3000));
         assert!(!ops.scene_holds.iter().any(|h| h.ped == 3000));
@@ -21051,9 +21115,6 @@ mod tests {
     #[allow(unsafe_code)]
     fn recycled_preview_owner_is_pruned_before_queued_animation() {
         scene_ped_mock!();
-        extern "C" fn replacement(id: i32) -> *mut core::ffi::c_void {
-            if id == 3100 { 0x20000 as *mut _ } else { core::ptr::null_mut() }
-        }
         let mut ops = make_ops();
         let actor = EntityHandle::new(3100, 1);
         engage_scene_actor(&mut ops, actor);
@@ -21067,7 +21128,7 @@ mod tests {
             phase: 0.0,
             retries: 0,
         });
-        ops.handle_to_entity_va = replacement as *const () as usize as u64;
+        ops.test_owner = Some((3100, 0x20000));
         CALL_LOG.lock().unwrap().clear();
         ops.capture_snapshot(1, &mut WorldSnapshot::default());
         assert!(!ops.is_scene_ped(3100));
@@ -21092,10 +21153,7 @@ mod tests {
         ops.capture_snapshot(1, &mut snap);
         assert!(snap.actors.iter().any(|a| a.handle == actor));
         assert!(ops.is_scene_ped(3100));
-        extern "C" fn replacement(id: i32) -> *mut core::ffi::c_void {
-            if id == 3100 { 0x20000 as *mut _ } else { core::ptr::null_mut() }
-        }
-        ops.handle_to_entity_va = replacement as *const () as usize as u64;
+        ops.test_owner = Some((3100, 0x20000));
         CALL_LOG.lock().unwrap().clear();
         ops.capture_snapshot(2, &mut snap);
         assert!(!ops.is_scene_ped(3100));
@@ -21190,9 +21248,6 @@ mod tests {
     #[allow(unsafe_code)]
     fn win32_rage9_ops_samples_the_live_skeleton_of_every_scene_actor() {
         scene_ped_mock!();
-        extern "C" fn scene_owner(id: i32) -> *mut core::ffi::c_void {
-            if id == 5000 { 0x10000 as *mut _ } else { core::ptr::null_mut() }
-        }
         // The player and 12 held scene peds fill the first 12 snapshot slots; ped 5000, also a
         // scene actor, comes after them.
         let held: Vec<i32> = (2000..2012).collect();
@@ -21202,7 +21257,7 @@ mod tests {
         pool.push(5000);
         *PEDS.lock().unwrap() = pool;
         let mut ops = make_ops();
-        ops.handle_to_entity_va = scene_owner as *const () as usize as u64;
+        ops.test_owner = Some((5000, 0x10000));
         for &ped in &held {
             ops.scene_holds.push(SceneHold {
                 ped,
