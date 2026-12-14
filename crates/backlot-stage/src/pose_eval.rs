@@ -404,6 +404,45 @@ fn find_bone_idx(bones: &[(u16, TransformPod)], bone_id: u16) -> Option<usize> {
     bones.iter().position(|&(id, _)| id == bone_id)
 }
 
+// A positional clip can place the knee anywhere around the hip-ankle axis.
+// For a floor correction, keep that bend direction instead of steering the
+// knee toward the generic forward pole. Rotation-only legs and straight
+// chains have no explicit, stable positional pole.
+fn authored_ground_pole(
+    layers: &[PoseOverrideLayer],
+    bones: &[(u16, TransformPod)],
+    limb: LimbSlot,
+    target: Vec3,
+) -> Option<Vec3> {
+    let (hip, knee, foot) = limb_chain_bone_ids(limb);
+    let authored = layers.iter().any(|layer| {
+        !layer.additive && layer.weight.is_finite() && layer.weight > 0.0
+            && [knee, foot].iter().all(|&id| {
+                layer.overrides.iter().any(|ov| {
+                    ov.bone_id == id && ov.weight.is_finite() && ov.weight > 0.0
+                        && ov.local_translation.is_some_and(|v| Vec3::from_array(v).is_finite())
+                })
+            })
+    });
+    if !authored {
+        return None;
+    }
+    let hip_pos = bones[find_bone_idx(bones, hip)?].1.position_vec3();
+    let knee_pos = bones[find_bone_idx(bones, knee)?].1.position_vec3();
+    let foot_pos = bones[find_bone_idx(bones, foot)?].1.position_vec3();
+    let direction = (foot_pos - hip_pos).try_normalize()?;
+    let axis = (target - hip_pos).try_normalize()?;
+    let bend = knee_pos - hip_pos;
+    let radial = bend - direction * bend.dot(direction);
+    // Mirror the pole degeneracy guard in solve_two_bone_ik. There is no
+    // unique shortest rotation if the new support reverses the limb.
+    if radial.length_squared() <= 1e-6 || direction.dot(axis) < -0.999 {
+        return None;
+    }
+    let pole = hip_pos + Quat::from_rotation_arc(direction, axis) * radial;
+    pole.is_finite().then_some(pole)
+}
+
 fn rotation_arc_in_plane(from: Vec3, to: Vec3, fallback_axis: Vec3) -> Quat {
     let a = from.normalize_or(Vec3::NEG_Z);
     let b = to.normalize_or(Vec3::NEG_Z);
@@ -957,7 +996,9 @@ pub fn evaluate_pose_layer_stack_into(
                     cur_l
                 } {
                     foot_target.z = foot_target.z.max(min_foot_z);
-                    let pole = root_pos + root_rot * Vec3::new(hip_x, -0.45, pel_z * 0.5);
+                    let pole = authored_ground_pole(
+                        input.base_layers, &scratch.bones, LimbSlot::LeftFoot, foot_target,
+                    ).unwrap_or_else(|| root_pos + root_rot * Vec3::new(hip_x, -0.45, pel_z * 0.5));
                     apply_two_bone_ik_to_bones(
                         &mut scratch.bones,
                         root,
@@ -978,7 +1019,9 @@ pub fn evaluate_pose_layer_stack_into(
                     cur_r
                 } {
                     foot_target.z = foot_target.z.max(min_foot_z);
-                    let pole = root_pos + root_rot * Vec3::new(-hip_x, -0.45, pel_z * 0.5);
+                    let pole = authored_ground_pole(
+                        input.base_layers, &scratch.bones, LimbSlot::RightFoot, foot_target,
+                    ).unwrap_or_else(|| root_pos + root_rot * Vec3::new(-hip_x, -0.45, pel_z * 0.5));
                     apply_two_bone_ik_to_bones(
                         &mut scratch.bones,
                         root,
@@ -1152,6 +1195,76 @@ mod tests {
             .unwrap()
             .1
             .position_vec3()
+    }
+
+    #[test]
+    fn grounding_falls_back_for_incomplete_or_singular_poles() {
+        let mut layer = PoseOverrideLayer {
+            additive: false,
+            weight: 1.,
+            overrides: vec![rot_override(SKEL_L_CALF, Quat::IDENTITY),
+                            rot_override(SKEL_L_FOOT, Quat::IDENTITY)],
+        };
+        let hip = Vec3::Z;
+        let knee = Vec3::new(0.2, 0., 0.5);
+        let pole = |layer: &PoseOverrideLayer, mid, target| {
+            let bones = [(SKEL_L_THIGH, hip), (SKEL_L_CALF, mid), (SKEL_L_FOOT, Vec3::ZERO)]
+                .map(|(id, p)| (id, TransformPod::from_glam(p, Quat::IDENTITY)));
+            authored_ground_pole(
+                std::slice::from_ref(layer), &bones, LimbSlot::LeftFoot, target,
+            )
+        };
+        layer.overrides[0].local_translation = Some((knee - hip).to_array());
+        assert!(pole(&layer, knee, Vec3::ZERO).is_none());
+        layer.overrides[1].local_translation = Some((-knee).to_array());
+        assert!(pole(&layer, knee, Vec3::ZERO).is_some());
+        assert!(pole(&layer, hip * 0.5, Vec3::ZERO).is_none());
+        assert!(pole(&layer, knee, hip * 2.).is_none());
+        layer.additive = true;
+        assert!(pole(&layer, knee, Vec3::ZERO).is_none());
+        layer.additive = false;
+        layer.weight = 0.;
+        assert!(pole(&layer, knee, Vec3::ZERO).is_none());
+    }
+
+    #[test]
+    fn grounding_preserves_an_authored_lateral_knee_bend() {
+        let skel = SkeletonMetrics::preset_average();
+        let root = TransformPod::from_glam(
+            Vec3::new(1.2, -0.3, 0.7),
+            Quat::from_rotation_z(0.71),
+        );
+        for (hip, knee, ankle, side) in [
+            (SKEL_L_THIGH, SKEL_L_CALF, SKEL_L_FOOT, 1.0),
+            (SKEL_R_THIGH, SKEL_R_CALF, SKEL_R_FOOT, -1.0),
+        ] {
+            let joint = |bone, x, z| BonePoseOverride {
+                local_translation: Some([x, 0., z]),
+                ..rot_override(bone, Quat::IDENTITY)
+            };
+            // An ankle three millimetres below its support should rise without
+            // turning a bent knee from sideways to straight ahead.
+            let layer = [
+                joint(hip, side * 0.1, -0.108),
+                joint(knee, side * 0.19, -0.41),
+                joint(ankle, -side * 0.19, -0.41),
+            ];
+            let fk = solve_fk_world_bones_layered(root, skel, &[(&layer, false, 1.)]);
+            let before = |id| fk.iter().find(|(b, _)| *b == id).unwrap().1.position_vec3();
+            let pose = evaluate_actor_rig_pose(
+                "actor", EntityHandle::new(1, 1), root, skel, PostureState::Standing,
+                &layer, [0.; 3], &[],
+            );
+            let target = before(ankle) + Vec3::Z * 0.003;
+            assert!(get_pos(&pose, ankle).distance(target) < 0.0001);
+            let drift = get_pos(&pose, knee).distance(before(knee));
+            assert!(drift < 0.005, "ground correction moved knee by {drift} m");
+            for (from, to) in [(hip, knee), (knee, ankle)] {
+                let original = before(from).distance(before(to));
+                let actual = get_pos(&pose, from).distance(get_pos(&pose, to));
+                assert!((original - actual).abs() < 1e-5);
+            }
+        }
     }
 
     #[test]
