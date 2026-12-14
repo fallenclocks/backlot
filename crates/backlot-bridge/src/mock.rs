@@ -1299,6 +1299,14 @@ impl MockBridge {
                     *dropped += 1;
                     return;
                 }
+                if (*clip_hash, *bone_mask) == (crate::BODY_PROPORTION_CLIP_HASH, crate::BODY_PROPORTION_MASK) {
+                    if let Some(a) = self.actors.get_mut(&actor.raw) {
+                        a.snapshot.flags.set(
+                            ActorStateFlags::BODY_FIT_ACTIVE,
+                            *weight > 0.0 && weight.is_finite() && !overrides.is_empty(),
+                        );
+                    }
+                }
                 if *weight <= 0.0 || !weight.is_finite() || overrides.is_empty() {
                     if let Some(a) = self.actors.get_mut(&actor.raw) {
                         a.pose_override_layers.remove(bone_mask);
