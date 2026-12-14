@@ -20,6 +20,8 @@ mod pose_capture;
 #[cfg(feature = "menu")]
 mod preview;
 #[cfg(feature = "menu")]
+mod bodies;
+#[cfg(feature = "menu")]
 mod contact_inspector;
 pub mod safe_mode;
 
@@ -1289,6 +1291,8 @@ pub struct RuntimeHost<B: GameBridge> {
     #[cfg(feature = "menu")]
     preview: preview::Preview,
     #[cfg(feature = "menu")]
+    bodies: bodies::Bodies,
+    #[cfg(feature = "menu")]
     inspector: contact_inspector::Inspector,
     #[cfg(feature = "menu")]
     pub ui_ctrl: BacklotUiController,
@@ -1549,6 +1553,8 @@ impl<B: GameBridge> RuntimeHost<B> {
             menu_host: backlot_menu::MenuHost::new(),
             #[cfg(feature = "menu")]
             preview: preview::Preview::default(),
+            #[cfg(feature = "menu")]
+            bodies: bodies::Bodies::default(),
             #[cfg(feature = "menu")]
             inspector: contact_inspector::Inspector::default(),
             #[cfg(feature = "menu")]
@@ -4247,6 +4253,8 @@ impl<B: GameBridge> RuntimeHost<B> {
         skip_third_party_mods: bool,
     ) -> Result<(), String> {
         self.last_backlot_paths = Some(paths.clone());
+        #[cfg(feature = "menu")]
+        self.load_bodies(&paths.user_dir);
         self.user_overrides = load_user_overrides(&paths.user_overrides_path())
             .map_err(|e| format!("failed to load user overrides: {e}"))?;
 
@@ -4534,6 +4542,7 @@ impl<B: GameBridge> RuntimeHost<B> {
         }
 
         self.register_preview_tab(owner);
+        self.register_bodies_tab(owner);
         let mut remaining = backlot_menu::MAX_MENU_ITEMS.saturating_sub(self.menu_host.item_count());
         let mut push_sys_item =
             |menu: &mut backlot_menu::MenuHost, item: MenuItem| -> bool {
@@ -4951,7 +4960,7 @@ impl<B: GameBridge> RuntimeHost<B> {
 
     #[cfg(feature = "menu")]
     fn handle_builtin_system_action(&mut self, item_id_hash: u64) {
-        if self.handle_preview_action(item_id_hash) {
+        if self.handle_preview_action(item_id_hash) || self.handle_bodies_action(item_id_hash) {
             self.sync_builtin_system_tabs();
             return;
         }
@@ -6803,6 +6812,8 @@ impl<B: GameBridge> RuntimeHost<B> {
 
     /// Deterministically abort all active scenes and flush restoration commands before native save/load.
     pub fn prepare_for_save_or_load(&mut self, tick: TickId) -> usize {
+        #[cfg(feature = "menu")]
+        self.release_bodies();
         self.runner
             .active_scene_ids(&mut self.active_scene_ids_scratch);
         self.abort_scenes_scratch.clear();
@@ -6875,6 +6886,8 @@ impl<B: GameBridge> RuntimeHost<B> {
     /// actors through natives would itself be a write into a protected session. Plugin scene-end
     /// hooks are not dispatched for the same reason.
     pub fn halt_without_native_output(&mut self, tick: TickId) -> usize {
+        #[cfg(feature = "menu")]
+        self.forget_bodies();
         self.runner
             .active_scene_ids(&mut self.active_scene_ids_scratch);
         self.abort_scenes_scratch.clear();
@@ -10024,6 +10037,8 @@ impl<B: GameBridge> RuntimeHost<B> {
 
             let t_brg = std::time::Instant::now();
             self.bridge.capture_snapshot(tick, &mut self.main_snapshot);
+            #[cfg(feature = "menu")]
+            self.reconcile_bodies();
             timing.bridge_us = timing
                 .bridge_us
                 .saturating_add(t_brg.elapsed().as_micros() as u64);
