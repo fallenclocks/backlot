@@ -740,11 +740,12 @@ pub(crate) fn canonical_clip_pelvis(
     posture: PostureState,
     overrides: &[BonePoseOverride],
     layer_weight: f32,
-) -> Option<Vec3> {
+) -> Option<TransformPod> {
     if skel.pelvis_height_mm == 0 || !layer_weight.is_finite() || layer_weight <= 0.0 {
         return None;
     }
     let mut channel = None;
+    let mut rotation = None;
     for ov in overrides {
         if !matches!(ov.bone_id, SKEL_ROOT | SKEL_PELVIS) {
             continue;
@@ -757,6 +758,9 @@ pub(crate) fn canonical_clip_pelvis(
             if !norm.is_finite() || norm <= 1e-8
                 || (ov.bone_id == SKEL_ROOT && q.xyz() != Vec3::ZERO)
             {
+                return None;
+            }
+            if ov.bone_id == SKEL_PELVIS && rotation.replace((q.normalize(), ov.weight)).is_some() {
                 return None;
             }
         }
@@ -781,12 +785,20 @@ pub(crate) fn canonical_clip_pelvis(
     if base.iter().any(|ov| ov.bone_id == SKEL_ROOT) {
         return None;
     }
-    let underlay = base.iter().find(|ov| ov.bone_id == SKEL_PELVIS)
-        .and_then(|ov| ov.local_translation)
+    let pelvis = base.iter().find(|ov| ov.bone_id == SKEL_PELVIS);
+    let underlay = pelvis.and_then(|ov| ov.local_translation)
         .map_or(Vec3::Z * rest_z, Vec3::from_array);
     let target = Vec3::from_array(normalize_pelvis_translation(t, rest_z, scale));
     let blended = underlay.lerp(target, w);
-    blended.is_finite().then_some(blended)
+    // Match solve_fk_world_bones_layered, blending once from the declared posture.
+    // The live snapshot may already contain last tick's partially blended pitch.
+    let mut q = pelvis.and_then(|ov| ov.local_rotation)
+        .map_or(Quat::IDENTITY, |v| Quat::from_array(v).normalize());
+    if let Some((target, weight)) = rotation {
+        let w = (layer_weight.clamp(0.0, 1.0) * weight).clamp(0.0, 1.0);
+        q = q.slerp(target, w).normalize();
+    }
+    (blended.is_finite() && q.is_normalized()).then(|| TransformPod::from_glam(blended, q))
 }
 
 fn normalize_layers_into(
@@ -1288,7 +1300,7 @@ mod tests {
                         overrides: vec![BonePoseOverride {
                             local_translation: Some([0.06, -0.03, z]),
                             weight,
-                            ..rot_override(SKEL_PELVIS, Quat::IDENTITY)
+                            ..rot_override(SKEL_PELVIS, Quat::from_rotation_y(0.19))
                         }],
                     };
                     let local = canonical_clip_pelvis(skel, posture, &layer.overrides, layer_weight)
@@ -1303,7 +1315,8 @@ mod tests {
                         [0.0; 3],
                         &[],
                     );
-                    assert!(local.distance(get_pos(&pose, SKEL_PELVIS)) < 1e-6,
+                    assert!(local.rotation_quat().dot(get_rot(&pose, SKEL_PELVIS)).abs() > 0.999999);
+                    assert!(local.position_vec3().distance(get_pos(&pose, SKEL_PELVIS)) < 1e-6,
                         "posture {posture:?}, z {z}, weights {weight} x {layer_weight}");
                 }
             }
@@ -1322,6 +1335,7 @@ mod tests {
         };
         assert!(resolve(&[], 1.0).is_none());
         assert!(resolve(&[track, track], 1.0).is_none());
+        assert!(resolve(&[track, rot_override(SKEL_PELVIS, Quat::IDENTITY)], 1.0).is_none());
         assert!(resolve(&[track, rot_override(SKEL_ROOT, Quat::from_rotation_z(0.1))], 1.0).is_none());
         assert!(canonical_clip_pelvis(skel, PostureState::Elevated, &[track], 1.0).is_none());
         for w in [0.0, -1.0, f32::NAN, f32::INFINITY] {

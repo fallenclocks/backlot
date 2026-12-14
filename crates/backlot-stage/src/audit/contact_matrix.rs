@@ -51,13 +51,13 @@ fn composed_motion_keeps_the_same_verdict_at_every_traced_tick() {
         let (pack, clips) = load(dir, id);
         for scene in &pack.scenes {
             for (fps, i, j) in [(30, 0, 4), (60, 1, 1), (120, 4, 0)] {
-                let run = |contact_trace| {
+                let run = |contact_trace, canonical_pelvis| {
                     let cfg = AuditConfig {
                         fps,
                         max_ticks: fps as u64 * 10,
                         contact_trace,
                         stage1_ik_layer: true,
-                        canonical_pelvis: true,
+                        canonical_pelvis,
                         blend_clearance: true,
                         capture_keyframes: false,
                         ..Default::default()
@@ -73,8 +73,8 @@ fn composed_motion_keeps_the_same_verdict_at_every_traced_tick() {
                         &cfg,
                     )
                 };
-                let baseline = run(false);
-                let mut recording = run(true);
+                let baseline = run(false, true);
+                let mut recording = run(true, true);
                 let trace = recording.contact_trace.take().expect("scene must start");
                 assert_eq!(
                     baseline, recording,
@@ -123,9 +123,15 @@ fn composed_motion_keeps_the_same_verdict_at_every_traced_tick() {
                     assert!(trace.worst().is_some());
                 }
                 if fps == 60 && dir == "corridor-qa" {
+                    let control = run(false, false);
                     assert!(
-                        recording.max_foot_skate_mm_s > AuditBudgets::default().max_foot_skate_mm_s,
-                        "review the pinned failing control if the solver changes"
+                        control.max_foot_skate_mm_s > AuditBudgets::default().max_foot_skate_mm_s,
+                        "review the uncorrected foot-skate control if the solver changes"
+                    );
+                    assert!(
+                        recording.passed
+                            && recording.max_foot_skate_mm_s <= AuditBudgets::default().max_foot_skate_mm_s,
+                        "canonical pelvis blend lost a world foot pin"
                     );
                 }
             }
