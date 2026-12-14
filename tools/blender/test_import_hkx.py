@@ -76,7 +76,7 @@ class ImportTest(unittest.TestCase):
                 t, _ = samples(blob, f"SKEL_{side}_{name}")
                 axis = [sign, 0, 0] if name in ("Forearm", "Hand") else [0, 0, -1]
                 np.testing.assert_allclose(t, np.linalg.norm(t, axis=1)[:, None] * axis)
-        for name in (hkx.PELVIS, "SKEL_L_Hand", "SKEL_R_Foot"):
+        for name in (hkx.PELVIS, "SKEL_Head", "SKEL_L_Clavicle", "SKEL_L_Hand", "SKEL_R_Foot"):
             def world(data, bone):
                 q = Rotation.identity()
                 while bone:
@@ -85,6 +85,31 @@ class ImportTest(unittest.TestCase):
                 return q
             self.assertLess((world(gold, name).inv() * world(blob, name)).magnitude().max(), .001)
         np.testing.assert_array_equal(samples(gold, hkx.PELVIS)[0], samples(blob, hkx.PELVIS)[0])
+
+    def test_native_spine_uses_shoulders_then_head_without_child_translations(self):
+        sk, anim = fixture()
+        for name, offset in (("SKEL_Spine0", [0, 7, 10]), ("SKEL_Neck_1", [0, -8, 30])):
+            anim.tracks[anim.bone_names.index(hkx.SKYRIM[name])].translations = [offset, offset]
+        blob, _, centers = hkx.convert(sk, anim, tpose_reference=True)
+        def center(name):
+            return centers[str(hkx.IDS[name])]
+        shoulder = (center("SKEL_L_UpperArm") + center("SKEL_R_UpperArm")) / 2
+        pelvis, q = samples(blob, hkx.PELVIS)
+        pivot = pelvis + [0, 0, .95] + q.apply([0, 0, .102])
+        for chain, goal in (((("Spine0", .1275), ("Spine1", .1275), ("Spine2", .153)), shoulder),
+                            ((("Spine3", .08), ("Neck_1", .11)), center("SKEL_Head"))):
+            reach = np.zeros_like(pivot)
+            for name, length in chain:
+                q = q * samples(blob, "SKEL_" + name)[1]
+                reach += q.apply([0, 0, length])
+            def unit(v):
+                return v / np.linalg.norm(v, axis=1)[:, None]
+            np.testing.assert_allclose(unit(reach), unit(goal - pivot), atol=.001)
+            pivot += reach
+
+    def test_undefined_spine_swing_keeps_orientation(self):
+        dirs = np.array([[0., 0., 0.], [0., 0., 1.]])
+        np.testing.assert_allclose(hkx.shortest_swing(dirs, dirs[::-1]).magnitude(), 0)
 
     def test_tpose_smooth_across_antipode_and_rejects_zero_length(self):
         sk, anim = fixture()
