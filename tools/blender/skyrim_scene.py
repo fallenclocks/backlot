@@ -218,7 +218,7 @@ def import_scene(archive, member, speed, male, female, decoder, out, adult=False
     require(type(adult) is bool, "adult must be a boolean")
     require(not out.exists() and not out.is_symlink(), "output already exists")
     rigs = {"male": male, "female": female}
-    settings = {"mode": "reference", "blender_suffixes": blender_suffixes}
+    settings = {"paired": True, "mode": "reference", "blender_suffixes": blender_suffixes}
     if bake_affine:
         settings["bake_affine"] = True
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -252,7 +252,11 @@ def import_scene(archive, member, speed, male, female, decoder, out, adult=False
         digest = hashlib.sha256(json.dumps([row["animation"], adult, first["clip_sha256"],
                                             second["clip_sha256"]]).encode()).hexdigest()
         scene_id = "pair_" + digest[:16]
+        gold = bundle / "reference"
+        gold.mkdir()
         for role in ROLES:
+            (root / role / "reference.bclip").rename(gold / f"{role}.bclip")
+            (root / role / "centers.npz").rename(gold / f"{role}.npz")
             (root / role / "motion.bclip").rename(clips / f"{scene_id}_{role}.bclip")
         manifest = _manifest(scene_id, row["animation"], first, adult)
         (pack / "manifest.toml").write_text(manifest, encoding="utf8")

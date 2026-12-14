@@ -203,6 +203,39 @@ def world(sk, order, frames, count, allow_scale_loss, bake_affine):
     return result, nonunit, negative, None if allow_scale_loss else max_anisotropy
 
 
+def tpose_frames(positions, rotations):
+    """Reorient world frames before deriving locals, preserving every FK center.
+
+    Match the arm and leg segments in retarget_pre_expr_ik_overrides_to_default_biped.
+    Carry twist forward with the smallest swing between consecutive directions,
+    avoiding flips when a segment crosses the antipode of its canonical axis.
+    """
+    for side, sign in (("L", 1), ("R", -1)):
+        for chain, axis in ((("UpperArm", "Forearm", "Hand"), [sign, 0, 0]),
+                            (("Thigh", "Calf", "Foot"), [0, 0, -1])):
+            names = [f"SKEL_{side}_{part}" for part in chain]
+            for joint, child in zip(names, names[1:]):
+                frame = rotations[joint]
+                offsets = frame.inv().apply(positions[child] - positions[joint])
+                lengths = np.linalg.norm(offsets, axis=1)
+                require(np.all(lengths > 1e-8), f"degenerate segment at {joint}")
+                directions = offsets / lengths[:, None]
+                previous = np.vstack((axis, directions[:-1]))
+                cross = np.cross(previous, directions)
+                dot = np.sum(previous * directions, axis=1)
+                swings = np.column_stack((cross, 1 + dot))
+                # Exact half turn has no unique axis. Choose a perpendicular.
+                for i in np.flatnonzero(np.linalg.norm(swings, axis=1) < 1e-10):
+                    helper = np.eye(3)[np.argmin(np.abs(previous[i]))]
+                    swings[i] = [*np.cross(previous[i], helper), 0]
+                correction = Rotation.identity()
+                frames = []
+                for swing in Rotation.from_quat(swings):
+                    correction = swing * correction
+                    frames.append(correction.as_quat())
+                rotations[joint] = frame * Rotation.from_quat(frames)
+
+
 def readback(blob, clip, expected, centers):
     """Check both local packing and FK on the *decoded* BCLP hierarchy."""
     header = be.verify_bclip_bytes(blob)
@@ -210,7 +243,7 @@ def readback(blob, clip, expected, centers):
     require(header["frame_count"] == n and header["fps"] == clip.fps
             and header["duration_ms"] == clip.duration_ms
             and header["source_pelvis_height_mm"] == clip.source_pelvis_height_mm
-            and header["bone_count"] == len(clip.tracks) and header["flags"] == 0,
+            and header["bone_count"] == len(clip.tracks) and header["flags"] == (8 if clip.tpose_reference else 0),
             "unexpected encoded clip header")
     offset = be._BCLIP_HEADER_STRUCT.size + len(clip.tracks) * be._BCLIP_TRACK_DESC_STRUCT.size
     rotations, positions = {}, {}
@@ -249,7 +282,7 @@ def readback(blob, clip, expected, centers):
 
 def convert(skeleton, animation, *, mode="reference", fps=None, mapping=None,
             basis="skyrim", meters_per_unit=None, allow_scale_loss=False, blender_suffixes=False,
-            bake_affine=False):
+            bake_affine=False, tpose_reference=False):
     """Convert decoded named tracks and return clip bytes, report and source centers."""
     require(mode in ("reference", "rotations"), "unknown mode")
     require(mode == "rotations" or not allow_scale_loss, "scale loss requires rotations mode")
@@ -278,9 +311,12 @@ def convert(skeleton, animation, *, mode="reference", fps=None, mapping=None,
     if MID not in mapping:
         positions[MID] = (positions["SKEL_Spine1"] + positions["SKEL_Spine3"]) / 2
         rotations[MID] = rotations["SKEL_Spine1"]
+    if tpose_reference:
+        require(mode == "reference", "T-pose conversion requires reference tracks")
+        tpose_frames(positions, rotations)
     centers = {}
     clip = be.BclipData("motion", rate, count, round(1000 * (count - 1) / rate),
-                        source_pelvis_height_mm=height)
+                        source_pelvis_height_mm=height, tpose_reference=tpose_reference)
     for name, parent in PARENT.items():
         q, t = rotations[name], positions[name]
         if parent is not None:
@@ -316,6 +352,8 @@ def convert(skeleton, animation, *, mode="reference", fps=None, mapping=None,
                   nonunit_scales=nonunit, negative_scales=negative, allow_scale_loss=allow_scale_loss,
                   bake_affine=bake_affine, max_anisotropy=max_anisotropy,
                   clip_sha256=hashlib.sha256(blob).hexdigest(), **metrics)
+    if tpose_reference:
+        report["tpose_reference"] = True
     return blob, report, centers
 
 
@@ -327,7 +365,7 @@ def hkx_hash(path):
     return hashlib.sha256(raw).hexdigest()
 
 
-def import_files(motion, skeleton, decoder, out, **settings):
+def import_files(motion, skeleton, decoder, out, *, paired=False, **settings):
     """Publish the whole verified directory together, never overwrite a take."""
     require(not out.exists(), "output already exists")
     motion_hash = hkx_hash(motion)
@@ -339,6 +377,9 @@ def import_files(motion, skeleton, decoder, out, **settings):
                             capture_output=True, timeout=120)
     require(result.returncode == 0, "decoder failed: " + result.stderr.decode("utf8", "replace")[-500:])
     pair = json.loads(result.stdout, object_hook=lambda d: SimpleNamespace(**d))
+    if paired:
+        gold, reference, _ = convert(pair.skeleton, pair.animation, **settings)
+        settings["tpose_reference"] = True
     blob, report, centers = convert(pair.skeleton, pair.animation, **settings)
     report.update(motion_sha256=motion_hash, skeleton_sha256=skeleton_hash)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -348,6 +389,9 @@ def import_files(motion, skeleton, decoder, out, **settings):
         clip = bundle / "motion.bclip"
         clip.write_bytes(blob)
         require(clip.read_bytes() == blob, "written clip differs from verified bytes")
+        if paired:
+            (bundle / "reference.bclip").write_bytes(gold)
+            report["reference_sha256"] = reference["clip_sha256"]
         if centers:
             np.savez(bundle / "centers.npz", **centers)
         (bundle / "report.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n",

@@ -57,6 +57,46 @@ def samples(blob, name):
 
 
 class ImportTest(unittest.TestCase):
+    def test_tpose_rebases_bent_limbs_without_moving_source_centers(self):
+        sk, anim = fixture()
+        def track(name):
+            return anim.tracks[anim.bone_names.index(hkx.SKYRIM[name])]
+        track("SKEL_L_Forearm").translations = [[12, -1, -28], [13, -2, -27]]
+        track("SKEL_L_Forearm").rotations[1] = Rotation.from_euler("x", .9).as_quat().tolist()
+        track("SKEL_R_Foot").translations = [[0, 3, -32], [1, 4, -32]]
+        gold, _, centers = hkx.convert(sk, anim)
+        blob, report, rebased = hkx.convert(sk, anim, tpose_reference=True)
+        self.assertEqual(hkx.be.verify_bclip_bytes(gold)["flags"], 0)
+        self.assertEqual(hkx.be.verify_bclip_bytes(blob)["flags"], 8)
+        self.assertLess(report["joint_mm"], 2)
+        for key in centers:
+            np.testing.assert_array_equal(rebased[key], centers[key])
+        for side, sign in (("L", 1), ("R", -1)):
+            for name in ("Forearm", "Hand", "Calf", "Foot"):
+                t, _ = samples(blob, f"SKEL_{side}_{name}")
+                axis = [sign, 0, 0] if name in ("Forearm", "Hand") else [0, 0, -1]
+                np.testing.assert_allclose(t, np.linalg.norm(t, axis=1)[:, None] * axis)
+        for name in (hkx.PELVIS, "SKEL_L_Hand", "SKEL_R_Foot"):
+            def world(data, bone):
+                q = Rotation.identity()
+                while bone:
+                    q = samples(data, bone)[1] * q
+                    bone = hkx.PARENT[bone]
+                return q
+            self.assertLess((world(gold, name).inv() * world(blob, name)).magnitude().max(), .001)
+        np.testing.assert_array_equal(samples(gold, hkx.PELVIS)[0], samples(blob, hkx.PELVIS)[0])
+
+    def test_tpose_smooth_across_antipode_and_rejects_zero_length(self):
+        sk, anim = fixture()
+        arm = anim.tracks[anim.bone_names.index(hkx.SKYRIM["SKEL_L_Forearm"])]
+        arm.translations = [[-30, .01, 0], [-30, 0, .01]]
+        blob, _, _ = hkx.convert(sk, anim, basis="backlot", tpose_reference=True)
+        _, q = samples(blob, "SKEL_L_UpperArm")
+        self.assertLess((q[0].inv() * q[1]).magnitude(), .001)
+        arm.translations[0] = [0, 0, 0]
+        with self.assertRaisesRegex(ValueError, "degenerate segment"):
+            hkx.convert(sk, anim, tpose_reference=True)
+
     def test_reference_preserves_role_origin_and_reparents_spine(self):
         blob, report, centers = hkx.convert(*fixture())
         self.assertEqual(set(centers), {str(hkx.IDS[k]) for k in hkx.SKYRIM})
