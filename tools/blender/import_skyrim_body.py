@@ -23,8 +23,10 @@ BONES = {
     "NPC Neck [Neck]": "SKEL_Neck_1",
     "NPC Head [Head]": "SKEL_Head",
 }
-# Explicit, lossy projection for known 3BA helpers. Unknown influences still fail.
+# Explicit, lossy projection for known secondary bones. Unknown influences still fail.
 HELPERS = {
+    "NPC GenitalsBase [GenBase]": "SKEL_Pelvis",
+    "NPC Genitals01 [Gen01]": "SKEL_Pelvis",
     "NPC Anus Deep2": "SKEL_Pelvis", "VaginaDeep1": "SKEL_Pelvis",
     "NPC Belly": "SKEL_Spine0", "Clitoral1": "SKEL_Pelvis", "VaginaB1": "SKEL_Pelvis",
 }
