@@ -8252,7 +8252,9 @@ impl Rage9NativeOps for Win32Rage9Ops {
             }
             let (bones, skel_metrics) = match (&cached_skel, live_bones) {
                 (Some(cached), Some(lb)) => {
-                    flags.insert(ActorStateFlags::BONES_LIVE_WORLD_SPACE);
+                    flags.insert(
+                        ActorStateFlags::BONES_LIVE_WORLD_SPACE | ActorStateFlags::BONES_CANONICAL_ROTATIONS,
+                    );
                     (lb, cached.rest_metrics)
                 }
                 (Some(cached), None) => (default_biped_bones(root, cached.rest_metrics), cached.rest_metrics),

@@ -13284,19 +13284,25 @@ impl SceneRunner {
                     .find(|a| a.handle == actor && !world.bones_for(a).is_empty())
                 {
                     let inertializer = scene.inertializers.entry((actor, layer_key)).or_default();
-                    let capture = if pair.is_some() {
-                        ActorInertializer::capture_shared_entry
+                    let bones = world.bones_for(actor_snap);
+                    if pair.is_some() {
+                        inertializer.capture_shared_entry(
+                            bones,
+                            actor_snap.root,
+                            actor_snap.skeleton,
+                            actor_snap.flags,
+                            &new_pose,
+                            half_life_sec,
+                        );
                     } else {
-                        ActorInertializer::capture_from_world_bones
-                    };
-                    capture(
-                        inertializer,
-                        world.bones_for(actor_snap),
-                        actor_snap.root,
-                        actor_snap.skeleton,
-                        &new_pose,
-                        half_life_sec,
-                    );
+                        inertializer.capture_from_world_bones(
+                            bones,
+                            actor_snap.root,
+                            actor_snap.skeleton,
+                            &new_pose,
+                            half_life_sec,
+                        );
+                    }
                 }
             }
         }

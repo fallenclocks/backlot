@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use backlot_bridge::types::{BonePoseOverride, SkeletonMetrics, TransformPod};
+use backlot_bridge::types::{ActorStateFlags, BonePoseOverride, SkeletonMetrics, TransformPod};
 use glam::{Quat, Vec3};
 
 use crate::rig_profile::RigProfile;
@@ -434,17 +434,21 @@ impl ActorInertializer {
         self.capture_transition(&prev, new_pose, half_life_sec);
     }
 
-    /// World samples use hanging-arm local frames. Undo the bridge's T-pose
-    /// basis change before comparing them to canonical shared-origin targets.
+    /// Only hanging-arm FK snapshots need conversion to the shared take's T-pose basis.
+    /// Native sampling already used the prealigned retarget rotations.
     pub(crate) fn capture_shared_entry(
         &mut self,
         live: &[(u16, TransformPod)],
         root: TransformPod,
         skel: SkeletonMetrics,
+        flags: ActorStateFlags,
         target: &[BonePoseOverride],
         half_life_sec: f32,
     ) {
         use backlot_bridge::bones::*;
+        if flags.contains(ActorStateFlags::BONES_CANONICAL_ROTATIONS) {
+            return self.capture_from_world_bones(live, root, skel, target, half_life_sec);
+        }
         let profile = RigProfile::biped_v1(skel);
         let mut prev = Self::world_pose(live, root, &profile, target);
         for (upper, lower, end, axis) in [
@@ -1191,6 +1195,30 @@ mod tests {
             "expected 20 deg shortest arc, got {} deg",
             rot_offset.length().to_degrees()
         );
+    }
+
+    #[test]
+    fn paired_entry_matching_canonical_arms_have_zero_rotation_offsets() {
+        use backlot_bridge::bones::*;
+        let skel = SkeletonMetrics::preset_average();
+        let root = TransformPod::from_glam(Vec3::ZERO, Quat::from_rotation_z(0.7));
+        let arms = [
+            SKEL_L_UPPER_ARM, SKEL_L_FOREARM, SKEL_L_HAND,
+            SKEL_R_UPPER_ARM, SKEL_R_FOREARM, SKEL_R_HAND,
+        ];
+        let target = arms.map(|id| make_override(id, None, Quat::IDENTITY));
+        // Straight arms in a yawed T-pose inherit the actor's world rotation.
+        let live = arms.map(|id| (id, root));
+        let mut init = ActorInertializer::default();
+        init.capture_shared_entry(
+            &live, root, skel,
+            ActorStateFlags::BONES_LIVE_WORLD_SPACE | ActorStateFlags::BONES_CANONICAL_ROTATIONS,
+            &target, 0.19,
+        );
+        for id in arms {
+            let offset = init.states[&id].rot_offset;
+            assert!(offset.length() < 1e-5, "bone {id} offset {offset:?}");
+        }
     }
 
     #[test]
