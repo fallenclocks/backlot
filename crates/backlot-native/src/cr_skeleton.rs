@@ -5352,6 +5352,7 @@ impl ActorSlotExecState {
 /// skipping and coordinates Stage 1 (`crFrame`) -> Stage 2 (`crSkeleton`) handoff with zero locks.
 #[derive(Debug, Default)]
 struct CrSkeletonFrameSlot {
+    write_epoch: u64,
     frame: CrSkeletonFrame,
     actor_exec_states: Vec<ActorSlotExecState>,
 }
@@ -5371,6 +5372,7 @@ const CR_SKELETON_SPMC_SLOTS: usize = 12;
 pub struct CrSkeletonSnapshotGuard<'a> {
     guard: SpmcReadGuard<'a, CrSkeletonFrameSlot, CR_SKELETON_SPMC_SLOTS>,
     pre_ik_poses: &'a PreIkActorPoseTable,
+    write_epoch: &'a AtomicU64,
 }
 
 impl CrSkeletonSnapshotGuard<'_> {
@@ -5399,7 +5401,9 @@ impl CrSkeletonSnapshotGuard<'_> {
         let mut agg = CrFrameInjectionResult::default();
 
         for (idx, entry) in frame.actors.iter().enumerate() {
-            if entry.cr_skeleton_ptr != cr_skeleton_ptr {
+            if entry.cr_skeleton_ptr != cr_skeleton_ptr
+                || slot.write_epoch != self.write_epoch.load(Ordering::Acquire)
+            {
                 continue;
             }
             if entry.expected_bone_count != 0 && u32::from(entry.expected_bone_count) != total_bones
@@ -5527,7 +5531,9 @@ impl CrSkeletonSnapshotGuard<'_> {
         let mut out = Stage2SkeletonApplyResult::default();
 
         for (idx, entry) in frame.actors.iter().enumerate() {
-            if entry.cr_skeleton_ptr != cr_skeleton_ptr {
+            if entry.cr_skeleton_ptr != cr_skeleton_ptr
+                || slot.write_epoch != self.write_epoch.load(Ordering::Acquire)
+            {
                 continue;
             }
             if entry.expected_bone_count != 0 && u32::from(entry.expected_bone_count) != total_bones
@@ -5617,7 +5623,9 @@ impl CrSkeletonSnapshotGuard<'_> {
             return false;
         }
         for entry in &frame.actors {
-            if entry.cr_skeleton_ptr != cr_skeleton_ptr {
+            if entry.cr_skeleton_ptr != cr_skeleton_ptr
+                || slot.write_epoch != self.write_epoch.load(Ordering::Acquire)
+            {
                 continue;
             }
             if entry.expected_bone_count != 0 && u32::from(entry.expected_bone_count) != total_bones
@@ -5657,7 +5665,9 @@ impl CrSkeletonSnapshotGuard<'_> {
         let mut post_facial_written = 0usize;
 
         for (idx, entry) in frame.actors.iter().enumerate() {
-            if entry.cr_skeleton_ptr != cr_skeleton_ptr {
+            if entry.cr_skeleton_ptr != cr_skeleton_ptr
+                || slot.write_epoch != self.write_epoch.load(Ordering::Acquire)
+            {
                 continue;
             }
             if entry.expected_bone_count != 0 && u32::from(entry.expected_bone_count) != total_bones
@@ -5777,7 +5787,9 @@ impl CrSkeletonSnapshotGuard<'_> {
         let mut self_col: Option<SelfCollisionArmIndices> = None;
 
         for (idx, entry) in frame.actors.iter().enumerate() {
-            if entry.cr_skeleton_ptr != cr_skeleton_ptr {
+            if entry.cr_skeleton_ptr != cr_skeleton_ptr
+                || slot.write_epoch != self.write_epoch.load(Ordering::Acquire)
+            {
                 continue;
             }
             if entry.expected_bone_count != 0 && u32::from(entry.expected_bone_count) != total_bones
@@ -5847,7 +5859,9 @@ impl CrSkeletonSnapshotGuard<'_> {
         let slot = &*self.guard;
         let frame = &slot.frame;
         for (idx, entry) in frame.actors.iter().enumerate() {
-            if entry.cr_skeleton_ptr != cr_skeleton_ptr {
+            if entry.cr_skeleton_ptr != cr_skeleton_ptr
+                || slot.write_epoch != self.write_epoch.load(Ordering::Acquire)
+            {
                 continue;
             }
             if entry.expected_bone_count != 0 && u32::from(entry.expected_bone_count) != total_bones
@@ -5900,7 +5914,9 @@ impl CrSkeletonSnapshotGuard<'_> {
     ) -> Option<[Option<LiveAxialEffector>; 3]> {
         let slot = &*self.guard;
         for entry in &slot.frame.actors {
-            if entry.cr_skeleton_ptr != cr_skeleton_ptr {
+            if entry.cr_skeleton_ptr != cr_skeleton_ptr
+                || slot.write_epoch != self.write_epoch.load(Ordering::Acquire)
+            {
                 continue;
             }
             if entry.expected_bone_count != 0 && u32::from(entry.expected_bone_count) != total_bones
@@ -5928,6 +5944,7 @@ impl CrSkeletonSnapshotGuard<'_> {
 pub struct CrSkeletonWriteQueue {
     inner: SpmcSnapshotRing<CrSkeletonFrameSlot, CR_SKELETON_SPMC_SLOTS>,
     pre_ik_poses: PreIkActorPoseTable,
+    write_epoch: AtomicU64,
     active_actor_count: AtomicUsize,
     single_actor_skel_ptr: AtomicUsize,
     actor_ptr_bloom: AtomicU64,
@@ -6011,6 +6028,7 @@ impl CrSkeletonWriteQueue {
         CrSkeletonSnapshotGuard {
             guard: self.inner.acquire_slot(),
             pre_ik_poses: &self.pre_ik_poses,
+            write_epoch: &self.write_epoch,
         }
     }
 
@@ -6048,13 +6066,20 @@ impl CrSkeletonWriteQueue {
         snapshot.live_axial_effectors_for_skeleton(cr_skeleton_ptr, total_bones)
     }
 
-    /// Clear all active overrides (e.g., when no animation or pose layer is active).
-    pub fn clear(&self, tick: u64) {
+    /// Revoke even pinned snapshots. Never wait for the animation workers to unpin.
+    pub(crate) fn revoke_writes(&self) {
+        self.write_epoch.fetch_add(1, Ordering::AcqRel);
         self.active_actor_count.store(0, Ordering::Release);
         self.single_actor_skel_ptr.store(0, Ordering::Release);
         self.actor_ptr_bloom.store(0, Ordering::Release);
         self.pre_ik_poses.clear_all();
+    }
+
+    /// Clear all active overrides (e.g., when no animation or pose layer is active).
+    pub fn clear(&self, tick: u64) {
+        self.revoke_writes();
         let _ = self.inner.publish_with(|slot| {
+            slot.write_epoch = self.write_epoch.load(Ordering::Acquire);
             slot.frame.tick = tick;
             slot.frame.actors.clear();
             slot.actor_exec_states.clear();
@@ -6074,6 +6099,7 @@ impl CrSkeletonWriteQueue {
         let mut expected_pre_ik_ptrs = [0usize; MAX_PRE_IK_SLOTS];
 
         let ok = self.inner.publish_with(|slot| {
+            slot.write_epoch = self.write_epoch.load(Ordering::Acquire);
             slot.frame.tick = tick;
             slot.frame.actors.clear();
             fill(&mut slot.frame.actors);
