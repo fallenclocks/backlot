@@ -269,6 +269,26 @@ fn inspect(path: &Path, reach: bool, limit: Option<f32>) -> Result<Report, Strin
     })
 }
 
+fn peak_explanation(peak: &backlot_stage::reach_diagnostics::Peak, limit: f32) -> Option<String> {
+    if peak.after_mm <= limit {
+        return None;
+    }
+    use backlot_stage::reach_diagnostics::LimitingBound;
+    let reason = match peak.limiting_bound(limit) {
+        Some(LimitingBound::MovementBudget(bound)) => format!(
+            "The movement budget leaves at least {bound:.3} mm of error. Review root support and permitted joint displacement."
+        ),
+        Some(LimitingBound::ArmReach(bound)) => format!(
+            "Limited arm reach leaves at least {bound:.3} mm of error. Review shoulder placement and wrist targets."
+        ),
+        None => "Cause unresolved. Check competing contacts and shared root offsets.".into(),
+    };
+    Some(format!(
+        "Tick {} exceeds the limit by {:.3} mm. {reason}",
+        peak.tick, peak.after_mm - limit
+    ))
+}
+
 pub(crate) fn run(path: &Path, reach: bool, limit: Option<f32>, format: OutputFormat) -> ExitCode {
     let report = match inspect(path, reach, limit) {
         Ok(report) => report,
@@ -360,6 +380,18 @@ pub(crate) fn run(path: &Path, reach: bool, limit: Option<f32>, format: OutputFo
                 for (role, end) in &r.missing_chains {
                     println!("{role} {end} missing chain");
                 }
+                if let Some((index, peak)) = r.pairs.iter().enumerate()
+                    .filter_map(|(i, pair)| Some((i, pair.full.peak.as_ref()?)))
+                    .max_by(|a, b| a.1.after_mm.total_cmp(&b.1.after_mm))
+                {
+                    if let Some(reason) = peak_explanation(peak, r.limit_mm) {
+                        let t = &e.contacts[index];
+                        println!(
+                            "Worst full-take contact (pair {index}) {}/{} to {}/{} at {:.3} mm against {:.3} mm. {reason}",
+                            t.a.role, t.a.bone, t.b.role, t.b.bone, peak.after_mm, r.limit_mm
+                        );
+                    }
+                }
                 for (index, p) in r.pairs.iter().enumerate() {
                     for (label, summary) in [("full", Some(&p.full)), ("active", p.active.as_ref())]
                     {
@@ -389,6 +421,26 @@ mod tests {
     use backlot_stage::bclip::{
         BclipFlags, BclipHeader, BclipTrack, RootMotionSample, BCLIP_VERSION,
     };
+    #[test]
+    fn explain_peak_only_when_a_bound_proves_the_constraint() {
+        use backlot_stage::{reach_bounds::Bounds, reach_diagnostics::Peak};
+        let mut peak = Peak {
+            tick: 23,
+            before_mm: 20.,
+            after_mm: 9.,
+            bounds: Bounds { budget_mm: 6., anatomy_mm: 7., minimum_mm: 7. },
+        };
+        assert!(peak_explanation(&peak, 9.).is_none());
+        let text = peak_explanation(&peak, 5.).unwrap();
+        assert!(text.contains("Tick 23 exceeds the limit by 4.000 mm"));
+        assert!(text.contains("movement budget leaves at least 6.000 mm"));
+        peak.bounds.budget_mm = 5.005;
+        assert!(peak_explanation(&peak, 5.).unwrap().contains("arm reach"));
+        peak.bounds.anatomy_mm = 5.;
+        peak.bounds.minimum_mm = peak.bounds.budget_mm;
+        assert!(peak_explanation(&peak, 5.).unwrap().contains("unresolved"));
+    }
+
     fn fixture() -> Bclip {
         Bclip {
             header: BclipHeader {

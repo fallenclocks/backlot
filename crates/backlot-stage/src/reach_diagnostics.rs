@@ -36,6 +36,27 @@ pub struct Peak {
     pub bounds: Bounds,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum LimitingBound {
+    MovementBudget(f32),
+    ArmReach(f32),
+}
+
+impl Peak {
+    /// Independent lower bounds that exceed the limit beyond solver roundoff.
+    /// A missing bound is inconclusive, even when the measured pose failed.
+    pub fn limiting_bound(&self, limit_mm: f32) -> Option<LimitingBound> {
+        let guarded = limit_mm + rounding_mm(limit_mm);
+        if self.bounds.budget_mm > guarded {
+            Some(LimitingBound::MovementBudget(self.bounds.budget_mm))
+        } else if self.bounds.anatomy_mm > guarded {
+            Some(LimitingBound::ArmReach(self.bounds.anatomy_mm))
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct SharedRoot {
     pub ticks: [u32; 2],
