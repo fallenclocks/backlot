@@ -20,8 +20,36 @@ use backlot_stage::{
 
 use crate::diagnostics::{Diagnostic, DiagnosticReport, OutputFormat, Severity};
 
+#[derive(Debug, Clone, Default, clap::Args)]
+pub struct MappingArgs {
+    /// Override a source label with a canonical bone. Repeat for additional joints.
+    #[arg(long, value_name = "SOURCE=SKEL_Bone")]
+    map_joint: Vec<String>,
+    /// Require a unique ancestor-to-descendant chain of canonical names. Repeat for more chains.
+    #[arg(long, value_name = "SKEL_Parent,SKEL_Child,...")]
+    require_chain: Vec<String>,
+}
+
+impl MappingArgs {
+    fn apply(&self, opts: &mut MotionImportOptions) -> Result<(), String> {
+        for pair in &self.map_joint {
+            let (source, destination) = pair
+                .rsplit_once('=')
+                .ok_or_else(|| format!("expected --map-joint SOURCE=SKEL_Bone, got '{pair}'"))?;
+            if opts.joint_map.insert(source.trim().into(), destination.trim().into()).is_some() {
+                return Err(format!("repeated --map-joint for '{source}'"));
+            }
+        }
+        opts.required_chains = self.require_chain.iter()
+            .map(|chain| chain.split(',').map(|bone| bone.trim().to_owned()).collect())
+            .collect();
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ImportMotionArgs {
+    pub mapping: MappingArgs,
     pub input: PathBuf,
     pub out: PathBuf,
     pub clip_id: Option<String>,
@@ -163,7 +191,7 @@ pub fn cmd_import_motion(args: &ImportMotionArgs, format: OutputFormat) -> ExitC
         .map(ToOwned::to_owned)
         .unwrap_or(default_clip_id);
 
-    let opts = MotionImportOptions {
+    let mut opts = MotionImportOptions {
         clip_id: clip_id.clone(),
         up_axis,
         scale_override: args.scale,
@@ -173,6 +201,19 @@ pub fn cmd_import_motion(args: &ImportMotionArgs, format: OutputFormat) -> ExitC
         enforce_rom_limits: !args.no_rom_clamp,
         ..Default::default()
     };
+
+    if let Err(message) = args.mapping.apply(&mut opts) {
+        report.push(Diagnostic {
+            code: "E0703".into(),
+            severity: Severity::Error,
+            path: Some(input_str),
+            field: Some("map_joint".into()),
+            message,
+            hint: None,
+        });
+        println!("{}", report.render(format));
+        return ExitCode::FAILURE;
+    }
 
     let res = match import_motion_to_bclip(&parsed, &opts) {
         Ok(r) => r,
@@ -189,6 +230,31 @@ pub fn cmd_import_motion(args: &ImportMotionArgs, format: OutputFormat) -> ExitC
             return ExitCode::FAILURE;
         }
     };
+
+    for source in &res.report.unmapped_animated_joints {
+        report.push(Diagnostic {
+            code: "W0710".into(),
+            severity: Severity::Warning,
+            path: Some(input_str.clone()),
+            field: Some("unmapped_animated_joints".into()),
+            message: format!("unmapped animated joint '{source}' has no output track"),
+            hint: Some("Supply --map-joint SOURCE=SKEL_Bone or confirm this is a partial clip.".into()),
+        });
+    }
+    for duplicate in &res.report.duplicate_destinations {
+        report.push(Diagnostic {
+            code: "W0711".into(),
+            severity: Severity::Warning,
+            path: Some(input_str.clone()),
+            field: Some("duplicate_destinations".into()),
+            message: format!(
+                "duplicate destination '{}': kept '{}' [joint {}], dropped '{}' [joint {}, animated={}]",
+                duplicate.destination, duplicate.kept_source, duplicate.kept_index,
+                duplicate.dropped_source, duplicate.dropped_index, duplicate.dropped_animated
+            ),
+            hint: Some("Use --map-joint to disambiguate the source labels.".into()),
+        });
+    }
 
     let bytes = match res.bclip.try_to_bytes() {
         Ok(b) => b,
@@ -822,6 +888,7 @@ Frame Time: 0.0333333
 
         let rc = cmd_import_motion(
             &ImportMotionArgs {
+                mapping: MappingArgs::default(),
                 input: bvh_path,
                 out: bclip_out.clone(),
                 clip_id: Some("walk_bvh".into()),
@@ -867,6 +934,7 @@ Frame Time: 0.0333333
         let json_bclip_out = dir.join("pose.bclip");
         let rc_json = cmd_import_motion(
             &ImportMotionArgs {
+                mapping: MappingArgs::default(),
                 input: json_path,
                 out: json_bclip_out.clone(),
                 clip_id: None,
@@ -1024,6 +1092,7 @@ looping = true
         // 1. Valid manifest + full RDR2 RigCalibration -> PASSES.
         let rc_ok = cmd_import_motion(
             &ImportMotionArgs {
+                mapping: MappingArgs::default(),
                 input: bvh_path.clone(),
                 out: valid_bclip,
                 clip_id: Some("stand_idle".into()),
@@ -1089,6 +1158,7 @@ looping = true
         .unwrap();
         let rc_bad_manifest = cmd_import_motion(
             &ImportMotionArgs {
+                mapping: MappingArgs::default(),
                 input: bvh_path.clone(),
                 out: dir.join("out2.bclip"),
                 clip_id: Some("stand_idle".into()),
@@ -1117,6 +1187,7 @@ looping = true
         .unwrap();
         let rc_bad_calib = cmd_import_motion(
             &ImportMotionArgs {
+                mapping: MappingArgs::default(),
                 input: bvh_path,
                 out: dir.join("out3.bclip"),
                 clip_id: None,

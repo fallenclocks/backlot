@@ -1840,6 +1840,8 @@ The key spacing is detected from the clip when `--key-stride` is omitted. `--out
     },
     /// Convert a `.bvh` or SMPL/video-pose `.json` capture onto `rage9_biped_v1` `.bclip` with contact detection, foot-skate elimination, ROM limits, and Interaction-Mesh synthesis.
     ImportMotion {
+        #[command(flatten)]
+        mapping: import_motion_cli::MappingArgs,
         /// Input motion capture file (`.bvh` or `.json`).
         input: PathBuf,
         /// Output binary `.bclip` file path.
@@ -2065,6 +2067,7 @@ fn main() -> ExitCode {
             cmd_profile(&args, fmt)
         }
         Some(Commands::ImportMotion {
+            mapping,
             input,
             out,
             clip_id,
@@ -2080,6 +2083,7 @@ fn main() -> ExitCode {
             pack_id,
         }) => import_motion_cli::cmd_import_motion(
             &import_motion_cli::ImportMotionArgs {
+                mapping,
                 input,
                 out,
                 clip_id,
