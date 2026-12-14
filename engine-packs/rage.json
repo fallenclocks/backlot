@@ -1,0 +1,124 @@
+{
+  "schema": "sledgehammer.engine-pack/1",
+  "id": "rage",
+  "version": 1,
+  "maintained_in": "fallenclocks/backlot",
+  "list_names": "never",
+  "recognise": [
+    { "signal": "install_extension", "ext": "rpf", "min_files": 5, "weight": 3 },
+    { "signal": "rtti_contains", "needle": "@rage@@", "min_classes": 5, "weight": 2 }
+  ],
+  "min_recognition": 3,
+  "sources": [
+    {
+      "id": "rage-parser-dumps-code",
+      "title": "Dumper that walks the engine's own structure registry in a running game",
+      "url": "https://github.com/alexguirre/rage-parser-dumps",
+      "lane": "permissive_code",
+      "license": "MIT",
+      "reviewed": "2026-12-14",
+      "note": "Shows that the registry exists and can be walked on 24 builds of six games. Derive the layout ourselves first, then compare."
+    },
+    {
+      "id": "rage-parser-dumps-data",
+      "title": "Published structure dumps per game build, from the same project",
+      "url": "https://github.com/alexguirre/rage-parser-dumps",
+      "lane": "data_list",
+      "license": "MIT",
+      "reviewed": "2026-12-14",
+      "note": "Its names come from a dictionary. Use it to score our layouts by count on the owner's machine."
+    },
+    {
+      "id": "gtaforums-natives",
+      "title": "Community research thread on script natives",
+      "url": "https://gtaforums.com/topic/717612-v-scriptnative-documentation-and-research/",
+      "lane": "facts",
+      "license": "none",
+      "reviewed": "2026-12-14",
+      "note": "States that the PC build replaces native name hashes with random 64-bit values that can change between patches."
+    },
+    {
+      "id": "scripthook-rdr2",
+      "title": "Script Hook RDR2 product page",
+      "url": "https://mail.dev-c.com/rdr2/scripthookrdr2/",
+      "lane": "facts",
+      "license": "none",
+      "reviewed": "2026-12-14",
+      "note": "Closed runtime. States that it closes the game when the player enters multiplayer, and that each game update needs a new runtime."
+    },
+    {
+      "id": "scripthook-rdr2-natives-h",
+      "title": "The natives header in the Script Hook RDR2 SDK",
+      "url": "https://mail.dev-c.com/rdr2/scripthookrdr2/",
+      "lane": "data_list",
+      "license": "none",
+      "reviewed": "2026-12-14",
+      "note": "A list of names and hashes. backlot checked the hashes of the natives it calls against this header: a framework naming the entries it calls. Nothing else is taken from it, and list_names stays never."
+    },
+    {
+      "id": "rdr3-nativedb",
+      "title": "Community database of RDR2 native names",
+      "url": "https://github.com/alloc8or/rdr3-nativedb-data",
+      "lane": "data_list",
+      "license": "none",
+      "reviewed": "2026-12-14",
+      "note": "No licence and mixed provenance. Scoring only."
+    },
+    {
+      "id": "rage-dumper",
+      "title": "Dumper for one GTA V build",
+      "url": "https://github.com/InsideExploit/rage-dumper",
+      "lane": "forbidden",
+      "license": "MIT",
+      "reviewed": "2026-12-14",
+      "note": "Takes names from a non-final build's symbols and writes a decrypted copy of the game image. Not an input in any form, whatever its licence."
+    }
+  ],
+  "hashes": [
+    { "id": "joaat", "family": "joaat", "bits": 32, "lowercase": true, "origin": "rage-parser-dumps-code" }
+  ],
+  "recipes": [
+    {
+      "id": "rage.natives",
+      "role": "script_natives",
+      "domain": "script",
+      "origin": ["own"],
+      "grade": "registry_hash",
+      "contract": "fn(ptr)",
+      "body": {
+        "kind": "label",
+        "select": { "hashed": true, "key_bits": 64, "min_entries": 5000, "max_entries": 9000, "call_sites": true }
+      },
+      "note": "Our own RDR2 harvest found one call-site registry of 7,040 hashed entries. Every handler takes the script call context. Keys are opaque, so carry them by handler."
+    }
+  ],
+  "hazards": [
+    {
+      "id": "rdr2-online-mode",
+      "titles": ["rdr2"],
+      "effect": "warn",
+      "reason": "One executable runs Story Mode and the online mode. The gate must confirm Story Mode before anything arms, and check again later.",
+      "origin": "scripthook-rdr2"
+    }
+  ],
+  "titles": [
+    { "id": "rdr2", "exe": "RDR2.exe", "steam_app": 1174180, "role": "rehearsal", "note": "Story Mode only. backlot's test bed." },
+    { "id": "gta6", "exe": "", "role": "target", "note": "Not released on PC." }
+  ],
+  "oracles": [
+    {
+      "id": "native-names",
+      "title": "rdr2",
+      "scores": ["names"],
+      "origin": "rdr3-nativedb",
+      "note": "A local copy outside every repository. The scorer prints counts only."
+    },
+    {
+      "id": "structure-layouts",
+      "title": "rdr2",
+      "scores": ["struct_layouts"],
+      "origin": "rage-parser-dumps-data",
+      "note": "Compare structure count, member count and offsets per structure. Counts only."
+    }
+  ]
+}
