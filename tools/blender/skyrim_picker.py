@@ -1,21 +1,27 @@
 """Local input selection for the Skyrim SE body picker. No archive extraction to disk."""
 
+from dataclasses import dataclass, replace
+import hashlib
 import os
 from pathlib import Path
 import subprocess
 import zipfile
 
+import numpy as np
+
+from backlot_body_kit import MORPH_CHANNELS, decode_bmesh_bytes
+from import_skyrim_body import convert
 from skyrim_nif import MAX_BYTES, require
 
 
 def _tar(path, member=None):
     # Windows ships libarchive's tar. Never run a program found in a mod folder.
-    require(os.name == "nt", "Open a loose NIF or ZIP here. RAR and 7z need Windows tar.")
+    require(os.name == "nt", "Open a loose file or ZIP here. RAR and 7z need Windows tar.")
     exe = Path(os.environ["SystemRoot"]) / "System32" / "tar.exe"
     limit = MAX_BYTES if member else 8 * 1024 * 1024
     args = [exe, "-tf", path]
     if member:
-        require(not any(c in member for c in "*?[]\\\r\n"), "Choose a loose NIF for this member name.")
+        require(not any(c in member for c in "*?[]\\\r\n"), "Choose a loose file for this member name.")
         args = [exe, "-xqOf", path, "--", member]
     with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW) as proc:
@@ -23,7 +29,7 @@ def _tar(path, member=None):
         if len(data) > limit:
             proc.kill()
             raise ValueError("Archive listing or selected file is too large.")
-        require(proc.wait() == 0, "Cannot read this archive. Try a loose NIF instead.")
+        require(proc.wait() == 0, "Cannot read this archive. Try a loose file instead.")
     return data
 
 
@@ -41,36 +47,92 @@ def _rank(name, skeleton):
     return rank, path
 
 
-def members(path, skeleton=False):
+def members(path, skeleton=False, *, sliders=False):
     ext = path.suffix.lower()
-    if ext == ".nif":
+    suffixes = (".tri", ".osd") if sliders else (".nif",)
+    if ext in suffixes:
         return [path.name]
     if ext == ".zip":
         with zipfile.ZipFile(path) as archive:
             names = archive.namelist()
     else:
-        require(ext in (".rar", ".7z"), "Choose a NIF, ZIP, RAR or 7z file.")
+        require(ext in (".rar", ".7z"), "Choose a supported loose file, ZIP, RAR or 7z.")
         names = _tar(path).decode("utf-8", errors="replace").splitlines()
-    choices = [name for name in names if name.lower().endswith(".nif")
-               and ("skeleton" in Path(name).name.lower()) == skeleton]
-    require(choices, "No matching NIF files found. Try a different archive or a loose NIF.")
+    choices = [name for name in names if name.lower().endswith(suffixes)
+               and (sliders or ("skeleton" in Path(name).name.lower()) == skeleton)]
+    require(choices, "No matching " + " or ".join(suffixes) + " files found.")
     require(len(choices) <= 4096 and len(choices) == len(set(choices)),
-            "Too many or duplicate names. Choose a loose NIF instead.")
+            "Too many or duplicate names. Choose a loose file instead.")
+    if sliders:
+        return sorted(choices, key=str.casefold)
     return sorted(choices, key=lambda name: _rank(name, skeleton))
 
 
 def read_member(path, name):
     ext = path.suffix.lower()
     if ext == ".zip":
-        with zipfile.ZipFile(path) as archive, archive.open(name) as stream:
-            data = stream.read(MAX_BYTES + 1)
-    elif ext == ".nif":
+        with zipfile.ZipFile(path) as archive:
+            require(archive.namelist().count(name) == 1, "Archive member missing or duplicated.")
+            with archive.open(name) as stream:
+                data = stream.read(MAX_BYTES + 1)
+    elif ext in (".nif", ".tri", ".osd"):
+        require(name == path.name, "Loose file name changed.")
         with path.open("rb") as stream:
             data = stream.read(MAX_BYTES + 1)
     else:
         data = _tar(path, name)
-    require(0 < len(data) <= MAX_BYTES, "Missing or oversized NIF file.")
+    require(0 < len(data) <= MAX_BYTES, "Missing or oversized input file.")
     return data
+
+
+def slider_options(path, member):
+    require(member in members(path, sliders=True), "Slider file changed. Choose it again.")
+    return {Path(member).suffix.lower()[1:]: read_member(path, member)}
+
+
+@dataclass(frozen=True)
+class MorphSelection:
+    path: Path
+    member: str
+    morph_map: dict[str, str]
+    expect_slider_pair: str
+    preview_sha256: str | None = None
+
+    def options(self):
+        require(self.morph_map and self.expect_slider_pair, "Review the slider pair and map a slider.")
+        return dict(slider_options(self.path, self.member), morph_map=dict(self.morph_map),
+                    expect_slider_pair=self.expect_slider_pair)
+
+    def preview(self, mesh, **options):
+        raw, _ = convert(mesh, **options, **self.options())
+        return replace(self, preview_sha256=hashlib.sha256(raw).hexdigest()), displacements(raw)
+
+    def checked_convert(self, mesh, **options):
+        raw, report = convert(mesh, **options, **self.options())
+        require(hashlib.sha256(raw).hexdigest() == self.preview_sha256,
+                "Output differs from the morph preview. Review mappings and preview again.")
+        return raw, report
+
+
+def add_mapping(mapping, sources, source, target):
+    require(source and source in sources and "=" not in source and source.isprintable(),
+            "Choose a listed slider with a printable CLI-compatible name.")
+    require(target in MORPH_CHANNELS, "Choose a target channel.")
+    require(source not in mapping and target not in mapping.values(),
+            "Each slider and channel can be used once. Remove the previous mapping first.")
+    mapping[source] = target
+
+
+def displacements(raw):
+    """Signed component ranges and peak motion at full strength, from serialized f32 deltas."""
+    result = {}
+    for channel, deltas in decode_bmesh_bytes(raw)["morphs"]:
+        mm = np.array([offset for _, offset, _ in deltas]) * 1000
+        lengths = np.linalg.norm(mm, axis=1)
+        peak = int(lengths.argmax())
+        result[channel] = (int(np.count_nonzero(lengths)), float(lengths[peak]),
+                           deltas[peak][0], mm.min(axis=0), mm.max(axis=0))
+    return result
 
 
 def save_mesh(path, data):
