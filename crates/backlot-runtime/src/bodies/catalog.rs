@@ -1,17 +1,20 @@
-//! Startup-only catalog. Retain just three native scale factors per body.
+//! Startup-only catalog. Retain fit factors and labels, never mesh or map buffers.
+use super::package;
 use backlot_bridge::bones::{
     SKEL_L_THIGH, SKEL_L_UPPER_ARM, SKEL_R_THIGH, SKEL_R_UPPER_ARM, SKEL_SPINE3,
 };
 use backlot_stage::{BodyMeshAsset, MAX_BMESH_BYTES};
-use std::{fs, io::Read, path::Path};
+use std::{fs, path::Path};
 
 #[derive(Debug, Clone)]
 pub(super) struct Preset {
+    pub(super) package: Option<package::Package>,
+    pub(super) error: Option<String>,
     pub(super) name: String,
     pub(super) scales: [f32; 3],
 }
 
-fn metadata(path: &Path) -> Option<fs::Metadata> {
+pub(super) fn metadata(path: &Path) -> Option<fs::Metadata> {
     let meta = fs::symlink_metadata(path).ok()?;
     #[cfg(windows)]
     {
@@ -50,7 +53,8 @@ pub(super) fn load(user_dir: &Path) -> Vec<Preset> {
         .filter(|name| simple_name(name))
         .collect();
     names.sort_unstable();
-    let mut remaining = 128 * 1024 * 1024_u64;
+    let mut legacy = 128 * 1024 * 1024_u64;
+    let mut remaining = 1024 * 1024 * 1024_u64;
     for name in names {
         if presets.len() == 32 || remaining == 0 {
             break;
@@ -59,27 +63,46 @@ pub(super) fn load(user_dir: &Path) -> Vec<Preset> {
         if !metadata(&dir).is_some_and(|m| m.is_dir()) {
             continue;
         }
-        let path = dir.join("body.bmesh");
-        let Some(meta) = metadata(&path).filter(|m| m.is_file()) else {
-            continue;
-        };
-        let len = meta.len();
-        if len == 0 || len > remaining || len > MAX_BMESH_BYTES as u64 {
-            continue;
-        }
-        remaining -= len;
-        let Ok(file) = fs::File::open(path) else {
-            continue;
-        };
-        let mut bytes = Vec::with_capacity(len as usize);
-        if file.take(len + 1).read_to_end(&mut bytes).ok() != Some(len as usize) {
-            continue;
-        }
-        if let Some(scales) = BodyMeshAsset::from_bytes(&bytes)
-            .ok()
-            .and_then(|mesh| fit(&mesh))
-        {
-            presets.push(Preset { name, scales });
+        // A legacy standalone has no other package files. Even a broken
+        // manifest symlink or orphan map must fail closed.
+        let standalone = fs::read_dir(&dir).is_ok_and(|mut entries| {
+            matches!(entries.next(),Some(Ok(entry)) if entry.file_name()=="body.bmesh")
+                && entries.next().is_none()
+        });
+        if standalone {
+            if let Ok(bytes) = package::read(
+                &dir.join("body.bmesh"),
+                MAX_BMESH_BYTES as u64,
+                &mut legacy,
+            ) {
+                if let Some(scales) = BodyMeshAsset::from_bytes(&bytes)
+                    .ok()
+                    .and_then(|mesh| fit(&mesh))
+                {
+                    presets.push(Preset {
+                        name,
+                        scales,
+                        package: None,
+                        error: None,
+                    });
+                }
+            }
+        } else {
+            let preset = match package::verify(&dir, &mut remaining) {
+                Ok((scales, package)) => Preset {
+                    name,
+                    scales,
+                    package: Some(package),
+                    error: None,
+                },
+                Err(reason) => Preset {
+                    name,
+                    scales: [1.; 3],
+                    package: None,
+                    error: Some(reason),
+                },
+            };
+            presets.push(preset);
         }
     }
     presets
@@ -148,11 +171,11 @@ pub(super) fn fit(mesh: &BodyMeshAsset) -> Option<[f32; 3]> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use backlot_stage::{BodyMeshBone, BodyMeshVertex};
 
-    fn fixture() -> BodyMeshAsset {
+    pub(in crate::bodies) fn fixture() -> BodyMeshAsset {
         let bones = [
             SKEL_SPINE3,
             SKEL_L_UPPER_ARM,

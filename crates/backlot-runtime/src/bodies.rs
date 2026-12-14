@@ -4,9 +4,12 @@ use super::*;
 use backlot_bridge::{bones::SKEL_SPINE3, BODY_PROPORTION_CLIP_HASH, BODY_PROPORTION_MASK};
 
 mod catalog;
+mod favorite;
+mod package;
 use catalog::Preset;
+pub(crate) use favorite::Save;
 
-const ACTIONS: [&str; 7] = [
+const ACTIONS: [&str; 9] = [
     "backlot.sys.bodies.next",
     "backlot.sys.bodies.player.apply",
     "backlot.sys.bodies.player.restore",
@@ -14,6 +17,8 @@ const ACTIONS: [&str; 7] = [
     "backlot.sys.bodies.npc.apply",
     "backlot.sys.bodies.npc.restore",
     "backlot.sys.bodies.pair",
+    "backlot.sys.bodies.save",
+    "backlot.sys.bodies.recall",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +72,7 @@ pub(super) struct Bodies {
     fits: [Option<Fit>; 2],
     scratch: Vec<BonePoseOverride>,
     loaded: bool,
+    favorite: favorite::Favorites,
 }
 
 impl Default for Bodies {
@@ -79,6 +85,8 @@ impl Default for Bodies {
             ]
             .into_iter()
             .map(|(name, scales)| Preset {
+                package: None,
+                error: None,
                 name: name.into(),
                 scales,
             })
@@ -88,6 +96,7 @@ impl Default for Bodies {
             fits: [None; 2],
             scratch: Vec::with_capacity(5),
             loaded: false,
+            favorite: favorite::Favorites::default(),
         }
     }
 }
@@ -97,6 +106,7 @@ impl<B: GameBridge> RuntimeHost<B> {
         // A host can reload packs from F4 or IPC. Only first startup may read meshes.
         if !self.bodies.loaded {
             self.bodies.presets.extend(catalog::load(dir));
+            self.bodies.favorite = favorite::Favorites::load(dir);
             self.bodies.loaded = true;
         }
     }
@@ -138,7 +148,10 @@ impl<B: GameBridge> RuntimeHost<B> {
     pub(super) fn same_body_owner(&mut self, target: Target) -> Option<bool> {
         // A proven identity change outranks an equal (possibly reused) CPed address.
         // An omitted actor, in contrast, can still be released by its original owner.
-        if let Some(actor) = self.main_snapshot.actors.iter()
+        if let Some(actor) = self
+            .main_snapshot
+            .actors
+            .iter()
             .find(|a| a.handle.raw == target.handle.raw)
         {
             if actor.handle != target.handle
@@ -154,7 +167,8 @@ impl<B: GameBridge> RuntimeHost<B> {
                 return None;
             }
         }
-        self.bridge.actor_owner_matches(target.handle, target.binding?.0)
+        self.bridge
+            .actor_owner_matches(target.handle, target.binding?.0)
     }
 
     fn retained_actor(&self, slot: usize, target: Target) -> Option<&ActorSnapshot> {
@@ -340,6 +354,9 @@ impl<B: GameBridge> RuntimeHost<B> {
     }
 
     fn apply_fit(&mut self, slot: usize) -> Result<(), &'static str> {
+        if self.bodies.presets[self.bodies.choice].error.is_some() {
+            return Err("Repair package and restart");
+        }
         let caps = self.live_capabilities();
         if self.safe_mode_active
             || !caps.contains(Capability::GameCommands)
@@ -355,9 +372,13 @@ impl<B: GameBridge> RuntimeHost<B> {
             } else {
                 "Select a nearby NPC first"
             })?;
-        if self.bodies.fits[slot]
-            .is_some_and(|fit| fit.target != actor || matches!(fit.state, FitState::RestorePending | FitState::RestoreFailed))
-        {
+        if self.bodies.fits[slot].is_some_and(|fit| {
+            fit.target != actor
+                || matches!(
+                    fit.state,
+                    FitState::RestorePending | FitState::RestoreFailed
+                )
+        }) {
             self.restore_fit(slot)?;
         }
         let choice = self.bodies.choice;
@@ -415,6 +436,7 @@ impl<B: GameBridge> RuntimeHost<B> {
     // Allow one recovery per loss, including a replacement rig before the first
     // acknowledgement. Repeated menu actions can see the same pre-command snapshot.
     pub(super) fn reconcile_bodies(&mut self) {
+        self.bodies.favorite.poll();
         self.validate_playing_pair();
         for slot in 0..2 {
             let Some(mut fit) = self.bodies.fits[slot] else {
@@ -494,13 +516,13 @@ impl<B: GameBridge> RuntimeHost<B> {
                 || "No fit".to_owned(),
                 |fit| {
                     let status = match fit.state {
-                        FitState::Sent(_) => "Sent",
+                        FitState::Sent(_) => "Requested",
                         FitState::Waiting => "Waiting",
                         FitState::RecoverySent(_) => "Recovering",
-                        FitState::Active => "Active",
-                        FitState::RecoveryFailed => "Reapply",
+                        FitState::Active => "Applied",
+                        FitState::RecoveryFailed => "Failed - retry",
                         FitState::RestorePending => "Restore pending",
-                        FitState::RestoreFailed => "Retry restore",
+                        FitState::RestoreFailed => "Failed - restore",
                     };
                     format!("{}: {}", status, self.bodies.presets[fit.choice].name)
                 },
@@ -532,6 +554,8 @@ impl<B: GameBridge> RuntimeHost<B> {
             ("Apply to NPC", state(1)),
             ("Restore NPC", "Clear fit".into()),
             ("Use selected pair", "Preview / Swap".into()),
+            ("Save player fit", self.bodies.favorite.status().into()),
+            ("Recall player fit", self.bodies.favorite.label()),
         ];
         for (i, (label, value)) in rows.into_iter().enumerate() {
             let id_hash = hash_canonical_str(ACTIONS[i]);
@@ -558,6 +582,25 @@ impl<B: GameBridge> RuntimeHost<B> {
             value: MenuValue::ReadOnly("No mesh swap".into()),
             priority: 90,
         });
+        let selected = &self.bodies.presets[self.bodies.choice];
+        let detail = if let Some(pkg) = &selected.package {
+            Some((format!("Set #{}", &pkg.identity[..12]), pkg.summary.clone()))
+        } else {
+            selected
+                .error
+                .as_ref()
+                .map(|e| ("Failed".to_owned(), e.clone()))
+        };
+        if let Some((label, value)) = detail {
+            let _ = self.menu_host.register_item(MenuItem {
+                id_hash: hash_canonical_str("backlot.sys.bodies.package"),
+                owner_id,
+                tab_id_hash,
+                label,
+                value: MenuValue::ReadOnly(value),
+                priority: 89,
+            });
+        }
     }
 
     pub(super) fn handle_bodies_action(&mut self, item: u64) -> bool {
@@ -575,12 +618,17 @@ impl<B: GameBridge> RuntimeHost<B> {
             }
             3 => self.next_fit_npc(),
             6 => self.select_body_pair(),
+            7 => self.save_player_fit(),
+            8 => self.recall_player_fit(),
             1 | 4 => self.apply_fit(i / 3),
             _ => self.restore_fit(i / 3),
         };
         match result {
             Err(reason) => self.push_toast_warning("Bodies", reason),
-            Ok(()) if matches!(i, 1 | 4) => self.push_toast_info("Bodies", "Proportion fit sent"),
+            Ok(()) if i == 7 => self.push_toast_info("Bodies", "Saving player fit across saves"),
+            Ok(()) if matches!(i, 1 | 4 | 8) => {
+                self.push_toast_info("Bodies", "Proportion fit sent")
+            }
             _ => {}
         }
         true
@@ -772,12 +820,14 @@ mod tests {
         let list = host.build_overlay_draw_list(1, None, 1920, 1080);
         for label in [
             "Next fit: [RUN | Lean]",
-            "Apply to player: [RUN | Sent: Broad]",
+            "Apply to player: [RUN | Requested: Broad]",
             "Restore player: [RUN | Clear fit]",
             &format!("Next NPC: [RUN | #{} / 1.0 m]", npc.raw),
-            "Apply to NPC: [RUN | Sent: Lean]",
+            "Apply to NPC: [RUN | Requested: Lean]",
             "Restore NPC: [RUN | Clear fit]",
             "Use selected pair: [RUN | Preview / Swap]",
+            "Save player fit: [RUN | All saves]",
+            "Recall player fit: [RUN | None]",
         ] {
             assert!(
                 list.commands.iter().any(|command| matches!(command,
@@ -997,6 +1047,8 @@ mod tests {
                 expected[slot] = scales;
                 host.bodies.choice = host.bodies.presets.len();
                 host.bodies.presets.push(Preset {
+                    package: None,
+                    error: None,
                     name: key.into(),
                     scales,
                 });
@@ -1433,5 +1485,63 @@ mod tests {
             host.handle_builtin_system_action(hash_canonical_str("backlot.sys.preview.play"));
             assert!(host.preview_instance().is_none());
         }
+    }
+    #[test]
+    fn only_explicit_player_recall_accepts_current_model_and_verified_identity() {
+        let root = std::env::temp_dir().join(format!("backlot-fit-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let (mut host, _, _) = fixture();
+        host.load_bodies(&root);
+        let pkg = package::Package {
+            identity: "a".repeat(64).into(),
+            summary: "test".into(),
+        };
+        host.bodies.presets[0].package = Some(pkg.clone());
+        host.apply_fit(0).unwrap();
+        assert!(host.guarded_tick(2));
+        host.flush_cast_worker();
+        host.save_player_fit().unwrap();
+        for _ in 0..500 {
+            host.bodies.favorite.poll();
+            if host.bodies.favorite.status() != "Requested" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(host.bodies.favorite.label().contains("#aaaaaaaaaaaa"));
+        let (mut next, player, _) = fixture();
+        next.load_bodies(&root);
+        assert_eq!(next.bodies.fits, [None, None]);
+        assert!(next.recall_player_fit().is_err());
+        next.bodies.presets[1].package = Some(package::Package {
+            identity: "b".repeat(64).into(),
+            summary: "changed".into(),
+        });
+        assert!(next.recall_player_fit().is_err());
+        next.bodies.presets[1].package = Some(pkg);
+        let i = next
+            .main_snapshot
+            .actors
+            .iter()
+            .position(|a| a.handle == player)
+            .unwrap();
+        let model = next.main_snapshot.actors[i].archetype_hash;
+        next.main_snapshot.actors[i].archetype_hash = model + 1;
+        assert!(next.recall_player_fit().is_err());
+        next.main_snapshot.actors[i].archetype_hash = model;
+        next.main_snapshot.actors[i]
+            .flags
+            .remove(ActorStateFlags::IS_PLAYER);
+        assert!(next.recall_player_fit().is_err());
+        next.main_snapshot.actors[i]
+            .flags
+            .insert(ActorStateFlags::IS_PLAYER);
+        next.recall_player_fit().unwrap();
+        assert_eq!(next.bodies.fits[0].unwrap().choice, 1);
+        assert!(next.bodies.fits[1].is_none());
+        next.bodies.presets[0].error = Some("Broken".into());
+        assert!(next.apply_fit(0).is_err());
+        assert_eq!(next.bodies.fits[0].unwrap().choice, 1);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
