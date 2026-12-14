@@ -1655,6 +1655,7 @@ fn leg_anchor_shift(
 fn solve_leg_pre_expression(
     rig: &mut SolvedRig,
     leg_shift: Vec3,
+    to_solver: Quat,
     is_left: bool,
     target_world: Vec3,
     pole_hint_world: Option<Vec3>,
@@ -1676,7 +1677,17 @@ fn solve_leg_pre_expression(
     let hip_pos = rig.pos[ti] + leg_shift;
     let l1 = rig.parent_local_offset[ci].length().max(0.15);
     let l2 = rig.parent_local_offset[fi].length().max(0.15);
+    // Only external world targets need conversion. The rig already contains
+    // the solver pelvis rotation, so converting its foot a second time would
+    // feed the previous tick's pelvis tilt back into the next world pose.
     let base_f = rig.rot[fi];
+    let pivot = rig.pos[RigBone::Pelvis as usize] + leg_shift;
+    let reframe = |point| pivot + to_solver * (point - pivot);
+    let (target_world, pole_hint_world) = if to_solver == Quat::IDENTITY {
+        (target_world, pole_hint_world)
+    } else {
+        (reframe(target_world), pole_hint_world.map(reframe))
+    };
 
     let to_ankle = target_world - hip_pos;
     let max_reach = (l1 + l2) * 0.998;
@@ -1753,6 +1764,21 @@ pub fn solve_scene_island_with_pelvis(
     cache: &mut IslandTemporalCache,
     dt_sec: f32,
     pelvis_local: impl Fn(&IslandActorInput<'_>) -> Option<Vec3>,
+) -> Vec<IslandActorSolution> {
+    solve_scene_island_with_leg_frame(actor_inputs, goals, obstacles, cache, dt_sec, |input| {
+        pelvis_local(input).map(|pos| (pos, None))
+    })
+}
+
+/// Resolve a leg pin in the final parent frame. Translation-only callers retain
+/// the measured orientation. Keep the upper body and arm cache in the live frame.
+pub(crate) fn solve_scene_island_with_leg_frame(
+    actor_inputs: &[IslandActorInput<'_>],
+    goals: &[IslandLimbGoal],
+    obstacles: &[WorldObstacle],
+    cache: &mut IslandTemporalCache,
+    dt_sec: f32,
+    pelvis_local: impl Fn(&IslandActorInput<'_>) -> Option<(Vec3, Option<Quat>)>,
 ) -> Vec<IslandActorSolution> {
     let tick_scale = island_tick_scale(dt_sec);
     if actor_inputs.is_empty() || goals.is_empty() {
@@ -1924,19 +1950,35 @@ pub fn solve_scene_island_with_pelvis(
                 }
                 if let Some(idx) = rigs.iter().position(|r| r.actor == actor) {
                     let input = &actor_inputs[idx];
-                    let leg_shift = pelvis_local(input)
-                        .and_then(|local| {
-                            leg_anchor_shift(
+                    let pelvis = RigBone::Pelvis as usize;
+                    let (leg_shift, to_solver) = pelvis_local(input)
+                        .and_then(|(local, rotation)| {
+                            let shift = leg_anchor_shift(
                                 input.actor.root,
                                 local,
                                 pelvis_offsets.get(&actor).copied().unwrap_or(Vec3::ZERO),
-                                rigs[idx].pos[RigBone::Pelvis as usize],
-                            )
+                                rigs[idx].pos[pelvis],
+                            )?;
+                            let q = match rotation {
+                                Some(q) if q.is_normalized() => {
+                                    let parent = (input.actor.root.rotation_quat() * q).normalize();
+                                    let delta = (rigs[idx].rot[pelvis] * parent.conjugate()).normalize();
+                                    if delta.xyz().length_squared() <= f32::EPSILON.powi(2) {
+                                        Quat::IDENTITY
+                                    } else {
+                                        delta
+                                    }
+                                }
+                                Some(_) => return None,
+                                None => Quat::IDENTITY,
+                            };
+                            q.is_normalized().then_some((shift, q))
                         })
-                        .unwrap_or(Vec3::ZERO);
+                        .unwrap_or((Vec3::ZERO, Quat::IDENTITY));
                     let err_mm = solve_leg_pre_expression(
                         &mut rigs[idx],
                         leg_shift,
+                        to_solver,
                         is_left,
                         target_world,
                         pole_hint_world,
@@ -2407,6 +2449,7 @@ mod tests {
             ("standing", rest, blend, Vec3::ZERO),
             ("lowered", rest - 0.10, blend, Vec3::ZERO),
             ("compensated", rest, blend, offset),
+            ("tilted", rest, blend, offset),
         ] {
             let underlay = Vec3::Z * underlay_z;
             // Straight bind axes isolate pelvis timing from calf/ankle bind offsets.
@@ -2434,7 +2477,17 @@ mod tests {
             for (height, weight) in frames {
                 // A horizontal component also exercises the actor's yaw.
                 let local = Vec3::new(0.01, -0.015, height);
-                let base = [translation(SKEL_PELVIS, local)];
+                // The next tick sees the prior blended pelvis. Applying the same
+                // clip rotation again tilts the solved leg relative to final FK.
+                let tilt = if case == "tilted" {
+                    Quat::from_rotation_x(-0.14) * Quat::from_rotation_y(0.07)
+                } else {
+                    Quat::IDENTITY
+                };
+                let base = [BonePoseOverride {
+                    local_rotation: Some(tilt.to_array()),
+                    ..translation(SKEL_PELVIS, local)
+                }];
                 let current_local_pelvis = underlay.lerp(local, weight);
                 let inputs = [IslandActorInput {
                     actor: &actor,
@@ -2442,8 +2495,9 @@ mod tests {
                     base_weight: weight,
                     live_bones: &live,
                 }];
-                let solved = solve_scene_island_with_pelvis(
-                    &inputs, &goals, &[], &mut cache, REF_DT, |_| Some(current_local_pelvis),
+                let rotation = Quat::IDENTITY.slerp(tilt, weight);
+                let solved = solve_scene_island_with_leg_frame(
+                    &inputs, &goals, &[], &mut cache, REF_DT, |_| Some((current_local_pelvis, Some(rotation))),
                 );
                 assert_eq!(solved.len(), 1);
                 // Recompose independently from the source layers, then apply the
@@ -2468,6 +2522,11 @@ mod tests {
                 let foot = live.iter().find(|(id, _)| *id == SKEL_L_FOOT).unwrap().1;
                 let error_mm = foot.position_vec3().distance(pin) * 1000.0;
                 assert!(error_mm < 1.0, "{case}: z={height}, w={weight}, pin error {error_mm} mm");
+                // Only the pelvis animates in this straight-bind fixture. The
+                // previous tick's tilt must not accumulate in the world foot.
+                let expected = actor.root.rotation_quat() * rotation;
+                let angular_error = foot.rotation_quat().angle_between(expected).abs();
+                assert!(angular_error < 0.001, "{case}: w={weight}, foot drift {angular_error} rad");
             }
         }
     }
