@@ -171,6 +171,10 @@ fn manifest_parse_diagnostic(
             None,
             "Use schema_version = 1 or 2 after checking the pack against schemas/manifest.schema.json.",
         ),
+        Error::InvalidSharedOrigin(scene) => (
+            Some(scene.clone()), None,
+            "Use two open-ground roles and the reserved shared_origin_full_body mask only for shared_origin scenes.",
+        ),
         Error::InvalidIntensityRateRange { field, .. } => (
             Some(field.clone()),
             None,

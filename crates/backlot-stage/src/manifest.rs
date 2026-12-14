@@ -36,6 +36,8 @@ pub enum ManifestParseError {
     Toml(#[from] toml::de::Error),
     #[error("unsupported schema_version {0} (expected 1 or 2)")]
     UnsupportedSchemaVersion(u32),
+    #[error("invalid shared_origin pair or reserved bone mask in scene `{0}`")]
+    InvalidSharedOrigin(String),
     #[error("invalid intensity_rate_range [{lo}, {hi}] at `{field}`: {reason}")]
     InvalidIntensityRateRange {
         field: String,
@@ -1138,6 +1140,47 @@ pub fn validate_intensity_rate_range(
     Ok(())
 }
 
+pub(crate) const SHARED_ORIGIN_MASK: &str = "shared_origin_full_body";
+
+impl SceneSpec {
+    pub(crate) fn shared_origin(&self) -> bool {
+        self.tags.iter().any(|tag| tag == "shared_origin")
+    }
+
+    pub(crate) fn valid_shared_origin_pair(&self) -> bool {
+        let [first, second] = self.roles.as_slice() else {
+            return false;
+        };
+        first.slot != second.slot
+            && self.roles.iter().all(|r| r.required && !r.slot.trim().is_empty())
+            && !self.approach.pair_align_facing
+            && self.approach.capture_radius_m.is_none_or(|v| (0.25..=2.0).contains(&v))
+            && self.approach.warp_duration_sec.is_none_or(|v| (0.05..=1.0).contains(&v))
+            && self.allowed_anchors == ["open_ground"]
+            && !self.nodes.is_empty()
+            && self.nodes.iter().all(|node| {
+                node.postures.len() == 2
+                    && self.roles.iter().all(|r| node.postures.contains_key(&r.slot))
+                    && node.postures.values().all(|p| {
+                    p.anchor_slot == AnchorSlotKind::OpenGround
+                        && p.surface_offset_m == 0.0
+                        && p.facing_override_deg.is_none()
+                }) && node.clips.len() == 2
+                    && self.roles.iter().all(|role| {
+                        node.clips.iter().any(|c| {
+                            c.role == role.slot
+                                && c.bone_mask == SHARED_ORIGIN_MASK
+                                && c.bclip_path.as_ref().is_some_and(|path| {
+                                    path.ends_with(".bclip") && !path.contains(':')
+                                })
+                                && c.anim_dict.is_empty()
+                                && c.anim_clip.is_empty()
+                        })
+                    })
+            })
+    }
+}
+
 impl PackManifest {
     /// Validate manifest-level invariants (schema version and `intensity_rate_range` bounds on all
     /// scenes and nodes).
@@ -1147,7 +1190,33 @@ impl PackManifest {
                 self.schema_version,
             ));
         }
+        // A standalone layer or replacement cannot opt a scene into position references.
+        for layer in &self.anim_layers {
+            if layer.bone_mask == SHARED_ORIGIN_MASK {
+                return Err(ManifestParseError::InvalidSharedOrigin(layer.id.clone()));
+            }
+        }
+        for ov in &self.overrides {
+            if ov.clip_replacements.iter().any(|c| c.bone_mask == SHARED_ORIGIN_MASK) {
+                return Err(ManifestParseError::InvalidSharedOrigin(ov.target_scene.clone()));
+            }
+        }
         for (s_idx, scene) in self.scenes.iter().enumerate() {
+            let valid = if scene.shared_origin() {
+                scene.valid_shared_origin_pair()
+                    && self.bone_masks.get(SHARED_ORIGIN_MASK).is_some_and(|mask| {
+                        mask.mode == BoneMaskMode::Override
+                            && mask.include_children
+                            && mask.bones == ["SKEL_ROOT"]
+                    })
+            } else {
+                !scene.nodes.iter().flat_map(|n| &n.clips).any(|c| {
+                    c.bone_mask == SHARED_ORIGIN_MASK
+                })
+            };
+            if !valid {
+                return Err(ManifestParseError::InvalidSharedOrigin(scene.id.clone()));
+            }
             if let Some(range) = scene.intensity_rate_range {
                 validate_intensity_rate_range(
                     range,
@@ -1170,6 +1239,23 @@ impl PackManifest {
 pub fn parse_manifest_toml(input: &str) -> Result<PackManifest, ManifestParseError> {
     let manifest: PackManifest = toml::from_str(input)?;
     manifest.validate()?;
+    // The ordinary serde defaults for omitted anchors would otherwise make an implicit
+    // ground slot indistinguishable from an explicitly authored reference frame.
+    if manifest.scenes.iter().any(SceneSpec::shared_origin) {
+        let raw: toml::Value = toml::from_str(input)?;
+        for (i, scene) in manifest.scenes.iter().enumerate().filter(|(_, s)| s.shared_origin()) {
+            let table = &raw["scenes"][i];
+            if table.get("allowed_anchors").is_none()
+                || scene.nodes.iter().enumerate().any(|(j, node)| {
+                    node.postures.keys().any(|slot| {
+                        table["nodes"][j]["postures"][slot.as_str()].get("anchor_slot").is_none()
+                    })
+                })
+            {
+                return Err(ManifestParseError::InvalidSharedOrigin(scene.id.clone()));
+            }
+        }
+    }
     Ok(manifest)
 }
 
