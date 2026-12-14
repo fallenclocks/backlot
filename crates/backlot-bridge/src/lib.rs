@@ -1,6 +1,11 @@
 //! Engine-agnostic bridge contracts, zero-allocation triple-buffered `WorldSnapshot`,
 //! dual-channel wait-free SPSC `CommandQueue`, deterministic trace recorder, and `MockBridge`.
 
+/// Reserved scale-only layer for a persistent actor fit, independent of scene clips.
+pub const BODY_PROPORTION_CLIP_HASH: u64 = u64::from_be_bytes(*b"BLFIT001");
+/// Reserved mask paired with [BODY_PROPORTION_CLIP_HASH].
+pub const BODY_PROPORTION_MASK: u64 = u64::from_be_bytes(*b"BLFITMSK");
+
 pub mod bones;
 pub mod bridge;
 pub mod calibration;

@@ -1299,6 +1299,14 @@ impl MockBridge {
                     *dropped += 1;
                     return;
                 }
+                if (*clip_hash, *bone_mask) == (crate::BODY_PROPORTION_CLIP_HASH, crate::BODY_PROPORTION_MASK) {
+                    if let Some(a) = self.actors.get_mut(&actor.raw) {
+                        a.snapshot.flags.set(
+                            ActorStateFlags::BODY_FIT_ACTIVE,
+                            *weight > 0.0 && weight.is_finite() && !overrides.is_empty(),
+                        );
+                    }
+                }
                 if *weight <= 0.0 || !weight.is_finite() || overrides.is_empty() {
                     if let Some(a) = self.actors.get_mut(&actor.raw) {
                         a.pose_override_layers.remove(bone_mask);
@@ -2695,6 +2703,27 @@ impl GameBridge for MockBridge {
             Some((_, 0)) => AnimDictStatus::Loaded,
             Some((_, _)) => AnimDictStatus::Loading,
         }
+    }
+
+    fn discard_appearance_snapshot(&mut self, actor: EntityHandle, scene: SceneInstanceId) {
+        self.active_appearance_snapshots.remove(&(actor, scene));
+    }
+
+    fn discard_actor_scene_state(&mut self, actor: EntityHandle) {
+        self.last_pose_overrides.remove(&actor);
+        if let Some(a) = self.actors.get_mut(&actor.raw).filter(|a| a.snapshot.handle == actor) {
+            a.pose_override_layers.clear();
+            a.pose_override_layer_clips.clear();
+            a.snapshot.flags.remove(ActorStateFlags::BODY_FIT_ACTIVE);
+        }
+    }
+
+    fn actor_owner_matches(&self, actor: EntityHandle, owner: u64) -> Option<bool> {
+        if !self.is_valid_actor(actor) {
+            return Some(false);
+        }
+        self.resolve_actor_native_binding(actor)
+            .and_then(|(now, _)| (now != 0).then_some(now == owner))
     }
 
     fn resolve_actor_native_binding(&self, actor: EntityHandle) -> Option<(u64, u64)> {
