@@ -295,6 +295,12 @@ def readback(blob, clip, expected, centers):
             require(error <= .434, f"translation overflow on {name}")
             if parent is None:
                 pelvis_mm = error
+                if clip.tpose_reference:
+                    # PairReference removes starting XY only. Heading preserves length.
+                    # Subtract in encoded half-mm units to keep exact boundary cases.
+                    delta = np.rint(t * 2000)
+                    delta[:, :2] -= delta[0, :2].copy()
+                    peak = float(np.linalg.norm(delta, axis=1).max() / 2000)
                 positions[name] = t + [0, 0, clip.source_pelvis_height_mm / 1000]
             else:
                 positions[name] = positions[parent] + rotations[parent].apply(t)
@@ -314,7 +320,7 @@ def readback(blob, clip, expected, centers):
     initial = {}
     if clip.tpose_reference:
         forward = rotations[PELVIS][0].apply([0, -1, 0])
-        initial = dict(decoded_pelvis_xy_m=positions[PELVIS][0, :2].tolist(),
+        initial = dict(max_pelvis_delta_m=peak, decoded_pelvis_xy_m=positions[PELVIS][0, :2].tolist(),
                        decoded_forward_xy_length=math.hypot(*forward[:2]))
     return dict(**initial, local_deg=local_deg, world_deg=world_deg, pelvis_mm=pelvis_mm,
                 joint_mm=joint_mm if centers else None)

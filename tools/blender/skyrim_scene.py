@@ -3,6 +3,7 @@
 import argparse
 from contextlib import contextmanager
 import hashlib
+import math
 import json
 from pathlib import Path
 import re
@@ -262,6 +263,16 @@ def import_scene(archive, member, speed, male, female, decoder, out, adult=False
         distance = np.linalg.norm(a - b)
         require(np.float32(.05) <= distance <= np.float32(2),
                 f"first pelvis XY separation must be 0.05 to 2 m after encoding (got {distance:g} m)")
+        # Native MAX_SAFE_BONE_TRANSLATION_DELTA_M at skeleton scale 1.
+        warnings = []
+        for role, report in reports.items():
+            peak = report["max_pelvis_delta_m"]
+            scale = report["min_live_scale"] = peak / .65
+            require(peak <= .65, f"{role}: decoded pelvis displacement {peak:.6f} m exceeds "
+                    "the 0.65 m limit at scale 1.0. Choose a take with less movement.")
+            if peak > .52:
+                warnings.append(f"{role}: {peak:.6f} m pelvis displacement needs a skeleton "
+                                f"scale of at least {math.ceil(scale * 10000) / 10000:.4f}.")
         digest = hashlib.sha256(json.dumps([row["animation"], adult, first["clip_sha256"],
                                             second["clip_sha256"]]).encode()).hexdigest()
         scene_id = "pair_" + digest[:16]
@@ -278,7 +289,7 @@ def import_scene(archive, member, speed, male, female, decoder, out, adult=False
                                             encoding="utf8")
         bundle.rename(out)
     return dict(pack=str(out.resolve() / "pack"), report=str(out.resolve() / "report.json"),
-                scene=scene_id)
+                scene=scene_id, warnings=warnings)
 
 
 def main():
