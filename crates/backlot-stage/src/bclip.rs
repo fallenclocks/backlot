@@ -1130,6 +1130,17 @@ impl BclipLibrary {
         self.clips.get(&normalize_clip_key(key))
     }
 
+    /// Cache the scoped key once to check identity across reloads without allocating.
+    pub(crate) fn pin_scoped(&self, pack: &str, path: &str) -> Option<(String, Arc<Bclip>)> {
+        let key = format!("{pack}:{}", normalize_clip_key(path));
+        let clip = Arc::clone(self.clips.get(&key)?);
+        Some((key, clip))
+    }
+
+    pub(crate) fn contains_pin(&self, pin: &(String, Arc<Bclip>)) -> bool {
+        self.clips.get(&pin.0).is_some_and(|clip| Arc::ptr_eq(clip, &pin.1))
+    }
+
     pub fn get_for_pack(&self, pack_id: Option<&str>, key: &str) -> Option<&Arc<Bclip>> {
         let norm = normalize_clip_key(key);
         if let Some(pid) = pack_id {

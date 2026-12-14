@@ -881,6 +881,30 @@ struct PairReference {
     heading: Quat,
 }
 
+#[derive(Debug, Clone)]
+struct SharedPair {
+    // Placement follows scene role order. Sampling follows node clip order,
+    // which may be reversed relative to the roles.
+    references: [PairReference; 2],
+    clips: [(String, Arc<crate::bclip::Bclip>); 2],
+}
+
+impl ActiveScene {
+    fn ensure_shared_pair(
+        &mut self,
+        clips: Option<&BclipLibrary>,
+        spec: &SceneSpec,
+        node: &NodeSpec,
+    ) -> bool {
+        if let Some(pair) = &self.shared_pair {
+            return clips.is_some_and(|lib| pair.clips.iter().all(|pin| lib.contains_pin(pin)));
+        }
+        self.shared_pair = clips.zip(self.snapshot.scene_packs.get(&self.scene_hash))
+            .and_then(|(lib, pack)| PairReference::pair(lib, pack, spec, node));
+        self.shared_pair.is_some()
+    }
+}
+
 impl PairReference {
     fn read(clip: &crate::bclip::Bclip) -> Option<Self> {
         if clip.header.frame_count == 0
@@ -910,24 +934,29 @@ impl PairReference {
         pack: &str,
         spec: &SceneSpec,
         node: &NodeSpec,
-    ) -> Option<[Self; 2]> {
+    ) -> Option<SharedPair> {
         let read = |role: &str| {
             let clip = node.clips.iter().find(|c| c.role == role)?;
             let path = clip.bclip_path.as_deref()?;
-            lib.get(&format!("{pack}:{path}"))
+            lib.pin_scoped(pack, path)
         };
         let first = read(&spec.roles.first()?.slot)?;
         let second = read(&spec.roles.get(1)?.slot)?;
-        let (a, b) = (&first.header, &second.header);
+        let (a, b) = (&first.1.header, &second.1.header);
         if a.fps == 0 || a.duration_ms == 0 || a.fps != b.fps
             || a.frame_count != b.frame_count || a.duration_ms != b.duration_ms
             || a.flags.contains(BclipFlags::LOOPING) != b.flags.contains(BclipFlags::LOOPING)
         {
             return None;
         }
-        let refs = [Self::read(first)?, Self::read(second)?];
+        let refs = [Self::read(&first.1)?, Self::read(&second.1)?];
         let distance = refs[0].xy.distance(refs[1].xy);
-        (0.05..=2.0).contains(&distance).then_some(refs)
+        let clips = if node.clips.first()?.role == spec.roles[0].slot {
+            [first, second]
+        } else {
+            [second, first]
+        };
+        (0.05..=2.0).contains(&distance).then_some(SharedPair { references: refs, clips })
     }
 
     fn localize(self, poses: &mut [BonePoseOverride]) {
@@ -952,26 +981,26 @@ impl PairReference {
 /// the seven torso/head tracks and uses the same clock as the current actor.
 fn shared_samples<'a>(
     node: &NodeSpec,
-    lib: &'a BclipLibrary,
-    pack: Option<&str>,
+    pinned: Option<&'a SharedPair>,
     roles: &BTreeMap<String, EntityHandle>,
     world: &WorldSnapshot,
     profiles: Option<&BTreeMap<EntityHandle, Arc<ResolvedBodyProfile>>>,
 ) -> Option<[crate::shared_fit::Actor<'a>; 2]> {
     let [first, second] = node.clips.as_slice() else { return None };
-    let resolve = |spec: &ClipSpec| {
+    let pinned = pinned?;
+    let resolve = |spec: &ClipSpec, index: usize| {
         if spec.bone_mask != crate::manifest::SHARED_ORIGIN_MASK {
             return None;
         }
         let handle = roles.get(&spec.role)?;
-        let clip = lib.get_for_pack(pack, spec.bclip_path.as_deref()?)?;
+        let clip = pinned.clips[index].1.as_ref();
         let metrics = profiles.and_then(|p| p.get(handle)).map(|p| p.effective_metrics)
             .or_else(|| world.actors.iter().find(|a| a.handle == *handle).map(|a| a.skeleton))?;
         Some(crate::shared_fit::Actor {
             clip, metrics, origin: PairReference::read(clip)?.xy,
         })
     };
-    Some([resolve(first)?, resolve(second)?])
+    Some([resolve(first, 0)?, resolve(second, 1)?])
 }
 
 /// The two known ground poses before taking a common frame. Never synthesize an
@@ -1188,7 +1217,7 @@ pub struct ActiveScene {
     pub warp_duration_sec: f32,
     pub warp_initial_delta: BTreeMap<EntityHandle, ([f32; 3], f32)>,
     pair_align_blend: Option<PairAlignBlend>,
-    pair_references: Option<[PairReference; 2]>,
+    shared_pair: Option<SharedPair>,
     shared_origin_exit: Option<SharedOriginExit>,
     pub corridor_telemetry: BTreeMap<String, CorridorContactTelemetry>,
     corridor_pair_telemetry: BTreeMap<(EntityHandle, EntityHandle, String), CorridorContactTelemetry>,
@@ -2808,6 +2837,9 @@ impl SceneRunner {
         let Some(next_node) = spec.nodes.iter().find(|n| n.id == target_node_id) else {
             return false;
         };
+        if spec.shared_origin() && !scene.ensure_shared_pair(clips, spec, next_node) {
+            return false;
+        }
 
         // Zero any active IK pins, grounding foot pins, pelvis offsets, and `.bclip` streams from the previous node.
         for (&(actor, _), &limb) in &scene.active_ik_pins {
@@ -2933,6 +2965,7 @@ impl SceneRunner {
                 &actor_profiles,
                 world,
                 clip_lib,
+                scene.shared_pair.as_ref(),
                 &mut scene.active_bclips,
                 &mut scene.attached_props,
                 &mut scene.prev_bclip_times,
@@ -3085,6 +3118,9 @@ impl SceneRunner {
         let Some(next_node) = spec.nodes.iter().find(|n| n.id == target_node_id) else {
             return Err(format!("target node `{target_node_id}` not found"));
         };
+        if spec.shared_origin() && !scene.ensure_shared_pair(clips, spec, next_node) {
+            return Err("shared clip pair changed".to_owned());
+        }
 
         let start_elapsed = Self::resolve_entry_match_time(
             scene,
@@ -3464,7 +3500,7 @@ impl SceneRunner {
                 warp_duration_sec: 0.0,
                 warp_initial_delta: BTreeMap::new(),
                 pair_align_blend: None,
-                pair_references: None,
+                shared_pair: None,
                 shared_origin_exit: None,
                 corridor_telemetry: BTreeMap::new(),
                 corridor_pair_telemetry: BTreeMap::new(),
@@ -3632,7 +3668,8 @@ impl SceneRunner {
 
     fn stage_capture_radius(scene: &ActiveScene, spec: &SceneSpec, pair: &ApproachPair) -> f32 {
         let radius = compute_pair_capture_radius_m(spec, pair.init_skel, pair.targ_skel);
-        if let Some([a, b]) = scene.pair_references {
+        if let Some(pair) = &scene.shared_pair {
+            let [a, b] = pair.references;
             // Reserve the walk's stopping tolerance on both sides of its destination.
             if spec.approach.capture_radius_m.is_none() {
                 return radius.max(a.xy.distance(b.xy) + 2.0 * APPROACH_ARRIVE_TOLERANCE_M).min(2.0);
@@ -3668,7 +3705,8 @@ impl SceneRunner {
             !spec.approach.pair_align_facing,
         );
         // Keep at least the normal approach clearance for closer authored pairs.
-        scene.pair_references.map_or(normal, |[a, b]| {
+        scene.shared_pair.as_ref().map_or(normal, |pair| {
+            let [a, b] = pair.references;
             normal.max(a.xy.distance(b.xy) + APPROACH_ARRIVE_TOLERANCE_M)
         })
     }
@@ -3805,10 +3843,8 @@ impl SceneRunner {
         clips: Option<&BclipLibrary>,
         out_cmds: &mut Vec<SceneCommand>,
     ) -> StageEntry {
-        // The library can be replaced during the walk. Recheck once at handoff.
-        if spec.shared_origin() {
-            scene.pair_references = clips.zip(scene.snapshot.scene_packs.get(&scene.scene_hash))
-                .and_then(|(lib, pack)| PairReference::pair(lib, pack, spec, entry_node));
+        if spec.shared_origin() && !scene.ensure_shared_pair(clips, spec, entry_node) {
+            return StageEntry::Rejected;
         }
         let plan = Self::plan_pair_align(scene, spec, world);
         if spec.shared_origin() {
@@ -4023,13 +4059,9 @@ impl SceneRunner {
 
             // Check both pack-scoped tracks before Stage 1 can task either actor. A
             // same-named global clip is not a substitute for one half of a reference pair.
-            if spec.shared_origin() && scene.pair_references.is_none() {
-                scene.pair_references = clips.zip(snapshot.scene_packs.get(&scene.scene_hash))
-                    .and_then(|(lib, pack)| PairReference::pair(lib, pack, spec, entry_node));
-                if scene.pair_references.is_none() {
-                    finished.push((id, true));
-                    continue;
-                }
+            if spec.shared_origin() && !scene.ensure_shared_pair(clips, spec, entry_node) {
+                finished.push((id, true));
+                continue;
             }
 
             // Abort immediately if any bound actor despawned or entered a disallowed state.
@@ -4917,6 +4949,7 @@ impl SceneRunner {
                     &actor_profiles,
                     world,
                     clip_lib,
+                    scene.shared_pair.as_ref(),
                     &mut scene.active_bclips,
                     &mut scene.attached_props,
                     &mut scene.prev_bclip_times,
@@ -6904,6 +6937,7 @@ impl SceneRunner {
         actor_profiles: &BTreeMap<EntityHandle, Arc<ResolvedBodyProfile>>,
         world: &WorldSnapshot,
         clips: &BclipLibrary,
+        pinned: Option<&SharedPair>,
         active_bclips: &mut Vec<(EntityHandle, InternedId, InternedId)>,
         attached_props: &mut Vec<(EntityHandle, InternedId)>,
         prev_bclip_times: &mut BTreeMap<(EntityHandle, InternedId), f32>,
@@ -6926,7 +6960,10 @@ impl SceneRunner {
             .as_ref()
             .map_or(0.0f32, |cf| cf.duration_sec);
 
-        let pair = shared_samples(node, clips, pack_id, roles, world, Some(actor_profiles));
+        let pair = shared_samples(node, pinned, roles, world, Some(actor_profiles));
+        if pinned.is_some() && pair.is_none() {
+            return;
+        }
         let mut emit_clip = |clip: &ClipSpec| {
             let Some(bclip_path) = &clip.bclip_path else {
                 return;
@@ -13171,7 +13208,11 @@ impl SceneRunner {
             .map(String::as_str);
         const VEL_SAMPLE_DT: f32 = 1.0 / 60.0;
 
-        let pair = shared_samples(next_node, clip_lib, pack_id, &scene.role_bindings, world, None);
+        let pinned = scene.shared_pair.as_ref();
+        let pair = shared_samples(next_node, pinned, &scene.role_bindings, world, None);
+        if pinned.is_some() && pair.is_none() {
+            return;
+        }
         for clip in Self::resolve_effective_clips(next_node, next_ov) {
             let Some(bclip_path) = &clip.bclip_path else {
                 continue;
@@ -13406,13 +13447,15 @@ impl SceneRunner {
                 || !Quat::from_array(targ_snap.root.rotation).is_normalized()
                 || !capture.is_finite()
                 || dist > capture + 0.02
-                || (init_start_pos.z - targ_start_pos.z).abs() > 0.35
+                // Target Z must keep the full blend within still_bound's
+                // 20 cm segment tolerance, with room for root drift.
+                || (init_start_pos.z - targ_start_pos.z).abs() > 0.15
             {
                 return None;
             }
             // Keep both roots on the checked approach segment. Rotate the
             // authored pelvis baseline onto the approach, anchored at the target.
-            let [a, b] = scene.pair_references?;
+            let [a, b] = scene.shared_pair.as_ref()?.references;
             let baseline = b.xy - a.xy;
             let sep = baseline.length();
             if !sep.is_finite() || sep < 0.05 || sep > dist {
@@ -19711,7 +19754,13 @@ bone_mask = "shared_origin_full_body"
         world.actors.push(bystander);
         rejected(scene, &world, &mut cmds);
         world.actors.pop();
-        for position in [[1.28, 0.0, 0.0], [0.72, 0.0, 0.36], [f32::NAN, 0.0, 0.0]] {
+        for position in [
+            [1.28, 0.0, 0.0],
+            [0.72, 0.0, 0.32],
+            [0.72, 0.0, -0.32],
+            [0.72, 0.0, 0.36],
+            [f32::NAN, 0.0, 0.0],
+        ] {
             world.actors.iter_mut().find(|s| s.handle == b).unwrap().root.position = position;
             rejected(scene, &world, &mut cmds);
         }
@@ -19772,6 +19821,46 @@ bone_mask = "shared_origin_full_body"
             assert!(cmds.iter().any(|c| matches!(c,
                 SceneCommand::SetPedIkControl { actor, disable_leg_ik: false, .. } if *actor == h
             )));
+        }
+
+        // Reload while both layers are live. A global fallback and a compatible
+        // replacement must both abort before either actor samples a new pose.
+        let mut missing = BclipLibrary::new();
+        missing.insert_for_pack("test.origin", "a.bclip", lib.get("test.origin:a.bclip").unwrap().clone());
+        missing.insert("b.bclip", pelvis("global", 0.365, 0.0));
+        let mut replaced = missing.clone();
+        replaced.insert_for_pack("test.origin", "b.bclip", pelvis("changed", 0.365, 0.0));
+        world.actors.iter_mut().find(|s| s.handle == a).unwrap().root.position = [0.0; 3];
+        for reloaded in [Some(&missing), Some(&replaced), None] {
+            let roles = BTreeMap::from([("a".to_string(), a), ("b".to_string(), b)]);
+            let id = runner.start_scene(
+                &mut manager, hash_canonical_str("test.origin:pair"), roles, None, &mut cmds,
+            ).unwrap();
+            for _ in 0..180 {
+                world.tick += 1;
+                cmds.clear();
+                runner.tick_with_clips(&world, &mut manager, &Stage2DummyCtx, None, Some(&lib), &mut cmds);
+                if runner.active[&id].last_emitted_bclips.len() == 2 {
+                    break;
+                }
+            }
+            assert_eq!(runner.active[&id].last_emitted_bclips.len(), 2);
+            cmds.clear();
+            world.tick += 1;
+            runner.tick_with_clips(&world, &mut manager, &Stage2DummyCtx, None, reloaded, &mut cmds);
+            assert!(!runner.active.contains_key(&id));
+            assert_eq!(runner.active_fading_release_count(), 0);
+            assert!(!cmds.iter().any(|c| matches!(c,
+                SceneCommand::ApplyBonePoseOverrides { overrides, .. } if !overrides.is_empty()
+            )));
+            for h in [a, b] {
+                assert!(cmds.iter().any(|c| matches!(c,
+                    SceneCommand::SetAmbientAiLock { actor, locked: false } if *actor == h
+                )));
+                assert!(cmds.iter().any(|c| matches!(c,
+                    SceneCommand::SetKinematicSceneShell { actor, enabled: false, .. } if *actor == h
+                )));
+            }
         }
     }
 
