@@ -14,7 +14,6 @@ pub(crate) struct Actor<'a> {
     pub clip: &'a Bclip,
     pub metrics: SkeletonMetrics,
     pub origin: Vec3,
-    pub partner_shift: Vec3,
 }
 
 const SPINE: [u16; 5] = [
@@ -125,39 +124,32 @@ fn capsule(a: Vec3, b: Vec3, radius: f32) -> OrientedCapsule {
     }
 }
 
-/// Support of each horizontal torso ellipse along the common approach axis.
-/// The bone lies behind the ellipse centre on an asymmetric torso.
-pub(crate) fn standing_separation(authored: f32, actors: [(SkeletonMetrics, Vec3); 2]) -> f32 {
-    let mut separation = authored;
-    for region in ["SKEL_Pelvis", "SKEL_Spine1", "SKEL_Spine3"] {
-        let mut sum = 0.0;
-        for (metrics, axis) in actors {
-            let x = metrics.region_width_mm(Some(region)) as f32 * 0.5;
-            let y = metrics.region_depth_mm(Some(region)) as f32 * 0.5;
-            let anterior = metrics.region_anterior_mm(Some(region)) as f32;
-            sum += (x * axis.x).hypot(y * axis.y) - (anterior - y) * axis.y;
-        }
-        separation = separation.max(sum / 1000.0);
-    }
-    separation
-}
-
 /// After entry interpolation, lift only by the depth of the lowest sole.
 /// Keep both leg chains, relative swing height and the authored XY unchanged.
 pub(crate) fn clear_floor(poses: &mut [BonePoseOverride], metrics: SkeletonMetrics) {
     let Some((t, rotation)) = pose(poses, SKEL_PELVIS) else {
         return;
     };
-    let rest = default_biped_rest_positions(metrics);
+    let Some(rig) = Rig::new(metrics, Vec3::ZERO, 0, poses) else {
+        return;
+    };
+    let rest = rig.rest;
     let position = |id| rest.iter().find(|p| p.0 == id).map(|p| p.1);
-    let height = metrics.pelvis_height_mm as f32 / 1000.0;
     let heel = metrics.heel_offset_mm as f32 / 1000.0;
+    // Standing labels can also occur on kneeling or prone imports. Fade
+    // out at the vertical cosine and leg ratios used by grounding.rs.
+    let pelvis = rig.spine[0].native;
+    let up = (rig.chest.native - pelvis).normalize_or_zero().z;
+    let lower = metrics.lower_leg_mm as f32 * 0.001;
+    let leg = lower + metrics.upper_leg_mm as f32 * 0.001;
+    let mut support = smootherstep01((up - 0.45) / 0.25)
+        * smootherstep01((pelvis.z / leg - 0.72) / 0.18);
     let mut lift = 0.0_f32;
     for chain in [
         [SKEL_L_THIGH, SKEL_L_CALF, SKEL_L_FOOT],
         [SKEL_R_THIGH, SKEL_R_CALF, SKEL_R_FOOT],
     ] {
-        let mut p = Vec3::from_array(normalize_pelvis_translation(t.to_array(), height, 1.0));
+        let mut p = pelvis;
         let mut q = rotation;
         let mut parent = SKEL_PELVIS;
         for id in chain {
@@ -180,17 +172,23 @@ pub(crate) fn clear_floor(poses: &mut [BonePoseOverride], metrics: SkeletonMetri
                 Vec3::NEG_Z * child.distance(base)
             };
             p += q * offset;
+            if matches!(id, SKEL_L_CALF | SKEL_R_CALF) {
+                support = support.min(smootherstep01((p.z / lower - 0.30) / 0.20));
+            }
             q = (q * local).normalize();
             parent = id;
         }
         let sole = crate::body_proxy::foot_capsule(p, q, heel);
         lift = lift.max(sole.radius - sole.start[2].min(sole.end[2]));
     }
-    // Reject implausible corrections beyond a foot length; never reinterpret
-    // a relative Z channel as an absolute one.
-    if lift > 0.0 && lift <= 0.18 && t.z > -1.20 && t.z + lift < 0.45 {
+    // A foot capsule spans 18 cm. Release corrections between half and
+    // one footprint of penetration and before either relative-Z boundary.
+    let depth = smootherstep01((0.18 - lift) / 0.09);
+    let z_room = (t.z + 1.20).min(0.45 - t.z - lift);
+    let correction = lift * support * depth * smootherstep01(z_room / 0.09);
+    if correction > 0.0 {
         if let Some(p) = poses.iter_mut().find(|o| o.bone_id == SKEL_PELVIS) {
-            p.local_translation = Some((t + Vec3::Z * lift).to_array());
+            p.local_translation = Some((t + Vec3::Z * correction).to_array());
         }
     }
 }
@@ -222,33 +220,8 @@ pub(crate) fn fit(
         partner.clip.header.source_pelvis_height_mm()?,
         &spine,
     )?;
-    let mut neck = other.child(&spine, other.chest, SKEL_NECK_1)?;
-    let mut head = other.child(&spine, neck, SKEL_HEAD)?;
-    let mut bend = Quat::IDENTITY;
-    if actor.partner_shift != Vec3::ZERO {
-        let own_neck = rig.child(poses, rig.chest, SKEL_NECK_1)?;
-        let own_head = rig.child(poses, own_neck, SKEL_HEAD)?;
-        // Recover the authored head separation along the approach axis only.
-        // Leave vertical differences and lateral performance intact. Limit
-        // recruitment to the added root distance, shared by both performers.
-        let axis = actor.partner_shift.normalize();
-        let residual =
-            (head.native + actor.partner_shift - own_head.native) - (head.source - own_head.source);
-        let demand = 0.5 * residual.dot(axis).clamp(0.0, actor.partner_shift.length());
-        let lean = |lever: Vec3, toward: Vec3| {
-            let angle = (demand / lever.length().max(0.001))
-                .clamp(0., 1.)
-                .asin()
-                .min(0.38);
-            Quat::from_axis_angle(Vec3::Z.cross(toward).normalize(), angle)
-        };
-        bend = lean(own_head.native - rig.spine[3].native, axis);
-        let pivot = other.spine[3].native;
-        let opposite = lean(head.native - pivot, -axis);
-        for joint in [&mut neck, &mut head] {
-            joint.native = pivot + actor.partner_shift + opposite * (joint.native - pivot);
-        }
-    }
+    let neck = other.child(&spine, other.chest, SKEL_NECK_1)?;
+    let head = other.child(&spine, neck, SKEL_HEAD)?;
     // Same head and arm envelopes as ActorBodyVolume.
     let skull = capsule(
         neck.native.lerp(head.native, 0.25),
@@ -268,34 +241,6 @@ pub(crate) fn fit(
     let arms = ARMS.map(|ids| Reach::plan(poses, &rig, ids, head, recruitment));
     let shift = assist_spine(poses, &rig, &arms);
     let goals = arms.map(|arm| arm?.fit(poses, &rig, shift, &skull, radius));
-    if bend != Quat::IDENTITY {
-        // Rotate above the abdomen. Counter-rotate the head and clavicles
-        // so gaze and hand orientations do not inherit the torso pitch.
-        for (id, parent) in [
-            (SKEL_SPINE2, rig.spine[2].rotation),
-            (SKEL_L_CLAVICLE, rig.chest.rotation),
-            (SKEL_R_CLAVICLE, rig.chest.rotation),
-            (
-                SKEL_HEAD,
-                rig.child(poses, rig.chest, SKEL_NECK_1)?.rotation,
-            ),
-        ] {
-            let delta = if id == SKEL_SPINE2 {
-                bend
-            } else {
-                bend.conjugate()
-            };
-            if let Some(q) = poses
-                .iter_mut()
-                .find(|o| o.bone_id == id)
-                .and_then(|o| o.local_rotation.as_mut())
-            {
-                *q = (parent.conjugate() * delta * parent * Quat::from_array(*q))
-                    .normalize()
-                    .to_array();
-            }
-        }
-    }
     Some(EntryGuard {
         goals,
         toward: (partner.origin - actor.origin).normalize_or_zero(),
@@ -622,7 +567,6 @@ mod tests {
             clip,
             metrics: SkeletonMetrics::preset_average(),
             origin: Vec3::from_array(clip.tracks[0].translations.as_ref().unwrap()[0]).with_z(0.0),
-            partner_shift: Vec3::ZERO,
         }
     }
 
@@ -641,45 +585,14 @@ mod tests {
     }
 
     #[test]
-    fn widening_the_stance_recovers_head_reach_and_preserves_gaze() {
-        let a = clip(Vec3::ZERO);
-        let b = clip(-Vec3::Y * 0.3);
-        let own = Actor {
-            partner_shift: -Vec3::Y * 0.1,
-            ..actor(&a)
-        };
-        let mut poses = a.sample(0.5).bone_poses;
-        let head = |poses: &[_]| {
-            let rig = Rig::new(own.metrics, own.origin, 950, poses).unwrap();
-            let neck = rig.child(poses, rig.chest, SKEL_NECK_1).unwrap();
-            rig.child(poses, neck, SKEL_HEAD).unwrap()
-        };
-        let start = head(&poses);
-        fit(&mut poses, own, actor(&b), 0.5, false).unwrap();
-        let end = head(&poses);
-        assert!((start.native.y - end.native.y - 0.05).abs() < 0.001);
-        assert!(start.rotation.dot(end.rotation).abs() > 0.99999);
-        assert_eq!(pose(&poses, SKEL_PELVIS).unwrap().0, Vec3::ZERO);
-    }
-
-    #[test]
-    fn horizontal_support_respects_asymmetry_and_authored_clearance() {
-        let m = SkeletonMetrics::preset_heavy();
-        let front = [(m, Vec3::NEG_Y); 2];
-        let back = [(m, Vec3::Y); 2];
-        let sides = [(m, Vec3::X); 2];
-        let facing = standing_separation(0.1, front);
-        assert!((facing - m.region_anterior_mm(Some("SKEL_Spine1")) as f32 / 500.).abs() < 1e-5);
-        assert!(standing_separation(0.1, back) < facing);
-        assert!(standing_separation(0.1, sides) > standing_separation(0.1, back));
-        assert_eq!(standing_separation(1.0, front), 1.0);
-    }
-
-    #[test]
     fn tilted_toe_clears_floor_without_flattening_swing_or_destroying_xy() {
         let m = SkeletonMetrics::preset_average();
         let mut poses = [
             SKEL_PELVIS,
+            SKEL_SPINE0,
+            SKEL_SPINE1,
+            SKEL_SPINE2,
+            SKEL_SPINE3,
             SKEL_L_THIGH,
             SKEL_L_CALF,
             SKEL_L_FOOT,
@@ -721,6 +634,47 @@ mod tests {
         let airborne = poses;
         clear_floor(&mut poses, m);
         assert_eq!(poses, airborne);
+    }
+
+    #[test]
+    fn deep_or_nonstanding_poses_release_floor_correction_continuously() {
+        let m = SkeletonMetrics::preset_average();
+        let lift = |z: f32, bend: f32| {
+            let mut poses = [
+                SKEL_PELVIS,
+                SKEL_SPINE0,
+                SKEL_SPINE1,
+                SKEL_SPINE2,
+                SKEL_SPINE3,
+                SKEL_L_THIGH,
+                SKEL_L_CALF,
+                SKEL_L_FOOT,
+                SKEL_R_THIGH,
+                SKEL_R_CALF,
+                SKEL_R_FOOT,
+            ]
+            .map(|id| {
+                let q = if id == SKEL_SPINE0 {
+                    Quat::from_rotation_x(bend)
+                } else {
+                    Quat::IDENTITY
+                };
+                BonePoseOverride::new(
+                    id,
+                    (id == SKEL_PELVIS).then_some([0., 0., z]),
+                    Some(q.to_array()),
+                    1.0,
+                )
+            });
+            clear_floor(&mut poses, m);
+            poses[0].local_translation.unwrap()[2] - z
+        };
+        assert!(lift(-0.04, 0.) > 0.039);
+        assert_eq!(lift(-0.04, std::f32::consts::FRAC_PI_2), 0.);
+        assert_eq!(lift(-0.19, 0.), 0.);
+        for z in [-1.20, -0.18, -0.09, 0.45] {
+            assert!((lift(z - 0.0001, 0.) - lift(z + 0.0001, 0.)).abs() < 0.001);
+        }
     }
 
     #[test]
