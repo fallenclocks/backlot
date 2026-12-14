@@ -38,7 +38,10 @@ class SceneTests(unittest.TestCase):
 
     def decode(self, motion, rig, decoder, out, **kwargs):
         self.calls.append((motion.read_bytes(), rig, kwargs))
+        self.assertTrue(kwargs["paired"])
         out.mkdir()
+        (out / "reference.bclip").write_bytes(b"gold")
+        (out / "centers.npz").write_bytes(b"centers")
         (out / "motion.bclip").write_bytes(motion.read_bytes())
         return dict(self.clock, clip_sha256=str(len(self.calls)))
 
@@ -74,6 +77,9 @@ class SceneTests(unittest.TestCase):
         self.assertEqual(node["duration_sec"], 1.0)
         self.assertEqual([c["role"] for c in node["clips"]], list(scene.ROLES))
         for i, clip in enumerate(node["clips"]):
+            reference = pack.parent / "reference" / scene.ROLES[i]
+            self.assertEqual(reference.with_suffix(".bclip").read_bytes(), b"gold")
+            self.assertEqual(reference.with_suffix(".npz").read_bytes(), b"centers")
             self.assertEqual(clip["bone_mask"], "shared_origin_full_body")
             self.assertEqual(clip["bclip_path"], f"clips/{result['scene']}_{scene.ROLES[i]}.bclip")
             self.assertEqual((pack / clip["bclip_path"]).read_bytes(), bytes([i]))
