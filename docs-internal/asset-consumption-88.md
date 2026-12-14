@@ -1,0 +1,7 @@
+# Asset consumption and actor ownership (#81, #82)
+
+**offline-only** on 2026-12-14. The original control at `backlot:/controls/asset-consumption-v1.bin` uses the candidate prefix `RSC8` and byte `0xa2` followed by a private Backlot marker and one test byte. The [RedM Forge documentation](https://www.redm-forge.com/docs/) informs the identifier only. This fixture tests byte transport. It cannot be submitted to the game as a drawable. Legacy RSC7 estimates do not describe RDR2 pages.
+
+On Story Mode build 1.0.1491.50 the coordinator sampled up to the first 8 MiB of each of 49 RPF files at the game root and under `x64/dlcpacks`. The 387,395,702 bytes sampled contained 277 `8FPR` signatures and zero raw `RSC8`, `8CSR`, `RSC7` or `7CSR` signatures. No keys or payload extraction were used. This establishes neither byte order nor page fields.
+
+Native registration still needs verified resource metadata and a live device or streamer integration with bounded worker reads, safe unloading and a recorded game-side consumption event. The host device currently takes locks. A unique actor pointer now gates draw planning. The bridge supplies a skeleton signature, leaving the drawable identity unknown. Real replacement still requires verified per-draw ownership and body submesh identification, skin and material binding, preservation of native head and clothing draws, and teardown. Test with two same-model actors plus an unselected bystander. Debug cutaways and proportions changes cannot verify this.

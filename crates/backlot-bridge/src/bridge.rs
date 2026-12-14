@@ -63,8 +63,8 @@ pub trait GameBridge: Send + 'static {
     /// Query streaming readiness for a requested animation dictionary.
     fn anim_dict_status(&self, dict: AnimDictHash) -> AnimDictStatus;
 
-    /// Resolve native RAGE `(actor_entity_ptr, vertex_buffer_hash)` for an actor handle (`CPed*`
-    /// and archetype mesh identity) when available, or `None` when unbound/headless.
+    /// Resolve `(actor_entity_ptr, skeleton_signature)` when available. The signature
+    /// is shared across actors and cannot establish vertex-buffer ownership.
     fn resolve_actor_native_binding(&self, _actor: EntityHandle) -> Option<(u64, u64)> {
         None
     }

@@ -429,10 +429,10 @@ impl MockBridge {
         &mut self,
         actor: EntityHandle,
         actor_entity_ptr: u64,
-        vertex_buffer_hash: u64,
+        skeleton_signature: u64,
     ) {
         self.native_bindings
-            .insert(actor.raw, (actor_entity_ptr, vertex_buffer_hash));
+            .insert(actor.raw, (actor_entity_ptr, skeleton_signature));
     }
 
     pub fn set_environment(&mut self, env: crate::types::EnvironmentTelemetrySnapshot) {

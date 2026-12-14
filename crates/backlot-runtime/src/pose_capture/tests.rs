@@ -167,7 +167,7 @@ fn real_tonic_scene_joins_only_observed_pose_and_same_tick_boxes() {
         .join("../../showcase/phase1-pocs/tonic-care/packs/backlot.poc.tonic-care");
     let dirs = BTreeMap::from([(pack.pack.id.clone(), dir)]);
     let mut host = RuntimeHost::new(f, &[]);
-    host.apply_loaded_packs_with_dirs(&[pack], &dirs, 0);
+    host.apply_loaded_packs_with_dirs(&[pack], &dirs, 0).unwrap();
     assert_eq!(host.bclip_library.len(), 2);
     let roles = BTreeMap::from([("initiator".into(), p.player), ("target".into(), p.target)]);
     p.scene_id = host

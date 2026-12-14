@@ -14,6 +14,8 @@ pub const MAX_VFS_FILE_BYTES: usize = 64 * 1024 * 1024;
 /// Errors emitted while validating or resolving virtual filesystem mounts.
 #[derive(Debug, Error)]
 pub enum VfsError {
+    #[error("invalid or duplicate preloaded path `{0}`")]
+    InvalidPreload(String),
     #[error("virtual path cannot be empty")]
     EmptyVirtualPath,
     #[error("unsafe virtual path `{0}`: traversal, leading slash, drive prefix, or NUL rejected")]
@@ -130,6 +132,8 @@ pub struct VfsMountSpec {
 pub enum VfsOrigin {
     FilePath(PathBuf),
     VirtualBytes(Vec<u8>),
+    /// Immutable bytes shared with the streaming device for this generation.
+    Preloaded(std::sync::Arc<[u8]>),
 }
 
 /// Resolved virtual mount record tracked inside a [`VfsMountSnapshot`].
@@ -182,6 +186,7 @@ impl VfsMountSnapshot {
             return Ok(None);
         };
         match &entry.origin {
+            VfsOrigin::Preloaded(bytes) => Ok(Some(bytes.to_vec())),
             VfsOrigin::VirtualBytes(bytes) => {
                 if bytes.len() > MAX_VFS_FILE_BYTES {
                     return Err(VfsError::FileTooLarge {
@@ -196,6 +201,13 @@ impl VfsMountSnapshot {
                     path: path.display().to_string(),
                     source,
                 })?;
+                let expected = file
+                    .metadata()
+                    .map_err(|source| VfsError::Io {
+                        path: path.display().to_string(),
+                        source,
+                    })?
+                    .len();
                 let mut buf = Vec::new();
                 let limit = (MAX_VFS_FILE_BYTES as u64).saturating_add(1);
                 file.take(limit)
@@ -208,6 +220,15 @@ impl VfsMountSnapshot {
                     return Err(VfsError::FileTooLarge {
                         path: path.display().to_string(),
                         max_bytes: MAX_VFS_FILE_BYTES,
+                    });
+                }
+                if buf.len() as u64 != expected {
+                    return Err(VfsError::Io {
+                        path: path.display().to_string(),
+                        source: std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "file length changed during preload",
+                        ),
                     });
                 }
                 Ok(Some(buf))
