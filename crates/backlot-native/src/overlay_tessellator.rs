@@ -503,6 +503,7 @@ pub fn tessellate_draw_list(dl: &OverlayDrawList) -> TessellatedOverlay {
 
     for cmd in &dl.commands {
         match cmd {
+            OverlayCommand::Inspect { .. } => {}
             OverlayCommand::FilledRect {
                 x,
                 y,

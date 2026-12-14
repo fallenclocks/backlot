@@ -55,7 +55,9 @@ The local `logs/backlot.log` file also records `test_actor`, `body_fit`, `outfit
 
 The fitting check covers 21 clothing categories. Backlot leaves native upper and lower body layers, gear and jewelry in place. It checks these layers for changes without trying to reapply them as clothing. For garments with variants, the reported state must match an available variant. Missing or conflicting outfit data blocks removal. Use a spare save. If you see **Retry restore**, stay out of scenes and use the corresponding Dress action again. Retail behavior is **wired-but-unverified**.
 
-At startup Backlot reads `body.bmesh` for three session-only adjustments to the native chest, upper arms and thighs, each limited to ±6%. The original meshes and textures stay in place.
+For a verified textured import, choose **Inspect mesh** in **Bodies** to see a DX12 view of the forearm and hand. Press it again for the shin and foot, then again to close. **Rotate mesh** turns the view 30 degrees. **Next fit** changes the displayed package without applying a fit. These static samples use the package's original UVs and diffuse textures, up to 2048 pixels per side. The inspector needs at least 852 × 530 pixels. Standalone fits and neutral packages have no texture preview.
+
+**Apply** still adjusts the native chest, upper arms and thighs by at most ±6%. The inspector draws separately from the character. **Check outfits** reports the current upper and lower body tags on two consistent reads and records their hashes under `outfit_capture`. A plus means the tag is present. A minus indicates an absent tag. Neither confirms a mesh swap.
 
 ## Cast, swap and play
 

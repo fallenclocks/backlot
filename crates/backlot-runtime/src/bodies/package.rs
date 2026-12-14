@@ -1,14 +1,54 @@
 //! Startup validation for skyrim_materials.py v1. No manifest string becomes an OS path.
 use super::catalog::{fit, metadata};
+use backlot_native::dx12_overlay::InspectMesh;
 use backlot_stage::{BodyMeshAsset, MAX_BMESH_BYTES};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, fs::File, io::Read, path::Path};
+use std::{collections::BTreeSet, fs::File, io::Read, path::Path, sync::Arc};
 
-#[derive(Debug, Clone)]
+mod inspect;
+
+#[derive(Clone, Default)]
 pub(super) struct Package {
-    pub identity: std::sync::Arc<str>,
+    pub identity: Arc<str>,
     pub summary: String,
+    /// Immutable verified parts in body, hands, feet order.
+    pub(crate) payload: Arc<[LoadedPart]>,
+    pub(crate) arm: Option<Arc<InspectMesh>>,
+    pub(crate) leg: Option<Arc<InspectMesh>>,
+}
+
+pub(crate) struct LoadedPart {
+    pub(crate) mesh: BodyMeshAsset,
+    pub(crate) normal_space: String,
+    /// Diffuse, normal, subsurface, specular. No synthetic neutral maps.
+    pub(crate) maps: [Option<Texture>; 4],
+}
+
+pub(crate) struct Texture {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) levels: u32,
+    pub(crate) dxgi: u32,
+    /// Consecutive BC mips, largest retained level first, without the DDS header.
+    pub(crate) bytes: Vec<u8>,
+}
+
+// Keep both private geometry and large byte buffers out of host diagnostics.
+impl std::fmt::Debug for Package {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Package")
+            .field("identity", &self.identity)
+            .field("summary", &self.summary)
+            .field("parts", &self.payload.len())
+            .field(
+                "normal_space",
+                &self.payload.first().map(|p| p.normal_space.as_str()),
+            )
+            .field("arm", &self.arm.is_some())
+            .field("leg", &self.leg.is_some())
+            .finish()
+    }
 }
 
 #[derive(Deserialize)]
@@ -201,9 +241,16 @@ fn surface(mesh: &BodyMeshAsset, part: &Part) -> bool {
     faces == part.tangent_faces
 }
 
-fn dds(data: &[u8], len: u64, width: u32, height: u32, levels: u32, format: &str) -> bool {
+fn dds(
+    data: &[u8],
+    len: u64,
+    width: u32,
+    height: u32,
+    levels: u32,
+    format: &str,
+) -> Option<(u64, Option<Texture>)> {
     if data.len() < 128 || &data[..4] != b"DDS " {
-        return false;
+        return None;
     }
     let word = |i: usize| u32::from_le_bytes(data[i..i + 4].try_into().unwrap());
     let flags = word(8);
@@ -223,50 +270,71 @@ fn dds(data: &[u8], len: u64, width: u32, height: u32, levels: u32, format: &str
         || levels > 32 - width.max(height).leading_zeros()
         || (levels > 1 && (flags & 0x20000 == 0 || caps & 0x400008 != 0x400008))
     {
-        return false;
+        return None;
     }
     let mut size = 128;
-    let fmt = match &data[84..88] {
-        b"DXT1" => "BC1",
-        b"DXT3" => "BC2",
-        b"DXT5" => "BC3",
-        b"ATI1" => "BC4",
-        b"ATI2" | b"BC5U" => "BC5",
+    let (fmt, dxgi) = match &data[84..88] {
+        b"DXT1" => ("BC1", 71),
+        b"DXT3" => ("BC2", 74),
+        b"DXT5" => ("BC3", 77),
+        b"ATI1" => ("BC4", 80),
+        b"ATI2" | b"BC5U" => ("BC5", 83),
         b"DX10" if data.len() >= 148 && word(132) == 3 && word(136) == 0 && word(140) == 1 => {
             size = 148;
             match word(128) {
-                71 => "BC1",
-                72 => "BC1_sRGB",
-                74 => "BC2",
-                75 => "BC2_sRGB",
-                77 => "BC3",
-                78 => "BC3_sRGB",
-                80 => "BC4",
-                83 => "BC5",
-                98 => "BC7",
-                99 => "BC7_sRGB",
-                _ => return false,
+                71 => ("BC1", 71),
+                72 => ("BC1_sRGB", 72),
+                74 => ("BC2", 74),
+                75 => ("BC2_sRGB", 75),
+                77 => ("BC3", 77),
+                78 => ("BC3_sRGB", 78),
+                80 => ("BC4", 80),
+                83 => ("BC5", 83),
+                98 => ("BC7", 98),
+                99 => ("BC7_sRGB", 99),
+                _ => return None,
             }
         }
-        _ => return false,
+        _ => return None,
     };
     let block = if fmt.starts_with("BC1") || fmt == "BC4" {
         8
     } else {
         16
     };
+    let mut tail = None;
     for level in 0..levels {
-        let bytes =
-            (width >> level).max(1).div_ceil(4) * (height >> level).max(1).div_ceil(4) * block;
+        let w = (width >> level).max(1);
+        let h = (height >> level).max(1);
+        if tail.is_none() && w.max(h) <= 2048 {
+            tail = Some((
+                size,
+                Texture {
+                    width: w,
+                    height: h,
+                    levels: levels - level,
+                    dxgi,
+                    bytes: Vec::new(),
+                },
+            ));
+        }
+        let bytes = w.div_ceil(4) * h.div_ceil(4) * block;
         if level == 0 && flags & 0x80000 != 0 && word(20) != bytes {
-            return false;
+            return None;
         }
         size += bytes;
     }
-    fmt == format && u64::from(size) == len
+    if fmt != format || u64::from(size) != len {
+        return None;
+    }
+    // A valid short chain may have no usable levels. It remains a valid fit.
+    Some(match tail {
+        Some((offset, texture)) => (u64::from(offset), Some(texture)),
+        None => (len, None),
+    })
 }
 
-fn check_dds(path: &Path, map: &Map, budget: &mut u64) -> Result<bool, String> {
+fn check_dds(path: &Path, map: &Map, budget: &mut u64) -> Result<Option<Texture>, String> {
     let Map::Resolved {
         width,
         height,
@@ -276,17 +344,29 @@ fn check_dds(path: &Path, map: &Map, budget: &mut u64) -> Result<bool, String> {
         ..
     } = map
     else {
-        return Ok(false);
+        return Err("Missing DDS metadata".into());
     };
     let (file, len) = open(path, 96 << 20, budget)?;
     let mut stream = file.take(len + 1);
     let mut header = [0; 148];
     let head = &mut header[..(len as usize).min(148)];
-    if stream.read_exact(head).is_err() || !dds(head, len, *width, *height, *levels, format) {
-        return Ok(false);
-    }
+    let invalid = || {
+        format!(
+            "Check {}",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        )
+    };
+    stream.read_exact(head).map_err(|_| invalid())?;
+    let (offset, mut texture) =
+        dds(head, len, *width, *height, *levels, format).ok_or_else(invalid)?;
     let mut hash = Sha256::new();
     hash.update(&*head);
+    // The fixed-size header read also includes up to 20 bytes of legacy DXT data.
+    if let Some(tex) = &mut texture {
+        tex.bytes.reserve_exact((len - offset) as usize);
+        tex.bytes
+            .extend_from_slice(head.get(offset as usize..).unwrap_or_default());
+    }
     let mut buf = vec![0; 128 * 1024];
     let mut total = head.len() as u64;
     loop {
@@ -294,10 +374,20 @@ fn check_dds(path: &Path, map: &Map, budget: &mut u64) -> Result<bool, String> {
         if n == 0 {
             break;
         }
+        if total + n as u64 > len {
+            return Err(invalid());
+        }
         hash.update(&buf[..n]);
+        if let Some(tex) = &mut texture {
+            let skip = offset.saturating_sub(total).min(n as u64) as usize;
+            tex.bytes.extend_from_slice(&buf[skip..n]);
+        }
         total += n as u64;
     }
-    Ok(total == len && hex(&hash.finalize()) == *sha256)
+    if total != len || hex(&hash.finalize()) != *sha256 {
+        return Err(invalid());
+    }
+    Ok(texture)
 }
 
 pub(super) fn verify(dir: &Path, budget: &mut u64) -> Result<([f32; 3], Package), String> {
@@ -321,6 +411,7 @@ pub(super) fn verify(dir: &Path, budget: &mut u64) -> Result<([f32; 3], Package)
     let mut scales = None;
     let mut maps = 0;
     let mut materials = 0;
+    let mut payload = Vec::with_capacity(3);
     for (role, p) in [
         ("body", m.parts.body),
         ("hands", m.parts.hands),
@@ -350,12 +441,13 @@ pub(super) fn verify(dir: &Path, budget: &mut u64) -> Result<([f32; 3], Package)
             scales = fit(&mesh)
         }
         materials += p.material_ids.len();
-        for (semantic, slot, map) in [
+        let mut textures = [None, None, None, None];
+        for (dest, (semantic, slot, map)) in textures.iter_mut().zip([
             ("diffuse", 0, p.textures.diffuse),
             ("normal", 1, p.textures.normal),
             ("subsurface", 2, p.textures.subsurface),
             ("specular", 7, p.textures.specular),
-        ] {
+        ]) {
             let source = p.shader_slots.get(slot).filter(|s| !s.is_empty());
             let filename = format!("{role}-{semantic}.dds");
             let valid = match &map {
@@ -368,20 +460,33 @@ pub(super) fn verify(dir: &Path, budget: &mut u64) -> Result<([f32; 3], Package)
                     source: s, file, ..
                 } => {
                     maps += 1;
-                    m.mode == "textured"
-                        && source == Some(s)
-                        && *file == filename
-                        && check_dds(&dir.join(&filename), &map, budget)?
+                    if m.mode == "textured" && source == Some(s) && *file == filename {
+                        *dest = check_dds(&dir.join(&filename), &map, budget)?;
+                        true
+                    } else {
+                        false
+                    }
                 }
             };
             if !valid {
                 return Err(format!("Check {filename}"));
             }
         }
+        payload.push(LoadedPart {
+            mesh,
+            normal_space: p.normal_space,
+            maps: textures,
+        });
     }
+    let scales = scales.ok_or("Cannot fit body")?;
+    let arm = inspect::build(&payload[0], &payload[1], inspect::Limb::Arm);
+    let leg = inspect::build(&payload[0], &payload[2], inspect::Limb::Leg);
     Ok((
-        scales.ok_or("Cannot fit body")?,
+        scales,
         Package {
+            arm,
+            leg,
+            payload: payload.into(),
             identity: digest(&bytes).into(),
             summary: format!(
                 "{} W{weight} | {materials} mats | {maps} maps, {} neutral",
@@ -400,10 +505,95 @@ mod tests {
     fn private_sets() {
         let root = std::path::PathBuf::from(std::env::var_os("BACKLOT_PRIVATE_SETS").unwrap());
         let mut budget = 1 << 30;
+        let out = std::env::var_os("BACKLOT_INSPECT_OUT").map(std::path::PathBuf::from);
+        let mut previous = 0;
         for name in ["UBE", "HIMBO0-TNG", "HIMBO1-TNG"] {
             let (_, pkg) = verify(&root.join(name), &mut budget).unwrap();
             assert!(pkg.summary.contains("maps"));
+            assert_eq!(pkg.payload.len(), 3);
+            for part in pkg.payload.iter() {
+                assert!(!part.mesh.bones.is_empty());
+                assert!(matches!(part.normal_space.as_str(), "model" | "tangent"));
+                for tex in part.maps.iter().flatten() {
+                    assert!(tex.width.max(tex.height) <= 2048 && tex.levels > 0);
+                    assert!(!tex.bytes.is_empty());
+                }
+            }
+            for (label, mesh) in [("arm", pkg.arm.as_deref()), ("leg", pkg.leg.as_deref())] {
+                let mesh = mesh.unwrap_or_else(|| panic!("Missing {name} {label}"));
+                assert!(mesh.id > previous);
+                previous = mesh.id;
+                assert_eq!(mesh.parts.len(), 2);
+                for part in &mesh.parts {
+                    assert!(part.indices.len() > 100);
+                    assert!(part
+                        .indices
+                        .iter()
+                        .all(|&i| (i as usize) < part.vertices.len()));
+                    for v in &part.vertices {
+                        assert!(v.pos[0].hypot(v.pos[1]) <= 0.91 && v.pos[2].abs() <= 0.91);
+                        assert!((v.normal.iter().map(|n| n * n).sum::<f32>() - 1.).abs() < 0.0001);
+                    }
+                }
+                if let Some(out) = &out {
+                    std::fs::create_dir_all(out).unwrap();
+                    let pixels = backlot_native::dx12_overlay::inspect_readback(mesh, 0., 512)
+                        .unwrap_or_else(|| panic!("Readback failed for {name} {label}"));
+                    assert_eq!(pixels.len(), 512 * 512 * 4);
+                    let mut ppm = b"P6\n512 512\n255\n".to_vec();
+                    let rgba = pixels.as_chunks::<4>().0;
+                    assert!(rgba.iter().filter(|p| p[3] != 0).count() > 1024, "Empty {name} {label}");
+                    for pixel in rgba {
+                        ppm.extend_from_slice(&pixel[..3]);
+                    }
+                    std::fs::write(out.join(format!("{name}-{label}.ppm")), ppm).unwrap();
+                }
+            }
         }
+    }
+
+    #[test]
+    fn oversized_mip_is_hashed_but_only_the_smaller_chain_is_retained() {
+        // A narrow BC1 strip exercises the 4K boundary without a large fixture.
+        let mut bytes = vec![0; 128 + 8192 + 4096 + 2048];
+        bytes[..4].copy_from_slice(b"DDS ");
+        bytes[84..88].copy_from_slice(b"DXT1");
+        for (idx, val) in [
+            (4, 124u32),
+            (8, 0x21007),
+            (12, 4),
+            (16, 4096),
+            (28, 3),
+            (76, 32),
+            (80, 4),
+            (108, 0x401008),
+        ] {
+            bytes[idx..idx + 4].copy_from_slice(&val.to_le_bytes());
+        }
+        bytes[128 + 8192..].fill(42);
+        let map = Map::Resolved {
+            source: "unused.dds".into(),
+            file: "unused.dds".into(),
+            sha256: digest(&bytes),
+            width: 4096,
+            height: 4,
+            levels: 3,
+            format: "BC1".into(),
+        };
+        let path = std::env::temp_dir().join(format!("backlot-mips-{}.dds", std::process::id()));
+        std::fs::write(&path, &bytes).unwrap();
+        let mut budget = bytes.len() as u64;
+        let tex = check_dds(&path, &map, &mut budget).unwrap().unwrap();
+        assert_eq!(budget, 0);
+        assert_eq!(
+            (tex.width, tex.height, tex.levels, tex.dxgi),
+            (2048, 2, 2, 71)
+        );
+        assert_eq!(tex.bytes, bytes[128 + 8192..]);
+        bytes[128] ^= 1;
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(check_dds(&path, &map, &mut (1 << 20)).is_err());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -451,6 +641,10 @@ mod tests {
         write(&manifest);
         let (_, pkg) = verify(&dir, &mut (1 << 20)).unwrap();
         assert!(pkg.summary.contains("3 maps, 9 neutral"));
+        assert!(pkg.arm.is_none() && pkg.leg.is_none());
+        assert!(Arc::ptr_eq(&pkg.payload, &pkg.clone().payload));
+        assert_eq!(pkg.payload[0].maps[0].as_ref().unwrap().bytes, data[128..]);
+        assert_eq!(pkg.payload[0].mesh, mesh);
         assert!(verify(&dir, &mut 128).is_err());
         for (key, value) in [
             ("/parts/body/material_ids", json!([1])),

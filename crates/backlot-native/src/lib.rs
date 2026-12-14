@@ -433,7 +433,7 @@ pub fn discover_rdr2_pool_symbols_from_pe(
 /// Lossless RDR2 meta-ped wardrobe component snapshot including category, wearable state,
 /// asset GUIDs, material palette/tints, and canonical inside-out restoration layer order.
 pub use backlot_bridge::bridge::ExactComponent as Rdr2ComponentSnapshot;
-use backlot_bridge::bridge::{ExactComponentKind, ExactOutfit};
+use backlot_bridge::bridge::{ExactComponentKind, ExactOutfit, RenderedBodySlot, RenderedBodySlots};
 
 // Manual fitting only. Gear, jewelry, spurs and ambiguous accessories stay on.
 fn fitting_clothing(category: u32) -> bool {
@@ -813,6 +813,10 @@ pub trait Rage9NativeOps: Send + std::fmt::Debug + 'static {
     fn request_anim_dict(&mut self, dict: AnimDictHash);
     fn anim_dict_status(&self, dict: AnimDictHash) -> AnimDictStatus;
     fn release_anim_dict(&mut self, dict: AnimDictHash);
+
+    fn rendered_body_slots(&self, _actor: EntityHandle) -> Result<RenderedBodySlots, &'static str> {
+        Err("unsupported")
+    }
 
     fn capture_exact_outfit(&self, _actor: EntityHandle) -> Option<(u64, ExactOutfit)> {
         None
@@ -8906,6 +8910,69 @@ impl Rage9NativeOps for Win32Rage9Ops {
         }
     }
 
+    fn rendered_body_slots(&self, actor: EntityHandle) -> Result<RenderedBodySlots, &'static str> {
+        use crate::rdr2_natives::*;
+        use crate::scripthook_rdr2::arg_i32;
+        let confirmed = || self.safety_gate.is_some_and(SafetyGate::is_confirmed);
+        if !confirmed() {
+            return Err("gate");
+        }
+        if self.mode != LiveBackendMode::DirectRage || !actor.is_valid() || actor.gen == 0
+            || !self.owner_resolver_available()
+        {
+            return Err("binding");
+        }
+        let ped = i32::try_from(actor.raw).map_err(|_| "binding")?;
+        let owner = self.live_owner(ped).filter(|&v| v != 0).ok_or("binding")?;
+        let model = self.read_ped_model(ped);
+        let current = || confirmed() && !matches!(model, 0 | u32::MAX)
+            && self.actor_owner_matches(actor, owner) == Some(true)
+            && self.read_ped_model(ped) == model;
+        let read = || {
+            let count = self.call_native_readonly(GET_NUM_COMPONENTS_IN_PED, &[arg_i32(ped)])
+                .ok_or("count")?[0] as u32;
+            if !(1..=64).contains(&count) {
+                return Err("count");
+            }
+            let mut slots = RenderedBodySlots { model, ..Default::default() };
+            for index in 0..count {
+                let category = self.call_native_readonly(GET_META_PED_COMPONENT_CATEGORY,
+                    &[arg_i32(ped), index.into(), 0]).ok_or("category")?[0] as u32;
+                let slot = match category {
+                    PED_CATEGORY_BODIES_UPPER => &mut slots.upper,
+                    PED_CATEGORY_BODIES_LOWER => &mut slots.lower,
+                    0 | u32::MAX => return Err("category"),
+                    _ => continue,
+                };
+                if slot.is_some() {
+                    return Err("duplicate");
+                }
+                // The handler can write either 32-bit values or full native slots.
+                let mut hashes = [u64::MAX; 4];
+                let [d, a, n, m] = hashes.each_mut().map(|v| v as *mut u64 as usize as u64);
+                let ok = self.call_native_readonly(GET_META_PED_ASSET_GUID,
+                    &[arg_i32(ped), index.into(), d, a, n, m]);
+                let [drawable, albedo, normal, material] = hashes.map(|v| v as u32);
+                if !ok.is_some_and(|r| r[0] as u32 == 1) || drawable == 0
+                    || [drawable, albedo, normal, material].contains(&u32::MAX)
+                {
+                    return Err("GUID");
+                }
+                *slot = Some(RenderedBodySlot { category, drawable, albedo, normal, material });
+            }
+            Ok((count, slots))
+        };
+        if !current() {
+            return Err("binding");
+        }
+        let first = read()?;
+        if !current() || read()? != first || !current() {
+            return Err("unstable");
+        }
+        Ok(first.1)
+    }
+
+
     fn capture_exact_outfit(&self, actor: EntityHandle) -> Option<(u64, ExactOutfit)> {
         if !self.exact_wardrobe_ready() || !actor.is_valid() {
             return None;
@@ -14667,6 +14734,15 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
         }
     }
 
+    fn rendered_body_slots(&self, actor: EntityHandle) -> Result<RenderedBodySlots, &'static str> {
+        if !self.check_fiber_affinity() || !actor.is_valid() || actor.gen == 0
+            || self.known_generations.get(&actor.raw) != Some(&actor.gen)
+        {
+            return Err("binding");
+        }
+        self.ops.rendered_body_slots(actor)
+    }
+
     fn capture_exact_outfit(&self, actor: EntityHandle) -> Option<(u64, ExactOutfit)> {
         if !self.check_fiber_affinity() || !actor.is_valid()
             || self.known_generations.get(&actor.raw) != Some(&actor.gen)
@@ -17577,7 +17653,9 @@ mod tests {
         }
         unsafe extern "C" fn mock_num_comps(ctx: *mut ScrNativeCallContext) {
             let c = &mut *ctx;
-            let count = if FIT.load(Ordering::Relaxed) != 0 {
+            let count = if BAD_SHOP.load(Ordering::Relaxed) == 4 {
+                65
+            } else if FIT.load(Ordering::Relaxed) != 0 {
                 8 - MISSING.load(Ordering::Relaxed).count_ones()
             } else if COAT.load(Ordering::Relaxed) == 2 { 3 } else { 4 };
             c.set_result_u64(count.into());
@@ -17634,6 +17712,7 @@ mod tests {
                 2 => rdr2_natives::PED_CATEGORY_SHIRTS_FULL,
                 3 => rdr2_natives::PED_CATEGORY_BODIES_UPPER,
                 4 => rdr2_natives::PED_CATEGORY_BODIES_LOWER,
+                5 if BAD_SHOP.load(Ordering::Relaxed) == 3 => rdr2_natives::PED_CATEGORY_BODIES_UPPER,
                 5 => rdr2_natives::PED_CATEGORY_SATCHELS,
                 _ => 0x9999_6000, // repeated unknown tags
             };
@@ -17644,7 +17723,8 @@ mod tests {
             let c = &mut *ctx;
             let idx = c.arg_u64(1).unwrap_or(0) as u32;
             let idx = component_index(idx);
-            *(c.arg_u64(2).unwrap_or(0) as *mut u64) = u64::from(0xD000 + idx);
+            let changed = idx == 3 && BAD_SHOP.compare_exchange(5, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok();
+            *(c.arg_u64(2).unwrap_or(0) as *mut u64) = u64::from(0xD000 + idx + u32::from(changed));
             *(c.arg_u64(3).unwrap_or(0) as *mut u64) = u64::from(0xA000 + idx);
             *(c.arg_u64(4).unwrap_or(0) as *mut u64) = u64::from(0xB000 + idx);
             if BAD_SHOP.load(Ordering::Relaxed) != 2 {
@@ -17746,9 +17826,33 @@ mod tests {
         assert!(ops.inner.active_outfits().is_empty());
         ops.test_owner = Some((42, 0x10000));
         ops.bind_safety_gate(&GATE);
+        assert_eq!(ops.rendered_body_slots(ped), Err("gate"));
         assert_eq!(ops.probe_outfit_capture(ped, true), Err("gate"));
         GATE.observe(SessionProbe::SinglePlayer, false);
         assert_eq!(ops.probe_outfit_capture(ped, true), Err("state unknown"));
+        // Slot evidence is independent of wearable-state ambiguity and requires no writes.
+        let partial = ops.rendered_body_slots(ped).unwrap();
+        assert_eq!(partial.model, 1);
+        assert_eq!(partial.upper.unwrap().drawable, 0xD003);
+        assert!(partial.lower.is_none());
+        assert_eq!(ops.rendered_body_slots(EntityHandle::new(43, 1)), Err("binding"));
+        FIT.store(1, Ordering::Relaxed);
+        let full = ops.rendered_body_slots(ped).unwrap();
+        assert_eq!(full.lower, Some(RenderedBodySlot {
+            category: rdr2_natives::PED_CATEGORY_BODIES_LOWER, drawable: 0xD004,
+            albedo: 0xA004, normal: 0xB004, material: 0xC004,
+        }));
+        BAD_SHOP.store(2, Ordering::Relaxed);
+        assert_eq!(ops.rendered_body_slots(ped), Err("GUID"));
+        BAD_SHOP.store(3, Ordering::Relaxed);
+        assert_eq!(ops.rendered_body_slots(ped), Err("duplicate"));
+        BAD_SHOP.store(4, Ordering::Relaxed);
+        assert_eq!(ops.rendered_body_slots(ped), Err("count"));
+        BAD_SHOP.store(5, Ordering::Relaxed);
+        assert_eq!(ops.rendered_body_slots(ped), Err("unstable"));
+        BAD_SHOP.store(0, Ordering::Relaxed);
+        FIT.store(0, Ordering::Relaxed);
+        assert!(CALLS.lock().unwrap().is_empty());
         STATE.store(42, Ordering::Relaxed); // Not a member of this component's states.
         assert_eq!(ops.probe_outfit_capture(ped, true), Err("state mismatch"));
         STATE.store(17, Ordering::Relaxed);

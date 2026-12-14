@@ -6,12 +6,13 @@ use backlot_bridge::{bones::SKEL_SPINE3, BODY_PROPORTION_CLIP_HASH, BODY_PROPORT
 mod catalog;
 mod favorite;
 mod fitting;
+mod inspect_ui;
 mod package;
 mod test_actor;
 use catalog::Preset;
 pub(crate) use favorite::{Event, Save};
 
-const ACTIONS: [&str; 18] = [
+const ACTIONS: [&str; 20] = [
     "backlot.sys.bodies.next",
     "backlot.sys.bodies.player.apply",
     "backlot.sys.bodies.player.restore",
@@ -30,6 +31,8 @@ const ACTIONS: [&str; 18] = [
     "backlot.sys.bodies.spawn.woman",
     "backlot.sys.bodies.spawn.man",
     "backlot.sys.bodies.spawn.remove",
+    "backlot.sys.bodies.inspect",
+    "backlot.sys.bodies.rotate",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,6 +80,8 @@ impl Target {
 
 #[derive(Debug)]
 pub(super) struct Bodies {
+    view: inspect_ui::View,
+    degrees: u16,
     presets: Vec<Preset>,
     choice: usize,
     npc: Option<Target>,
@@ -94,6 +99,8 @@ pub(super) struct Bodies {
 impl Default for Bodies {
     fn default() -> Self {
         Self {
+            view: Default::default(),
+            degrees: 0,
             presets: [
                 ("Broad", [1.05, 1.02, 1.01]),
                 ("Lean", [0.97, 0.96, 0.97]),
@@ -684,8 +691,16 @@ impl<B: GameBridge> RuntimeHost<B> {
             ("Spawn woman", "Adult test actor".into()),
             ("Spawn man", "Adult test actor".into()),
             ("Remove test actor", self.test_actor_label()),
+            ("Inspect mesh", self.bodies.view.label().into()),
+            ("Rotate mesh", format!("{} deg", self.bodies.degrees)),
         ];
         for (i, (label, value)) in rows.into_iter().enumerate() {
+            if i >= 18 && self.bodies.view == inspect_ui::View::Off {
+                let preset = &self.bodies.presets[self.bodies.choice];
+                if preset.package.is_none() && preset.error.is_none() {
+                    continue;
+                }
+            }
             let id_hash = hash_canonical_str(ACTIONS[i]);
             if self
                 .menu_host
@@ -696,6 +711,8 @@ impl<B: GameBridge> RuntimeHost<B> {
                     label: label.into(),
                     value: MenuValue::Action,
                     priority: match i {
+                        18 => 99,
+                        19 => 98,
                         10 => 96,
                         13 => 95,
                         14 => 93,
@@ -766,6 +783,37 @@ impl<B: GameBridge> RuntimeHost<B> {
                 .filter(|a| self.fit_target(a) == target)
                 .map(|a| a.handle)
         });
+        let mut slots = |actor: Option<EntityHandle>, roles: [&'static str; 2]| {
+            let Some(handle) = actor.filter(|h| h.is_valid() && h.gen != 0 && gate.is_confirmed()) else {
+                return String::new();
+            };
+            let capture = match self.bridge.rendered_body_slots(handle) {
+                Ok(c) if gate.is_confirmed() => c,
+                Ok(_) | Err("unsupported") => return String::new(),
+                Err(reason) => return format!(", slots {reason}"),
+            };
+            let mut status = String::with_capacity(13);
+            status.push_str(", slots");
+            for (role, label, slot) in [(roles[0], "U", capture.upper), (roles[1], "L", capture.lower)] {
+                status.push(' ');
+                status.push_str(label);
+                let (legend, hashes) = if let Some(s) = slot {
+                    status.push('+');
+                    ("model/category/drawable/albedo/normal/material (hex)",
+                        format!("{:08X}/{:08X}/{:08X}/{:08X}/{:08X}/{:08X}",
+                            capture.model, s.category, s.drawable, s.albedo, s.normal, s.material))
+                } else {
+                    status.push('-');
+                    ("absent, model (hex)", format!("{:08X}", capture.model))
+                };
+                self.log_body_event(Event::new("outfit_capture", role, legend,
+                    [handle, EntityHandle::INVALID], &hashes));
+            }
+            status
+        };
+        let player_slots = slots(player, ["Player upper", "Player lower"]);
+        let npc_slots = slots(npc, ["NPC upper", "NPC lower"]);
+
         let probe = |actor: Option<EntityHandle>| {
             let Some(handle) = actor.filter(|h| h.is_valid() && h.gen != 0 && gate.is_confirmed()) else {
                 return "unavailable".to_owned();
@@ -791,7 +839,7 @@ impl<B: GameBridge> RuntimeHost<B> {
         } else {
             "not selected".into()
         };
-        Some(format!("Player {player}, NPC {npc}. No changes."))
+        Some(format!("Player {player}{player_slots}, NPC {npc}{npc_slots}. No changes."))
     }
 
     pub(super) fn handle_bodies_action(&mut self, item: u64) -> bool {
@@ -801,6 +849,10 @@ impl<B: GameBridge> RuntimeHost<B> {
         else {
             return false;
         };
+        if i >= 18 {
+            self.inspect_action(i == 19);
+            return true;
+        }
         // Bypass reconciliation: even a pending fit restore must not run on a read-only check.
         if i == 9 {
             if let Some(message) =
@@ -2403,6 +2455,7 @@ mod tests {
         let pkg = package::Package {
             identity: "a".repeat(64).into(),
             summary: "test".into(),
+            ..Default::default()
         };
         host.bodies.presets[0].package = Some(pkg.clone());
         host.apply_fit(0).unwrap();
@@ -2424,6 +2477,7 @@ mod tests {
         next.bodies.presets[1].package = Some(package::Package {
             identity: "b".repeat(64).into(),
             summary: "changed".into(),
+            ..Default::default()
         });
         assert!(next.recall_player_fit().is_err());
         next.bodies.presets[1].package = Some(pkg);
@@ -2451,5 +2505,103 @@ mod tests {
         assert!(next.apply_fit(0).is_err());
         assert_eq!(next.bodies.fits[0].unwrap().choice, 1);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn inspection_host(pkg: package::Package) -> RuntimeHost<MockBridge> {
+        let (mut host, _, _) = fixture();
+        host.bodies.presets[0].package = Some(pkg);
+        host.sync_builtin_system_tabs();
+        host.menu_host.set_open(true);
+        host.ui_ctrl.drawer.selected_tab = host
+            .menu_host
+            .tabs()
+            .iter()
+            .position(|t| t.title == "Bodies")
+            .unwrap();
+        host
+    }
+
+    #[test]
+    fn inspection_follows_drawer_and_current_choice_without_applying() {
+        use backlot_native::{dx12_overlay::InspectMesh, OverlayCommand};
+        let mut host = inspection_host(package::Package {
+            identity: "a".repeat(64).into(),
+            arm: Some(Arc::new(InspectMesh {
+                id: 17,
+                parts: vec![],
+            })),
+            leg: Some(Arc::new(InspectMesh {
+                id: 18,
+                parts: vec![],
+            })),
+            ..Default::default()
+        });
+        let visible = |host: &RuntimeHost<MockBridge>, w| {
+            host.build_overlay_draw_list(1, None, w, 720)
+                .commands
+                .into_iter()
+                .find_map(|cmd| match cmd {
+                    OverlayCommand::Inspect {
+                        mesh,
+                        rect: [x, y, width, height],
+                        yaw,
+                    } => {
+                        assert!(x > 464. && x + width <= w as f32 && y + height <= 720.);
+                        assert_eq!(width, height);
+                        Some((mesh.id, yaw))
+                    }
+                    _ => None,
+                })
+        };
+        let action = |h: &mut RuntimeHost<MockBridge>, i: usize| {
+            assert!(h.handle_bodies_action(hash_canonical_str(ACTIONS[i])));
+        };
+        for label in ["Inspect mesh", "Rotate mesh"] {
+            assert!(host
+                .build_overlay_draw_list(1, None, 1280, 720)
+                .commands
+                .iter()
+                .any(|cmd| matches!(cmd, OverlayCommand::Text {text,..} if text.contains(label))));
+        }
+        assert_eq!(visible(&host, 1280), None);
+        action(&mut host, 18);
+        assert_eq!(visible(&host, 1280), Some((17, 0.)));
+        action(&mut host, 19);
+        assert_eq!(visible(&host, 1280), Some((17, 30f32.to_radians())));
+        assert_eq!(visible(&host, 640), None);
+        let tab = host.ui_ctrl.drawer.selected_tab;
+        host.ui_ctrl.drawer.selected_tab = usize::from(tab == 0);
+        assert_eq!(visible(&host, 1280), None);
+        host.ui_ctrl.drawer.selected_tab = tab;
+        host.menu_host.set_open(false);
+        assert_eq!(visible(&host, 1280), None);
+        host.menu_host.set_open(true);
+        action(&mut host, 18);
+        assert_eq!(visible(&host, 1280).unwrap().0, 18);
+        action(&mut host, 18);
+        assert_eq!(visible(&host, 1280), None);
+        action(&mut host, 18);
+        action(&mut host, 0);
+        assert_eq!(visible(&host, 1280), None);
+        assert_eq!(host.bodies.fits, [None, None]);
+        assert!(host.bodies.npc.is_none());
+    }
+
+    #[test]
+    #[ignore = "requires BACKLOT_PRIVATE_SETS containing three converted packages"]
+    fn private_sets_inspection_drawer() {
+        let root = std::path::PathBuf::from(std::env::var_os("BACKLOT_PRIVATE_SETS").unwrap());
+        let mut budget = 1 << 30;
+        for name in ["UBE", "HIMBO0-TNG", "HIMBO1-TNG"] {
+            let (_, pkg) = package::verify(&root.join(name), &mut budget).unwrap();
+            let mut host = inspection_host(pkg);
+            for _ in 0..2 {
+                host.handle_bodies_action(hash_canonical_str(ACTIONS[18]));
+                let list = host.build_overlay_draw_list(1, None, 1920, 1080);
+                assert!(list.commands.iter().any(|cmd| matches!(cmd,
+                    backlot_native::OverlayCommand::Inspect {mesh,..} if mesh.parts.iter().any(|p| !p.indices.is_empty() && !p.diffuse.is_empty())
+                )), "{name}");
+            }
+        }
     }
 }

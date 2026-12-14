@@ -12003,6 +12003,9 @@ impl<B: GameBridge> RuntimeHost<B> {
                 }
 
                 if let Some(active_tab) = tabs.get(active_tab_idx) {
+                    if active_tab.id_hash == hash_canonical_str("backlot.sys.bodies") {
+                        self.draw_inspection(&mut dl, viewport_w, viewport_h);
+                    }
                     let items = self.ui_ctrl.drawer.filtered_items(&self.menu_host, active_tab.id_hash);
                     let total_items = items.len();
                     let vis_rows = self.ui_ctrl.drawer.visible_rows.max(1);

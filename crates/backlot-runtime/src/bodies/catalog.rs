@@ -1,4 +1,4 @@
-//! Startup-only catalog. Retain fit factors and labels, never mesh or map buffers.
+//! Startup-only catalog. Retain fit factors, labels and shared limb inspection buffers.
 use super::package;
 use backlot_bridge::bones::{
     SKEL_L_THIGH, SKEL_L_UPPER_ARM, SKEL_R_THIGH, SKEL_R_UPPER_ARM, SKEL_SPINE3,

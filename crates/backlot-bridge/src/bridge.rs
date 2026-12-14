@@ -108,11 +108,33 @@ impl Default for ExactOutfit {
     }
 }
 
+/// Rendered MetaPed evidence only. Never use these hashes as an outfit restore recipe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenderedBodySlot {
+    pub category: u32,
+    pub drawable: u32,
+    pub albedo: u32,
+    pub normal: u32,
+    pub material: u32,
+}
+
+/// A missing slot means its category was absent in both complete rendered tag scans.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RenderedBodySlots {
+    pub model: u32,
+    pub upper: Option<RenderedBodySlot>,
+    pub lower: Option<RenderedBodySlot>,
+}
+
 /// Engine-agnostic contract implemented by `MockBridge` (headless CI/macOS)
 /// and `backlot-native` (Windows RAGE 8/9 script fiber).
 pub trait GameBridge: Send + 'static {
     fn test_actor(&mut self, _command: TestActorCommand) -> Result<TestActorStatus, &'static str> {
         Err("Unavailable")
+    }
+
+    fn rendered_body_slots(&self, _actor: EntityHandle) -> Result<RenderedBodySlots, &'static str> {
+        Err("unsupported")
     }
 
     /// Only return complete snapshots when both writes and exact readback are supported.
