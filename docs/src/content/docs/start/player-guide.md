@@ -163,7 +163,11 @@ Backlot treats "cannot tell" as unsafe and runs in three states (`wired-but-unve
 ## 6. Pause Menu (`F4`), Crashes, Safe Mode & Uninstall
 
 ### Built-In Pause Menu (`F4`)
-Press **`F4`** (supports mouse, scroll wheel, `/` search filter, and controller D-Pad + A/B/LB/RB) to access mod settings plus three built-in tabs:
+Open **F4** and dismiss the Welcome Guide with **Enter** if it appears. Use **Tab** or **Shift+Tab** to switch tabs. The **[** and **]** keys, mouse arrows and **LB/RB** work too. Use **Up/Down** to choose a row, **Enter** or **A** to run a button, and **Left/Right** to adjust values. Press **/** to search.
+
+- **Bodies** lets you apply proportion fits separately to the player and a nearby NPC. The original mesh stays in place. Clothing stays on by default. See [fitting and wardrobe checks](/start/skyrim-preview/) before testing an outfit change.
+- **Preview** lets you select an imported scene, swap roles, play or cancel.
+- **Inspector & Logs** shows runtime diagnostics.
 - **Mods & Packs:** Toggle packs on/off, spot `[QUARANTINED]` / `[DISABLED]` mods, and hot-reload changes.
 - **Keybinds & Conflicts:** Resolve overlapping mod hotkeys with one click or reset defaults.
 - **Health & Diagnostics:** View startup health checks, toggle the **Perf HUD (`F10`)**, reopen the Welcome Guide, or arm **Safe Mode** for your next launch.

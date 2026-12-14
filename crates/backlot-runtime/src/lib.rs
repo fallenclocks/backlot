@@ -6901,6 +6901,8 @@ impl<B: GameBridge> RuntimeHost<B> {
                 self.dispatch_scene_end_into(sid, tick, true);
             }
         }
+        #[cfg(feature = "menu")]
+        self.drain_preview_for_save();
         self.runner
             .cancel_all_fading_releases(&mut self.cmd_scratch);
         self.direct_clips
@@ -7705,6 +7707,8 @@ impl<B: GameBridge> RuntimeHost<B> {
         role_bindings: BTreeMap<String, EntityHandle>,
         anchor_id: Option<u64>,
     ) -> Option<SceneInstanceId> {
+        #[cfg(feature = "menu")]
+        self.dress_before_scene().ok()?;
         let sid = self.runner.start_scene(
             &mut self.manifests,
             scene_hash,
@@ -9116,6 +9120,14 @@ impl<B: GameBridge> RuntimeHost<B> {
     ) {
         let mut custom_events = Vec::new();
         for action in actions {
+            #[cfg(feature = "menu")]
+            if matches!(
+                &action,
+                DeferredPluginAction::TriggerScene { .. } | DeferredPluginAction::TriggerSceneMulti { .. }
+            ) && self.dress_before_scene().is_err()
+            {
+                continue;
+            }
             match action {
                 DeferredPluginAction::AbortScene { scene_id } => {
                     let out_cmds = if in_tick {
@@ -11951,7 +11963,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                     31.0,
                     1.0,
                     OverlayColor::WHITE,
-                    "BACKLOT LIVE MENU [F4 | / Search | Mouse/Pad]",
+                    "BACKLOT F4   Tab/Shift+Tab or [ ]   / Search   Enter",
                 );
                 dl.push_text(
                     34.0,
@@ -11973,24 +11985,14 @@ impl<B: GameBridge> RuntimeHost<B> {
                 } else {
                     self.ui_ctrl.drawer.selected_tab.min(tabs.len() - 1)
                 };
-                let mut tab_x = 34.0f32;
-                for (t_idx, tab) in tabs.iter().take(6).enumerate() {
-                    let is_active = t_idx == active_tab_idx;
+                for (idx, x, _, title) in self.ui_ctrl.drawer.tab_strip(&self.menu_host) {
                     dl.push_text(
-                        tab_x,
+                        24.0 + x,
                         80.0,
                         0.95,
-                        if is_active {
-                            OverlayColor::CYAN
-                        } else {
-                            OverlayColor::AMBER
-                        },
-                        format!("[{}]", tab.title),
+                        if idx == active_tab_idx { OverlayColor::CYAN } else { OverlayColor::AMBER },
+                        format!("[{title}]"),
                     );
-                    tab_x += ((tab.title.len() + 3) as f32) * 7.0;
-                    if tab_x > 444.0 {
-                        break;
-                    }
                 }
 
                 if let Some(active_tab) = tabs.get(active_tab_idx) {
@@ -12756,7 +12758,7 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
     /// fiber. It does nothing, and returns `false`, unless the gate is confirmed: a tripped or
     /// unproved session must not issue natives, not even to clean up. It also returns `false`
     /// (and leaves the restore pending) when the bridge rejected the restore for coming from
-    /// off its script fiber.
+    /// off its script fiber or a fitting restore is still pending.
     pub fn restore_game_state(&mut self) -> bool {
         if self.halted_by_safety_gate || !self.gate.get().is_confirmed() {
             return false;
@@ -12774,6 +12776,14 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                         "game state NOT restored: called off the script fiber, so the bridge rejected the release commands ({torn_down} scenes ended in memory only); frozen or AI-locked actors may remain"
                     ),
                 );
+            }
+            return false;
+        }
+        #[cfg(feature = "menu")]
+        if self.host.body_restore_pending() {
+            self.restored_game_state = false;
+            if let Some(log) = &self.logger {
+                let _ = log.log("WARN", "bootstrap", "Game state restore incomplete. Body or outfit restore pending.");
             }
             return false;
         }
@@ -13274,6 +13284,18 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                                 .adjust_horizontal(&mut self.host.menu_host, 1),
                             0x0D if is_fresh_press => {
                                 self.host.ui_ctrl.drawer.activate(&mut self.host.menu_host)
+                            }
+                            0x09 if is_fresh_press && ev.modifiers & 0x06 == 0
+                                && !self.host.ui_ctrl.creator.visible
+                                && self.host.menu_host.welcome_guide().dismissed
+                                && !self.host.ui_ctrl.drawer.search_active =>
+                            {
+                                if ev.modifiers & 1 != 0 {
+                                    self.host.ui_ctrl.drawer.prev_tab(&self.host.menu_host);
+                                } else {
+                                    self.host.ui_ctrl.drawer.next_tab(&self.host.menu_host);
+                                }
+                                true
                             }
                             0xDB if is_fresh_press => {
                                 self.host.ui_ctrl.drawer.prev_tab(&self.host.menu_host);
@@ -18783,6 +18805,42 @@ end
         session.host.menu_host.welcome_guide_mut().next_page();
         assert_eq!(session.host.menu_host.welcome_guide().current_page, 1);
         session.host.menu_host.welcome_guide_mut().dismiss();
+
+        // Send WndProc events through a refresh cycle on every tab, including plugin tabs.
+        let queue = backlot_native::global_overlay_queue();
+        queue.drain_keys(128, &mut Vec::new());
+        session.host.menu_host.set_open(true);
+        session.host.ui_ctrl.drawer.selected_tab = 0;
+        let count = session.host.menu_host.tab_count();
+        assert!(count >= 6);
+        for modifier in [0, 1] {
+            for step in 1..=count {
+                let expected = if modifier == 0 { step % count } else { count - step };
+                for repeat in [false, true] {
+                    assert!(queue.push_key(backlot_native::OverlayKeyEvent::with_modifiers(
+                        0x09, true, repeat, modifier,
+                    )));
+                }
+                for _ in 0..16 {
+                    session.step_once();
+                }
+                assert_eq!(session.host.ui_ctrl.drawer.selected_tab, expected);
+                let title = format!("[{}]", session.host.menu_host.tabs()[expected].title);
+                let list = session.host.build_overlay_draw_list(11, None, 1280, 720);
+                assert!(list.commands.iter().any(|c| matches!(c,
+                    backlot_native::OverlayCommand::Text { x, y, text, color, .. }
+                        if *y == 80.0 && *x + text.len() as f32 * 7.0 <= 454.0
+                        && *color == backlot_native::OverlayColor::CYAN && text == &title
+                )));
+            }
+        }
+        for modifier in [2, 4] {
+            assert!(queue.push_key(backlot_native::OverlayKeyEvent::with_modifiers(
+                0x09, true, false, modifier,
+            )));
+            session.step_once();
+            assert_eq!(session.host.ui_ctrl.drawer.selected_tab, 0);
+        }
 
         // Scroll & filter the 14 items in "Demo Mod" tab and verify overlay renders filter + rows.
         session.host.ui_ctrl.drawer.selected_tab = 0;

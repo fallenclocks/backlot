@@ -5317,6 +5317,7 @@ fn skeleton_ptr_bloom_mask(ptr: usize) -> u64 {
 /// injection and Stage 2 post-pose `crSkeleton` fallback + `PostBasePoseProcedural` + `PostFacialAndHelper` writes.
 #[derive(Debug, Default)]
 struct ActorSlotExecState {
+    fit: Option<std::sync::Arc<FitReceipt>>,
     additive_applied_tick: AtomicU64,
     post_base_pose_additive_tick: AtomicU64,
     post_facial_additive_tick: AtomicU64,
@@ -5327,6 +5328,73 @@ struct ActorSlotExecState {
     pre_expr_all_covered: AtomicBool,
     pre_expr_rot_mask: [AtomicU64; STAGE1_BONE_MASK_WORDS],
     pre_expr_trans_mask: [AtomicU64; STAGE1_BONE_MASK_WORDS],
+}
+
+/// One allocation per accepted fit, shared across frame publications. Pinned old frames
+/// can only report against their own generation. Epoch changes also revoke old reports.
+#[derive(Debug)]
+pub(crate) struct FitReceipt {
+    binding: crate::cr_skeleton_hook::SkeletonIdentity,
+    layer_id: u64,
+    retired: AtomicBool,
+    epoch_plus_one: AtomicU64,
+}
+
+impl FitReceipt {
+    pub(crate) fn new(binding: crate::cr_skeleton_hook::SkeletonIdentity, layer_id: u64) -> Self {
+        Self {
+            binding,
+            layer_id,
+            retired: AtomicBool::new(false),
+            epoch_plus_one: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn confirmed(
+        &self,
+        binding: Option<crate::cr_skeleton_hook::SkeletonIdentity>,
+        queue: &CrSkeletonWriteQueue,
+    ) -> bool {
+        binding == Some(self.binding)
+            && !self.retired.load(Ordering::Acquire)
+            && self.epoch_plus_one.load(Ordering::Acquire)
+                == queue.write_epoch.load(Ordering::Acquire).wrapping_add(1)
+    }
+
+    pub(crate) fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
+    }
+
+    fn accepts(&self, skeleton: usize, count: u32, locals: &[RageTransformV]) -> bool {
+        !self.retired.load(Ordering::Acquire)
+            && self.binding.skeleton == skeleton
+            && self.binding.transforms == locals.as_ptr() as usize
+            && self.binding.count == count
+            && count as usize == locals.len()
+    }
+
+    fn verify(&self, entry: &CrActorSkeletonOverride, locals: &[RageTransformV], epoch: u64) {
+        // The publisher has already validated five distinct indices and bounded scales.
+        // Check final values after all pre-skin layers, including overlapping scene work.
+        if entry.resolved_layers.iter().any(|layer| {
+            layer.layer_id == self.layer_id
+                && layer.pass == CrSkeletonPassOrder::PostAnimPreSkinning
+                && layer.mode == PoseLayerMode::Override
+                && layer.weight == 1.0
+                && layer.writes.len() == 5
+                && layer.writes.iter().all(|w| {
+                    w.weight == 1.0
+                        && w.local_scale.is_some_and(|scale| {
+                            locals
+                                .get(usize::from(w.bone_index))
+                                .is_some_and(|tf| tf.scale[..3] == scale)
+                        })
+                })
+        }) {
+            self.epoch_plus_one
+                .store(epoch.wrapping_add(1), Ordering::Release);
+        }
+    }
 }
 
 impl ActorSlotExecState {
@@ -5536,6 +5604,17 @@ impl CrSkeletonSnapshotGuard<'_> {
             {
                 continue;
             }
+            let fit = slot
+                .actor_exec_states
+                .get(idx)
+                .and_then(|st| st.fit.as_deref());
+            if let Some(receipt) = fit {
+                // Clear before touching game memory so a skipped pass or fault cannot confirm.
+                receipt.epoch_plus_one.store(0, Ordering::Release);
+                if !receipt.accepts(cr_skeleton_ptr, total_bones, local_transforms) {
+                    continue;
+                }
+            }
             if entry.expected_bone_count != 0 && u32::from(entry.expected_bone_count) != total_bones
             {
                 continue;
@@ -5601,6 +5680,9 @@ impl CrSkeletonSnapshotGuard<'_> {
                     if pre_expr_ran { Some(&trans_mask) } else { None },
                     local_transforms,
                 );
+                if let Some(receipt) = fit {
+                    receipt.verify(entry, local_transforms, slot.write_epoch);
+                }
             }
         }
 
@@ -5667,6 +5749,12 @@ impl CrSkeletonSnapshotGuard<'_> {
         for (idx, entry) in frame.actors.iter().enumerate() {
             if entry.cr_skeleton_ptr != cr_skeleton_ptr
                 || slot.write_epoch != self.write_epoch.load(Ordering::Acquire)
+            {
+                continue;
+            }
+            if slot.actor_exec_states.get(idx)
+                .and_then(|st| st.fit.as_deref())
+                .is_some_and(|fit| !fit.accepts(cr_skeleton_ptr, total_bones, local_transforms))
             {
                 continue;
             }
@@ -5789,6 +5877,12 @@ impl CrSkeletonSnapshotGuard<'_> {
         for (idx, entry) in frame.actors.iter().enumerate() {
             if entry.cr_skeleton_ptr != cr_skeleton_ptr
                 || slot.write_epoch != self.write_epoch.load(Ordering::Acquire)
+            {
+                continue;
+            }
+            if slot.actor_exec_states.get(idx)
+                .and_then(|st| st.fit.as_deref())
+                .is_some_and(|fit| !fit.accepts(cr_skeleton_ptr, total_bones, local_transforms))
             {
                 continue;
             }
@@ -6093,6 +6187,15 @@ impl CrSkeletonWriteQueue {
         tick: u64,
         fill: impl FnOnce(&mut Vec<CrActorSkeletonOverride>),
     ) -> bool {
+        self.publish_tick_with_fits(tick, fill, |_| None)
+    }
+
+    pub(crate) fn publish_tick_with_fits(
+        &self,
+        tick: u64,
+        fill: impl FnOnce(&mut Vec<CrActorSkeletonOverride>),
+        fit_for: impl Fn(EntityHandle) -> Option<std::sync::Arc<FitReceipt>>,
+    ) -> bool {
         let mut published_count = 0usize;
         let mut new_single = 0usize;
         let mut new_bloom = 0u64;
@@ -6111,8 +6214,9 @@ impl CrSkeletonWriteQueue {
             } else {
                 slot.actor_exec_states.truncate(published_count);
             }
-            for st in &mut slot.actor_exec_states {
+            for (st, actor) in slot.actor_exec_states.iter_mut().zip(&slot.frame.actors) {
                 st.reset_mut();
+                st.fit = fit_for(actor.actor);
             }
 
             if published_count == 1 {

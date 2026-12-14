@@ -1480,19 +1480,9 @@ pub mod outerwear;
 impl ActiveScene {
     /// Only call for an explicitly approved preview pair in manifest role order.
     /// A tag alone grants no permission to modify either actor.
-    pub fn outerwear_status(&self, approved_pair: [EntityHandle; 2]) -> Option<&'static str> {
-        self.permits_outerwear(approved_pair).then_some(
-            "Outerwear change unsupported. Clothing kept because exact restoration is unavailable.",
-        )
-    }
-
-    fn permits_outerwear(&self, approved_pair: [EntityHandle; 2]) -> bool {
+    pub fn permits_outerwear(&self, approved_pair: [EntityHandle; 2]) -> bool {
         let Some(spec) = self.snapshot.scenes.get(&self.scene_hash) else { return false };
-        spec.shared_origin()
-            && self.snapshot.scene_pack_ratings.get(&self.scene_hash)
-                == Some(&crate::manifest::ContentRating::Mature)
-            && spec.content_rating == crate::manifest::ContentRating::Mature
-            && spec.tags.iter().any(|tag| tag == "adult")
+        outerwear::configured(&self.snapshot, self.scene_hash)
             && spec.roles.len() == 2
             && self.role_bindings.len() == 2
             && approved_pair.iter().all(|actor| actor.raw != 0)
@@ -15985,7 +15975,7 @@ posture_out = "standing"
     fn shared_origin_wardrobe_status_requires_exact_scene_and_cast() {
         use crate::manifest::ContentRating::{Mature, Sfw};
 
-        for (pack_rating, rating, tag, unsupported) in [
+        for (pack_rating, rating, tag, allowed) in [
             (Sfw, Mature, "adult", false),
             (Mature, Sfw, "adult", false),
             (Mature, Mature, "adultish", false),
@@ -15996,6 +15986,7 @@ posture_out = "standing"
             pack.pack.content_rating = pack_rating;
             pack.pack.tags.push("adult".into());
             pack.scenes[0].tags.push(tag.into());
+            pack.scenes[0].tags.push("temporary_coats".into());
             pack.scenes[0].content_rating = rating;
             let mut cmds = Vec::new();
             let mut manager = ManifestManager::new(&[pack], &mut cmds);
@@ -16012,9 +16003,9 @@ posture_out = "standing"
                 )
                 .unwrap();
             let scene = runner.active_scene(sid).unwrap();
-            assert_eq!(scene.outerwear_status([a, b]).is_some(), unsupported);
-            assert_eq!(scene.outerwear_status([b, a]), None);
-            assert_eq!(scene.outerwear_status([a, EntityHandle::new(b.raw, b.gen + 1)]), None);
+            assert_eq!(scene.permits_outerwear([a, b]), allowed);
+            assert!(!scene.permits_outerwear([b, a]));
+            assert!(!scene.permits_outerwear([a, EntityHandle::new(b.raw, b.gen + 1)]));
             assert!(runner.abort_scene(&mut manager, sid, &mut cmds));
             assert!(!cmds.iter().any(|cmd| matches!(
                 cmd,

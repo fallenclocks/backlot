@@ -5,7 +5,7 @@ use crate::{
         bone_id_to_name, default_biped_bones, solve_fk_world_bones_layered, BIPED_V1_PARENTS,
         PH_L_HAND, PH_R_HAND, SKEL_L_CALF, SKEL_L_FOOT, SKEL_PELVIS, SKEL_R_CALF, SKEL_R_FOOT,
     },
-    bridge::{AnimDictStatus, BridgeCapabilities, GameBridge},
+    bridge::{AnimDictStatus, BridgeCapabilities, ExactOutfit, GameBridge},
     calibration::{
         CalibratedBone, CalibratedPropSocket, CalibratedSubSkeleton, PropGeometry, RigCalibration,
         SemanticLandmark, RIG_CALIBRATION_SCHEMA_VERSION,
@@ -152,6 +152,8 @@ pub type MockPoseOverrideLayerMap = BTreeMap<InternedId, (bool, f32, Vec<BonePos
 
 #[derive(Debug, Clone)]
 struct MockActor {
+    exact_outfit: Option<(u64, ExactOutfit)>,
+    restore_failures: u8,
     snapshot: ActorSnapshot,
     bones: Vec<(u16, TransformPod)>,
     pre_ik_bones: Vec<(u16, TransformPod)>,
@@ -635,6 +637,8 @@ impl MockBridge {
         self.actors.insert(
             raw,
             MockActor {
+                exact_outfit: None,
+                restore_failures: 0,
                 snapshot,
                 bones: default_biped_bones(root, skeleton),
                 pre_ik_bones: default_biped_bones(root, skeleton),
@@ -704,6 +708,14 @@ impl MockBridge {
             }
         }
         false
+    }
+
+    /// Opt in to a simulated exact wardrobe. Category 1 denotes the removable coat.
+    pub fn set_exact_outfit(&mut self, handle: EntityHandle, value: Option<(u64, ExactOutfit)>, failures: u8) {
+        if let Some(actor) = self.actors.get_mut(&handle.raw).filter(|a| a.snapshot.handle == handle) {
+            actor.exact_outfit = value;
+            actor.restore_failures = failures;
+        }
     }
 
     /// Override an actor's worn RAGE 9 wearables (`HAT`, `GLASSES`, `MASK`, etc.) and update
@@ -1301,9 +1313,19 @@ impl MockBridge {
                 }
                 if (*clip_hash, *bone_mask) == (crate::BODY_PROPORTION_CLIP_HASH, crate::BODY_PROPORTION_MASK) {
                     if let Some(a) = self.actors.get_mut(&actor.raw) {
+                        let active = *weight > 0.0 && weight.is_finite() && !overrides.is_empty();
+                        a.snapshot
+                            .flags
+                            .set(ActorStateFlags::BODY_FIT_ACTIVE, active);
+                        // Mock FK runs synchronously. A partial scale request cannot confirm.
                         a.snapshot.flags.set(
-                            ActorStateFlags::BODY_FIT_ACTIVE,
-                            *weight > 0.0 && weight.is_finite() && !overrides.is_empty(),
+                            ActorStateFlags::BODY_FIT_CONFIRMED,
+                            !*additive
+                                && *weight == 1.0
+                                && overrides.len() == 5
+                                && overrides
+                                    .iter()
+                                    .all(|o| o.weight == 1.0 && o.local_scale.is_some()),
                         );
                     }
                 }
@@ -2491,6 +2513,95 @@ fn solve_mock_fk_bones_filtered(
 }
 
 impl GameBridge for MockBridge {
+    fn capture_exact_outfit(&self, actor: EntityHandle) -> Option<(u64, ExactOutfit)> {
+        self.actors.get(&actor.raw).filter(|a| a.snapshot.handle == actor)?.exact_outfit.clone()
+    }
+
+    fn probe_outfit_capture(&self, actor: EntityHandle, safe: bool) -> Result<usize, &'static str> {
+        if !safe {
+            return Err("unsafe");
+        }
+        self.capture_exact_outfit(actor).map(|(_, snapshot)| snapshot.count).ok_or("unavailable")
+    }
+
+    // In fixtures 1 and 3 are supported garments and 2 is the protected base.
+    fn fitting_clothing_count(&self, actor: EntityHandle, owner: u64) -> Option<usize> {
+        let (id, outfit) = self.capture_exact_outfit(actor)?;
+        let layers = outfit.components.get(..outfit.count)?;
+        if owner == 0 || owner != id || outfit.model == 0
+            || !layers.iter().any(|e| e.category_hash == 2)
+            || layers.iter().any(|e| {
+                e.component_hash == 0 || e.wearable_state_hash == 0 || !(1..=3).contains(&e.category_hash)
+            })
+        {
+            return None;
+        }
+        Some(layers.iter().filter(|e| e.category_hash != 2).count())
+    }
+
+    fn remove_fitting_clothing(
+        &mut self,
+        actor: EntityHandle,
+        owner: u64,
+        original: &ExactOutfit,
+    ) -> bool {
+        if !matches!(self.fitting_clothing_count(actor, owner), Some(1..)) {
+            return false;
+        }
+        let Some((_, outfit)) = self.actors.get_mut(&actor.raw)
+            .and_then(|a| a.exact_outfit.as_mut())
+            .filter(|(id, current)| *id == owner && current == original) else { return false };
+        outfit.count = 0;
+        for layer in &original.components[..original.count] {
+            if layer.category_hash == 2 {
+                outfit.components[outfit.count] = *layer;
+                outfit.count += 1;
+            }
+        }
+        outfit.components[outfit.count..].fill(Default::default());
+        true
+    }
+
+    fn exact_coat_ready(&self, actor: EntityHandle, owner: u64) -> bool {
+        self.actors.get(&actor.raw)
+            .filter(|a| a.snapshot.handle == actor)
+            .and_then(|a| a.exact_outfit.as_ref())
+            .filter(|(id, outfit)| *id == owner && outfit.count > 1)
+            .and_then(|(_, outfit)| outfit.components.get(..outfit.count))
+            .is_some_and(|entries| entries.iter().filter(|e| e.category_hash == 1).count() == 1)
+    }
+
+    fn remove_exact_coat(&mut self, actor: EntityHandle, owner: u64) -> bool {
+        if !self.exact_coat_ready(actor, owner) {
+            return false;
+        }
+        let Some((_, outfit)) = self.actors.get_mut(&actor.raw)
+            .filter(|a| a.snapshot.handle == actor)
+            .and_then(|a| a.exact_outfit.as_mut())
+            .filter(|(id, _)| *id == owner) else { return false };
+        let Some(entries) = outfit.components.get_mut(..outfit.count) else { return false };
+        let Some(index) = entries.iter().position(|e| e.category_hash == 1) else { return false };
+        entries[index..].rotate_left(1);
+        outfit.count -= 1;
+        outfit.components[outfit.count] = Default::default();
+        true
+    }
+
+    fn restore_exact_outfit(&mut self, actor: EntityHandle, owner: u64, outfit: &ExactOutfit) -> bool {
+        let Some(a) = self.actors.get_mut(&actor.raw).filter(|a| a.snapshot.handle == actor) else {
+            return false;
+        };
+        let Some((_, current)) = a.exact_outfit.as_mut().filter(|(id, o)| *id == owner && o.model == outfit.model) else {
+            return false;
+        };
+        if a.restore_failures > 0 {
+            a.restore_failures -= 1;
+            return false;
+        }
+        current.clone_from(outfit);
+        true
+    }
+
     fn register_tpose_clip(&mut self, clip_hash: InternedId) {
         self.tpose_clip_hashes.insert(clip_hash);
     }
@@ -2730,7 +2841,9 @@ impl GameBridge for MockBridge {
         if let Some(a) = self.actors.get_mut(&actor.raw).filter(|a| a.snapshot.handle == actor) {
             a.pose_override_layers.clear();
             a.pose_override_layer_clips.clear();
-            a.snapshot.flags.remove(ActorStateFlags::BODY_FIT_ACTIVE);
+            a.snapshot
+                .flags
+                .remove(ActorStateFlags::BODY_FIT_ACTIVE | ActorStateFlags::BODY_FIT_CONFIRMED);
         }
     }
 

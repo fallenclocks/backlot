@@ -37,9 +37,15 @@ TNG 4.2.7 lacks matching hands. Separate attachments can require unsupported joi
 
 ## Fit the player and NPC
 
+Use **Tab** and **Shift+Tab** or **[** and **]** to switch F4 tabs. Press **Enter** to activate a row.
+
 1. Start Story Mode and find a flat, clear area with an idle adult NPC within 8 m. Open **F4 → Bodies**.
-2. Cycle **Next fit** to **Broad**, **Lean**, **Athletic** or a saved set. Choose **Apply to player**. **Sent** means the request went out. Look for **Active**.
+2. Cycle **Next fit** to **Broad**, **Lean**, **Athletic** or a saved set. Choose **Apply to player**. The signed percentages show the selected fit. **Requested** means the command went out. **Queued** means the native layer is published. **Scales written** means the animation worker checked all five bone scales on the current skeleton. This does not confirm a visible change or a mesh swap.
 3. Cycle **Next NPC** and check the displayed number and distance. Choose **Next fit** again for a different build, then **Apply to NPC**.
+
+To compare fits, scroll to **Check outfits** for a read-only check. Switch **Remove clothing on Apply** on before applying a fit to one actor. This is a one-time request. It waits for the skeleton to confirm the fit. **Dress player** and **Dress NPC** put back the original outfit independently while keeping the fit. Preview requests dressing before playback. This fitting option is independent of a scene's rating.
+
+The fitting check covers 21 clothing categories. It preserves native upper and lower body layers, gear, jewelry and accessories that may be equipment. Backlot skips removal if a component has multiple possible states, if a layer is missing or if it cannot read the outfit exactly. Use a spare save. If you see **Retry restore**, stay out of scenes and use the corresponding Dress action again. Retail behavior is **wired-but-unverified**.
 
 At startup Backlot reads `body.bmesh` for three session-only adjustments to the native chest, upper arms and thighs, each limited to ±6%. The original meshes and textures stay in place.
 
@@ -52,7 +58,9 @@ Imported `shared_origin` scenes require **Bodies → Use selected pair** and a c
 3. Choose **Play**. Both actors share an open-ground placement and a synchronized timeline. Check where their hands and feet land.
 4. Let the scene end or choose **Cancel**. Both actors keep their fits either way. In **Bodies**, use **Restore player** and **Restore NPC** to clear them.
 
-Both actors keep their clothes on in every F4 preview, even when a scene is marked mature and tagged `adult`. For more reliable hand contact, choose adults of similar heights because passing the collision audit cannot guarantee that hands will reach when heights differ greatly.
+Marking a take mature keeps clothing on by default. Only for an explicitly adult take, choose **Allow temporary removal of both coats** last before export (`--adult --temporary-coats`). Changing the take, source, rating or bake setting clears this option. F4 requires a separate opt-in on each play and confirmed exact outfit recovery for both actors. Only coats are eligible for scene-driven changes. An unavailable or ambiguous outfit keeps both actors dressed.
+
+For more reliable hand contact, choose adults of similar heights because passing the collision audit cannot guarantee that hands will reach when heights differ greatly.
 
 ## If something goes wrong
 
