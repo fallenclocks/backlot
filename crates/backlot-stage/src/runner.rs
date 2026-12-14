@@ -624,8 +624,12 @@ pub fn resolve_active_override<'a>(
     roles: &BTreeMap<String, EntityHandle>,
     ctx: &dyn ActorContextView,
 ) -> Option<&'a PartialOverrideSpec> {
-    snapshot.overrides.get(&scene_hash)?.iter().find(|ov| {
-        ov.target_node == node_id && eval_conditions(&ov.conditions, roles, ctx)
+    let overrides = snapshot.overrides.get(&scene_hash)?;
+    let shared = snapshot.scenes.get(&scene_hash).is_some_and(|s| s.shared_origin());
+    overrides.iter().find(|ov| {
+        ov.target_node == node_id
+            && (!shared || ov.clip_replacements.is_empty())
+            && eval_conditions(&ov.conditions, roles, ctx)
     })
 }
 
@@ -870,6 +874,52 @@ struct FadingPoseRelease {
     pelvis_offset: Option<([f32; 3], f32)>,
 }
 
+/// The two known ground poses before taking a common frame. Never synthesize an
+/// exit on terrain outside the approach, even if the original path becomes blocked.
+#[derive(Debug, Clone, Copy)]
+struct SharedOriginExit {
+    poses: [(EntityHandle, TransformPod); 2],
+}
+
+impl SharedOriginExit {
+    fn clear(&self, world: &WorldSnapshot, margin: f32) -> bool {
+        let [(a, start), (b, end)] = self.poses;
+        let from = start.position_vec3();
+        let to = end.position_vec3();
+        // Sample at <= 10 cm, padding by half a step so thin walls cannot slip through.
+        let distance = from.distance(to);
+        if !distance.is_finite() || distance > 2.0 {
+            return false;
+        }
+        let steps = (distance / 0.10).ceil().clamp(1.0, 20.0) as usize;
+        let radius = STAGED_PAIR_ACTOR_RADIUS_M + margin + 0.05;
+        (0..=steps).all(|i| {
+            let point = from.lerp(to, i as f32 / steps as f32);
+            horizontal_clearance_filtered_m(point, &world.world_perception.obstacles, |o| {
+                o.entity != Some(a) && o.entity != Some(b)
+            }) >= radius && world.actors.iter().all(|actor| {
+                let pos = actor.root.position_vec3();
+                actor.handle == a || actor.handle == b
+                    || (pos.z - point.z).abs() > 1.8
+                    || xy_distance_m(pos, point) >= radius + STAGED_PAIR_ACTOR_RADIUS_M
+            })
+        })
+    }
+
+    fn still_bound(&self, world: &WorldSnapshot) -> bool {
+        let end = self.poses[1].1.position_vec3();
+        self.poses.iter().all(|&(handle, pose)| {
+            world.actors.iter().find(|a| a.handle == handle).is_some_and(|a| {
+                let start = pose.position_vec3();
+                let span = end - start;
+                let pos = a.root.position_vec3();
+                let u = ((pos - start).dot(span) / span.length_squared().max(1e-6)).clamp(0.0, 1.0);
+                pos.distance(start + u * span) < 0.20
+            })
+        })
+    }
+}
+
 /// Smooth `C^2` Stage-2 face-to-face alignment blend for paired scenes (`pair_align_facing`).
 #[derive(Debug, Clone)]
 struct PairAlignBlend {
@@ -1036,6 +1086,7 @@ pub struct ActiveScene {
     pub warp_duration_sec: f32,
     pub warp_initial_delta: BTreeMap<EntityHandle, ([f32; 3], f32)>,
     pair_align_blend: Option<PairAlignBlend>,
+    shared_origin_exit: Option<SharedOriginExit>,
     pub corridor_telemetry: BTreeMap<String, CorridorContactTelemetry>,
     corridor_pair_telemetry: BTreeMap<(EntityHandle, EntityHandle, String), CorridorContactTelemetry>,
     corridor_owners: BTreeMap<String, (EntityHandle, EntityHandle, CorridorBodyRegion, u16)>,
@@ -1302,6 +1353,8 @@ struct PairAlignPlan {
 
 /// Outcome of the Stage-2 entry gate (`SceneRunner::try_enter_playing`).
 enum StageEntry {
+    /// A shared-origin pair cannot safely acquire its common frame.
+    Rejected,
     /// The scene entered `ScenePhase::Playing`.
     Entered,
     /// The staged placement was obstructed: the pair is walking to a re-planned open island.
@@ -3153,6 +3206,16 @@ impl SceneRunner {
         let spec = snapshot.scenes.get(&scene_hash)?;
         let _entry = spec.nodes.iter().find(|n| n.id == spec.entry_node)?;
 
+        if spec.shared_origin()
+            && (!spec.valid_shared_origin_pair()
+                || anchor_id.is_some()
+                || role_bindings.len() != 2
+                || role_bindings.values().any(|h| !h.is_valid())
+                || role_bindings.values().next() == role_bindings.values().next_back())
+        {
+            return None;
+        }
+
         // Reject missing required roles.
         if !spec
             .roles
@@ -3270,6 +3333,7 @@ impl SceneRunner {
                 warp_duration_sec: 0.0,
                 warp_initial_delta: BTreeMap::new(),
                 pair_align_blend: None,
+                shared_origin_exit: None,
                 corridor_telemetry: BTreeMap::new(),
                 corridor_pair_telemetry: BTreeMap::new(),
                 corridor_owners: BTreeMap::new(),
@@ -3594,14 +3658,26 @@ impl SceneRunner {
         clips: Option<&BclipLibrary>,
         out_cmds: &mut Vec<SceneCommand>,
     ) -> StageEntry {
-        let obstructed =
-            Self::plan_pair_align(scene, spec, world).is_some_and(|plan| plan.obstructed);
+        let plan = Self::plan_pair_align(scene, spec, world);
+        if spec.shared_origin() {
+            let Some(pair) = Self::resolve_approach_pair(spec, &scene.role_bindings, world) else {
+                return StageEntry::Rejected;
+            };
+            let minimum = 0.40 + compute_pair_torso_separation_delta_m(pair.init_skel, pair.targ_skel).max(0.0);
+            if plan.as_ref().is_none_or(|p| xy_distance_m(p.init_start_pos, p.targ_start_pos) < minimum) {
+                return StageEntry::Rejected;
+            }
+        }
+        let obstructed = plan.is_some_and(|plan| plan.obstructed);
         if obstructed && scene.stage_replans < MAX_STAGE_REPLANS {
             if let Some(phase) = Self::plan_stage_replan(scene, spec, world, out_cmds) {
                 scene.stage_replans += 1;
                 scene.phase = phase;
                 return StageEntry::Replanned;
             }
+        }
+        if obstructed && spec.shared_origin() {
+            return StageEntry::Rejected;
         }
         Self::on_scene_enter_playing(scene, spec, entry_node, world, ctx, clips, out_cmds);
         StageEntry::Entered
@@ -3793,6 +3869,25 @@ impl SceneRunner {
                 continue;
             };
 
+            // Check both pack-scoped tracks before Stage 1 can task either actor. A
+            // same-named global clip is not a substitute for one half of a reference pair.
+            if spec.shared_origin() && !matches!(scene.phase, ScenePhase::Playing) {
+                let ready = clips.zip(snapshot.scene_packs.get(&scene.scene_hash))
+                    .is_some_and(|(lib, pack)| {
+                        entry_node.clips.iter().all(|clip| {
+                            clip.bclip_path.as_deref().is_some_and(|path| {
+                                lib.get(&format!("{pack}:{path}")).is_some_and(|c| {
+                                    c.header.frame_count > 0 && !c.tracks.is_empty()
+                                })
+                            })
+                        })
+                    });
+                if !ready {
+                    finished.push((id, true));
+                    continue;
+                }
+            }
+
             // Abort immediately if any bound actor despawned or entered a disallowed state.
             // Only permit an empty actor list on synthetic minimal unit-test snapshots (`tick == 0`).
             let disallowed_flags = if spec.allow_combat_or_downed {
@@ -3835,7 +3930,12 @@ impl SceneRunner {
                     }
                 }
             }
-            if !actors_healthy || any_actor_damaged {
+            // Keep a small clearance reserve so a pedestrian approaching the exit
+            // interrupts playback before the original ground poses become unusable.
+            let lost_exit = scene.shared_origin_exit.is_some_and(|exit| {
+                !exit.still_bound(world) || !exit.clear(world, 0.10)
+            });
+            if !actors_healthy || any_actor_damaged || lost_exit {
                 finished.push((id, true));
                 continue;
             }
@@ -4214,6 +4314,10 @@ impl SceneRunner {
                         scene, spec, entry_node, world, ctx, clips, out_cmds,
                     ) {
                         StageEntry::Entered => {}
+                        StageEntry::Rejected => {
+                            finished.push((id, true));
+                            continue;
+                        }
                         StageEntry::Replanned => {
                             scene.pending_inputs.clear();
                             continue;
@@ -4482,6 +4586,10 @@ impl SceneRunner {
                             scene, spec, entry_node, world, ctx, clips, out_cmds,
                         ) {
                             StageEntry::Entered => {}
+                            StageEntry::Rejected => {
+                                finished.push((id, true));
+                                continue;
+                            }
                             StageEntry::Replanned => {
                                 scene.pending_inputs.clear();
                                 continue;
@@ -4509,7 +4617,12 @@ impl SceneRunner {
                 .or(spec.intensity_rate_range)
                 .unwrap_or(DEFAULT_INTENSITY_RATE_RANGE);
             let rate_scale = intensity_rate_scale_for_range(scene.intensity, rate_range);
-            let dt_scaled = effective_delta_sec * rate_scale;
+            // Both tracks start at frame zero once the common frame has settled.
+            let dt_scaled = if scene.pair_align_blend.is_some() && spec.shared_origin() {
+                0.0
+            } else {
+                effective_delta_sec * rate_scale
+            };
             scene.node_elapsed_sec += dt_scaled;
             scene.node_total_elapsed_sec += dt_scaled;
 
@@ -5497,6 +5610,10 @@ impl SceneRunner {
         if allow_graceful_fade {
             let mut ik_fade_durations: Vec<(EntityHandle, f32)> = Vec::new();
             for layer in scene.last_emitted_bclips.values() {
+                // Position references must be cleared when the common shell is released.
+                if layer.bone_mask == hash_canonical_str(crate::manifest::SHARED_ORIGIN_MASK) {
+                    continue;
+                }
                 let dur = if layer.blend_out_sec.is_finite() {
                     layer.blend_out_sec.max(0.0)
                 } else {
@@ -5643,6 +5760,21 @@ impl SceneRunner {
                     pole_world: [0.0; 3],
                     weight: 0.0,
                 });
+            }
+        }
+
+        // Restore separated roots before releasing either shell or pair collision.
+        // Explicit abort has no snapshot and uses the last checked generation handles.
+        if let Some(exit) = scene.shared_origin_exit {
+            if world.is_none_or(|w| exit.still_bound(w) && exit.clear(w, 0.0)) {
+                for (actor, pose) in exit.poses {
+                    out_cmds.push(SceneCommand::SetActorRootTransform {
+                        actor,
+                        position: pose.position,
+                        rotation: pose.rotation,
+                        no_offset: true,
+                    });
+                }
             }
         }
 
@@ -6720,6 +6852,7 @@ impl SceneRunner {
             // follows clip time & playback rate rather than tick FPS.
             if let Some(rm) =
                 bclip.integrate_root_motion_interval(prev_t, sampled.time_sec, clip_looping)
+                    .filter(|_| clip.bone_mask != crate::manifest::SHARED_ORIGIN_MASK)
             {
                 if let Some(next_root) = integrate_root_motion_delta(actor_root, rm) {
                     out_cmds.push(SceneCommand::SetActorRootTransform {
@@ -7148,7 +7281,11 @@ impl SceneRunner {
             );
 
             let mut l0_active_foot = false;
-            if actor_probes.is_some() || !bones.is_empty() {
+            // A reference pair owns even planted feet and pelvis height. Retain IK arbitration.
+            let authored = eff_clips.iter().any(|c| {
+                c.role == *role && c.bone_mask == crate::manifest::SHARED_ORIGIN_MASK
+            });
+            if !authored && (actor_probes.is_some() || !bones.is_empty()) {
                 let state = grounding_states.entry(actor_h).or_default();
                 let effective_curve_alphas = if pair_align_active {
                     // Never lock boots to pre-alignment world coords while `PairAlignBlend` is
@@ -13021,7 +13158,8 @@ impl SceneRunner {
         spec: &SceneSpec,
         world: &WorldSnapshot,
     ) -> Option<PairAlignPlan> {
-        if !spec.approach.pair_align_facing {
+        let shared = spec.shared_origin();
+        if !shared && !spec.approach.pair_align_facing {
             return None;
         }
         let pair = Self::resolve_approach_pair(spec, &scene.role_bindings, world)?;
@@ -13058,6 +13196,49 @@ impl SceneRunner {
         let mut targ_yaw = (-ux).atan2(uy);
         let mut init_rot = Quat::from_rotation_z(init_yaw).normalize();
         let mut targ_rot = Quat::from_rotation_z(targ_yaw).normalize();
+
+        if shared {
+            let capture = compute_pair_capture_radius_m(spec, pair.init_skel, pair.targ_skel);
+            if !spec.valid_shared_origin_pair()
+                || scene.anchor_id.is_some()
+                || scene.role_bindings.len() != 2
+                || !init_h.is_valid()
+                || !targ_h.is_valid()
+                || !init_start_pos.is_finite()
+                || !targ_start_pos.is_finite()
+                || !Quat::from_array(init_snap.root.rotation).is_normalized()
+                || !Quat::from_array(targ_snap.root.rotation).is_normalized()
+                || !capture.is_finite()
+                || dist > capture + 0.02
+                || (init_start_pos.z - targ_start_pos.z).abs() > 0.35
+            {
+                return None;
+            }
+            // The authored child tracks already contain both actors' separation and yaw.
+            // Leave the target on its ground point and map the common -Y onto the pair axis.
+            let exit = SharedOriginExit {
+                poses: [(init_h, init_snap.root), (targ_h, targ_snap.root)],
+            };
+            return Some(PairAlignPlan {
+                init_h,
+                targ_h,
+                init_start_pos,
+                init_start_rot,
+                targ_start_pos,
+                targ_start_rot,
+                init_dest: targ_start_pos,
+                targ_dest: targ_start_pos,
+                init_rot,
+                targ_rot: init_rot,
+                init_needs: init_start_pos != targ_start_pos
+                    || init_start_rot.angle_between(init_rot) > 1e-4,
+                targ_needs: targ_start_rot.angle_between(init_rot) > 1e-4,
+                axis: (ux, uy),
+                desired_sep: 0.0,
+                affordance: None,
+                obstructed: !exit.clear(world, 0.10),
+            });
+        }
 
         let pack_id = scene
             .snapshot
@@ -13340,6 +13521,14 @@ impl SceneRunner {
             affordance,
             obstructed: _,
         } = plan;
+        if spec.shared_origin() {
+            scene.shared_origin_exit = Some(SharedOriginExit {
+                poses: [
+                    (init_h, TransformPod::from_glam(init_start_pos, init_start_rot)),
+                    (targ_h, TransformPod::from_glam(targ_start_pos, targ_start_rot)),
+                ],
+            });
+        }
         if let Some((parent_entity, surface_height_m)) = affordance {
             scene.staged_ignore_entity = parent_entity;
             scene.staged_surface_height_m = surface_height_m;
@@ -13452,7 +13641,7 @@ impl SceneRunner {
             scene,
             entry_node,
             entry_ov,
-            entry_node.entry_match,
+            if spec.shared_origin() { EntryMatchMode::None } else { entry_node.entry_match },
             clips,
             world,
         );
@@ -19111,6 +19300,193 @@ looping = true
             !w_eff.is_some_and(|(_, p)| p > 1e-4),
             "withdrawn probe at -0.26 m must not latch: {w_eff:?}"
         );
+    }
+
+    const SHARED_PAIR: &str = r#"
+schema_version = 2
+[pack]
+id = "test.origin"
+name = "Origin"
+version = "1.0.0"
+[bone_masks.shared_origin_full_body]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+[[scenes]]
+id = "pair"
+display_name = "Pair"
+entry_node = "take"
+tags = ["shared_origin"]
+allowed_anchors = ["open_ground"]
+[scenes.approach]
+capture_radius_m = 1.25
+pair_align_facing = false
+[[scenes.roles]]
+slot = "a"
+[[scenes.roles]]
+slot = "b"
+[[scenes.nodes]]
+id = "take"
+duration_sec = 0.10
+looping = false
+[scenes.nodes.postures.a]
+posture = "standing"
+anchor_slot = "open_ground"
+[scenes.nodes.postures.b]
+posture = "kneeling"
+anchor_slot = "open_ground"
+[[scenes.nodes.clips]]
+role = "a"
+bclip_path = "a.bclip"
+bone_mask = "shared_origin_full_body"
+[[scenes.nodes.clips]]
+role = "b"
+bclip_path = "b.bclip"
+bone_mask = "shared_origin_full_body"
+"#;
+
+    #[test]
+    fn shared_origin_rejects_conflicting_manifest_and_bindings() {
+        for (from, to) in [
+            ("pair_align_facing = false", "pair_align_facing = true"),
+            ("open_ground", "on_surface"),
+            ("allowed_anchors = [\"open_ground\"]", ""),
+            ("anchor_slot = \"open_ground\"", ""),
+            ("capture_radius_m = 1.25", "capture_radius_m = 1e30"),
+            ("capture_radius_m = 1.25", "warp_duration_sec = 1e30"),
+            ("slot = \"b\"", "slot = \"a\""),
+            ("role = \"b\"", "role = \"a\""),
+            ("tags = [\"shared_origin\"]", "tags = []"),
+        ] {
+            assert!(parse_manifest_toml(&SHARED_PAIR.replace(from, to)).is_err());
+        }
+        let mut cmds = Vec::new();
+        let mut manager = ManifestManager::new(&[parse_manifest_toml(SHARED_PAIR).unwrap()], &mut cmds);
+        let mut runner = SceneRunner::new(1);
+        let hash = hash_canonical_str("test.origin:pair");
+        let a = EntityHandle::new(1, 1);
+        let b = EntityHandle::new(2, 1);
+        let mut roles = BTreeMap::from([("a".to_string(), a)]);
+        assert!(runner.start_scene(&mut manager, hash, roles.clone(), None, &mut cmds).is_none());
+        roles.insert("b".into(), a);
+        assert!(runner.start_scene(&mut manager, hash, roles.clone(), None, &mut cmds).is_none());
+        roles.insert("b".into(), b);
+        assert!(runner.start_scene(&mut manager, hash, roles, Some(1), &mut cmds).is_none());
+    }
+
+    #[test]
+    fn shared_origin_checks_final_placement_and_holds_short_take_until_aligned() {
+        use backlot_bridge::{mock::MockObstacle, GameBridge, MockBridge};
+
+        let pack = parse_manifest_toml(SHARED_PAIR).unwrap();
+        let spec = pack.scenes[0].clone();
+        let mut cmds = Vec::new();
+        let mut manager = ManifestManager::new(&[pack], &mut cmds);
+        let mut runner = SceneRunner::new(1);
+        let mut bridge = MockBridge::new(1.0 / 60.0);
+        let skel = SkeletonMetrics::preset_average();
+        let a = bridge.spawn_actor(1, TransformPod::IDENTITY, skel, true);
+        let dest = Vec3::new(0.72, 0.0, 0.0);
+        let b = bridge.spawn_actor(2, TransformPod::from_glam(dest, Quat::IDENTITY), skel, false);
+        let roles = BTreeMap::from([("a".to_string(), a), ("b".to_string(), b)]);
+        let mut world = WorldSnapshot::with_capacity(2, 64, 1, 1);
+        bridge.capture_snapshot(1, &mut world);
+        let mut lib = BclipLibrary::new();
+        lib.insert_for_pack("test.origin", "a.bclip", Arc::new(make_static_spine_bclip("a", 0.0)));
+        lib.insert("b.bclip", Arc::new(make_static_spine_bclip("wrong-pack", 0.0)));
+        for clips in [None, Some(&lib)] {
+            let missing = runner.start_scene(
+                &mut manager, hash_canonical_str("test.origin:pair"), roles.clone(), None, &mut cmds,
+            ).unwrap();
+            cmds.clear();
+            runner.tick_with_clips(&world, &mut manager, &Stage2DummyCtx, None, clips, &mut cmds);
+            assert!(!runner.active.contains_key(&missing));
+            assert!(!cmds.iter().any(|c| matches!(c,
+                SceneCommand::SetActorRootTransform { .. }
+                    | SceneCommand::NavigateToAnchor { .. }
+                    | SceneCommand::SetKinematicSceneShell { enabled: true, .. }
+            )));
+        }
+        lib.insert_for_pack("test.origin", "b.bclip", Arc::new(make_static_spine_bclip("b", 0.0)));
+        let id = runner.start_scene(
+            &mut manager, hash_canonical_str("test.origin:pair"), roles, None, &mut cmds,
+        ).unwrap();
+        bridge.set_mock_obstacles(vec![MockObstacle::new(
+            ObstacleKind::Wall, [0.72, 0.0, 0.75], [0.45, 0.30, 1.25],
+        )]);
+        bridge.capture_snapshot(1, &mut world);
+        let scene = runner.active.get_mut(&id).unwrap();
+        scene.stage_replans = MAX_STAGE_REPLANS;
+        cmds.clear();
+        let rejected = |scene: &mut ActiveScene, world: &WorldSnapshot, cmds: &mut Vec<SceneCommand>| {
+            assert!(matches!(SceneRunner::try_enter_playing(
+                scene, &spec, &spec.nodes[0], world, &Stage2DummyCtx, None, cmds,
+            ), StageEntry::Rejected));
+            assert!(cmds.is_empty());
+        };
+        rejected(scene, &world, &mut cmds);
+        world.world_perception.obstacles.clear();
+        // A bystander in the middle of the sweep can be absent from the obstacle list.
+        let mut bystander = world.actors[0].clone();
+        bystander.handle = EntityHandle::new(99, 1);
+        bystander.root.position = [0.36, 0.0, 0.0];
+        world.actors.push(bystander);
+        rejected(scene, &world, &mut cmds);
+        world.actors.pop();
+        for position in [[1.28, 0.0, 0.0], [0.72, 0.0, 0.36], [f32::NAN, 0.0, 0.0]] {
+            world.actors.iter_mut().find(|s| s.handle == b).unwrap().root.position = position;
+            rejected(scene, &world, &mut cmds);
+        }
+        world.actors.iter_mut().find(|s| s.handle == b).unwrap().root.position = dest.to_array();
+        world.delta_sec = 1.0 / 60.0;
+        for tick in 1..=180 {
+            world.tick = tick;
+            cmds.clear();
+            runner.tick_with_clips(&world, &mut manager, &Stage2DummyCtx, None, Some(&lib), &mut cmds);
+            let scene = &runner.active[&id];
+            assert_eq!(scene.node_elapsed_sec, 0.0);
+            assert!(!cmds.iter().any(|c| matches!(c, SceneCommand::SetPelvisOffset { .. })));
+            if scene.pair_align_blend.is_none() {
+                assert!(tick > 6);
+                for h in [a, b] {
+                    assert!(cmds.iter().any(|c| matches!(c,
+                        SceneCommand::SetActorRootTransform { actor, position, rotation, .. }
+                        if *actor == h && Vec3::from_array(*position).distance(dest) < 1e-5
+                            && (Quat::from_array(*rotation) * Vec3::NEG_Y).distance(Vec3::X) < 1e-5
+                    )));
+                }
+                break;
+            }
+        }
+        assert!(runner.active[&id].pair_align_blend.is_none());
+        cmds.clear();
+        world.actors.iter_mut().find(|s| s.handle == a).unwrap().root.position = dest.to_array();
+        let exit = runner.active[&id].shared_origin_exit.unwrap();
+        for x in [2.75, f32::MAX, f32::NAN] {
+            let mut bad = exit;
+            bad.poses[0].1.position[0] = x;
+            assert!(!bad.clear(&world, 0.0));
+        }
+        let original = world.actors[0].handle;
+        world.actors[0].handle = EntityHandle::new(original.raw, original.gen + 1);
+        assert!(!exit.still_bound(&world));
+        world.actors[0].handle = original;
+        assert!(runner.stop_scene_graceful(&mut manager, id, Some(&world), &mut cmds));
+        let unlock = cmds.iter().position(|c| matches!(c,
+            SceneCommand::SetKinematicSceneShell { enabled: false, .. }
+        )).unwrap();
+        for (h, expected) in [(a, Vec3::ZERO), (b, dest)] {
+            assert!(cmds[..unlock].iter().any(|c| matches!(c,
+                SceneCommand::SetActorRootTransform { actor, position, .. }
+                if *actor == h && *position == expected.to_array()
+            )));
+            assert!(cmds.iter().any(|c| matches!(c,
+                SceneCommand::SetKinematicSceneShell { actor, enabled: false, .. } if *actor == h
+            )));
+            assert!(cmds.iter().any(|c| matches!(c,
+                SceneCommand::SetPedIkControl { actor, disable_leg_ik: false, .. } if *actor == h
+            )));
+        }
     }
 
     #[test]
