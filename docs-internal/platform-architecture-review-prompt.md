@@ -4,7 +4,7 @@ Act as an independent systems architect reviewing an existing Rust animation fra
 
 ## Priority and decision
 
-**First, finish a reliable interaction in RDR2 Story Mode. Next, validate GTA VI independently.** Fable is an optional design check through a separate project called FableExt. No release date, engine capability, integration permission or compatibility is assumed. We want to know where a RAGE-specific host, provisionally called `rage-ext`, earns its maintenance cost. What should be separated now, what should stay together and what should wait for a second working game?
+**RDR2 Story Mode is the first milestone. GTA VI remains the primary follow-on target.** Fable may offer the first opportunity to test a second PC engine through FableExt. Compare both release orders. Treat engine capabilities, integration permissions and compatibility as unverified. We want to know where a RAGE-specific host, provisionally called `rage-ext`, earns its maintenance cost. What should be separated now, what should stay together and what should wait for a second working game?
 
 ## Starting point
 
@@ -31,7 +31,7 @@ Backlot requires 30 consecutive clean single-player observations before enabling
 3. Specify the smallest stable service contract. Cover negotiation, memory ownership, buffer lifetime, thread affinity, cancellation, unload, pending work and recovery from stale generations. Explain how to preserve the current plugin and Lua surfaces. What should remain ordinary Rust inside a single build?
 4. Pick **one service** to move first. Show a comparison between the current and proposed paths on identical recorded inputs, with only one writer in game. Define performance thresholds, regression evidence, rollback and the point at which removing the old path becomes justified.
 5. What must GTA VI demonstrate afresh before we reuse a RAGE service? How should discovery evidence be tied to a build and rejected after an update? Treat unverified features as unavailable.
-6. Run a paper exercise with a hypothetical FableExt adapter that supplies pose reads but lacks synchronized writes or body replacement. What could still work? What would we decline? Name the smallest future feasibility test, required permissions and a stopping rule. Which abstractions would you explicitly postpone until a real second implementation needs them?
+6. If Fable reaches PC first, propose a time-boxed FableExt experiment using the same original clip and reference trace as RDR2. What can we learn with pose reads alone? If supported, test one actor, then synchronized playback and cancellation with two actors. Define the evidence, permissions and stopping rule for each step. What would justify continued work before GTA VI on PC, and what would make us pause? Which changes belong in FableExt, which belong in Backlot, and which would you defer? Keep this experiment independent of custom mesh loading.
 
 ## Requested response
 
