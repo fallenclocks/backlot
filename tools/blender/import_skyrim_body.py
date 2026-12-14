@@ -1,6 +1,7 @@
 """Convert one Skyrim SE skinned shape to an offline Backlot .bmesh v1 study."""
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 
@@ -173,7 +174,8 @@ def surface(pos, faces, normals, drop_degenerate, subset=None):
 
 
 def convert(nif_bytes, shape=None, meters_per_unit=None, skeleton=None, tri=None,
-            morph_map=None, collapse=False, drop_degenerate=False, osd=None, fit_hands=True):
+            morph_map=None, collapse=False, drop_degenerate=False, osd=None, fit_hands=True,
+            expect_slider_pair=None):
     name, world, binds, geo = Nif(nif_bytes).mesh(shape)
     pos, uv, normals, weights, indices, faces = geo
     bones = list(binds)
@@ -227,10 +229,21 @@ def convert(nif_bytes, shape=None, meters_per_unit=None, skeleton=None, tri=None
             "expected distinct canonical morph channels")
     require(tri is None or osd is None, "choose only one morph source")
     require(not morph_map or tri is not None or osd is not None, "mapped morphs require --tri or --osd")
+    require(expect_slider_pair is None or tri is not None or osd is not None,
+            "--expect-slider-pair requires --tri or --osd")
+    pair = None
     sliders, morphs = [], []
     if tri is not None or osd is not None:
         reader, data = (read_tri, tri) if tri is not None else (read_osd, osd)
         sliders, selected = reader(data, name, len(pos), morph_map)
+        # Pin the exact reviewed inputs. Neither sparse format identifies its base geometry.
+        digest = hashlib.sha256(b"TRIP" if tri is not None else b"OSD1")
+        digest.update(hashlib.sha256(nif_bytes).digest())
+        digest.update(hashlib.sha256(data).digest())
+        digest.update(name.encode("utf-8"))
+        pair = digest.hexdigest()
+        require(expect_slider_pair is None or pair == expect_slider_pair.lower(),
+                "slider pair mismatch: check NIF, shape and slider file against the reviewed pair")
         for key, (ids, offsets) in selected.items():
             # Position offsets have no authored normal corrections.
             vectors = offsets @ world[:3, :3].T
@@ -265,6 +278,8 @@ def convert(nif_bytes, shape=None, meters_per_unit=None, skeleton=None, tri=None
         "position_sliders": sliders if tri is not None else [],
         "osd_candidates": sliders if osd is not None else [],
         "mapped_morphs": morph_map,
+        "slider_pair_sha256": pair,
+        "slider_pair_checked": expect_slider_pair is not None,
         "missing_channels": [k for k in kit.MORPH_CHANNELS if k not in channels],
     }
     return raw, report
@@ -292,6 +307,8 @@ def main():
     source.add_argument("--tri", type=Path, help="matching RaceMenu TRIP morph file")
     source.add_argument("--osd", type=Path, help="matching BodySlide v1 datasets")
     parser.add_argument("--morph", action="append", default=[], metavar="SLIDER=CHANNEL")
+    parser.add_argument("--expect-slider-pair", metavar="SHA256",
+                        help="require the exact NIF, shape and slider source reviewed earlier")
     args = parser.parse_args()
     try:
         mapping = dict(item.split("=", 1) for item in args.morph)
@@ -299,6 +316,7 @@ def main():
         raw, report = convert(
             read_file(args.nif), shape=args.shape, meters_per_unit=args.meters_per_unit,
             skeleton=read_file(args.skeleton), tri=read_file(args.tri), osd=read_file(args.osd),
+            expect_slider_pair=args.expect_slider_pair,
             morph_map=mapping, collapse=args.collapse, drop_degenerate=args.drop_degenerate, fit_hands=not args.keep_source_hands,
         )
         output = json.dumps(report, indent=2, allow_nan=False)
