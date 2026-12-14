@@ -148,7 +148,7 @@ const ADDITIVE_LAYER_KEY_SALT: u64 = 0x9E37_79B9_7F4A_7C15;
 /// - When `lo == hi` (e.g., `[1.0, 1.0]` for BPM-locked dances/emotes/cutscenes), returns `lo`
 ///   regardless of intensity.
 /// - When `lo <= 1.0 <= hi`, maps piecewise-linearly through `(0.0 -> lo, 0.5 -> 1.0, 1.0 -> hi)`
-///   so neutral `intensity = 0.5` always plays at exact `1.00Ã—` authored speed.
+///   so neutral `intensity = 0.5` always plays at exact `1.00×` authored speed.
 /// - Otherwise, interpolates linearly from `lo` to `hi`.
 pub fn intensity_rate_scale_for_range(intensity: f32, range: [f32; 2]) -> f32 {
     if !range[0].is_finite() || !range[1].is_finite() {
@@ -176,7 +176,7 @@ pub fn intensity_rate_scale_for_range(intensity: f32, range: [f32; 2]) -> f32 {
 }
 
 /// Continuous piecewise-linear playback rate scale for normalized scene intensity (`0.0..=1.0`)
-/// using [`DEFAULT_INTENSITY_RATE_RANGE`] (`0.0 -> 0.70Ã—`, `0.5 -> 1.00Ã—`, `1.0 -> 1.50Ã—`).
+/// using [`DEFAULT_INTENSITY_RATE_RANGE`] (`0.0 -> 0.70×`, `0.5 -> 1.00×`, `1.0 -> 1.50×`).
 pub fn intensity_rate_scale(intensity: f32) -> f32 {
     intensity_rate_scale_for_range(intensity, DEFAULT_INTENSITY_RATE_RANGE)
 }
@@ -1001,7 +1001,7 @@ pub struct ActiveScene {
     /// Unwrapped total time spent inside `current_node_id` (so looping nodes do not re-trigger `blend_in`).
     pub node_total_elapsed_sec: f32,
     /// Continuous normalized intensity (0.0..=1.0) scaling playback rate via the active node/scene
-    /// `intensity_rate_range` (default `0.70Ã—..=1.50Ã—`) & facial expression weight.
+    /// `intensity_rate_range` (default `0.70×..=1.50×`) & facial expression weight.
     pub intensity: f32,
     pub role_bindings: BTreeMap<String, EntityHandle>,
     pub pinned_dicts: Vec<u64>,
@@ -1133,9 +1133,9 @@ pub const MICRO_PHASE_GARMENT_CHANGE: u8 = 2;
 pub const MICRO_PHASE_SCENE_EXIT: u8 = 3;
 pub const MICRO_PHASE_TICK: u8 = 4;
 
-/// Maximum per-axis pelvis delta (meters) a companion plugin `on_pre_ik` hook may request (`Â±40 mm`).
+/// Maximum per-axis pelvis delta (meters) a companion plugin `on_pre_ik` hook may request (`±40 mm`).
 pub const PRE_IK_MAX_PELVIS_DELTA_M: f32 = 0.040;
-/// Maximum pelvis pitch delta (radians) a companion plugin `on_pre_ik` hook may request (`Â±0.21 rad`).
+/// Maximum pelvis pitch delta (radians) a companion plugin `on_pre_ik` hook may request (`±0.21 rad`).
 pub const PRE_IK_MAX_PELVIS_PITCH_RAD: f32 = 0.21;
 
 /// Pure-Rust representation of a dynamic socket pose returned by a companion `on_pre_ik` hook.
@@ -1218,7 +1218,7 @@ struct FirstPersonRunnerState {
     last_output: Option<FirstPersonCameraOutput>,
 }
 
-/// Synchronous main-tick runner managing 1â€“10 high-fidelity concurrent N-actor scenes.
+/// Synchronous main-tick runner managing 1–10 high-fidelity concurrent N-actor scenes.
 #[derive(Debug)]
 pub struct SceneRunner {
     canonical_pelvis: bool,
@@ -4806,7 +4806,7 @@ impl SceneRunner {
                 &mut scene.last_emitted_pelvis_offsets,
                 out_cmds,
             );
-            // Apply clamped companion `on_pre_ik` pelvis delta (`Â±40.0 mm` per axis) onto actor_a.
+            // Apply clamped companion `on_pre_ik` pelvis delta (`±40.0 mm` per axis) onto actor_a.
             if pre_ik_hint.has_pelvis_delta && micro_intent.actor_a.is_valid() {
                 let dx_m = if pre_ik_hint.pelvis_delta_mm[0].is_finite() {
                     (pre_ik_hint.pelvis_delta_mm[0] / 1000.0)
@@ -13257,7 +13257,7 @@ impl SceneRunner {
                 )
             };
             // When obstacles prevent pure contour-line placement on a slope, split the remaining
-            // elevation delta across the shared scene contact plane (capped to Â±0.10 m).
+            // elevation delta across the shared scene contact plane (capped to ±0.10 m).
             if (adapted_init_z - adapted_targ_z).abs() > 0.05 {
                 let shared_z = 0.5 * (adapted_init_z + adapted_targ_z);
                 adapted_init_z += (shared_z - adapted_init_z).clamp(-0.10, 0.10);
@@ -18588,7 +18588,7 @@ inertialize_half_life_sec = 0.0
         let a_pos = world.actors.iter().find(|a| a.handle == h_a).unwrap().root.position;
         assert!(
             a_pos[0] > 0.40,
-            "expected wall affordance auto-staging to snap actor A near xâ‰ˆ0.82, got {a_pos:?} (sid={sid})"
+            "expected wall affordance auto-staging to snap actor A near x≈0.82, got {a_pos:?} (sid={sid})"
         );
         // Keep `clip` variable cleanly referenced for 0-reserved fallback check too.
         clip.header.set_source_pelvis_height_mm(0);
@@ -20203,7 +20203,7 @@ crossfade_sec = 0.2
         }
 
         // F2: 3-actor scene where initiator drives two separate receivers that BOTH use
-        // `mouth_entry` â€” composite corridor keying must keep both receivers independent.
+        // `mouth_entry` — composite corridor keying must keep both receivers independent.
         let toml = r#"
 schema_version = 1
 [pack]
