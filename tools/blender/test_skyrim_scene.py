@@ -7,8 +7,10 @@ import tomllib
 import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
+from subprocess import CompletedProcess
 
 import skyrim_scene as scene
+from test_import_hkx import fixture
 
 
 MEMBER = "SKSE/Plugins/OStim/BillyysHuman/scenes/Pair.json"
@@ -28,7 +30,8 @@ class SceneTests(unittest.TestCase):
         self.files = {PREFIX + f"{i}.hkx": bytes([i]) for i in range(2)}
         self.calls = []
         self.clock = dict(source_frames=31, source_duration=1.0, source_step=1/30,
-                          fps=30, frames=31, duration_ms=1000, meters_per_unit=.01)
+                          fps=30, frames=31, duration_ms=1000, meters_per_unit=.01,
+                          bind_pelvis_xy_source_units=[0, 0])
 
     def write(self):
         with ZipFile(self.archive, "w") as z:
@@ -43,7 +46,8 @@ class SceneTests(unittest.TestCase):
         (out / "reference.bclip").write_bytes(b"gold")
         (out / "centers.npz").write_bytes(b"centers")
         (out / "motion.bclip").write_bytes(motion.read_bytes())
-        return dict(self.clock, clip_sha256=str(len(self.calls)))
+        return dict(self.clock, clip_sha256=str(len(self.calls)),
+                    decoded_forward_xy_length=1., decoded_pelvis_xy_m=[len(self.calls) * .2, 0])
 
     def build(self, **options):
         self.write()
@@ -137,6 +141,44 @@ class SceneTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.build()
         self.assertFalse(self.calls)
+
+    def build_synthetic(self, xy=(0, 0), separation_cm=0, vertical=False):
+        self.write()
+        (self.root / "anim_skyrim.py").touch()
+
+        def decoded(x, y, dx, tilt):
+            sk, anim = fixture()
+            sk.reference_pose[sk.bones.index("com")].translation = [x, y, 95]
+            root = anim.tracks[anim.bone_names.index("root")]
+            root.translations[0][0] += dx
+            if tilt:
+                root.rotations[0] = [2 ** -.5, 0, 0, 2 ** -.5]
+            raw = json.dumps(dict(skeleton=sk, animation=anim), default=vars)
+            return CompletedProcess([], 0, stdout=raw.encode(), stderr=b"")
+
+        results = [decoded(0, 0, 0, False), decoded(*xy, separation_cm, vertical)]
+        with (patch("import_hkx.hkx_hash", return_value="synthetic"),
+              patch("import_hkx.subprocess.run", side_effect=results)):
+            scene.import_scene(self.archive, MEMBER, 1, self.root / "M", self.root / "F",
+                               self.root, self.out)
+
+    def test_pair_requires_common_bind_xy(self):
+        for xy in ((10, 0), (0, 10)):
+            with self.subTest(xy=xy), self.assertRaisesRegex(ValueError, "bind pelvis XY"):
+                self.build_synthetic(xy)
+            self.assertFalse(self.out.exists())
+
+    def test_decoded_pair_placement(self):
+        for cm in (0, 4.97, 200.03):
+            with self.subTest(cm=cm), self.assertRaisesRegex(ValueError, "XY separation"):
+                self.build_synthetic(separation_cm=cm)
+            self.assertFalse(self.out.exists())
+        with self.assertRaisesRegex(ValueError, "too vertical"):
+            self.build_synthetic(separation_cm=10, vertical=True)
+        self.assertFalse(self.out.exists())
+        # Rounds to the inclusive upper bound in the actual encoded clip.
+        self.build_synthetic(separation_cm=200.02)
+        self.assertTrue((self.out / "pack/manifest.toml").is_file())
 
     def test_mismatch_no_partial_output(self):
         original = self.decode

@@ -11,6 +11,8 @@ import subprocess
 import tempfile
 from zipfile import BadZipFile, ZipFile
 
+import numpy as np
+
 from import_hkx import import_files, require, unique_pairs
 
 
@@ -249,6 +251,17 @@ def import_scene(archive, member, speed, male, female, decoder, out, adult=False
         for field in ("source_frames", "source_duration", "source_step", "frames", "fps", "duration_ms"):
             require(first[field] == second[field], f"mismatched pair clocks: {field}")
         require(first["meters_per_unit"] == second["meters_per_unit"], "different rig unit scales")
+        # Both the reference and playback clips subtract their own rig's bind pelvis.
+        require(first["bind_pelvis_xy_source_units"] == second["bind_pelvis_xy_source_units"],
+                "different rig bind pelvis XY origins")
+        # Mirror runner::PairReference using decoded samples and f32 distance.
+        for role, report in reports.items():
+            require(report["decoded_forward_xy_length"] >= 1e-4,
+                    f"{role}: first pelvis forward is too vertical for a heading")
+        a, b = (np.asarray(r["decoded_pelvis_xy_m"], dtype=np.float32) for r in reports.values())
+        distance = np.linalg.norm(a - b)
+        require(np.float32(.05) <= distance <= np.float32(2),
+                f"first pelvis XY separation must be 0.05 to 2 m after encoding (got {distance:g} m)")
         digest = hashlib.sha256(json.dumps([row["animation"], adult, first["clip_sha256"],
                                             second["clip_sha256"]]).encode()).hexdigest()
         scene_id = "pair_" + digest[:16]

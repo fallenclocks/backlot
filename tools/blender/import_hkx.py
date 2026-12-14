@@ -203,7 +203,7 @@ def world(sk, order, frames, count, allow_scale_loss, bake_affine):
     return result, nonunit, negative, None if allow_scale_loss else max_anisotropy
 
 
-def shortest_swing(source, target):
+def shortest_swing(source, target, *, reject_antipode=False):
     """Minimal world swing per frame. Undefined directions keep the authored pose."""
     a = np.linalg.norm(source, axis=1)
     b = np.linalg.norm(target, axis=1)
@@ -212,6 +212,9 @@ def shortest_swing(source, target):
     end = target / np.where(valid, b, 1)[:, None]
     swings = np.column_stack((np.cross(start, end), 1 + np.sum(start * end, axis=1)))
     swings[~valid] = [0, 0, 0, 1]
+    if reject_antipode:
+        # Within ~0.08 degrees of a half turn tiny target changes can flip twist.
+        require(np.all(swings[:, 3] > 1e-6), "ambiguous spine or neck swing near antipode")
     # Exact half turn has no unique axis. Choose a perpendicular.
     for i in np.flatnonzero(np.linalg.norm(swings, axis=1) < 1e-10):
         helper = np.eye(3)[np.argmin(np.abs(start[i]))]
@@ -236,7 +239,7 @@ def align_native_spine(positions, rotations, height_mm):
                                  (neck, (.08, .11), positions["SKEL_Head"])):
         reach = sum(rotations[name].apply([0, 0, length])
                     for name, length in zip(chain, lengths))
-        swing = shortest_swing(reach, goal - pivot)
+        swing = shortest_swing(reach, goal - pivot, reject_antipode=True)
         for name in chain:
             rotations[name] = swing * rotations[name]
         pivot = pivot + swing.apply(reach)
@@ -308,7 +311,12 @@ def readback(blob, clip, expected, centers):
         world_deg = max(world_deg, math.degrees(cumulative.magnitude().max()))
     require(local_deg < .01 and world_deg < .05, "rotation readback failed")
     require(joint_mm < 5., "reference joint error exceeds 5 mm")
-    return dict(local_deg=local_deg, world_deg=world_deg, pelvis_mm=pelvis_mm,
+    initial = {}
+    if clip.tpose_reference:
+        forward = rotations[PELVIS][0].apply([0, -1, 0])
+        initial = dict(decoded_pelvis_xy_m=positions[PELVIS][0, :2].tolist(),
+                       decoded_forward_xy_length=math.hypot(*forward[:2]))
+    return dict(**initial, local_deg=local_deg, world_deg=world_deg, pelvis_mm=pelvis_mm,
                 joint_mm=joint_mm if centers else None)
 
 
@@ -387,6 +395,7 @@ def convert(skeleton, animation, *, mode="reference", fps=None, mapping=None,
                   clip_sha256=hashlib.sha256(blob).hexdigest(), **metrics)
     if tpose_reference:
         report["tpose_reference"] = True
+        report["bind_pelvis_xy_source_units"] = rest_pelvis[:2].tolist()
     return blob, report, centers
 
 

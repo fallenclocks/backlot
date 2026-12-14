@@ -107,6 +107,14 @@ class ImportTest(unittest.TestCase):
             np.testing.assert_allclose(unit(reach), unit(goal - pivot), atol=.001)
             pivot += reach
 
+    def test_ambiguous_spine_swing_is_rejected(self):
+        rotations = {name: Rotation.identity(2) for name in hkx.PARENT}
+        shoulders = np.array([[.0001, 0, -.306], [0, .0001, -.306]])
+        positions = {hkx.PELVIS: np.zeros((2, 3)), "SKEL_L_UpperArm": shoulders,
+                     "SKEL_R_UpperArm": shoulders, "SKEL_Head": shoulders}
+        with self.assertRaisesRegex(ValueError, "ambiguous spine"):
+            hkx.align_native_spine(positions, rotations, 950)
+
     def test_undefined_spine_swing_keeps_orientation(self):
         dirs = np.array([[0., 0., 0.], [0., 0., 1.]])
         np.testing.assert_allclose(hkx.shortest_swing(dirs, dirs[::-1]).magnitude(), 0)

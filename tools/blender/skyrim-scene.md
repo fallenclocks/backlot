@@ -37,7 +37,14 @@ no automatic trigger. Keep all derived clips local unless licensed to share.
 ## Scope and checks
 
 - Listing checks metadata and filenames. Import additionally validates both
-  tracks and requires identical clocks and unit scales. OStim navigation,
+  tracks and requires identical clocks, unit scales and world-space bind pelvis
+  XY coordinates. Each rig's bind pelvis defines the origin for its reference
+  and playback clips, so different origins would shift the actors relative to
+  each other. After clip quantization the first pelvis positions must be
+  0.05 to 2 m apart horizontally (inclusive) and both pelvis forward vectors
+  must have horizontal length at least 0.0001 for a usable heading. Spine
+  and neck aiming reject near-opposite directions with ambiguous twist.
+  OStim navigation,
   actions, expressions and script behavior are never replayed. Timing comes
   from the HKX tracks. The node uses the standing support profile.
 - The reader accepts ordinary single-disk ZIPs without comments, up to 512 MiB
