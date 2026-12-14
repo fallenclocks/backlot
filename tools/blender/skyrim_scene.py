@@ -152,6 +152,7 @@ def list_scenes(archive, query=""):
     return rows
 
 def _manifest(scene_id, animation, clock, adult):
+    rating = "mature" if adult else "sfw"
     tags = ["shared_origin"] + (["adult"] if adult else [])
     header = f'''schema_version = 2
 
@@ -159,11 +160,12 @@ def _manifest(scene_id, animation, clock, adult):
 id = "local.{scene_id.replace("_", "-")}"
 name = "Preview {animation}"
 version = "1.0.0"
+content_rating = "{rating}"
 
 [blender]
 fps = {clock["fps"]}
 
-[bone_masks.full_body]
+[bone_masks.shared_origin_full_body]
 mode = "override"
 bones = ["SKEL_ROOT"]
 include_children = true
@@ -173,6 +175,7 @@ preserve_cloth_hair = true
 id = "{scene_id}"
 display_name = "{animation}"
 entry_node = "take"
+content_rating = "{rating}"
 tags = {json.dumps(tags)}
 allowed_anchors = ["open_ground"]
 intensity_rate_range = [1.0, 1.0]
@@ -201,8 +204,8 @@ anchor_slot = "open_ground"
 
 [[scenes.nodes.clips]]
 role = "{role}"
-bclip_path = "clips/{role}.bclip"
-bone_mask = "full_body"
+bclip_path = "clips/{scene_id}_{role}.bclip"
+bone_mask = "shared_origin_full_body"
 blend_in_sec = 0.0
 blend_out_sec = 0.0
 rate = 1.0
@@ -241,7 +244,6 @@ def import_scene(archive, member, speed, male, female, decoder, out, adult=False
             except ValueError as exc:
                 raise ValueError(f"{role} ({sex}): {exc}") from exc
             reports[role] = dict(report, member=item.filename)
-            (take / "motion.bclip").rename(clips / (role + ".bclip"))
 
         first, second = reports.values()
         for field in ("source_frames", "source_duration", "source_step", "frames", "fps", "duration_ms"):
@@ -250,6 +252,8 @@ def import_scene(archive, member, speed, male, female, decoder, out, adult=False
         digest = hashlib.sha256(json.dumps([row["animation"], adult, first["clip_sha256"],
                                             second["clip_sha256"]]).encode()).hexdigest()
         scene_id = "pair_" + digest[:16]
+        for role in ROLES:
+            (root / role / "motion.bclip").rename(clips / f"{scene_id}_{role}.bclip")
         manifest = _manifest(scene_id, row["animation"], first, adult)
         (pack / "manifest.toml").write_text(manifest, encoding="utf8")
         private = dict(row, roles=reports, scene=scene_id, adult=adult, bake_affine=bake_affine)

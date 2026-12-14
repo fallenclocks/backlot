@@ -21,14 +21,16 @@ Strict reference decoding is the default. The example needs `--bake-affine`
 for positive nonuniform joint scale. This preserves joint centers within the
 reference converter's tolerances. It cannot reproduce scaled mesh surfaces.
 Use `--blender-suffixes` only for a rig requiring that naming convention.
-The optional `--adult` adds only the scene tag `adult`. No classification is
-inferred and no outfit changes are requested.
+Choose the rating yourself. By default both pack and scene declare `sfw`.
+Pass `--adult` for mature content to set both ratings to `mature` and add the
+scene tag `adult`. Source tags never set ratings or request outfit changes.
 
 The output directory must be new. Keep `report.json` private. Only `pack/`
 contains the manifest and two clips. Run `backlot-cli lint` and
 `backlot-cli audit` on its manifest before testing. For a local Story Mode
 preview, place that pack under a unique folder in `Backlot/packs/` with
-a build supporting `shared_origin`. Choose F4 Preview and bind actor 0 to
+a build supporting `shared_origin` and its reserved `shared_origin_full_body`
+mask. Clip filenames combine the generated scene ID and role. Choose F4 Preview and bind actor 0 to
 initiator and actor 1 to target. The scene plays once at unit rate. It has
 no automatic trigger. Keep all derived clips local unless licensed to share.
 
