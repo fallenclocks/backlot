@@ -1850,6 +1850,12 @@ The key spacing is detected from the clip when `--key-stride` is omitted. `--out
     MotionEvents {
         /// One take in the align-motion manifest format with optional event settings.
         input: PathBuf,
+        /// Diagnose limb reach and compare full-take and active contact errors.
+        #[arg(long)]
+        reach: bool,
+        /// Enforce the full-take peak gap tolerance in millimeters.
+        #[arg(long, requires = "reach")]
+        max_error_mm: Option<f32>,
     },
     /// Plan support-constrained offsets and reachable hand targets for synchronized clips.
     AlignMotion {
@@ -2104,8 +2110,8 @@ fn main() -> ExitCode {
             let fmt = resolve_cli_format(cli.format, &args);
             cmd_profile(&args, fmt)
         }
-        Some(Commands::MotionEvents { input }) => {
-            motion_events_cli::run(&input, resolve_cli_format(cli.format, &[]))
+        Some(Commands::MotionEvents { input, reach, max_error_mm }) => {
+            motion_events_cli::run(&input, reach, max_error_mm, resolve_cli_format(cli.format, &[]))
         }
         Some(Commands::AlignMotion { input, max_error_mm }) => {
             align_motion_cli::run(&input, max_error_mm, resolve_cli_format(cli.format, &[]))
