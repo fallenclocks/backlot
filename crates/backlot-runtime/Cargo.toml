@@ -6,7 +6,7 @@ license.workspace = true
 
 [features]
 default = ["menu"]
-menu = ["dep:backlot-menu"]
+menu = ["dep:backlot-menu", "dep:sha2"]
 
 [lints]
 workspace = true
@@ -25,6 +25,7 @@ serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 tracing.workspace = true
+sha2 = { version = "=0.11.3", optional = true }
 
 [dev-dependencies]
 backlot-bridge = { workspace = true, features = ["mock"] }

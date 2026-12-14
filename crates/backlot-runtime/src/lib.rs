@@ -563,6 +563,8 @@ impl AsiLifecycleController {
 
 #[derive(Debug)]
 enum WorkerRequest {
+    #[cfg(feature = "menu")]
+    SaveFit(bodies::Save),
     SaveSidecar {
         path: std::path::PathBuf,
         save_slot_hash: u64,
@@ -759,6 +761,8 @@ fn run_cast_worker(
 
             if let Some(req) = req_opt {
                 match req {
+                    #[cfg(feature = "menu")]
+                    WorkerRequest::SaveFit(request) => request.run(),
                     WorkerRequest::SaveSidecar {
                         path,
                         save_slot_hash,
@@ -1521,7 +1525,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                 worker_exited: false,
                 active_actor_tags: Vec::with_capacity(32),
                 pending_mutations: VecDeque::with_capacity(32),
-                pending_requests: VecDeque::new(),
+                pending_requests: VecDeque::with_capacity(4),
             }),
             wake: Condvar::new(),
             done: Condvar::new(),
