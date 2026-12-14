@@ -59,8 +59,15 @@ def _source(data, shape, scale, joints, retained, *, body):
         require(importer.PELVIS not in sources, "separate part cannot have weighted pelvis")
         required = ("Hand", "Finger10", "Finger40") if joints == WRIST else (joints[1],)
         missing = {f"SKEL_{side}_{name}" for side in "LR" for name in required}
-        missing.difference_update(targets[i] for i in used_slots)
+        weighted_targets = {targets[i] for i in used_slots if targets[i] is not None}
+        missing.difference_update(weighted_targets)
         require(not missing, f"part missing weighted joints: {sorted(missing)}")
+        # A combined hand/foot shape may contain both valid pairs of rings.
+        # Inspect positive weights on retained vertices, including mapped helpers.
+        opposite = (("Thigh", "Calf", "Foot") if joints == WRIST else
+                    ("Clavicle", "UpperArm", "Forearm", "Hand", "Finger"))
+        mixed = sorted(name for name in weighted_targets if name.split("_")[-1].startswith(opposite))
+        require(not mixed, f"part has opposite limb weights: {mixed}")
     rings = {}
     for side in "LR":
         proximal, distal = (f"SKEL_{side}_{joint}" for joint in joints)
