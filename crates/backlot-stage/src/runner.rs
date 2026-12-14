@@ -1042,6 +1042,8 @@ struct SceneArmDiagnostics {
 
 #[derive(Debug)]
 pub struct ActiveScene {
+    // Pinned at start so reloads cannot change ownership at teardown.
+    preserve_appearance: bool,
     pub instance_id: SceneInstanceId,
     pub scene_hash: InternedId,
     pub snapshot: Arc<ManifestSnapshot>,
@@ -1246,6 +1248,28 @@ const fn posture_state_to_u8(p: PostureState) -> u8 {
         PostureState::Supine => 6,
         PostureState::AllFours => 7,
         PostureState::SideLying => 8,
+    }
+}
+
+impl ActiveScene {
+    /// Only call for an explicitly approved preview pair in manifest role order.
+    /// A tag alone grants no permission to modify either actor.
+    pub fn outerwear_status(&self, approved_pair: [EntityHandle; 2]) -> Option<&'static str> {
+        let spec = self.snapshot.scenes.get(&self.scene_hash)?;
+        if !self.preserve_appearance
+            || spec.content_rating != crate::manifest::ContentRating::Mature
+            || !spec.tags.iter().any(|tag| tag == "adult")
+            || spec.roles.len() != 2
+            || self.role_bindings.len() != 2
+            || approved_pair[0].raw == approved_pair[1].raw
+            || !spec.roles.iter().zip(approved_pair).all(|(role, actor)| {
+                self.role_bindings.get(&role.slot) == Some(&actor)
+            })
+        {
+            return None;
+        }
+        // The live shop snapshot lacks wearable state and cannot guarantee an exact restore.
+        Some("Outerwear change unsupported. Clothing kept because exact restoration is unavailable.")
     }
 }
 
@@ -3274,11 +3298,16 @@ impl SceneRunner {
 
         let actors: Vec<EntityHandle> = role_bindings.values().copied().collect();
         self.cancel_fading_releases_for_actors(&actors, out_cmds);
+        // Shared-origin imports own motion only. Even restoring an untouched shop
+        // snapshot can replace the selected body or lose native wearable state.
+        let preserve_appearance = spec.tags.iter().any(|tag| tag == "shared_origin");
         for &actor in &actors {
-            out_cmds.push(SceneCommand::SnapshotActorAppearance {
-                actor,
-                scene: instance_id,
-            });
+            if !preserve_appearance {
+                out_cmds.push(SceneCommand::SnapshotActorAppearance {
+                    actor,
+                    scene: instance_id,
+                });
+            }
             out_cmds.push(SceneCommand::SetAmbientAiLock {
                 actor,
                 locked: true,
@@ -3299,6 +3328,7 @@ impl SceneRunner {
         self.active.insert(
             instance_id,
             ActiveScene {
+                preserve_appearance,
                 instance_id,
                 scene_hash,
                 snapshot,
@@ -4736,6 +4766,7 @@ impl SceneRunner {
 
             Self::emit_node_keyframes(
                 id,
+                scene.preserve_appearance,
                 node,
                 pack_id.unwrap_or(""),
                 active_ov,
@@ -5899,11 +5930,11 @@ impl SceneRunner {
                 .active
                 .values()
                 .any(|other| other.role_bindings.values().any(|&h| h == actor));
-            if !still_in_other_scene {
-                if aborted {
-                    self.active_morph_weights.remove(&actor);
-                    self.morph_filters.remove(&actor);
-                }
+            if !still_in_other_scene && aborted {
+                self.active_morph_weights.remove(&actor);
+                self.morph_filters.remove(&actor);
+            }
+            if !scene.preserve_appearance && !still_in_other_scene {
                 if let Some(restored_slots) = self.body_swap_planner.restore_actor(actor) {
                     for (_, orig) in restored_slots {
                         out_cmds.push(SceneCommand::SwapVariation {
@@ -5915,10 +5946,12 @@ impl SceneRunner {
                     }
                 }
             }
-            out_cmds.push(SceneCommand::RestoreActorAppearance {
-                actor,
-                scene: instance_id,
-            });
+            if !scene.preserve_appearance {
+                out_cmds.push(SceneCommand::RestoreActorAppearance {
+                    actor,
+                    scene: instance_id,
+                });
+            }
             out_cmds.push(SceneCommand::SetAmbientAiLock {
                 actor,
                 locked: false,
@@ -6606,6 +6639,7 @@ impl SceneRunner {
     #[allow(clippy::too_many_arguments)]
     fn emit_node_keyframes(
         scene_id: SceneInstanceId,
+        preserve_appearance: bool,
         node: &NodeSpec,
         pack_id: &str,
         ov: Option<&PartialOverrideSpec>,
@@ -6630,6 +6664,11 @@ impl SceneRunner {
                 continue;
             }
             fired.insert(idx);
+            if preserve_appearance
+                && matches!(kf.kind, KeyframeKind::VariationSwap | KeyframeKind::GarmentState)
+            {
+                continue;
+            }
             Self::emit_single_keyframe(
                 scene_id,
                 pack_id,
@@ -15290,6 +15329,79 @@ posture_out = "standing"
 "#
         ))
         .expect("parse ik-reach manifest")
+    }
+
+    #[test]
+    fn shared_origin_preserves_both_outfits_through_completion_and_cancel() {
+        use crate::manifest::ContentRating::{Mature, Sfw};
+        use backlot_bridge::{GameBridge, MockBridge};
+
+        for (rating, tag, unsupported, cancel) in [
+            (Sfw, "adult", false, false),
+            (Mature, "adultish", false, true),
+            (Mature, "adult", true, false),
+            (Mature, "adult", true, true),
+        ] {
+            let mut pack = ik_reach_pack(false, 0.5);
+            pack.pack.content_rating = Mature;
+            pack.pack.tags.push("adult".into());
+            let spec = &mut pack.scenes[0];
+            spec.tags = vec!["shared_origin".into(), tag.into()];
+            spec.content_rating = rating;
+            let mut partner = spec.roles[0].clone();
+            partner.slot = "partner".into();
+            spec.roles.push(partner);
+            for kind in [KeyframeKind::VariationSwap, KeyframeKind::GarmentState] {
+                spec.nodes[0].keyframes.push(KeyframeSpec {
+                    time_sec: 0.0,
+                    kind,
+                    role: "initiator".into(),
+                    params: BTreeMap::new(),
+                    garment_slot: Some(GarmentSlot::Outerwear),
+                    garment_state: Some(GarmentState::Removed),
+                });
+            }
+            let mut cmds = Vec::new();
+            let mut manager = ManifestManager::new(&[pack], &mut cmds);
+            let mut runner = SceneRunner::new(1);
+            let mut bridge = MockBridge::new(0.05);
+            let skel = SkeletonMetrics::preset_average();
+            let a = bridge.spawn_actor(1, TransformPod::IDENTITY, skel, true);
+            let b = bridge.spawn_actor(2, TransformPod::IDENTITY, skel, false);
+            let sid = runner.start_scene(
+                &mut manager,
+                hash_canonical_str("acme.ik-reach:reach"),
+                BTreeMap::from([("initiator".into(), a), ("partner".into(), b)]),
+                None,
+                &mut cmds,
+            ).unwrap();
+            let scene = runner.active_scene(sid).unwrap();
+            assert_eq!(scene.outerwear_status([a, b]).is_some(), unsupported);
+            assert_eq!(scene.outerwear_status([b, a]), None);
+            assert_eq!(scene.outerwear_status([a, EntityHandle::new(b.raw, b.gen + 1)]), None);
+            let mut world = WorldSnapshot::with_capacity(2, 64, 1, 1);
+            let mut fired = false;
+            for tick in 1..=60 {
+                bridge.capture_snapshot(tick, &mut world);
+                runner.tick(&mut manager, &world, &Stage2DummyCtx, &mut cmds);
+                let Some(active) = runner.active_scene(sid) else { break };
+                fired |= active.fired_keyframes.len() == 2;
+                if cancel && fired {
+                    assert!(runner.abort_scene(&mut manager, sid, &mut cmds));
+                    break;
+                }
+            }
+            assert!(fired);
+            assert_eq!(runner.active_count(), 0);
+            assert!(!cmds.iter().any(|cmd| matches!(cmd,
+                SceneCommand::SnapshotActorAppearance { .. }
+                | SceneCommand::RestoreActorAppearance { .. }
+                | SceneCommand::SwapVariation { .. }
+                | SceneCommand::SetGarmentState { .. }
+                | SceneCommand::ApplyGarmentAction { .. }
+                | SceneCommand::SetWearableProp { .. }
+            )));
+        }
     }
 
     #[test]
