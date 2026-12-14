@@ -686,7 +686,7 @@ fn canonical_pelvis_metrics(skel: SkeletonMetrics) -> (f32, f32) {
 
 // Canonical clips use rest-relative displacements in this interval. Legacy
 // absolute heights and out-of-range inputs pass through the evaluator unchanged.
-fn normalize_pelvis_translation(t: [f32; 3], rest_z: f32, scale: f32) -> [f32; 3] {
+pub(crate) fn normalize_pelvis_translation(t: [f32; 3], rest_z: f32, scale: f32) -> [f32; 3] {
     if t[2] > -1.20 && t[2] < 0.45 {
         [t[0] * scale, t[1] * scale, rest_z + t[2] * scale]
     } else {

@@ -3,6 +3,7 @@ mod calibrate_cli;
 mod conformance;
 mod devtools_cli;
 mod diagnostics;
+mod align_motion_cli;
 mod import_motion_cli;
 mod live_cli;
 mod live_cycle;
@@ -1844,6 +1845,14 @@ The key spacing is detected from the clip when `--key-stride` is omitted. `--out
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// Plan support-constrained offsets and reachable hand targets for synchronized clips.
+    AlignMotion {
+        /// JSON with actors, support limits and weighted contact anchors.
+        input: PathBuf,
+        /// Exit with failure if any remaining gap error exceeds this many millimeters.
+        #[arg(long)]
+        max_error_mm: Option<f32>,
+    },
     /// Convert a `.bvh` or SMPL/video-pose `.json` capture onto `rage9_biped_v1` `.bclip` with contact detection, foot-skate elimination, ROM limits, and Interaction-Mesh synthesis.
     ImportMotion {
         #[command(flatten)]
@@ -2088,6 +2097,9 @@ fn main() -> ExitCode {
         Some(Commands::Profile { args }) => {
             let fmt = resolve_cli_format(cli.format, &args);
             cmd_profile(&args, fmt)
+        }
+        Some(Commands::AlignMotion { input, max_error_mm }) => {
+            align_motion_cli::run(&input, max_error_mm, resolve_cli_format(cli.format, &[]))
         }
         Some(Commands::ImportMotion {
             mapping,

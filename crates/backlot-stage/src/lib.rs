@@ -54,6 +54,7 @@ pub mod soft_tissue;
 pub mod spring_bones;
 pub mod staging;
 pub mod subtle_contact;
+pub mod support_alignment;
 pub mod user_overrides;
 
 use backlot_bridge::{EntityHandle, InternedId, TickId};
