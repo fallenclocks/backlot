@@ -314,6 +314,19 @@
     flex-direction: column;
     gap: 8px;
   }
+  #tab-props { overflow-wrap:anywhere; }
+  #tab-props input[type=number] { min-width:0; width:100%; }
+  #tab-props #pt-tick { width:100px; }
+  #pt-drafts { flex:1; min-width:0; }
+  #pt-save { color:var(--ok); }
+  #pt-error, #pt-save.dirty { color:var(--warn); }
+  #pt-editor:not([hidden]), #pt-form, #pt-rail { display:grid; gap:9px; }
+  #pt-world, #pt-target { color:var(--cyan); font:12px/1.6 monospace; }
+  #pt-rail button { display:grid; grid-template-columns:minmax(90px,1fr) 2fr 56px; gap:8px; align-items:center; text-align:left; }
+  #pt-rail small, .pt-note { color:var(--muted); font-size:11px; line-height:1.5; }
+  #pt-rail .lane { height:18px; position:relative; background:var(--bg); overflow:hidden; border-radius:4px; }
+  #pt-rail i { position:absolute; top:3px; bottom:3px; background:var(--rail); border-radius:2px; }
+  #pt-rail .cursor { top:0; bottom:0; background:white; width:2px; }
 </style>
 </head>
 <body>
@@ -466,6 +479,7 @@
   <section class="card">
     <div class="tabs">
       <button class="tab-btn active" data-tab="director" onclick="switchTab('director')">Director &amp; Graph</button>
+      <button class="tab-btn" data-tab="props" onclick="switchTab('props')">Prop tracks</button>
       <button class="tab-btn" data-tab="audit" onclick="switchTab('audit')">Body Matrix Audit</button>
       <button class="tab-btn" data-tab="context" onclick="switchTab('context')">Nudges, Context &amp; Layers</button>
       <button class="tab-btn" data-tab="clips" onclick="switchTab('clips')">.bclip &amp; Live IPC</button>
@@ -474,6 +488,55 @@
       <button class="tab-btn" data-tab="streaming" onclick="switchTab('streaming')">Streaming</button>
     </div>
 
+    <div class="tab-pane" id="tab-props">
+      <div class="row">
+        <h2>Prop tracks</h2><span class="pill">Offline preview</span>
+        <button id="pt-study">Cup study</button>
+        <button id="pt-open">Open JSON</button>
+        <input id="pt-file" type="file" accept=".json,application/json" hidden>
+      </div>
+      <div class="row">
+        <select id="pt-drafts" aria-label="Saved browser overrides"></select>
+        <button id="pt-restore">Restore</button>
+      </div>
+      <div id="pt-identity"></div>
+      <div class="row">
+        <button id="pt-undo">Undo</button><button id="pt-redo">Redo</button>
+        <button id="pt-retry">Retry save</button><button id="pt-export">Download JSON</button>
+        <button id="pt-confirm" hidden>I saved the download</button>
+      </div>
+      <div id="pt-save" role="status"></div>
+      <div id="pt-error" role="alert"></div>
+      <div id="pt-editor" hidden>
+        <div class="row">
+          <label>Tick <input id="pt-tick" type="number" step="1"></label>
+          <span id="pt-time"></span>
+        </div>
+        <input id="pt-scrub" type="range" aria-label="Preview tick" step="1">
+        <div id="pt-world"></div>
+        <div id="pt-rail"></div>
+        <div class="pt-note">Solid bars show full contact. Lighter ends show fades. Select a row to edit its window in ticks.</div>
+        <form id="pt-form">
+          <div class="controls-4">
+            <label class="ctrl">Start<input id="pt-start" type="number" min="0" step="1" required></label>
+            <label class="ctrl">End<input id="pt-end" type="number" min="0" step="1" required></label>
+            <label class="ctrl">Fade in<input id="pt-fade_in" type="number" min="0" step="1" required></label>
+            <label class="ctrl">Fade out<input id="pt-fade_out" type="number" min="0" step="1" required></label>
+          </div>
+          <div class="row">
+            <label>Correction <select id="pt-mode">
+              <option value="leader">Prop leads</option>
+              <option value="shared">Shared</option>
+              <option value="spacing">Spacing only</option>
+            </select></label>
+            <button class="primary" id="pt-apply" type="submit">Apply window</button>
+            <button id="pt-reset" type="button">Reset fields</button>
+          </div>
+        </form>
+        <div id="pt-target"></div>
+      </div>
+      <div class="pt-note">Applied edits autosave in this browser. Download an override to move it between browsers or Studio ports. Director pack reloads leave this draft untouched.</div>
+    </div>
     <!-- TAB 1: DIRECTOR & SCENE GRAPH -->
     <div class="tab-pane active" id="tab-director">
       <div class="row">
@@ -3055,5 +3118,6 @@ pollLiveIpc();
 setInterval(() => pollPackStatus(false), 1200);
 setInterval(() => { pollLiveIpc(); pollActiveLiveTabs(); }, 2000);
 </script>
+<script src="/studio-prop-tracks.js"></script>
 </body>
 </html>
