@@ -14,6 +14,7 @@ pub mod body_profile;
 pub mod body_proxy;
 pub mod body_swap;
 pub mod consequence;
+pub mod contact_diagnostics;
 pub mod contact_driver;
 pub mod contact_synth;
 pub mod corridor;

@@ -253,9 +253,38 @@ pub struct RigSample {
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ArmSolve {
+    /// Optional on older recordings. This is pre-blend solver output, never native observation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<ArmDiagnostic>,
     pub tick: TickId,
     pub wrist_clamped: bool,
     pub elbow_twist_deg: f32,
+}
+
+/// The selected pose, after all swivel and lever-arm iterations. Excess is
+/// the magnitude trimmed from the selected request in each independent limit.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ArmDiagnostic {
+    pub position_weight: f32,
+    /// Distance trimmed by the two-bone wrist reach guard after shoulder assist.
+    pub reach_excess_mm: f32,
+    pub target_world_m: [f32; 3],
+    pub solved_world_m: [f32; 3],
+    pub source_offset_local_m: [f32; 3],
+    pub twist_excess_deg: f32,
+    pub swing_excess_deg: f32,
+    pub elbow_twist_deg: f32,
+}
+
+impl ArmDiagnostic {
+    pub fn wrist_clamped(self) -> bool {
+        self.twist_excess_deg > 0.0 || self.swing_excess_deg > 0.0
+    }
+
+    pub fn residual_mm(self) -> f32 {
+        glam::Vec3::from_array(self.target_world_m)
+            .distance(glam::Vec3::from_array(self.solved_world_m)) * 1000.0
+    }
 }
 
 /// Monotonic diagnostics around a guarded simulation tick and its reads.

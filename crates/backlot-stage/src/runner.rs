@@ -148,7 +148,7 @@ const ADDITIVE_LAYER_KEY_SALT: u64 = 0x9E37_79B9_7F4A_7C15;
 /// - When `lo == hi` (e.g., `[1.0, 1.0]` for BPM-locked dances/emotes/cutscenes), returns `lo`
 ///   regardless of intensity.
 /// - When `lo <= 1.0 <= hi`, maps piecewise-linearly through `(0.0 -> lo, 0.5 -> 1.0, 1.0 -> hi)`
-///   so neutral `intensity = 0.5` always plays at exact `1.00×` authored speed.
+///   so neutral `intensity = 0.5` always plays at exact `1.00Ã—` authored speed.
 /// - Otherwise, interpolates linearly from `lo` to `hi`.
 pub fn intensity_rate_scale_for_range(intensity: f32, range: [f32; 2]) -> f32 {
     if !range[0].is_finite() || !range[1].is_finite() {
@@ -176,7 +176,7 @@ pub fn intensity_rate_scale_for_range(intensity: f32, range: [f32; 2]) -> f32 {
 }
 
 /// Continuous piecewise-linear playback rate scale for normalized scene intensity (`0.0..=1.0`)
-/// using [`DEFAULT_INTENSITY_RATE_RANGE`] (`0.0 -> 0.70×`, `0.5 -> 1.00×`, `1.0 -> 1.50×`).
+/// using [`DEFAULT_INTENSITY_RATE_RANGE`] (`0.0 -> 0.70Ã—`, `0.5 -> 1.00Ã—`, `1.0 -> 1.50Ã—`).
 pub fn intensity_rate_scale(intensity: f32) -> f32 {
     intensity_rate_scale_for_range(intensity, DEFAULT_INTENSITY_RATE_RANGE)
 }
@@ -981,6 +981,14 @@ struct CorridorSelection {
     name: String,
     solved: Option<SolvedPropContact>,
 }
+#[derive(Debug)]
+struct SceneArmDiagnostics {
+    tick: u64,
+    actor: EntityHandle,
+    requested: [bool; 2],
+    arms: [Option<backlot_bridge::pose_capture::ArmDiagnostic>; 2],
+}
+
 
 #[derive(Debug)]
 pub struct ActiveScene {
@@ -993,7 +1001,7 @@ pub struct ActiveScene {
     /// Unwrapped total time spent inside `current_node_id` (so looping nodes do not re-trigger `blend_in`).
     pub node_total_elapsed_sec: f32,
     /// Continuous normalized intensity (0.0..=1.0) scaling playback rate via the active node/scene
-    /// `intensity_rate_range` (default `0.70×..=1.50×`) & facial expression weight.
+    /// `intensity_rate_range` (default `0.70Ã—..=1.50Ã—`) & facial expression weight.
     pub intensity: f32,
     pub role_bindings: BTreeMap<String, EntityHandle>,
     pub pinned_dicts: Vec<u64>,
@@ -1072,6 +1080,7 @@ pub struct ActiveScene {
     /// buffers are reused tick to tick so remembering them never allocates in steady state.
     last_emitted_ik_overrides: BTreeMap<EntityHandle, Vec<BonePoseOverride>>,
     player_arm_solve: Option<(u64, EntityHandle, bool, f32)>,
+    arm_diagnostics: Vec<SceneArmDiagnostics>,
     last_emitted_foot_pins: EmittedFootPinMap,
     last_emitted_pelvis_offsets: BTreeMap<EntityHandle, ([f32; 3], f32)>,
     active_auto_transition: Option<ActiveAutoTransition>,
@@ -1124,9 +1133,9 @@ pub const MICRO_PHASE_GARMENT_CHANGE: u8 = 2;
 pub const MICRO_PHASE_SCENE_EXIT: u8 = 3;
 pub const MICRO_PHASE_TICK: u8 = 4;
 
-/// Maximum per-axis pelvis delta (meters) a companion plugin `on_pre_ik` hook may request (`±40 mm`).
+/// Maximum per-axis pelvis delta (meters) a companion plugin `on_pre_ik` hook may request (`Â±40 mm`).
 pub const PRE_IK_MAX_PELVIS_DELTA_M: f32 = 0.040;
-/// Maximum pelvis pitch delta (radians) a companion plugin `on_pre_ik` hook may request (`±0.21 rad`).
+/// Maximum pelvis pitch delta (radians) a companion plugin `on_pre_ik` hook may request (`Â±0.21 rad`).
 pub const PRE_IK_MAX_PELVIS_PITCH_RAD: f32 = 0.21;
 
 /// Pure-Rust representation of a dynamic socket pose returned by a companion `on_pre_ik` hook.
@@ -1209,7 +1218,7 @@ struct FirstPersonRunnerState {
     last_output: Option<FirstPersonCameraOutput>,
 }
 
-/// Synchronous main-tick runner managing 1–10 high-fidelity concurrent N-actor scenes.
+/// Synchronous main-tick runner managing 1â€“10 high-fidelity concurrent N-actor scenes.
 #[derive(Debug)]
 pub struct SceneRunner {
     canonical_pelvis: bool,
@@ -2373,6 +2382,25 @@ impl SceneRunner {
         (actor == player && tick == stamp).then_some((clamped, twist))
     }
 
+    /// Same-tick solver output for either hand of any participant. Never
+    /// substitute a different actor, a previous generation or a stale solve.
+    pub fn arm_diagnostic(
+        &self, scene_id: SceneInstanceId, actor: EntityHandle, tick: u64, left: bool,
+    ) -> Option<backlot_bridge::pose_capture::ArmDiagnostic> {
+        self.active.get(&scene_id)?.arm_diagnostics.iter()
+            .find(|row| row.tick == tick && row.actor == actor)
+            .and_then(|row| row.arms[usize::from(!left)])
+    }
+
+    /// None means no data for this scene/actor/tick. False means no positional goal.
+    pub fn arm_requested(
+        &self, scene_id: SceneInstanceId, actor: EntityHandle, tick: u64, left: bool,
+    ) -> Option<bool> {
+        self.active.get(&scene_id)?.arm_diagnostics.iter()
+            .find(|row| row.tick == tick && row.actor == actor)
+            .map(|row| row.requested[usize::from(!left)])
+    }
+
     /// Lookup by anchor index so contacts sharing a target name cannot alias.
     pub fn solved_prop_contact(
         &self,
@@ -3216,6 +3244,7 @@ impl SceneRunner {
                 node_elapsed_sec: 0.0,
                 node_total_elapsed_sec: 0.0,
                 intensity: 0.5,
+                arm_diagnostics: Vec::with_capacity(role_bindings.len()),
                 role_bindings,
                 pinned_dicts,
                 anchor_id,
@@ -3743,6 +3772,7 @@ impl SceneRunner {
 
         for (&id, scene) in active.iter_mut() {
             scene.player_arm_solve = None;
+            scene.arm_diagnostics.clear();
             if manager.is_generation_expired(scene.snapshot.generation) {
                 finished.push((id, true));
                 continue;
@@ -4776,7 +4806,7 @@ impl SceneRunner {
                 &mut scene.last_emitted_pelvis_offsets,
                 out_cmds,
             );
-            // Apply clamped companion `on_pre_ik` pelvis delta (`±40.0 mm` per axis) onto actor_a.
+            // Apply clamped companion `on_pre_ik` pelvis delta (`Â±40.0 mm` per axis) onto actor_a.
             if pre_ik_hint.has_pelvis_delta && micro_intent.actor_a.is_valid() {
                 let dx_m = if pre_ik_hint.pelvis_delta_mm[0].is_finite() {
                     (pre_ik_hint.pelvis_delta_mm[0] / 1000.0)
@@ -5173,6 +5203,7 @@ impl SceneRunner {
             // ergonomic outward/downward elbow pole with torso/partner/OBB clearance) and emits a
             // single Stage-1 `PRE_EXPR_IK_CLIP_HASH` layer per solved actor.
             scene.player_arm_solve = Self::emit_pre_expression_island_ik(
+                &mut scene.arm_diagnostics,
                 canonical,
                 &scene.role_bindings,
                 &scene.last_emitted_bclips,
@@ -7441,6 +7472,7 @@ impl SceneRunner {
     /// pronation on `SKEL_*_Hand.rx`, ergonomic outward/downward elbow pole with torso/OBB clearance).
     #[allow(clippy::too_many_arguments)]
     fn emit_pre_expression_island_ik(
+        diagnostics: &mut Vec<SceneArmDiagnostics>,
         canonical: Option<CanonicalClips<'_>>,
         roles: &BTreeMap<String, EntityHandle>,
         last_emitted_bclips: &BTreeMap<(EntityHandle, InternedId), EmittedBclipLayer>,
@@ -7589,6 +7621,21 @@ impl SceneRunner {
 
         let mut goals: Vec<IslandLimbGoal> =
             Vec::with_capacity(arm_6dof.len() + arm_pins.len() + leg_pins.len() + pelvis_offs.len());
+        for &actor in &bound_set {
+            if actor.gen == 0 || diagnostics.len() == diagnostics.capacity() {
+                continue;
+            }
+            let requested = [true, false].map(|left| {
+                let key = (actor, left);
+                match arm_6dof.get(&key) {
+                    Some(IslandLimbGoal::Arm6DoF { position_weight, .. }) => *position_weight > 1e-4,
+                    _ => arm_pins.contains_key(&key),
+                }
+            });
+            diagnostics.push(SceneArmDiagnostics {
+                tick: world.tick, actor, requested, arms: [None; 2],
+            });
+        }
         goals.extend(pelvis_offs.into_values());
         goals.extend(arm_6dof.into_values());
         goals.extend(arm_pins.into_values());
@@ -7643,6 +7690,9 @@ impl SceneRunner {
                 let remembered = last_emitted_ik_overrides.entry(sol.actor).or_default();
                 remembered.clear();
                 remembered.extend_from_slice(&sol.overrides);
+                if let Some(row) = diagnostics.iter_mut().find(|r| r.actor == sol.actor) {
+                    row.arms = sol.arms;
+                }
                 if sol.actor == world.player_handle && sol.actor.is_valid() && sol.actor.gen != 0 {
                     player_arm_solve = sol.solved_right_arm.map(|(clamped, twist)| {
                         (world.tick, sol.actor, clamped, twist)
@@ -13207,7 +13257,7 @@ impl SceneRunner {
                 )
             };
             // When obstacles prevent pure contour-line placement on a slope, split the remaining
-            // elevation delta across the shared scene contact plane (capped to ±0.10 m).
+            // elevation delta across the shared scene contact plane (capped to Â±0.10 m).
             if (adapted_init_z - adapted_targ_z).abs() > 0.05 {
                 let shared_z = 0.5 * (adapted_init_z + adapted_targ_z);
                 adapted_init_z += (shared_z - adapted_init_z).clamp(-0.10, 0.10);
@@ -15112,7 +15162,14 @@ posture_out = "standing"
             matches!(live.as_slice(), [(w, n)] if *w > 0.99 && *n > 0),
             "expected exactly one live PRE_EXPR_IK apply per Playing tick, got {live:?}"
         );
-        let (_, twist) = runner.solved_right_arm(sid, actor, 12).expect("right-arm layer");
+        let (flag, twist) = runner.solved_right_arm(sid, actor, 12).expect("right-arm layer");
+        assert_eq!(runner.arm_requested(sid, actor, 12, false), Some(true));
+        assert_eq!(runner.arm_requested(sid, actor, 11, false), None);
+        let arm = runner.arm_diagnostic(sid, actor, 12, false).unwrap();
+        assert_eq!((flag, twist), (arm.wrist_clamped(), arm.elbow_twist_deg));
+        assert!(arm.residual_mm().is_finite());
+        assert!(runner.arm_diagnostic(sid, actor, 11, false).is_none());
+        assert!(runner.arm_diagnostic(sid, EntityHandle::new(actor.raw, actor.gen + 1), 12, false).is_none());
         assert!(twist.abs() < 0.01);
         assert!(runner.solved_right_arm(sid, actor, 11).is_none());
         assert!(runner.solved_right_arm(sid + 1, actor, 12).is_none());
@@ -18531,7 +18588,7 @@ inertialize_half_life_sec = 0.0
         let a_pos = world.actors.iter().find(|a| a.handle == h_a).unwrap().root.position;
         assert!(
             a_pos[0] > 0.40,
-            "expected wall affordance auto-staging to snap actor A near x≈0.82, got {a_pos:?} (sid={sid})"
+            "expected wall affordance auto-staging to snap actor A near xâ‰ˆ0.82, got {a_pos:?} (sid={sid})"
         );
         // Keep `clip` variable cleanly referenced for 0-reserved fallback check too.
         clip.header.set_source_pelvis_height_mm(0);
@@ -20146,7 +20203,7 @@ crossfade_sec = 0.2
         }
 
         // F2: 3-actor scene where initiator drives two separate receivers that BOTH use
-        // `mouth_entry` — composite corridor keying must keep both receivers independent.
+        // `mouth_entry` â€” composite corridor keying must keep both receivers independent.
         let toml = r#"
 schema_version = 1
 [pack]

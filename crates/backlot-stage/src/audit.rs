@@ -1,4 +1,7 @@
 mod release;
+mod trace;
+#[cfg(test)]
+mod contact_matrix;
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -239,6 +242,9 @@ pub struct AuditKeyFrame {
 /// Audit metrics and flagged keyframes for a single `(scene, initiator_build, target_build)` run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AuditPairResult {
+    /// Opt-in per-command measurements. Kept out of legacy audit reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contact_trace: Option<crate::contact_diagnostics::Trace>,
     pub initiator_build: String,
     pub target_build: String,
     pub passed: bool,
@@ -331,6 +337,7 @@ pub struct AuditReport {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AuditConfig {
+    pub contact_trace: bool,
     pub mode: AuditMatrixMode,
     pub profile: AuditSceneProfile,
     pub budgets: AuditBudgets,
@@ -364,6 +371,7 @@ pub struct AuditConfig {
 impl Default for AuditConfig {
     fn default() -> Self {
         Self {
+            contact_trace: false,
             mode: AuditMatrixMode::Fast,
             profile: AuditSceneProfile::Auto,
             budgets: AuditBudgets::default(),
@@ -993,6 +1001,7 @@ fn build_missing_scene_pair_result(
     msg: String,
 ) -> AuditPairResult {
     AuditPairResult {
+        contact_trace: None,
         initiator_build: init_label.to_string(),
         target_build: targ_label.to_string(),
         passed: false,
@@ -1181,6 +1190,10 @@ fn audit_single_pair(
             }
         }
     }
+    let mut contact_trace = config.contact_trace.then(|| crate::contact_diagnostics::Trace {
+        fps,
+        ..Default::default()
+    });
     let mut ticks_simulated = 0u64;
     let mut entered_playing = false;
     let mut releases = release::Releases::default();
@@ -1509,6 +1522,9 @@ fn audit_single_pair(
                         },
                     );
                 }
+            }
+            if let Some(trace) = contact_trace.as_mut().filter(|_| is_playing) {
+                trace.record(scene_id, &node_id, tick, &runner, &pose, &input, &snap, config.stage1_ik_layer);
             }
             // Pole flips on limbs the island solver drove: the elbow / knee bend plane reversing
             // between consecutive poses (same node and posture, both clearly bent).
@@ -1994,6 +2010,7 @@ fn audit_single_pair(
     keyframes.sort_by_key(|k| k.tick);
 
     AuditPairResult {
+        contact_trace,
         initiator_build: init_build.label.clone(),
         target_build: targ_label.to_string(),
         passed: issues.is_empty(),
@@ -2923,7 +2940,7 @@ contact_rules = [
     }
 
     /// Single-pair hand-goal scene (right hand pinned to the partner's chest socket).
-    fn hand_goal_pack() -> PackManifest {
+    pub(super) fn hand_goal_pack() -> PackManifest {
         parse_manifest_toml(
             r#"
 schema_version = 1
