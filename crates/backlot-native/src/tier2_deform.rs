@@ -838,8 +838,7 @@ impl Tier2DeformSnapshot {
     fn draw_owner(&self, candidate: &SkinningBufferCandidate) -> Option<&Tier2ActorBinding> {
         let owner = self.find_actor_by_entity_ptr(candidate.actor_entity_ptr)?;
         if candidate.vertex_buffer_hash == 0
-            || (owner.vertex_buffer_hash != 0
-                && owner.vertex_buffer_hash != candidate.vertex_buffer_hash)
+            || owner.vertex_buffer_hash != candidate.vertex_buffer_hash
             || self.actors.iter().any(|other| {
                 other.actor_entity_ptr != owner.actor_entity_ptr
                     && (other.actor.raw == owner.actor.raw || other.actor_slot == owner.actor_slot)
@@ -2497,6 +2496,16 @@ mod tests {
                 GBufferDeformDecision::SkipBackgroundPed
             );
         }
+        // An entity match alone cannot identify a body among head and clothing buffers.
+        snap.actors[0].vertex_buffer_hash = 0;
+        for draw in [candidate(1, 0), candidate(1, 42), candidate(1, 43)] {
+            assert!(contract.build_dispatch_plan(&snap, &[draw]).items.is_empty());
+            assert_eq!(
+                cache.evaluate_draw(pass, &draw, &snap),
+                GBufferDeformDecision::SkipBackgroundPed
+            );
+        }
+        snap.actors[0].vertex_buffer_hash = 42;
         for (slot, draw) in [candidate(1, 42), candidate(2, 42)].iter().enumerate() {
             let GBufferDeformDecision::DispatchComputeAndRebind(item) =
                 cache.evaluate_draw(pass, draw, &snap)
