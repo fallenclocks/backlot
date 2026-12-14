@@ -101,7 +101,7 @@ use crate::{
     inertialize::ActorInertializer,
     interaction_mesh::refine_limb_pin_with_interaction_mesh,
     island_solver::{
-        eval_open_loop_bone_world_cached, solve_scene_island_with_pelvis, IslandActorInput,
+        eval_open_loop_bone_world_cached, solve_scene_island_with_leg_frame, IslandActorInput,
         IslandLimbGoal, IslandTemporalCache,
     },
     lease::EntityLeaseRegistry,
@@ -1948,6 +1948,39 @@ pub(crate) fn canonical_posture(node: &NodeSpec, role: &str, elapsed: f32) -> Po
     }
 }
 
+// During canonical blend-in a floor correction tracks the animated foot while
+// the world latch is deferred. Smooth only rapid horizontal movement. Keep
+// the current height, and release any lag before the plant takes ownership.
+fn approach_plant(
+    current: [f32; 3],
+    previous: [f32; 3],
+    dt: f32,
+    remaining: f32,
+) -> [f32; 3] {
+    use crate::grounding::{
+        FOOT_LATCH_MAX_HORIZONTAL_DRIFT_M, FOOT_LOCK_ENTER_VXY_MPS,
+        FOOT_LOCK_EXIT_VXY_MPS, FOOT_LOCK_TAU_LOCK_SEC,
+    };
+    let xy = Vec3::from_array(current) - Vec3::from_array(previous);
+    let distance = xy.x.hypot(xy.y);
+    if !distance.is_finite() || distance > FOOT_LATCH_MAX_HORIZONTAL_DRIFT_M
+        || !dt.is_finite() || dt <= 0.0 || !remaining.is_finite() || remaining <= 0.0
+    {
+        return current;
+    }
+    let speed = distance / dt;
+    let rate = smootherstep01(
+        ((speed - FOOT_LOCK_ENTER_VXY_MPS) / (FOOT_LOCK_EXIT_VXY_MPS - FOOT_LOCK_ENTER_VXY_MPS))
+            .clamp(0.0, 1.0),
+    );
+    // Keep the regular response through peak blend velocity. Shortening it
+    // too early forces the foot to catch up during that peak at coarse steps.
+    let tau = FOOT_LOCK_TAU_LOCK_SEC.min(remaining);
+    // Never carry more than half the previous correction into this frame.
+    let carry = 0.5 * rate * (-dt / tau).exp();
+    [current[0] - xy.x * carry, current[1] - xy.y * carry, current[2]]
+}
+
 struct CanonicalClips<'a> {
     node: &'a NodeSpec,
     elapsed: f32,
@@ -1957,11 +1990,11 @@ struct CanonicalClips<'a> {
 impl CanonicalClips<'_> {
     fn pelvis(
         &self,
-        input: &IslandActorInput<'_>,
+        snapshot: &ActorSnapshot,
         roles: &BTreeMap<String, EntityHandle>,
         commands: &[SceneCommand],
-    ) -> Option<Vec3> {
-        let handle = input.actor.handle;
+    ) -> Option<crate::island_solver::IslandLegFrame> {
+        let handle = snapshot.handle;
         let mut matches = roles.iter().filter(|(_, h)| **h == handle);
         let (role, _) = matches.next()?;
         if matches.next().is_some() {
@@ -1971,15 +2004,26 @@ impl CanonicalClips<'_> {
         // Use this tick's emitted poses, including outgoing crossfades. The cached
         // layer selected for rotations may omit an outgoing translation writer.
         let mut writer = None;
+        let mut other_leg_layer = [false; 2];
         for cmd in &commands[self.commands.clone()] {
             let SceneCommand::ApplyBonePoseOverrides {
                 actor, weight, additive, overrides, ..
             } = cmd else {
                 continue;
             };
-            if *actor != handle || *weight <= 1e-4 || !overrides.iter().any(|ov| {
+            if *actor != handle || *weight <= 1e-4 {
+                continue;
+            }
+            if !overrides.iter().any(|ov| {
                 ov.bone_id == SKEL_PELVIS || ov.bone_id == backlot_bridge::bones::SKEL_ROOT
             }) {
+                for ov in overrides {
+                    match ov.bone_id {
+                        SKEL_L_THIGH | SKEL_L_CALF | SKEL_L_FOOT => other_leg_layer[0] = true,
+                        SKEL_R_THIGH | SKEL_R_CALF | SKEL_R_FOOT => other_leg_layer[1] = true,
+                        _ => {}
+                    }
+                }
                 continue;
             }
             if *additive || writer.is_some() {
@@ -1988,12 +2032,20 @@ impl CanonicalClips<'_> {
             writer = Some((overrides, *weight));
         }
         let (bones, weight) = writer?;
-        crate::pose_eval::canonical_clip_pelvis(
-            input.actor.skeleton,
+        let mut frame = crate::pose_eval::canonical_clip_pelvis(
+            snapshot.skeleton,
             canonical_posture(self.node, role, self.elapsed),
             bones,
             weight,
-        )
+        )?;
+        // A second leg layer makes that foot's single-layer orientation
+        // ambiguous. Keep its measured orientation and the valid pelvis.
+        for (foot, ambiguous) in frame.feet_relative.iter_mut().zip(other_leg_layer) {
+            if ambiguous {
+                *foot = None;
+            }
+        }
+        Some(frame)
     }
 }
 
@@ -5172,6 +5224,7 @@ impl SceneRunner {
                     .unwrap_or(0.0)
             };
             Self::emit_level0_grounding_and_ik_control(
+                canonical.as_ref(),
                 node,
                 active_ov,
                 &scene.snapshot,
@@ -7063,6 +7116,7 @@ impl SceneRunner {
 
     #[allow(clippy::too_many_arguments)]
     fn emit_level0_grounding_and_ik_control(
+        canonical: Option<&CanonicalClips<'_>>,
         node: &NodeSpec,
         ov: Option<&PartialOverrideSpec>,
         snapshot: &ManifestSnapshot,
@@ -7184,7 +7238,16 @@ impl SceneRunner {
                 } else {
                     None
                 };
-                let sol = state.solve(
+                // Use the same fresh clip frame as Stage 1. The pre-IK snapshot
+                // can still carry the previous tick's solved ankle rotation.
+                let feet = canonical
+                    .and_then(|clips| clips.pelvis(actor_snap, roles, out_cmds))
+                    .and_then(|frame| {
+                        let parent = actor_snap.root.rotation_quat() * frame.pelvis_rotation?;
+                        Some(frame.feet_relative.map(|foot| foot.map(|q| parent * q)))
+                    })
+                    .unwrap_or_default();
+                let sol = state.solve_with_foot_rotations(
                     actor_snap,
                     bones,
                     posture,
@@ -7192,6 +7255,7 @@ impl SceneRunner {
                     actor_probes,
                     Some(world),
                     delta_sec,
+                    feet,
                 );
                 let kneel_sol = (posture == PostureState::Kneeling)
                     .then(|| world.world_perception.terrain_for(actor_h))
@@ -7227,6 +7291,24 @@ impl SceneRunner {
                     }
                     _ => (0.0, 0.0),
                 };
+                let approach = |limb: LimbSlot, goal, latched: bool, was_pinned: bool| {
+                    if canonical.is_none() || !was_pinned || latched || pair_align_active
+                        || state.blend_in_completed || actor_probes.is_some() || kneel_sol.is_some()
+                    {
+                        return goal;
+                    }
+                    let planted = match (curve_alphas, limb) {
+                        (Some((l, _)), LimbSlot::LeftFoot) => l,
+                        (Some((_, r)), LimbSlot::RightFoot) => r,
+                        _ => 0.0,
+                    };
+                    if planted > 0.05 {
+                        if let Some((_, prev, _, _)) = last_emitted_foot_pins.get(&(actor_h, limb as u32)) {
+                            return approach_plant(goal, *prev, delta_sec, curve_blend_in_sec - elapsed_sec);
+                        }
+                    }
+                    goal
+                };
                 let left_target = match sol.left_foot_target {
                     Some((t, p, w)) => Some((t, p, w.max(hold_l))),
                     None if hold_l > 0.0 && kneel_sol.is_none() => {
@@ -7242,6 +7324,12 @@ impl SceneRunner {
                     None => None,
                 };
 
+                let left_target = left_target.map(|(t, p, w)| {
+                    (approach(LimbSlot::LeftFoot, t, state.latch_l.latched, l_was_pinned), p, w)
+                });
+                let right_target = right_target.map(|(t, p, w)| {
+                    (approach(LimbSlot::RightFoot, t, state.latch_r.latched, r_was_pinned), p, w)
+                });
                 if !l_owned_by_l2 {
                     if let Some((mut target_world, mut pole_world, weight)) = left_target {
                         if let Some(ks) = kneel_sol.as_ref() {
@@ -7467,7 +7555,7 @@ impl SceneRunner {
 
     /// Epic #34 Phase 2: Collect all active arm/leg/pelvis IK goals emitted for the current scene
     /// tick, solve the coupled multi-actor island pre-expression via
-    /// [`solve_scene_island_with_pelvis`], and emit a single `PRE_EXPR_IK_CLIP_HASH` Stage-1
+    /// [`solve_scene_island_with_leg_frame`], and emit a single `PRE_EXPR_IK_CLIP_HASH` Stage-1
     /// `ApplyBonePoseOverrides` layer per solved actor (zero forearm axial twist, `.yed`-native
     /// pronation on `SKEL_*_Hand.rx`, ergonomic outward/downward elbow pole with torso/OBB clearance).
     #[allow(clippy::too_many_arguments)]
@@ -7670,13 +7758,13 @@ impl SceneRunner {
             } else {
                 1.0 / 60.0
             };
-            let solutions = solve_scene_island_with_pelvis(
+            let solutions = solve_scene_island_with_leg_frame(
                 &actor_inputs,
                 &goals,
                 &world.world_perception.obstacles,
                 island_cache,
                 island_dt_sec,
-                |input| canonical.as_ref()?.pelvis(input, roles, out_cmds),
+                |input| canonical.as_ref()?.pelvis(input.actor, roles, out_cmds),
             );
             for sol in solutions {
                 if sol.overrides.is_empty() {
@@ -13915,6 +14003,23 @@ mod tests {
     use super::*;
     use crate::{bclip::Bclip, manifest::parse_manifest_toml};
 
+    #[test]
+    fn preplant_damping_keeps_height_and_releases_before_latch() {
+        let goal = [0.016, -0.012, 0.035];
+        let previous = [0.0, 0.0, 0.0];
+        for dt in [1.0 / 30.0, 1.0 / 60.0, 1.0 / 120.0] {
+            let smooth = approach_plant(goal, previous, dt, 0.2);
+            assert!(smooth[0] >= goal[0] * 0.5 && smooth[0] < goal[0]);
+            assert!(smooth[1] <= goal[1] * 0.5 && smooth[1] > goal[1]);
+            assert_eq!(smooth[2], goal[2]);
+            assert_eq!(approach_plant(goal, previous, dt, 0.0), goal);
+            assert_eq!(approach_plant(goal, [1.0; 3], dt, 0.2), goal);
+            let slow = [0.001, 0.0, 0.0];
+            assert_eq!(approach_plant(slow, previous, dt, 0.2), slow);
+        }
+        assert_eq!(approach_plant(goal, previous, f32::NAN, 0.2), goal);
+    }
+
     fn make_world_with_foot_spread(
         actor_h: EntityHandle,
         skel: SkeletonMetrics,
@@ -14043,6 +14148,7 @@ posture_out = "standing"
         for &elapsed in &[0.016f32, 0.050, 0.100, 0.140] {
             cmds.clear();
             SceneRunner::emit_level0_grounding_and_ik_control(
+                None,
                 &node,
                 None,
                 &snapshot,
@@ -14091,6 +14197,7 @@ posture_out = "standing"
         ] {
             cmds.clear();
             SceneRunner::emit_level0_grounding_and_ik_control(
+                None,
                 &node,
                 None,
                 &snapshot,
@@ -14149,6 +14256,7 @@ posture_out = "standing"
         //    locked at full 1.0 weight with zero loop-boundary release!
         cmds.clear();
         SceneRunner::emit_level0_grounding_and_ik_control(
+            None,
             &node,
             None,
             &snapshot,
@@ -14196,6 +14304,7 @@ posture_out = "standing"
         grounding_foot_pins.clear();
         cmds.clear();
         SceneRunner::emit_level0_grounding_and_ik_control(
+            None,
             &node,
             None,
             &snapshot,
@@ -14247,6 +14356,7 @@ posture_out = "standing"
 
         let world = make_world_with_foot_spread(actor_h, skel, 0.24);
         SceneRunner::emit_level0_grounding_and_ik_control(
+            None,
             &node,
             None,
             &snapshot,
@@ -14313,6 +14423,7 @@ posture_out = "standing"
     ) {
         let mut cmds = pre_cmds.to_vec();
         SceneRunner::emit_level0_grounding_and_ik_control(
+            None,
             node,
             None,
             snapshot,

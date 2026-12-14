@@ -1335,6 +1335,23 @@ impl ActorGroundingState {
         world: Option<&WorldSnapshot>,
         dt: f32,
     ) -> GroundingSolution {
+        self.solve_with_foot_rotations(
+            actor, bones, posture, curve_alphas, foot_probes, world, dt, [None; 2],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn solve_with_foot_rotations(
+        &mut self,
+        actor: &ActorSnapshot,
+        bones: &[(u16, TransformPod)],
+        posture: PostureState,
+        curve_alphas: Option<(f32, f32)>,
+        foot_probes: Option<&[Option<WorldProbeHit>; 4]>,
+        world: Option<&WorldSnapshot>,
+        dt: f32,
+        feet_world: [Option<Quat>; 2],
+    ) -> GroundingSolution {
         let root_pos = actor.root.position_vec3();
         let root_rot = actor.root.rotation_quat();
         let heel_m = (actor.skeleton.heel_offset_mm as f32 / 1000.0).clamp(0.0, 0.25);
@@ -1582,18 +1599,33 @@ impl ActorGroundingState {
         // (prevents 1-frame post-IK readback Nyquist knee oscillation when unlocked).
         // For kneeling actors whose shins lie flat behind their knees, use horizontal ankle
         // clearance (`0.10 * lower_leg`) rather than upright boot heel elevation.
-        let anti_clip_heel_m = if is_kneeling {
-            (0.10 * lower_leg).min(heel_m)
-        } else {
-            heel_m
+        let clearance = |rotation: Option<Quat>, normal: Vec3| {
+            if is_kneeling {
+                return (0.10 * lower_leg).min(heel_m);
+            }
+            let Some(q) = rotation.filter(|q| q.is_normalized()) else {
+                return heel_m;
+            };
+            // Lift vertically at fixed latch XY until both capsule end spheres
+            // clear the contact plane. Preserve any larger authored boot offset.
+            let n = if normal.z >= MAX_WALKABLE_SLOPE_DEG.to_radians().cos() {
+                normal
+            } else {
+                Vec3::Z
+            };
+            let foot = crate::body_proxy::foot_capsule(Vec3::ZERO, q, heel_m);
+            let low = n.dot(Vec3::from_array(foot.start)).min(n.dot(Vec3::from_array(foot.end)));
+            heel_m.max((foot.radius - low) / n.z)
         };
-        let desired_lz = ground_l.contact_z + anti_clip_heel_m;
-        let desired_rz = ground_r.contact_z + anti_clip_heel_m;
+        let clearance_l = clearance(feet_world[0], norm_l);
+        let clearance_r = clearance(feet_world[1], norm_r);
+        let desired_lz = ground_l.contact_z + clearance_l;
+        let desired_rz = ground_r.contact_z + clearance_r;
         target_l.z = target_l.z + (desired_lz - target_l.z) * alpha_l;
         target_r.z = target_r.z + (desired_rz - target_r.z) * alpha_r;
 
-        let push_l = compute_anti_clip_pushback_m(target_l.z, ground_l.contact_z, anti_clip_heel_m);
-        let push_r = compute_anti_clip_pushback_m(target_r.z, ground_r.contact_z, anti_clip_heel_m);
+        let push_l = compute_anti_clip_pushback_m(target_l.z, ground_l.contact_z, clearance_l);
+        let push_r = compute_anti_clip_pushback_m(target_r.z, ground_r.contact_z, clearance_r);
         let (clamped_lz, ac_w_l) =
             self.anti_clip_l
                 .step(target_l.z, desired_lz, push_l, alpha_l, clear_margin_m, dt);
@@ -2915,6 +2947,58 @@ mod tests {
         assert!((fixed.shared_ref_z - 1.0).abs() < 1e-5);
         assert!((fixed.z_adjustment_a_m - 0.10).abs() < 1e-5);
         assert!((fixed.z_adjustment_b_m + 0.10).abs() < 1e-5);
+    }
+
+    #[test]
+    fn canonical_foot_support_keeps_the_low_end_tangent_without_latch_drift() {
+        let skel = SkeletonMetrics::preset_average();
+        let mut actor = make_actor(EntityHandle::new(1, 1), TransformPod::IDENTITY, skel);
+        let bones = default_biped_bones(actor.root, skel);
+        let heel = skel.heel_offset_mm as f32 / 1000.0;
+        let toe_down = Quat::from_rotation_x(0.19);
+        let heel_down = Quat::from_rotation_x(-0.19);
+        for normal in [Vec3::Z, Vec3::new(0.28, 0.07, 1.0).normalize()] {
+            actor.ground_normal = normal.to_array();
+            let mut state = ActorGroundingState::default();
+            for _ in 0..8 {
+                let sol = state.solve_with_foot_rotations(
+                    &actor, &bones, PostureState::Standing, Some((1.0, 1.0)), None, None,
+                    1.0 / 60.0, [Some(toe_down), Some(heel_down)],
+                );
+                for (id, target, q) in [
+                    (SKEL_L_FOOT, sol.left_foot_target.unwrap().0, toe_down),
+                    (SKEL_R_FOOT, sol.right_foot_target.unwrap().0, heel_down),
+                ] {
+                    let ankle = bones.iter().find(|b| b.0 == id).unwrap().1.position_vec3();
+                    let target = Vec3::from_array(target);
+                    assert_eq!(target.truncate(), ankle.truncate());
+                    let plane = Vec3::new(ankle.x, ankle.y, 0.0);
+                    let foot = crate::body_proxy::foot_capsule(target, q, heel);
+                    let gap = |p| normal.dot(Vec3::from_array(p) - plane) - foot.radius;
+                    assert!(gap(foot.start).min(gap(foot.end)).abs() < 1e-6);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn canonical_foot_support_respects_kneeling_and_missing_rotation() {
+        let skel = SkeletonMetrics::preset_average();
+        let actor = make_actor(EntityHandle::new(1, 1), TransformPod::IDENTITY, skel);
+        let bones = default_biped_bones(actor.root, skel);
+        let solve = |posture, feet| {
+            ActorGroundingState::default().solve_with_foot_rotations(
+                &actor, &bones, posture, Some((0.0, 0.0)), None, None, 1.0 / 60.0, feet,
+            )
+        };
+        let feet = [Some(Quat::from_rotation_x(0.19)), None];
+        let standing = solve(PostureState::Standing, feet);
+        assert!(standing.left_anti_clip_pushback_m > 0.0);
+        let baseline = solve(PostureState::Standing, [None; 2]);
+        assert_eq!(standing.right_foot_hold, baseline.right_foot_hold);
+        let kneeling = solve(PostureState::Kneeling, feet);
+        let baseline = solve(PostureState::Kneeling, [None; 2]);
+        assert_eq!(kneeling.left_foot_hold, baseline.left_foot_hold);
     }
 
     #[test]
