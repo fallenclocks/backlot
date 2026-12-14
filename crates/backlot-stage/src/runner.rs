@@ -886,7 +886,25 @@ struct SharedPair {
     // Placement follows scene role order. Sampling follows node clip order,
     // which may be reversed relative to the roles.
     references: [PairReference; 2],
+    standing_torsos: bool,
+    extra_m: f32,
     clips: [(String, Arc<crate::bclip::Bclip>); 2],
+}
+
+impl SharedPair {
+    fn separation(&self, init: SkeletonMetrics, target: SkeletonMetrics) -> f32 {
+        let [a, b] = self.references;
+        let baseline = b.xy - a.xy;
+        let distance = baseline.length();
+        if !self.standing_torsos {
+            return distance;
+        }
+        let axis = baseline / distance;
+        crate::shared_fit::standing_separation(distance, [
+            (init, a.heading.conjugate() * axis),
+            (target, b.heading.conjugate() * -axis),
+        ])
+    }
 }
 
 impl ActiveScene {
@@ -958,7 +976,10 @@ impl PairReference {
         } else {
             [second, first]
         };
-        (0.05..=2.0).contains(&distance).then_some(SharedPair { references: refs, clips })
+        let standing_torsos = node.clips.iter().all(|c| {
+            node.posture_for_role(&c.role) == Some(PostureState::Standing)
+        }) && clips.iter().all(|(_, clip)| clip.tracks.iter().any(|t| t.bone_id == SKEL_SPINE1));
+        (0.05..=2.0).contains(&distance).then_some(SharedPair { references: refs, clips, standing_torsos, extra_m: 0.0 })
     }
 
     fn localize(self, poses: &mut [BonePoseOverride]) {
@@ -999,10 +1020,17 @@ fn shared_samples<'a>(
         let metrics = profiles.and_then(|p| p.get(handle)).map(|p| p.effective_metrics)
             .or_else(|| world.actors.iter().find(|a| a.handle == *handle).map(|a| a.skeleton))?;
         Some(crate::shared_fit::Actor {
-            clip, metrics, origin: PairReference::read(clip)?.xy,
+            clip, metrics, origin: PairReference::read(clip)?.xy, partner_shift: Vec3::ZERO,
         })
     };
-    Some([resolve(first, 0)?, resolve(second, 1)?])
+    let mut actors = [resolve(first, 0)?, resolve(second, 1)?];
+    if pinned.extra_m > 0.0 {
+        let extra = pinned.extra_m;
+        let axis = (actors[1].origin - actors[0].origin).normalize();
+        actors[0].partner_shift = axis * extra;
+        actors[1].partner_shift = -axis * extra;
+    }
+    Some(actors)
 }
 
 /// The two known ground poses before taking a common frame. Never synthesize an
@@ -3763,11 +3791,10 @@ impl SceneRunner {
 
     fn stage_capture_radius(scene: &ActiveScene, spec: &SceneSpec, pair: &ApproachPair) -> f32 {
         let radius = compute_pair_capture_radius_m(spec, pair.init_skel, pair.targ_skel);
-        if let Some(pair) = &scene.shared_pair {
-            let [a, b] = pair.references;
+        if let Some(shared) = &scene.shared_pair {
             // Reserve the walk's stopping tolerance on both sides of its destination.
             if spec.approach.capture_radius_m.is_none() {
-                return radius.max(a.xy.distance(b.xy) + 2.0 * APPROACH_ARRIVE_TOLERANCE_M).min(2.0);
+                return radius.max(shared.separation(pair.init_skel, pair.targ_skel) + 2.0 * APPROACH_ARRIVE_TOLERANCE_M).min(2.0);
             }
         }
         radius
@@ -3800,9 +3827,8 @@ impl SceneRunner {
             !spec.approach.pair_align_facing,
         );
         // Keep at least the normal approach clearance for closer authored pairs.
-        scene.shared_pair.as_ref().map_or(normal, |pair| {
-            let [a, b] = pair.references;
-            normal.max(a.xy.distance(b.xy) + APPROACH_ARRIVE_TOLERANCE_M)
+        scene.shared_pair.as_ref().map_or(normal, |shared| {
+            normal.max(shared.separation(pair.init_skel, pair.targ_skel) + APPROACH_ARRIVE_TOLERANCE_M)
         })
     }
 
@@ -3951,7 +3977,7 @@ impl SceneRunner {
                 return StageEntry::Rejected;
             }
         }
-        let obstructed = plan.is_some_and(|plan| plan.obstructed);
+        let obstructed = plan.as_ref().is_some_and(|plan| plan.obstructed);
         if obstructed && scene.stage_replans < MAX_STAGE_REPLANS {
             if let Some(phase) = Self::plan_stage_replan(scene, spec, world, out_cmds) {
                 scene.stage_replans += 1;
@@ -3961,6 +3987,10 @@ impl SceneRunner {
         }
         if obstructed && spec.shared_origin() {
             return StageEntry::Rejected;
+        }
+        if let (Some(shared), Some(plan)) = (&mut scene.shared_pair, plan) {
+            let [a, b] = shared.references;
+            shared.extra_m = (plan.desired_sep - a.xy.distance(b.xy)).max(0.0);
         }
         Self::on_scene_enter_playing(scene, spec, entry_node, world, ctx, clips, out_cmds);
         StageEntry::Entered
@@ -7196,6 +7226,10 @@ impl SceneRunner {
                 if let Some((guard, heading)) = entry_guard {
                     guard.constrain(&mut inertialized_overrides, heading);
                 }
+            }
+
+            if let Some([own, _]) = pair.filter(|_| node.posture_for_role(&clip.role) == Some(PostureState::Standing)) {
+                crate::shared_fit::clear_floor(&mut inertialized_overrides, own.metrics);
             }
 
             // Hold full weight at the end of a non-looping node that transitions into a successor
@@ -13681,14 +13715,15 @@ impl SceneRunner {
             }
             // Keep both roots on the checked approach segment. Rotate the
             // authored pelvis baseline onto the approach, anchored at the target.
-            let [a, b] = scene.shared_pair.as_ref()?.references;
+            let shared = scene.shared_pair.as_ref()?;
+            let [a, b] = shared.references;
             let baseline = b.xy - a.xy;
-            let sep = baseline.length();
+            let sep = shared.separation(pair.init_skel, pair.targ_skel);
             if !sep.is_finite() || sep < 0.05 || sep > dist {
                 return None;
             }
             let common = Quat::from_rotation_z(uy.atan2(ux) - baseline.y.atan2(baseline.x));
-            let init_dest = targ_start_pos - common * baseline;
+            let init_dest = targ_start_pos - common * (baseline.normalize() * sep);
             init_rot = (common * a.heading).normalize();
             targ_rot = (common * b.heading).normalize();
             let exit = SharedOriginExit {
