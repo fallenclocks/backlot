@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - 'tools/blender/*skyrim*.py'
+      - 'tools/blender/*requirements.py'
       - 'tools/blender/backlot_body_kit.py'
       - '.github/workflows/skyrim-body.yml'
 
@@ -24,4 +25,6 @@ jobs:
         run: |
           python -m pip install --only-binary=:all: 'numpy==2.2.6'
       - run: python -B tools/blender/test_import_skyrim_body.py
+      - run: python -B -m unittest discover -s tools/blender -p 'test_skyrim_*.py'
+      - run: python -B -m unittest discover -s tools/blender -p 'test_*requirements.py'
       - run: python -B tools/blender/test_backlot_body_kit.py
