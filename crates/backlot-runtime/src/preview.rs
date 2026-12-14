@@ -522,7 +522,25 @@ impl<B: GameBridge> RuntimeHost<B> {
                 }
             }
             _ => match self.play_preview() {
-                Ok(id) => self.push_toast_info("Preview", format!("Playing #{id}")),
+                Ok(id) => {
+                    let status = self.preview.playing.as_ref().and_then(|playing| {
+                        playing.pinned?;
+                        let [Some(a), Some(b)] = self.preview.cast else {
+                            return None;
+                        };
+                        let active = self.runner.active_scene(id)?;
+                        let spec = active.snapshot.scenes.get(&active.scene_hash)?;
+                        let mut ordered = [a.handle, b.handle];
+                        if spec.roles.first()?.slot != ROLES[0] {
+                            ordered.swap(0, 1);
+                        }
+                        active.outerwear_status(ordered)
+                    });
+                    match status {
+                        Some(reason) => self.push_toast_info("Preview", format!("Playing #{id}. {reason}")),
+                        None => self.push_toast_info("Preview", format!("Playing #{id}")),
+                    }
+                }
                 Err(reason) => self.push_toast_warning("Preview", reason),
             },
         }

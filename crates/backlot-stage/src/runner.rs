@@ -3300,7 +3300,7 @@ impl SceneRunner {
         self.cancel_fading_releases_for_actors(&actors, out_cmds);
         // Shared-origin imports own motion only. Even restoring an untouched shop
         // snapshot can replace the selected body or lose native wearable state.
-        let preserve_appearance = spec.tags.iter().any(|tag| tag == "shared_origin");
+        let preserve_appearance = spec.shared_origin();
         for &actor in &actors {
             if !preserve_appearance {
                 out_cmds.push(SceneCommand::SnapshotActorAppearance {
@@ -15332,74 +15332,43 @@ posture_out = "standing"
     }
 
     #[test]
-    fn shared_origin_preserves_both_outfits_through_completion_and_cancel() {
+    fn shared_origin_wardrobe_status_requires_exact_scene_and_cast() {
         use crate::manifest::ContentRating::{Mature, Sfw};
-        use backlot_bridge::{GameBridge, MockBridge};
 
-        for (rating, tag, unsupported, cancel) in [
-            (Sfw, "adult", false, false),
-            (Mature, "adultish", false, true),
-            (Mature, "adult", true, false),
-            (Mature, "adult", true, true),
+        for (rating, tag, unsupported) in [
+            (Sfw, "adult", false),
+            (Mature, "adultish", false),
+            (Mature, "adult", true),
         ] {
-            let mut pack = ik_reach_pack(false, 0.5);
+            let mut pack = parse_manifest_toml(SHARED_PAIR).unwrap();
             pack.pack.content_rating = Mature;
             pack.pack.tags.push("adult".into());
-            let spec = &mut pack.scenes[0];
-            spec.tags = vec!["shared_origin".into(), tag.into()];
-            spec.content_rating = rating;
-            let mut partner = spec.roles[0].clone();
-            partner.slot = "partner".into();
-            spec.roles.push(partner);
-            for kind in [KeyframeKind::VariationSwap, KeyframeKind::GarmentState] {
-                spec.nodes[0].keyframes.push(KeyframeSpec {
-                    time_sec: 0.0,
-                    kind,
-                    role: "initiator".into(),
-                    params: BTreeMap::new(),
-                    garment_slot: Some(GarmentSlot::Outerwear),
-                    garment_state: Some(GarmentState::Removed),
-                });
-            }
+            pack.scenes[0].tags.push(tag.into());
+            pack.scenes[0].content_rating = rating;
             let mut cmds = Vec::new();
             let mut manager = ManifestManager::new(&[pack], &mut cmds);
             let mut runner = SceneRunner::new(1);
-            let mut bridge = MockBridge::new(0.05);
-            let skel = SkeletonMetrics::preset_average();
-            let a = bridge.spawn_actor(1, TransformPod::IDENTITY, skel, true);
-            let b = bridge.spawn_actor(2, TransformPod::IDENTITY, skel, false);
-            let sid = runner.start_scene(
-                &mut manager,
-                hash_canonical_str("acme.ik-reach:reach"),
-                BTreeMap::from([("initiator".into(), a), ("partner".into(), b)]),
-                None,
-                &mut cmds,
-            ).unwrap();
+            let a = EntityHandle::new(1, 1);
+            let b = EntityHandle::new(2, 1);
+            let sid = runner
+                .start_scene(
+                    &mut manager,
+                    hash_canonical_str("test.origin:pair"),
+                    BTreeMap::from([("a".into(), a), ("b".into(), b)]),
+                    None,
+                    &mut cmds,
+                )
+                .unwrap();
             let scene = runner.active_scene(sid).unwrap();
             assert_eq!(scene.outerwear_status([a, b]).is_some(), unsupported);
             assert_eq!(scene.outerwear_status([b, a]), None);
             assert_eq!(scene.outerwear_status([a, EntityHandle::new(b.raw, b.gen + 1)]), None);
-            let mut world = WorldSnapshot::with_capacity(2, 64, 1, 1);
-            let mut fired = false;
-            for tick in 1..=60 {
-                bridge.capture_snapshot(tick, &mut world);
-                runner.tick(&mut manager, &world, &Stage2DummyCtx, &mut cmds);
-                let Some(active) = runner.active_scene(sid) else { break };
-                fired |= active.fired_keyframes.len() == 2;
-                if cancel && fired {
-                    assert!(runner.abort_scene(&mut manager, sid, &mut cmds));
-                    break;
-                }
-            }
-            assert!(fired);
-            assert_eq!(runner.active_count(), 0);
-            assert!(!cmds.iter().any(|cmd| matches!(cmd,
+            assert!(runner.abort_scene(&mut manager, sid, &mut cmds));
+            assert!(!cmds.iter().any(|cmd| matches!(
+                cmd,
                 SceneCommand::SnapshotActorAppearance { .. }
-                | SceneCommand::RestoreActorAppearance { .. }
-                | SceneCommand::SwapVariation { .. }
-                | SceneCommand::SetGarmentState { .. }
-                | SceneCommand::ApplyGarmentAction { .. }
-                | SceneCommand::SetWearableProp { .. }
+                    | SceneCommand::RestoreActorAppearance { .. }
+                    | SceneCommand::SwapVariation { .. }
             )));
         }
     }

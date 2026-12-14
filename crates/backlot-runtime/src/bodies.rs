@@ -887,11 +887,19 @@ mod tests {
         )
         .unwrap();
         pack.scenes[0].nodes[0].looping = false;
-        let (mut host, player, npc) = fixture_with_packs(&[pack]);
+        selected_preview(&base, &pack)
+    }
+
+    fn selected_preview(
+        base: &Path,
+        pack: &PackManifest,
+    ) -> (RuntimeHost<MockBridge>, EntityHandle, EntityHandle) {
+        let (mut host, player, npc) = fixture_with_packs(std::slice::from_ref(pack));
         host.ui_ctrl.drawer.search_query = "selected pair".to_owned();
-        host.bclip_library_mut()
-            .load_dir_for_pack("backlot.poc.tonic-care", &base, "clips")
+        let loaded = host.bclip_library_mut()
+            .load_dir_for_pack(&pack.pack.id, base, "clips")
             .unwrap();
+        assert!(loaded >= 2);
         for i in [1, 0, 3, 4, 6] {
             host.menu_host
                 .activate_item(hash_canonical_str(ACTIONS[i]))
@@ -903,6 +911,73 @@ mod tests {
             "Preview"
         );
         (host, player, npc)
+    }
+
+    #[test]
+    #[ignore = "requires BACKLOT_PRIVATE_SCENE_PACK pointing to a local paired import"]
+    fn private_scene_pack_plays_both_selected_fits_and_releases_cast() {
+        let base = std::path::PathBuf::from(std::env::var_os("BACKLOT_PRIVATE_SCENE_PACK").unwrap());
+        let pack = backlot_stage::parse_manifest_toml(
+            &std::fs::read_to_string(base.join("manifest.toml")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pack.scenes.len(), 1);
+        let scene = &pack.scenes[0];
+        assert!(scene.tags.iter().any(|tag| tag == "shared_origin"));
+        assert_eq!(scene.nodes.len(), 1);
+        assert!(!scene.nodes[0].looping);
+        let frames = (scene.nodes[0].duration_sec * 60.0).ceil() as u64;
+        let (mut host, player, npc) = selected_preview(&base, &pack);
+        let selected = host.body_pair().unwrap();
+        let outfits = |h: &RuntimeHost<MockBridge>| {
+            [player, npc].map(|actor| {
+                let a = h.main_snapshot.actors.iter().find(|a| a.handle == actor).unwrap();
+                (a.outfit_hash, a.wearables)
+            })
+        };
+        let before = outfits(&host);
+        let mask = hash_canonical_str("shared_origin_full_body");
+        let mut tick = 2;
+        for cancel in [true, false] {
+            host.menu_host.activate_item(hash_canonical_str("backlot.sys.preview.play")).unwrap();
+            let mut posed = 0;
+            for _ in 0..frames + 300 {
+                tick += 1;
+                assert!(host.guarded_tick(tick));
+                assert_eq!(outfits(&host), before);
+                let Some(id) = host.preview_instance() else { break };
+                let active = host.runner.active_scene(id).unwrap();
+                assert_eq!(active.role_bindings["initiator"], player);
+                assert_eq!(active.role_bindings["target"], npc);
+                if [player, npc].iter().all(|&actor| {
+                    host.bridge.actor_pose_override_layers(actor).unwrap()
+                        .get(&mask).is_some_and(|(_, w, poses)| *w > 0.0 && !poses.is_empty())
+                }) {
+                    assert_eq!(host.bridge.ai_locked_count(), 2);
+                    posed += 1;
+                    if cancel {
+                        host.menu_host.activate_item(hash_canonical_str("backlot.sys.preview.cancel")).unwrap();
+                        tick += 1;
+                        assert!(host.guarded_tick(tick));
+                        break;
+                    }
+                }
+            }
+            assert!(posed > 0 && (cancel || posed + 2 >= frames), "posed {posed}/{frames}");
+            assert!(host.preview_instance().is_none());
+            tick += 1;
+            assert!(host.guarded_tick(tick));
+            assert_eq!(host.leases.active_count(), 0);
+            assert_eq!(host.bridge.ai_locked_count(), 0);
+            assert_eq!(host.bridge.unclosed_appearance_snapshots(), 0);
+            assert_eq!(outfits(&host), before);
+            assert_eq!(host.body_pair(), Some(selected));
+            for (actor, scale) in [(player, 1.05), (npc, 0.97)] {
+                let layers = host.bridge.actor_pose_override_layers(actor).unwrap();
+                assert!(!layers.contains_key(&mask));
+                assert_eq!(layers[&BODY_PROPORTION_MASK].2[0].local_scale, Some([scale; 3]));
+            }
+        }
     }
 
     #[test]
