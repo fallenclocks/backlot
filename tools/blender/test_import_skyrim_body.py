@@ -1,5 +1,6 @@
 """In-memory SSE skin and BodySlide fixtures. No Blender installation or game files required."""
 
+import json
 import struct
 import subprocess
 import sys
@@ -213,6 +214,41 @@ class TestSkyrimBody(unittest.TestCase):
         self.assertEqual(report["position_sliders"], ["TestSlider"])
         self.assertEqual(report["missing_channels"], list(kit.MORPH_CHANNELS))
         self.assertFalse(kit.decode_bmesh_bytes(raw)["morphs"])
+
+    def test_pin_slider_pair(self):
+        osd = b"\0DSO" + pack("II", 1, 1) + sized(b"BodyTest", "B") + pack("HH3f", 1, 2, 1, 2, 3)
+        for key, opts in [("TestSlider", dict(tri=trip())), ("BodyTest", dict(osd=osd))]:
+            with self.subTest(key=key):
+                _, report = imp.convert(nif(), **opts)
+                self.assertFalse(report["slider_pair_checked"])
+                pin = report["slider_pair_sha256"]
+                mapped = dict(morph_map={key: CHANNEL}, **opts)
+                raw, checked = imp.convert(nif(), expect_slider_pair=pin, **mapped)
+                self.assertTrue(checked["slider_pair_checked"])
+                self.assertEqual(raw, imp.convert(nif(), **mapped)[0])
+                # Same shape, same vertex count and valid sparse indices, different geometry.
+                with self.assertRaisesRegex(ValueError, "slider pair mismatch"):
+                    imp.convert(nif(x=-9), expect_slider_pair=pin, **mapped)
+        with self.assertRaisesRegex(ValueError, "slider pair mismatch"):
+            imp.convert(nif(), tri=trip(vertex=2), expect_slider_pair=imp.convert(
+                nif(), tri=trip())[1]["slider_pair_sha256"])
+        with self.assertRaisesRegex(ValueError, "requires"):
+            imp.convert(nif(), expect_slider_pair=pin)
+
+    def test_cli_mismatch_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source, tri, out = [Path(tmp) / p for p in ("source.nif", "body.tri", "out.bmesh")]
+            source.write_bytes(nif())
+            tri.write_bytes(trip())
+            cmd = [sys.executable, "-B", imp.__file__, str(source), "--tri", str(tri)]
+            report = json.loads(subprocess.check_output(cmd))
+            source.write_bytes(nif(x=-8))
+            result = subprocess.run(cmd + ["--expect-slider-pair", report["slider_pair_sha256"],
+                                           "--morph", f"TestSlider={CHANNEL}", "--out", str(out)],
+                                    capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"slider pair mismatch", result.stderr)
+            self.assertFalse(out.exists())
 
     def test_cli_never_overwrites(self):
         with tempfile.TemporaryDirectory() as tmp:
