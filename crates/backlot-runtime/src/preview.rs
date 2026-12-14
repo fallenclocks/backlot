@@ -337,6 +337,7 @@ impl<B: GameBridge> RuntimeHost<B> {
             }
             return Err("Scene start rejected");
         };
+        self.runner.suppress_wardrobe(id);
         self.preview.playing = Some(Playing {
             id,
             leases,
@@ -345,6 +346,14 @@ impl<B: GameBridge> RuntimeHost<B> {
             original_clock: None,
         });
         Ok(id)
+    }
+
+    // A matching engine handle alone cannot establish ownership of a pinned pair.
+    pub(super) fn preview_cast_verified(&self, id: SceneInstanceId) -> bool {
+        self.preview.playing.as_ref()
+            .filter(|playing| playing.id == id)
+            .and_then(|playing| playing.pinned)
+            .is_none_or(|pair| pair.into_iter().enumerate().all(|(i, t)| self.pair_member_current(t, i)))
     }
 
     // Validate the bindings captured at Play, independent of subsequent menu
@@ -403,6 +412,12 @@ impl<B: GameBridge> RuntimeHost<B> {
         // A pairwise release may outlive either owner. Check both again before
         // replay, but never block a proven actor's independent shell/AI release.
         cleanup.commands.retain(|cmd| {
+            // Movement is valid for one snapshot only, even if the original owner returns.
+            if matches!(cmd, SceneCommand::SetActorRootTransform { .. }
+                | SceneCommand::NavigateToAnchor { .. }
+                | SceneCommand::SetEuphoriaVelocityHandoff { .. }) {
+                return false;
+            }
             let retired = pair.iter().enumerate().any(|(i, t)| {
                 owners[i] == Some(false) && targets_actor(cmd, t.handle)
             });
