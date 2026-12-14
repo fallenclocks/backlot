@@ -3231,6 +3231,14 @@ const SCENE_HOLD_MAX_TURN_DEG: f32 = 12.0;
 /// legitimately carry it a little. Heading is not checked for these.
 const SCENE_HOLD_MAX_DRIFT_NATIVE_ANIM_M: f32 = 0.75;
 
+/// A failed model probe must suspend writes without erasing the comparison baseline.
+#[derive(Debug, Clone, Copy)]
+struct PedModel {
+    ped: i32,
+    known: u32,
+    current: u32,
+}
+
 /// A non-player scene actor that must stay where the scene put it until the scene releases it.
 ///
 /// The ambient AI lock is applied once, and the game's own scripts (camp companions, scenario
@@ -4842,6 +4850,8 @@ pub struct Win32Rage9Ops {
     scene_holds: Vec<SceneHold>,
     // Suppress stale runner releases through this snapshot, even on raw handle reuse.
     retired_peds: [i32; 64],
+    // At most 64 tracked plus 64 snapshot actors. Capacity is reserved once.
+    ped_models: Vec<PedModel>,
     // A drawable rebuild can outlive the rig cache. Keep the original CPed
     // until a fresh rig is bound or disappearance/reuse has been proved.
     suspended_owners: [(i32, u64); 64],
@@ -4965,6 +4975,7 @@ impl Win32Rage9Ops {
             last_player_ped_id: 0,
             scene_holds: Vec::new(),
             retired_peds: [0; 64],
+            ped_models: Vec::with_capacity(128),
             suspended_owners: [(0, 0); 64],
             retirement_overflow: false,
             kinematic_shell_peds: BTreeSet::new(),
@@ -5098,6 +5109,15 @@ impl Win32Rage9Ops {
         }
     }
 
+    fn read_ped_model(&self, ped: i32) -> u32 {
+        self.call_native_readonly(rdr2_natives::GET_ENTITY_MODEL, &[scripthook_rdr2::arg_i32(ped)])
+            .map_or(0, |r| r[0] as u32)
+    }
+
+    fn model_unavailable(&self, ped: i32) -> bool {
+        self.retirement_overflow || self.ped_models.iter().any(|m| m.ped == ped && m.current == 0)
+    }
+
     /// Forgets every tracked scene ped that `DOES_ENTITY_EXIST` says is gone. One existence
     /// query per tracked ped (a handful during a scene, none otherwise); allocates nothing.
     fn prune_vanished_scene_peds(&mut self) -> [i32; 64] {
@@ -5107,8 +5127,6 @@ impl Win32Rage9Ops {
         const MAX_PER_TICK: usize = 64;
         let mut checked = [0i32; MAX_PER_TICK];
         let mut n_checked = 0usize;
-        let mut vanished = [0i32; MAX_PER_TICK];
-        let mut n_vanished = 0usize;
         let tracked = self
             .scene_holds
             .iter()
@@ -5126,24 +5144,35 @@ impl Win32Rage9Ops {
             if ped == 0 || checked[..n_checked].contains(&ped) {
                 continue;
             }
-            if n_checked == checked.len() || n_vanished == vanished.len() {
-                // The rest are checked on a later tick.
+            if n_checked == checked.len() {
+                self.retirement_overflow = true;
                 break;
             }
             checked[n_checked] = ped;
             n_checked += 1;
-            // `None` means the query could not be made (gate closed, offline): not proof of absence.
-            let gone = self
-                .call_native_readonly(rdr2_natives::DOES_ENTITY_EXIST, &[arg_i32(ped)])
-                .is_some_and(|r| (r[0] & 1) == 0);
-            let replaced = !gone && self.cached_owner_status(ped) == Some(false);
-            if gone || replaced {
-                vanished[n_vanished] = ped;
-                n_vanished += 1;
-            }
         }
-        for &ped in &vanished[..n_vanished] {
-            self.forget_scene_ped(ped);
+
+        // Validate the last snapshot's model before drains, holds and pose publication.
+        // Reuse this one probe in the outgoing snapshot, including a failed read.
+        let tracked = &checked[..n_checked];
+        self.ped_models.retain(|m| tracked.contains(&m.ped));
+        for &ped in tracked {
+            let exists = self.call_native_readonly(rdr2_natives::DOES_ENTITY_EXIST, &[arg_i32(ped)])
+                .map(|r| r[0] & 1 != 0);
+            let model = if exists == Some(true) { self.read_ped_model(ped) } else { 0 };
+            let mut changed = false;
+            if let Some(record) = self.ped_models.iter_mut().find(|m| m.ped == ped) {
+                record.current = model;
+                if model != 0 {
+                    changed = record.known != 0 && record.known != model;
+                    record.known = model;
+                }
+            } else {
+                self.ped_models.push(PedModel { ped, known: model, current: model });
+            }
+            if exists == Some(false) || changed || self.cached_owner_status(ped) == Some(false) {
+                self.forget_scene_ped(ped);
+            }
         }
         checked
     }
@@ -5428,7 +5457,7 @@ impl Win32Rage9Ops {
     }
 
     fn cached_owner_current(&self, ped: i32) -> bool {
-        self.cached_owner_status(ped) == Some(true)
+        !self.model_unavailable(ped) && self.cached_owner_status(ped) == Some(true)
     }
 
     /// All resolved indices, pins and rest transforms belong to one exact rig.
@@ -5477,7 +5506,7 @@ impl Win32Rage9Ops {
             next = self.active_skeleton_actors.range((Excluded(actor), Unbounded))
                 .next().map(|(&a, _)| a);
             let ped = Self::resolve_entity_id(actor);
-            let live = enabled.then(|| cr_skeleton_hook::live_identity(
+            let live = (enabled && !self.model_unavailable(ped)).then(|| cr_skeleton_hook::live_identity(
                 self.handle_to_entity_va, ped, &self.skeleton_layout,
             )).flatten();
             self.invalidate_replaced_rig(ped, live);
@@ -7975,10 +8004,13 @@ impl Rage9NativeOps for Win32Rage9Ops {
                 .call_native_readonly(rdr2_natives::GET_ENTITY_VELOCITY, &[ped_arg])
                 .map(decode_vec3)
                 .unwrap_or([0.0, 0.0, 0.0]);
-            let model_hash = self
-                .call_native_readonly(rdr2_natives::GET_ENTITY_MODEL, &[ped_arg])
-                .map(|r| r[0] & 0xFFFF_FFFF)
-                .unwrap_or(0);
+            let model_hash = if let Some(record) = self.ped_models.iter().find(|m| m.ped == ped_id) {
+                u64::from(record.current)
+            } else {
+                let model = self.read_ped_model(ped_id);
+                self.ped_models.push(PedModel { ped: ped_id, known: model, current: model });
+                u64::from(model)
+            };
             let hp = self
                 .call_native_readonly(rdr2_natives::GET_ENTITY_HEALTH, &[ped_arg])
                 .map(|r| r[0] as i32 as f32)
@@ -8665,7 +8697,10 @@ impl Rage9NativeOps for Win32Rage9Ops {
     }
 
     fn forget_vanished_actor(&mut self, actor: EntityHandle) {
-        self.forget_scene_ped(Self::resolve_entity_id(actor));
+        let ped = Self::resolve_entity_id(actor);
+        if !self.model_unavailable(ped) {
+            self.forget_scene_ped(ped);
+        }
     }
 
     fn extract_from_scenario(
@@ -11508,6 +11543,12 @@ impl Rage9NativeOps for Win32Rage9Ops {
 
     fn actor_owner_matches(&self, actor: EntityHandle, owner: u64) -> Option<bool> {
         let ped = Self::resolve_entity_id(actor);
+        if self.retired_peds.contains(&ped) {
+            return Some(false);
+        }
+        if self.model_unavailable(ped) {
+            return None;
+        }
         let exists = self.call_native_readonly(rdr2_natives::DOES_ENTITY_EXIST,
             &[scripthook_rdr2::arg_i32(ped)])?;
         if exists[0] & 1 == 0 {
@@ -18265,6 +18306,7 @@ mod tests {
             match h {
                 crate::rdr2_natives::PLAYER_PED_ID => RET[0].store(77, Ordering::SeqCst),
                 crate::rdr2_natives::IS_MODEL_VALID => RET[0].store(1, Ordering::SeqCst),
+                crate::rdr2_natives::GET_ENTITY_MODEL => RET[0].store(123, Ordering::SeqCst),
                 crate::rdr2_natives::HAS_MODEL_LOADED => {
                     RET[0].store(u64::from(MODEL_LOADED.load(Ordering::SeqCst)), Ordering::SeqCst);
                 }
@@ -18387,6 +18429,7 @@ mod tests {
             }
             match h {
                 crate::rdr2_natives::PLAYER_PED_ID => RET[0].store(77, Ordering::SeqCst),
+                crate::rdr2_natives::GET_ENTITY_MODEL => RET[0].store(123, Ordering::SeqCst),
                 crate::rdr2_natives::GET_ENTITY_COORDS => {
                     let pos = NPC_POS.lock().map(|g| *g).unwrap_or([0.0; 3]);
                     for (slot, v) in RET.iter().zip(pos) {
@@ -18562,6 +18605,7 @@ mod tests {
             match h {
                 crate::rdr2_natives::PLAYER_PED_ID => RET[0].store(77, Ordering::SeqCst),
                 crate::rdr2_natives::IS_MODEL_VALID => RET[0].store(1, Ordering::SeqCst),
+                crate::rdr2_natives::GET_ENTITY_MODEL => RET[0].store(123, Ordering::SeqCst),
                 crate::rdr2_natives::HAS_MODEL_LOADED => {
                     RET[0].store(u64::from(MODEL_LOADED.load(Ordering::SeqCst)), Ordering::SeqCst);
                 }
@@ -20627,6 +20671,7 @@ mod tests {
             static CALL_LOG: Mutex<Vec<(u64, Vec<u64>)>> = Mutex::new(Vec::new());
             static PEDS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
             static GONE: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+            static MODEL: AtomicU64 = AtomicU64::new(123);
             static COMBAT: Mutex<Vec<i32>> = Mutex::new(Vec::new());
             static RAGDOLL: Mutex<Vec<i32>> = Mutex::new(Vec::new());
             static RET: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
@@ -20656,6 +20701,9 @@ mod tests {
                 }
                 match h {
                     crate::rdr2_natives::PLAYER_PED_ID => RET[0].store(77, Ordering::SeqCst),
+                    crate::rdr2_natives::GET_ENTITY_MODEL => {
+                        RET[0].store(MODEL.load(Ordering::SeqCst), Ordering::SeqCst);
+                    }
                     crate::rdr2_natives::DOES_ENTITY_EXIST => {
                         RET[0].store(1 - listed(&GONE), Ordering::SeqCst);
                     }
@@ -21109,6 +21157,61 @@ mod tests {
         assert!(ops.last_six_dof_swivels.is_empty());
         assert!(!ops.skeleton_queue.has_active_overrides());
         assert!(CALL_LOG.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn ped_model_loss_blocks_drains_and_holds_until_recovery_or_reuse() {
+        scene_ped_mock!();
+        let actor = EntityHandle::new(3100, 1);
+        *PEDS.lock().unwrap() = vec![77, 3100];
+        for recovered in [123, 456] {
+            MODEL.store(123, Ordering::SeqCst);
+            let mut ops = make_ops();
+            let mut snap = WorldSnapshot::default();
+            ops.capture_snapshot(1, &mut snap);
+            engage_scene_actor(&mut ops, actor);
+            ops.test_owner = Some((3100, 0x10000));
+            ops.kinematic_shell_peds.remove(&3100);
+            for (tick, model) in [(2, 0), (3, recovered)] {
+                ops.pending_anim_plays.push(PendingAnimPlay {
+                    ped: 3100, dict: "scene".into(), clip: "idle".into(),
+                    blend_in_speed: 1.0, blend_out_speed: 1.0, flags: 0, phase: 0.0, retries: 1,
+                });
+                ops.pending_prop_attaches.push(PendingPropAttach {
+                    actor, scene: 1, prop_model_hash: 2, model_joaat: 3, bone_id: 4,
+                    offset_local: [0.0; 3], rotation_local_euler_deg: [0.0; 3], retries: 1,
+                });
+                MODEL.store(model, Ordering::SeqCst);
+                CALL_LOG.lock().unwrap().clear();
+                ops.capture_snapshot(tick, &mut snap);
+                assert_eq!(calls_for(rdr2_natives::GET_ENTITY_MODEL, 3100).len(), 1);
+                let observed = snap.actors.iter().find(|a| a.handle == actor).unwrap();
+                assert_eq!(observed.archetype_hash, model);
+                if model != 123 {
+                    assert!(!CALL_LOG.lock().unwrap().iter().any(|(hash, _)|
+                        matches!(*hash, rdr2_natives::HAS_ANIM_DICT_LOADED | rdr2_natives::HAS_MODEL_LOADED)));
+                    assert!(!ops.is_entity_valid(actor));
+                    assert!(!ops.skeleton_queue.has_active_overrides());
+                }
+                match model {
+                    0 => {
+                        assert_eq!(ops.actor_owner_matches(actor, 0x10000), None);
+                        assert_eq!(ops.scene_hold_mut(3100).unwrap().quiet_ticks, 0);
+                        ops.forget_vanished_actor(actor);
+                        assert!(ops.is_scene_ped(3100));
+                    }
+                    123 => {
+                        assert_eq!(ops.actor_owner_matches(actor, 0x10000), Some(true));
+                        assert_eq!(ops.scene_hold_mut(3100).unwrap().quiet_ticks, 1);
+                    }
+                    _ => {
+                        assert_eq!(ops.actor_owner_matches(actor, 0x10000), Some(false));
+                        assert!(!ops.is_scene_ped(3100));
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -141,11 +141,17 @@ impl<B: GameBridge> RuntimeHost<B> {
         if let Some(actor) = self.main_snapshot.actors.iter()
             .find(|a| a.handle.raw == target.handle.raw)
         {
-            if !target.matches(actor) {
+            if actor.handle != target.handle
+                || (actor.actor_seed != 0 && target.seed != actor.actor_seed)
+                || (actor.archetype_hash != 0 && target.model != actor.archetype_hash)
+            {
                 if actor.handle == target.handle {
                     self.bridge.discard_actor_scene_state(target.handle);
                 }
                 return Some(false);
+            }
+            if actor.actor_seed == 0 || actor.archetype_hash == 0 {
+                return None;
             }
         }
         self.bridge.actor_owner_matches(target.handle, target.binding?.0)
@@ -1066,6 +1072,37 @@ mod tests {
             assert_eq!(host.bridge.is_kinematic_shell_active(npc), owner != 103);
             assert_eq!(host.bridge.unclosed_appearance_snapshots(), 0);
             assert_eq!(host.bodies.fits[1].is_some(), owner == 103);
+        }
+    }
+
+    #[test]
+    fn missing_model_or_seed_defers_release_until_identity_recovers() {
+        for missing_model in [true, false] {
+            let (mut host, _, npc) = preview_fixture();
+            host.handle_builtin_system_action(hash_canonical_str("backlot.sys.preview.play"));
+            for tick in 3..90 {
+                assert!(host.guarded_tick(tick));
+            }
+            let a = host.main_snapshot.actors.iter_mut().find(|a| a.handle == npc).unwrap();
+            if missing_model {
+                a.archetype_hash = 0;
+            } else {
+                a.actor_seed = 0;
+            }
+            host.reconcile_bodies();
+            assert!(host.preview_instance().is_none());
+            assert_eq!(host.bodies.fits[1].unwrap().state, FitState::RestorePending);
+            assert!(host.bridge.is_kinematic_shell_active(npc));
+            assert!(host.bridge.unclosed_appearance_snapshots() > 0);
+            assert!(!host.pending_init_cmds.iter().any(|cmd| matches!(cmd,
+                SceneCommand::RestoreActorAppearance { actor, .. }
+                | SceneCommand::SetKinematicSceneShell { actor, .. }
+                | SceneCommand::SetAmbientAiLock { actor, .. } if *actor == npc)));
+            assert!(host.guarded_tick(90));
+            assert!(!host.bridge.is_kinematic_shell_active(npc));
+            assert_eq!(host.bridge.ai_locked_count(), 0);
+            assert_eq!(host.bridge.unclosed_appearance_snapshots(), 0);
+            assert!(host.bodies.fits[1].is_none());
         }
     }
 
