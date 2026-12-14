@@ -1684,6 +1684,12 @@ enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Sample a shared prop trajectory and all contact targets without starting a scene.
+    SamplePropTrack {
+        path: PathBuf,
+        #[arg(long)]
+        tick: u32,
+    },
     /// Audit pack contact geometry & body-matrix coverage (`14` volumes / `22` bones).
     Audit {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -1840,6 +1846,8 @@ The key spacing is detected from the clip when `--key-stride` is omitted. `--out
     },
     /// Convert a `.bvh` or SMPL/video-pose `.json` capture onto `rage9_biped_v1` `.bclip` with contact detection, foot-skate elimination, ROM limits, and Interaction-Mesh synthesis.
     ImportMotion {
+        #[command(flatten)]
+        mapping: import_motion_cli::MappingArgs,
         /// Input motion capture file (`.bvh` or `.json`).
         input: PathBuf,
         /// Output binary `.bclip` file path.
@@ -1956,6 +1964,23 @@ fn main() -> ExitCode {
             let fmt = resolve_cli_format(cli.format, &args);
             cmd_doctor(&args, fmt)
         }
+        Some(Commands::SamplePropTrack { path, tick }) => {
+            let result = std::fs::read(path)
+                .map_err(|e| e.to_string())
+                .and_then(|bytes| serde_json::from_slice::<backlot_stage::prop_tracks::PropTrack>(&bytes)
+                    .map_err(|e| e.to_string()))
+                .and_then(|track| track.sample(tick));
+            match result {
+                Ok(sample) => {
+                    println!("{}", serde_json::to_string_pretty(&sample).expect("valid sample"));
+                    ExitCode::SUCCESS
+                }
+                Err(message) => {
+                    eprintln!("Invalid prop track or tick: {message}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Some(Commands::Audit { args }) => {
             let fmt = resolve_cli_format(cli.format, &args);
             audit_cli::cmd_audit(&args, fmt)
@@ -2065,6 +2090,7 @@ fn main() -> ExitCode {
             cmd_profile(&args, fmt)
         }
         Some(Commands::ImportMotion {
+            mapping,
             input,
             out,
             clip_id,
@@ -2080,6 +2106,7 @@ fn main() -> ExitCode {
             pack_id,
         }) => import_motion_cli::cmd_import_motion(
             &import_motion_cli::ImportMotionArgs {
+                mapping,
                 input,
                 out,
                 clip_id,

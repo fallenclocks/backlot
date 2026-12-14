@@ -29,6 +29,9 @@ use crate::{
     },
 };
 
+mod mapping;
+pub use mapping::DuplicateDestination;
+
 pub const MAX_MOTION_IMPORT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_MOTION_JOINTS: usize = 256;
 
@@ -70,6 +73,12 @@ pub struct MotionImportOptions {
     pub foot_contact_speed_mps: f32,
     pub hand_contact_speed_mps: f32,
     pub hand_proximity_m: f32,
+    /// Exact source joint name to canonical destination. Overrides name inference.
+    #[serde(default)]
+    pub joint_map: BTreeMap<String, String>,
+    /// Each ordered chain must be present, unambiguous and connected by ancestry.
+    #[serde(default)]
+    pub required_chains: Vec<Vec<String>>,
 }
 
 impl Default for MotionImportOptions {
@@ -86,6 +95,8 @@ impl Default for MotionImportOptions {
             foot_contact_speed_mps: 0.18,
             hand_contact_speed_mps: 0.15,
             hand_proximity_m: 0.18,
+            joint_map: BTreeMap::new(),
+            required_chains: Vec::new(),
         }
     }
 }
@@ -140,6 +151,10 @@ pub struct MotionImportReport {
     pub source_pelvis_height_mm: u16,
     pub mapped_bones: Vec<u16>,
     pub unmapped_joints: Vec<String>,
+    #[serde(default)]
+    pub unmapped_animated_joints: Vec<String>,
+    #[serde(default)]
+    pub duplicate_destinations: Vec<DuplicateDestination>,
     pub contact_intervals: Vec<ContactInterval>,
     pub pre_skate_max_mm: f32,
     pub post_skate_max_mm: f32,
@@ -1183,23 +1198,13 @@ pub fn import_motion_to_bclip(
         return Err(MotionImportError::EmptyMotion);
     }
 
-    let canonical_map: Vec<Option<u16>> = parsed
-        .joints
-        .iter()
-        .map(|j| map_source_joint_to_canonical(&j.name))
-        .collect();
-
-    // Keep first occurrence per canonical bone ID to avoid duplicate BclipTrack keys.
-    let mut primary_joint_by_bone: BTreeMap<u16, usize> = BTreeMap::new();
-    let mut unmapped_joints: Vec<String> = Vec::new();
-    for (idx, j) in parsed.joints.iter().enumerate() {
-        match canonical_map[idx] {
-            Some(cid) => {
-                primary_joint_by_bone.entry(cid).or_insert(idx);
-            }
-            None => unmapped_joints.push(j.name.clone()),
-        }
-    }
+    let mapping::Mapping {
+        canonical_map,
+        primary_joint_by_bone,
+        unmapped_joints,
+        unmapped_animated_joints,
+        duplicate_destinations,
+    } = mapping::resolve(parsed, opts)?;
     if primary_joint_by_bone.is_empty() {
         return Err(MotionImportError::NoMappedBones);
     }
@@ -1549,6 +1554,8 @@ pub fn import_motion_to_bclip(
         source_pelvis_height_mm,
         mapped_bones,
         unmapped_joints,
+        unmapped_animated_joints,
+        duplicate_destinations,
         contact_intervals,
         pre_skate_max_mm,
         post_skate_max_mm,

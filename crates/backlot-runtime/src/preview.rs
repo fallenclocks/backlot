@@ -1,0 +1,623 @@
+//! Session-only cast and playback ownership. A menu row is never an actor index.
+use super::*;
+use backlot_stage::manifest::SceneSpec;
+
+const TONIC: &str = "backlot.poc.tonic-care:tonic_care_feed";
+const TAB: &str = "backlot.sys.preview";
+const ROLES: [&str; 2] = ["initiator", "target"];
+const ACTIONS: [&str; 6] = [
+    "backlot.sys.preview.scene",
+    "backlot.sys.preview.initiator",
+    "backlot.sys.preview.target",
+    "backlot.sys.preview.play",
+    "backlot.sys.preview.cancel",
+    "backlot.sys.preview.swap",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Member {
+    handle: EntityHandle,
+    seed: u64,
+    model: u64,
+}
+
+impl From<&ActorSnapshot> for Member {
+    fn from(a: &ActorSnapshot) -> Self {
+        Self {
+            handle: a.handle,
+            seed: a.actor_seed,
+            model: a.archetype_hash,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Playing {
+    id: SceneInstanceId,
+    leases: [u64; 2],
+    original_clock: Option<(bool, f32)>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Preview {
+    scene: Option<(InternedId, u64)>,
+    cast: [Option<Member>; 2],
+    playing: Option<Playing>,
+}
+
+// Support only contracts we can validate from a snapshot. Never bypass a
+// restricted archetype or a required prop/seat by guessing at compatibility.
+fn supported(scene: &SceneSpec) -> bool {
+    scene.allowed_anchors.iter().any(|a| a == "open_ground")
+        && scene.roles.len() == ROLES.len()
+        && ROLES.iter().all(|slot| {
+            scene.roles.iter().any(|r| {
+                r.slot == *slot
+                    && r.required
+                    && r.archetype_tags.iter().any(|tag| tag == "any")
+                    && r.skeleton_tags.iter().any(|tag| tag == "humanoid_biped")
+            })
+        })
+}
+
+fn range(scene: &SceneSpec) -> f32 {
+    scene.trigger.as_ref().map_or(8.0, |t| t.max_distance_m)
+}
+
+impl<B: GameBridge> RuntimeHost<B> {
+    pub(crate) fn preview_instance(&self) -> Option<SceneInstanceId> {
+        let id = self.preview.playing.as_ref()?.id;
+        self.runner.active_scene(id).map(|_| id)
+    }
+
+    fn member(&self, slot: usize) -> Option<&ActorSnapshot> {
+        let selected = self.preview.cast[slot]?;
+        self.main_snapshot
+            .actors
+            .iter()
+            .find(|a| Member::from(*a) == selected)
+    }
+
+    fn player_distance(&self, actor: &ActorSnapshot) -> Option<f32> {
+        let player = self
+            .main_snapshot
+            .actors
+            .iter()
+            .find(|a| a.handle == self.main_snapshot.player_handle)?;
+        let d = player
+            .root
+            .position_vec3()
+            .distance(actor.root.position_vec3());
+        d.is_finite().then_some(d)
+    }
+
+    fn available(&self, a: &ActorSnapshot, scene: &SceneSpec) -> bool {
+        let blocked = ActorStateFlags::DEAD
+            | ActorStateFlags::DOWNED
+            | ActorStateFlags::IN_COMBAT
+            | ActorStateFlags::IN_VEHICLE
+            | ActorStateFlags::RAGDOLL
+            | ActorStateFlags::LETHAL_PENDING
+            | ActorStateFlags::ATTACHED_TO_PROP
+            | ActorStateFlags::USING_SCENARIO;
+        a.handle.is_valid()
+            && a.handle.gen != 0
+            && a.health_norm.is_finite()
+            && a.health_norm > 0.0
+            && !a.flags.intersects(blocked)
+            && a.vehicle_handle.is_none()
+            && a.active_anchor_id.is_none()
+            && a.skeleton.pelvis_height_mm > 0
+            && a.skeleton.arm_span_mm > 0
+            && a.ground_normal[2] >= scene.approach.max_slope_deg.to_radians().cos()
+            && self.player_distance(a).is_some_and(|d| d <= range(scene))
+            && !self.runner.is_actor_in_scene(a.handle)
+            && !self.direct_clips.is_playing_clip(a.handle, None)
+            && !self
+                .leases
+                .leases_for(a.handle)
+                .iter()
+                .any(|l| l.scope.conflicts_with(LeaseScope::FullBodyScene))
+    }
+
+    fn cycle_role(&mut self, slot: usize, scene: &SceneSpec) {
+        let other = self.preview.cast[1 - slot];
+        let prev = self.preview.cast[slot];
+        let next = self
+            .main_snapshot
+            .actors
+            .iter()
+            .filter(|a| {
+                other.is_none_or(|m| m.handle.raw != a.handle.raw) && self.available(a, scene)
+            })
+            .min_by(|a, b| {
+                if let Some(prev) = prev {
+                    // Cycle by stable handle, wrapping once, independent of proximity changes.
+                    let key = |h: EntityHandle| (h <= prev.handle, h);
+                    key(a.handle).cmp(&key(b.handle))
+                } else {
+                    self.player_distance(a)
+                        .partial_cmp(&self.player_distance(b))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.handle.cmp(&b.handle))
+                }
+            })
+            .map(Member::from);
+        self.preview.cast[slot] = next;
+    }
+
+    fn select_scene(&mut self, cycle: bool) {
+        let snap = self.manifests.current();
+        let current = self.preview.scene.map(|s| s.0);
+        let choice = snap
+            .scenes
+            .iter()
+            .filter(|(_, s)| supported(s))
+            .min_by_key(|(id, _)| {
+                let h = **id;
+                if cycle {
+                    (current.is_some_and(|prev| h <= prev), h)
+                } else {
+                    (h != hash_canonical_str(TONIC), h)
+                }
+            });
+        if let Some((&id, scene)) = choice {
+            self.preview.scene = Some((id, snap.generation));
+            self.preview.cast = [None; 2];
+            self.cycle_role(0, scene);
+            self.cycle_role(1, scene);
+        } else {
+            self.preview.scene = None;
+            self.preview.cast = [None; 2];
+        }
+    }
+
+    fn play_preview(&mut self) -> Result<SceneInstanceId, &'static str> {
+        self.reconcile_preview();
+        if self.safe_mode_active || self.preview.playing.is_some() {
+            return Err("Exit safe mode or cancel the current preview");
+        }
+        let snap = self.manifests.current();
+        let (hash, generation) = self
+            .preview
+            .scene
+            .ok_or("Select an open-ground pair scene")?;
+        let scene = snap
+            .scenes
+            .get(&hash)
+            .filter(|s| generation == snap.generation && supported(s))
+            .ok_or("Packs changed. Select the scene again")?;
+        let a = self.member(0).ok_or("Reselect initiator")?;
+        let b = self.member(1).ok_or("Reselect target")?;
+        if a.handle.raw == b.handle.raw
+            || !self.available(a, scene)
+            || !self.available(b, scene)
+            || a.interior_id != b.interior_id
+            || a.root.position_vec3().distance(b.root.position_vec3()) > range(scene)
+        {
+            return Err("Choose two available actors nearby on open ground");
+        }
+
+        let actors = [a.handle, b.handle];
+        let mut leases = [0; 2];
+        for (i, actor) in actors.into_iter().enumerate() {
+            let Some(id) = self.leases.acquire(
+                actor,
+                hash_canonical_str(TAB),
+                LeaseScope::FullBodyScene,
+                i32::MIN,
+                None,
+                EmergencyReleaseMask::default(),
+                &mut self.pending_init_cmds,
+            ) else {
+                for &held in &leases[..i] {
+                    self.leases.release(held, &mut self.pending_init_cmds);
+                }
+                return Err("An actor is busy");
+            };
+            leases[i] = id;
+        }
+        let bindings = ROLES.map(String::from).into_iter().zip(actors).collect();
+        let Some(id) = self.start_scene(hash, bindings, None) else {
+            for held in leases {
+                self.leases.release(held, &mut self.pending_init_cmds);
+            }
+            return Err("Scene start rejected");
+        };
+        self.preview.playing = Some(Playing {
+            id,
+            leases,
+            original_clock: None,
+        });
+        Ok(id)
+    }
+
+    pub(super) fn reconcile_preview(&mut self) {
+        let Some(playing) = self.preview.playing.as_mut() else {
+            return;
+        };
+        let ended = self.runner.active_scene(playing.id).is_none();
+        if ended || self.runner.active_count() > 1 {
+            if let Some((paused, rate)) = playing.original_clock.take() {
+                self.runner.set_paused(false); // discard a queued single-step
+                self.runner.set_paused(paused);
+                self.runner.set_playback_rate(rate);
+            }
+        }
+        if ended {
+            for id in playing.leases {
+                self.leases.release(id, &mut self.pending_init_cmds);
+            }
+            self.preview.playing = None;
+        }
+    }
+
+    pub(super) fn allow_creator_playback(&mut self, action: &CreatorOverlayAction) -> bool {
+        use CreatorOverlayAction::*;
+        self.reconcile_preview();
+        match action {
+            TogglePause | StepFrame | SetPlaybackRate(_) => {
+                if self.runner.active_count() > usize::from(self.preview.playing.is_some()) {
+                    return false;
+                }
+                if let Some(p) = &mut self.preview.playing {
+                    p.original_clock
+                        .get_or_insert((self.runner.is_paused(), self.runner.playback_rate()));
+                }
+                true
+            }
+            JumpToNode { scene_id, .. } => {
+                self.preview_instance().is_none_or(|sid| sid == *scene_id)
+            }
+            SetPhaseWarp(_) => self.preview_instance().is_some() || self.runner.active_count() <= 1,
+            _ => true,
+        }
+    }
+
+    pub(super) fn creator_timeline(&mut self) -> Option<(SceneInstanceId, String, f32)> {
+        let Some(id) = self.preview_instance() else {
+            return self.runner.primary_scene_timeline();
+        };
+        let active = self.runner.active_scene(id)?;
+        let node = active
+            .snapshot
+            .scenes
+            .get(&active.scene_hash)?
+            .nodes
+            .iter()
+            .find(|n| n.id == active.current_node_id)?;
+        self.ui_ctrl.creator.timeline.phase_warp_profile = active.phase_warp_profile.as_u8();
+        Some((
+            id,
+            node.id.clone(),
+            (active.node_elapsed_sec / node.duration_sec.max(1e-6)).clamp(0.0, 1.0),
+        ))
+    }
+
+    fn role_label(&self, slot: usize) -> String {
+        let Some(actor) = self.member(slot) else {
+            return if self.preview.cast[slot].is_some() {
+                "Missing - reselect"
+            } else {
+                "Select actor"
+            }
+            .into();
+        };
+        let name = if actor.handle == self.main_snapshot.player_handle {
+            "Player".to_owned()
+        } else {
+            format!("NPC #{}", actor.handle.raw)
+        };
+        match self.player_distance(actor) {
+            Some(d) => format!("{name}  {d:.1} m"),
+            None => format!("{name}  unavailable"),
+        }
+    }
+
+    pub(super) fn register_preview_tab(&mut self, owner_id: u64) {
+        let tab_id_hash = hash_canonical_str(TAB);
+        if self
+            .menu_host
+            .register_tab(MenuTab {
+                id_hash: tab_id_hash,
+                owner_id,
+                title: "Preview".into(),
+                priority: -101,
+            })
+            .is_err()
+        {
+            return;
+        }
+        if self.preview.scene.is_none() {
+            self.select_scene(false);
+        }
+        let snap = self.manifests.current();
+        if self.preview.cast == [None; 2] && self.preview_instance().is_none() {
+            if let Some(scene) = self
+                .preview
+                .scene
+                .filter(|(_, g)| *g == snap.generation)
+                .and_then(|(h, _)| snap.scenes.get(&h))
+            {
+                self.cycle_role(0, scene);
+                self.cycle_role(1, scene);
+            }
+        }
+        let name = match self.preview.scene {
+            Some((h, g)) if g == snap.generation => snap
+                .scenes
+                .get(&h)
+                .map_or("Unavailable", |s| s.display_name.as_str()),
+            Some(_) => "Packs changed - reselect",
+            None => "Load an open-ground pair",
+        };
+        let active = self.preview_instance();
+        let rows = [
+            ("Scene", name.to_owned()),
+            ("Initiator", self.role_label(0)),
+            ("Target", self.role_label(1)),
+            (
+                "Play",
+                if active.is_some() {
+                    "Playing"
+                } else {
+                    "Open ground"
+                }
+                .into(),
+            ),
+            (
+                "Cancel",
+                active.map_or_else(|| "Idle".into(), |id| format!("Preview #{id}")),
+            ),
+            ("Swap roles", "Initiator / Target".into()),
+        ];
+        for (i, (label, value)) in rows.into_iter().enumerate() {
+            let id_hash = hash_canonical_str(ACTIONS[i]);
+            if self
+                .menu_host
+                .register_item(MenuItem {
+                    id_hash,
+                    owner_id,
+                    tab_id_hash,
+                    label: label.into(),
+                    value: MenuValue::Action,
+                    priority: 100 - i as i32,
+                })
+                .is_ok()
+            {
+                self.menu_host.set_item_value_label(id_hash, value);
+            }
+        }
+    }
+
+    pub(super) fn handle_preview_action(&mut self, item: u64) -> bool {
+        let Some(i) = ACTIONS
+            .iter()
+            .position(|key| hash_canonical_str(key) == item)
+        else {
+            return false;
+        };
+        self.reconcile_preview();
+        match i {
+            4 => {
+                if let Some(id) = self.preview_instance() {
+                    self.abort_scene(id);
+                }
+            }
+            _ if self.preview_instance().is_some() => {
+                self.push_toast_warning("Preview", "Cancel before changing the cast")
+            }
+            0 => self.select_scene(true),
+            5 => self.preview.cast.swap(0, 1),
+            1 | 2 => {
+                let snap = self.manifests.current();
+                if let Some(scene) = self
+                    .preview
+                    .scene
+                    .filter(|(_, g)| *g == snap.generation)
+                    .and_then(|(h, _)| snap.scenes.get(&h))
+                {
+                    self.cycle_role(i - 1, scene);
+                } else {
+                    self.push_toast_warning("Preview", "Select a scene first");
+                }
+            }
+            _ => match self.play_preview() {
+                Ok(id) => self.push_toast_info("Preview", format!("Playing #{id}")),
+                Err(reason) => self.push_toast_warning("Preview", reason),
+            },
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use backlot_bridge::MockBridge;
+
+    fn fixture() -> (RuntimeHost<MockBridge>, EntityHandle) {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../showcase/phase1-pocs/tonic-care/packs/backlot.poc.tonic-care");
+        let mut pack = backlot_stage::parse_manifest_toml(
+            &std::fs::read_to_string(base.join("manifest.toml")).unwrap(),
+        )
+        .unwrap();
+        // A disjoint, prop-free loop with the same known-good clip.
+        let mut solo = pack.scenes[0].clone();
+        solo.id = "solo".into();
+        solo.roles.truncate(1);
+        let node = &mut solo.nodes[0];
+        node.clips.truncate(1);
+        node.postures.remove("target");
+        node.contacts.clear();
+        node.keyframes.clear();
+        node.duration_sec = 60.0;
+        pack.scenes.push(solo);
+
+        let mut bridge = MockBridge::new(1.0 / 60.0);
+        let mut spawn = |seed, x| {
+            bridge.spawn_actor(
+                seed,
+                TransformPod {
+                    position: [x, 0.0, 0.0],
+                    ..TransformPod::IDENTITY
+                },
+                SkeletonMetrics::preset_average(),
+                seed == 1,
+            )
+        };
+        spawn(1, 0.0);
+        spawn(2, 0.8);
+        let extra = spawn(3, 4.0);
+        let mut host = RuntimeHost::new(bridge, &[pack]);
+        host.bclip_library_mut()
+            .load_dir_for_pack("backlot.poc.tonic-care", &base, "clips")
+            .unwrap();
+        assert!(host.guarded_tick(1));
+        host.sync_builtin_system_tabs();
+        assert_eq!(host.member(0).unwrap().actor_seed, 1);
+        assert_eq!(host.member(1).unwrap().actor_seed, 2);
+        (host, extra)
+    }
+
+    fn solo(host: &mut RuntimeHost<MockBridge>, actor: EntityHandle) -> SceneInstanceId {
+        host.start_scene(
+            hash_canonical_str("backlot.poc.tonic-care:solo"),
+            BTreeMap::from([("initiator".into(), actor)]),
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn stable_cast_rejects_replacement_duplicate_and_busy_roles() {
+        let (mut h, _) = fixture();
+        let picked = h.preview.cast;
+        assert!(h.handle_preview_action(hash_canonical_str(ACTIONS[5])));
+        assert_eq!(h.preview.cast, [picked[1], picked[0]]);
+        assert!(h.handle_preview_action(hash_canonical_str(ACTIONS[5])));
+        assert_eq!(h.preview.cast, picked);
+        h.main_snapshot.actors.reverse();
+        let target = h
+            .main_snapshot
+            .actors
+            .iter()
+            .position(|a| a.actor_seed == 2)
+            .unwrap();
+        h.main_snapshot.actors[target].root.position[0] = 6.0;
+        h.sync_builtin_system_tabs();
+        assert_eq!(picked, h.preview.cast);
+        h.main_snapshot.actors[target].handle.gen += 1;
+        assert!(h.play_preview().is_err());
+        h.main_snapshot.actors[target].handle.gen -= 1;
+        h.main_snapshot.actors[target].actor_seed = 88;
+        assert!(h.play_preview().is_err());
+        h.main_snapshot.actors[target].actor_seed = 2;
+        h.main_snapshot.actors[target].flags |= ActorStateFlags::IN_COMBAT;
+        assert!(h.play_preview().is_err());
+        h.main_snapshot.actors[target].flags = ActorStateFlags::empty();
+        h.main_snapshot.actors[target].root.position[0] = 9.0;
+        assert!(h.play_preview().is_err());
+        h.preview.cast[1] = picked[0];
+        assert!(h.play_preview().is_err());
+        h.preview.cast = picked;
+        h.main_snapshot.actors[target].root.position[0] = 0.8;
+        h.preview.scene.as_mut().unwrap().1 += 1;
+        assert!(h.play_preview().is_err());
+        assert_eq!(h.runner.active_count(), 0);
+        assert_eq!(h.leases.active_count(), 0);
+    }
+
+    #[test]
+    fn play_cancel_twice_preserves_another_scene_and_cleans_up() {
+        let (mut h, extra) = fixture();
+        let other = solo(&mut h, extra);
+        h.runner.set_playback_rate(1.2);
+        for t in 2..65 {
+            assert!(h.guarded_tick(t));
+        }
+        let baseline = (
+            h.bridge.ai_locked_count(),
+            h.bridge.unclosed_appearance_snapshots(),
+        );
+        let mut previous = None;
+        for start in [65, 166] {
+            let before = h.runner.node_elapsed_sec(other).unwrap();
+            h.menu_host
+                .activate_item(hash_canonical_str(ACTIONS[3]))
+                .unwrap();
+            assert!(h.guarded_tick(start));
+            let id = h.preview_instance().unwrap();
+            assert_ne!(Some(id), previous);
+            previous = Some(id);
+            assert_eq!(h.leases.active_count(), 2);
+            h.sync_creator_overlay_timeline();
+            assert_eq!(h.ui_ctrl.creator.timeline.active_scene_id, Some(id));
+            for action in [
+                CreatorOverlayAction::TogglePause,
+                CreatorOverlayAction::StepFrame,
+                CreatorOverlayAction::SetPlaybackRate(0.2),
+            ] {
+                h.ui_ctrl.creator.push_action(action);
+            }
+            h.process_creator_overlay_actions();
+            for t in start + 1..start + 100 {
+                assert!(h.guarded_tick(t));
+                assert!(!h.runner.is_paused());
+                assert_eq!(h.runner.playback_rate(), 1.2);
+            }
+            assert_eq!(h.bridge.active_prop_count(), 1);
+            assert!(h.runner.node_elapsed_sec(other).unwrap() > before);
+            let elapsed = h.runner.node_elapsed_sec(id);
+            let lines = h.inspector.lines().expect("preview tick captured");
+            assert!(lines[0].contains("pre-command snapshot"));
+            assert!(lines[0].contains(&format!("t{} ", start + 99)));
+            for vk in [0x24, 0x21, 0x22, 0x09] {
+                assert!(h.inspector.key(vk));
+            }
+            assert_eq!(h.runner.node_elapsed_sec(id), elapsed);
+            assert_eq!(h.bridge.active_prop_count(), 1);
+            h.menu_host
+                .activate_item(hash_canonical_str(ACTIONS[4]))
+                .unwrap();
+            assert!(h.guarded_tick(start + 100));
+            assert_eq!(h.preview_instance(), None);
+            assert!(h.runner.active_scene(other).is_some());
+            assert_eq!(h.runner.active_count(), 1);
+            assert_eq!(h.bridge.active_prop_count(), 0);
+            assert_eq!(h.bridge.active_collision_suppressions(), 0);
+            assert_eq!(h.leases.active_count(), 0);
+            assert_eq!(
+                (
+                    h.bridge.ai_locked_count(),
+                    h.bridge.unclosed_appearance_snapshots()
+                ),
+                baseline
+            );
+        }
+    }
+
+    #[test]
+    fn new_scene_does_not_inherit_preview_pause_or_speed() {
+        let (mut h, extra) = fixture();
+        let id = h.play_preview().unwrap();
+        h.ui_ctrl
+            .creator
+            .push_action(CreatorOverlayAction::TogglePause);
+        h.ui_ctrl
+            .creator
+            .push_action(CreatorOverlayAction::SetPlaybackRate(0.25));
+        h.process_creator_overlay_actions();
+        assert!(h.runner.is_paused());
+        assert_eq!(h.runner.playback_rate(), 0.25);
+        let other = solo(&mut h, extra);
+        assert!(h.guarded_tick(2));
+        assert!(!h.runner.is_paused());
+        assert_eq!(h.runner.playback_rate(), 1.0);
+        assert!(h.abort_scene(id));
+        assert_eq!(h.leases.active_count(), 0);
+        h.handle_builtin_system_action(hash_canonical_str(ACTIONS[4]));
+        assert!(h.runner.active_scene(other).is_some());
+    }
+}

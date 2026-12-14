@@ -981,6 +981,14 @@ struct CorridorSelection {
     name: String,
     solved: Option<SolvedPropContact>,
 }
+#[derive(Debug)]
+struct SceneArmDiagnostics {
+    tick: u64,
+    actor: EntityHandle,
+    requested: [bool; 2],
+    arms: [Option<backlot_bridge::pose_capture::ArmDiagnostic>; 2],
+}
+
 
 #[derive(Debug)]
 pub struct ActiveScene {
@@ -1072,6 +1080,7 @@ pub struct ActiveScene {
     /// buffers are reused tick to tick so remembering them never allocates in steady state.
     last_emitted_ik_overrides: BTreeMap<EntityHandle, Vec<BonePoseOverride>>,
     player_arm_solve: Option<(u64, EntityHandle, bool, f32)>,
+    arm_diagnostics: Vec<SceneArmDiagnostics>,
     last_emitted_foot_pins: EmittedFootPinMap,
     last_emitted_pelvis_offsets: BTreeMap<EntityHandle, ([f32; 3], f32)>,
     active_auto_transition: Option<ActiveAutoTransition>,
@@ -2373,6 +2382,25 @@ impl SceneRunner {
         (actor == player && tick == stamp).then_some((clamped, twist))
     }
 
+    /// Same-tick solver output for either hand of any participant. Never
+    /// substitute a different actor, a previous generation or a stale solve.
+    pub fn arm_diagnostic(
+        &self, scene_id: SceneInstanceId, actor: EntityHandle, tick: u64, left: bool,
+    ) -> Option<backlot_bridge::pose_capture::ArmDiagnostic> {
+        self.active.get(&scene_id)?.arm_diagnostics.iter()
+            .find(|row| row.tick == tick && row.actor == actor)
+            .and_then(|row| row.arms[usize::from(!left)])
+    }
+
+    /// None means no data for this scene/actor/tick. False means no positional goal.
+    pub fn arm_requested(
+        &self, scene_id: SceneInstanceId, actor: EntityHandle, tick: u64, left: bool,
+    ) -> Option<bool> {
+        self.active.get(&scene_id)?.arm_diagnostics.iter()
+            .find(|row| row.tick == tick && row.actor == actor)
+            .map(|row| row.requested[usize::from(!left)])
+    }
+
     /// Lookup by anchor index so contacts sharing a target name cannot alias.
     pub fn solved_prop_contact(
         &self,
@@ -3216,6 +3244,7 @@ impl SceneRunner {
                 node_elapsed_sec: 0.0,
                 node_total_elapsed_sec: 0.0,
                 intensity: 0.5,
+                arm_diagnostics: Vec::with_capacity(role_bindings.len()),
                 role_bindings,
                 pinned_dicts,
                 anchor_id,
@@ -3743,6 +3772,7 @@ impl SceneRunner {
 
         for (&id, scene) in active.iter_mut() {
             scene.player_arm_solve = None;
+            scene.arm_diagnostics.clear();
             if manager.is_generation_expired(scene.snapshot.generation) {
                 finished.push((id, true));
                 continue;
@@ -5173,6 +5203,7 @@ impl SceneRunner {
             // ergonomic outward/downward elbow pole with torso/partner/OBB clearance) and emits a
             // single Stage-1 `PRE_EXPR_IK_CLIP_HASH` layer per solved actor.
             scene.player_arm_solve = Self::emit_pre_expression_island_ik(
+                &mut scene.arm_diagnostics,
                 canonical,
                 &scene.role_bindings,
                 &scene.last_emitted_bclips,
@@ -7441,6 +7472,7 @@ impl SceneRunner {
     /// pronation on `SKEL_*_Hand.rx`, ergonomic outward/downward elbow pole with torso/OBB clearance).
     #[allow(clippy::too_many_arguments)]
     fn emit_pre_expression_island_ik(
+        diagnostics: &mut Vec<SceneArmDiagnostics>,
         canonical: Option<CanonicalClips<'_>>,
         roles: &BTreeMap<String, EntityHandle>,
         last_emitted_bclips: &BTreeMap<(EntityHandle, InternedId), EmittedBclipLayer>,
@@ -7589,6 +7621,21 @@ impl SceneRunner {
 
         let mut goals: Vec<IslandLimbGoal> =
             Vec::with_capacity(arm_6dof.len() + arm_pins.len() + leg_pins.len() + pelvis_offs.len());
+        for &actor in &bound_set {
+            if actor.gen == 0 || diagnostics.len() == diagnostics.capacity() {
+                continue;
+            }
+            let requested = [true, false].map(|left| {
+                let key = (actor, left);
+                match arm_6dof.get(&key) {
+                    Some(IslandLimbGoal::Arm6DoF { position_weight, .. }) => *position_weight > 1e-4,
+                    _ => arm_pins.contains_key(&key),
+                }
+            });
+            diagnostics.push(SceneArmDiagnostics {
+                tick: world.tick, actor, requested, arms: [None; 2],
+            });
+        }
         goals.extend(pelvis_offs.into_values());
         goals.extend(arm_6dof.into_values());
         goals.extend(arm_pins.into_values());
@@ -7643,6 +7690,9 @@ impl SceneRunner {
                 let remembered = last_emitted_ik_overrides.entry(sol.actor).or_default();
                 remembered.clear();
                 remembered.extend_from_slice(&sol.overrides);
+                if let Some(row) = diagnostics.iter_mut().find(|r| r.actor == sol.actor) {
+                    row.arms = sol.arms;
+                }
                 if sol.actor == world.player_handle && sol.actor.is_valid() && sol.actor.gen != 0 {
                     player_arm_solve = sol.solved_right_arm.map(|(clamped, twist)| {
                         (world.tick, sol.actor, clamped, twist)
@@ -15112,7 +15162,14 @@ posture_out = "standing"
             matches!(live.as_slice(), [(w, n)] if *w > 0.99 && *n > 0),
             "expected exactly one live PRE_EXPR_IK apply per Playing tick, got {live:?}"
         );
-        let (_, twist) = runner.solved_right_arm(sid, actor, 12).expect("right-arm layer");
+        let (flag, twist) = runner.solved_right_arm(sid, actor, 12).expect("right-arm layer");
+        assert_eq!(runner.arm_requested(sid, actor, 12, false), Some(true));
+        assert_eq!(runner.arm_requested(sid, actor, 11, false), None);
+        let arm = runner.arm_diagnostic(sid, actor, 12, false).unwrap();
+        assert_eq!((flag, twist), (arm.wrist_clamped(), arm.elbow_twist_deg));
+        assert!(arm.residual_mm().is_finite());
+        assert!(runner.arm_diagnostic(sid, actor, 11, false).is_none());
+        assert!(runner.arm_diagnostic(sid, EntityHandle::new(actor.raw, actor.gen + 1), 12, false).is_none());
         assert!(twist.abs() < 0.01);
         assert!(runner.solved_right_arm(sid, actor, 11).is_none());
         assert!(runner.solved_right_arm(sid + 1, actor, 12).is_none());

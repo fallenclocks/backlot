@@ -346,6 +346,7 @@ impl CaptureScratch {
                         .runner
                         .solved_right_arm(q.scene_id, q.player, tick)
                         .map(|(wrist_clamped, elbow_twist_deg)| ArmSolve {
+                            diagnostic: host.runner.arm_diagnostic(q.scene_id, q.player, tick, false),
                             tick,
                             wrist_clamped,
                             elbow_twist_deg,
