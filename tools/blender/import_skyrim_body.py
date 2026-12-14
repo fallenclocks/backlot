@@ -314,17 +314,26 @@ def main():
     parser.add_argument("--morph", action="append", default=[], metavar="SLIDER=CHANNEL")
     parser.add_argument("--expect-slider-pair", metavar="SHA256",
                         help="require the exact NIF, shape and slider source reviewed earlier")
+    parser.add_argument("--save-settings", type=Path, help="new private JSON file for skyrim_recipe.py")
     args = parser.parse_args()
     try:
         mapping = dict(item.split("=", 1) for item in args.morph)
         require(len(mapping) == len(args.morph), "duplicate source slider")
+        paths = dict(mesh=args.nif, skeleton=args.skeleton, tri=args.tri, osd=args.osd)
+        inputs = {role: read_file(path) for role, path in paths.items() if path}
+        flags = dict(collapse=args.collapse, drop_degenerate=args.drop_degenerate,
+                     fit_hands=not args.keep_source_hands)
+        mesh = inputs.pop("mesh")
         raw, report = convert(
-            read_file(args.nif), shape=args.shape, meters_per_unit=args.meters_per_unit,
-            skeleton=read_file(args.skeleton), tri=read_file(args.tri), osd=read_file(args.osd),
-            expect_slider_pair=args.expect_slider_pair,
-            morph_map=mapping, collapse=args.collapse, drop_degenerate=args.drop_degenerate, fit_hands=not args.keep_source_hands,
+            mesh, shape=args.shape, meters_per_unit=args.meters_per_unit,
+            expect_slider_pair=args.expect_slider_pair, morph_map=mapping, **inputs, **flags,
         )
         output = json.dumps(report, indent=2, allow_nan=False)
+        if args.save_settings:
+            import skyrim_recipe as recipe
+            sources = {role: recipe.source(paths[role], data) for role, data in inputs.items()}
+            sources["mesh"] = recipe.source(args.nif, mesh)
+            recipe.save(args.save_settings, recipe.settings(sources, report, {"mesh": raw}, **flags))
         if args.out:
             require(args.out.suffix.lower() == ".bmesh", "expected .bmesh output")
             with args.out.open("xb") as stream:

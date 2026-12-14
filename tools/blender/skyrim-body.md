@@ -13,6 +13,34 @@ Double-click [import_skyrim_body.pyw](import_skyrim_body.pyw) with Python and Tk
 5. Click **Preview mappings** and select each mapped row. The chart shows signed X, Y and Z ranges in millimetres across the exported offsets at full strength. The centre line marks zero. Check the moved vertex count and peak displacement against the intended effect. Click **Use mappings**, then **Check import**. **Review mappings** reopens the selection. Changing the mesh or shape clears it. The picker compares the full output with the preview at check and save time. If a new skeleton or option changes the bytes, preview the mappings again. A changed slider file fails the pair check and requires a fresh selection.
 6. Click **Save mesh** and choose a new `.bmesh` file. Existing files are protected. Repeat for other parts. The picker handles one skinned shape at a time. Use the CLI below for scale overrides or to enforce a previously saved fingerprint on first inspection.
 
+## Save and replay local settings
+
+After **Check import**, click **Save settings** to create a private JSON file.
+For a command-line import, add `--save-settings` to either the single-shape or
+[matching parts](skyrim-parts.md) command. For example, from the checkout with
+your own files in an ignored `.cache/body` folder, run
+
+```powershell
+python -B tools/blender/import_skyrim_body.py .cache/body/body.nif --shape Body --collapse --tri .cache/body/body.tri --morph "MyCorrective=belly_bulge" --save-settings .cache/body/study.json
+python -B tools/blender/skyrim_recipe.py .cache/body/study.json
+python -B tools/blender/skyrim_recipe.py .cache/body/study.json --out .cache/body/repeat.bmesh
+```
+
+Use only settings and inputs you trust on your own computer. Keep settings
+outside packs and version control. They contain absolute local paths, selected
+member names, shape names, effective meters per unit, fitting and cleanup
+options, explicit slider mappings, the reviewed pair fingerprint when present,
+and SHA-256 hashes of selected inputs and outputs. They contain no mesh data
+or output destinations. The picker reads the selected files again before
+saving settings. The CLI can save settings without exporting a mesh.
+
+Replay checks the bytes of each selected member. Unrelated archive contents
+can change. Replay runs the importer and verifies each resulting mesh before
+writing anything. Omit `--out` to verify only. Choose a new file or parts
+directory to export. If an input changes or moves, review it and save fresh
+settings. A changed importer or numerical environment can also change the
+output hash. Review a new import before accepting that difference.
+
 ## Command line
 
 Use matching files from the same body build. Keep downloads, extracted inputs, reports and derived meshes outside version control. The examples assume a local ignored `.cache/body` directory. Substitute your shape and dataset names.
