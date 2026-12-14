@@ -1993,7 +1993,7 @@ impl CanonicalClips<'_> {
         input: &IslandActorInput<'_>,
         roles: &BTreeMap<String, EntityHandle>,
         commands: &[SceneCommand],
-    ) -> Option<TransformPod> {
+    ) -> Option<crate::island_solver::IslandLegFrame> {
         let handle = input.actor.handle;
         let mut matches = roles.iter().filter(|(_, h)| **h == handle);
         let (role, _) = matches.next()?;
@@ -2004,15 +2004,26 @@ impl CanonicalClips<'_> {
         // Use this tick's emitted poses, including outgoing crossfades. The cached
         // layer selected for rotations may omit an outgoing translation writer.
         let mut writer = None;
+        let mut other_leg_layer = [false; 2];
         for cmd in &commands[self.commands.clone()] {
             let SceneCommand::ApplyBonePoseOverrides {
                 actor, weight, additive, overrides, ..
             } = cmd else {
                 continue;
             };
-            if *actor != handle || *weight <= 1e-4 || !overrides.iter().any(|ov| {
+            if *actor != handle || *weight <= 1e-4 {
+                continue;
+            }
+            if !overrides.iter().any(|ov| {
                 ov.bone_id == SKEL_PELVIS || ov.bone_id == backlot_bridge::bones::SKEL_ROOT
             }) {
+                for ov in overrides {
+                    match ov.bone_id {
+                        SKEL_L_THIGH | SKEL_L_CALF | SKEL_L_FOOT => other_leg_layer[0] = true,
+                        SKEL_R_THIGH | SKEL_R_CALF | SKEL_R_FOOT => other_leg_layer[1] = true,
+                        _ => {}
+                    }
+                }
                 continue;
             }
             if *additive || writer.is_some() {
@@ -2021,12 +2032,20 @@ impl CanonicalClips<'_> {
             writer = Some((overrides, *weight));
         }
         let (bones, weight) = writer?;
-        crate::pose_eval::canonical_clip_pelvis(
+        let mut frame = crate::pose_eval::canonical_clip_pelvis(
             input.actor.skeleton,
             canonical_posture(self.node, role, self.elapsed),
             bones,
             weight,
-        )
+        )?;
+        // A second leg layer makes that foot's single-layer orientation
+        // ambiguous. Keep its measured orientation and the valid pelvis.
+        for (foot, ambiguous) in frame.feet_relative.iter_mut().zip(other_leg_layer) {
+            if ambiguous {
+                *foot = None;
+            }
+        }
+        Some(frame)
     }
 }
 
@@ -7735,10 +7754,7 @@ impl SceneRunner {
                 &world.world_perception.obstacles,
                 island_cache,
                 island_dt_sec,
-                |input| {
-                    let tf = canonical.as_ref()?.pelvis(input, roles, out_cmds)?;
-                    Some((tf.position_vec3(), Some(tf.rotation_quat())))
-                },
+                |input| canonical.as_ref()?.pelvis(input, roles, out_cmds),
             );
             for sol in solutions {
                 if sol.overrides.is_empty() {
