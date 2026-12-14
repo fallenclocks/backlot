@@ -54,6 +54,19 @@ pub(super) struct Preview {
     playing: Option<Playing>,
     // Explicit Bodies selection remains pinned across scene cycling and role swaps.
     body_pair: Pair,
+    cleanup: DeferredRelease,
+}
+
+#[derive(Debug)]
+struct DeferredRelease {
+    pair: Option<[bodies::Target; 2]>,
+    commands: Vec<SceneCommand>,
+}
+
+impl Default for DeferredRelease {
+    fn default() -> Self {
+        Self { pair: None, commands: Vec::with_capacity(128) }
+    }
 }
 
 // Support only contracts we can validate from a snapshot. Never bypass a
@@ -234,6 +247,9 @@ impl<B: GameBridge> RuntimeHost<B> {
 
     fn play_preview(&mut self) -> Result<SceneInstanceId, &'static str> {
         self.reconcile_preview();
+        if self.preview.cleanup.pair.is_some() {
+            return Err("Waiting for previous actor release");
+        }
         if self.safe_mode_active || self.preview.playing.is_some() {
             return Err("Exit safe mode or cancel the current preview");
         }
@@ -302,6 +318,7 @@ impl<B: GameBridge> RuntimeHost<B> {
     // changes and role swaps. Abort is immediate (no fading release). Let the
     // remaining actor and global scene resources unwind normally.
     pub(super) fn validate_playing_pair(&mut self) {
+        self.retry_preview_cleanup();
         let Some(playing) = self.preview.playing.as_ref() else {
             return;
         };
@@ -315,16 +332,45 @@ impl<B: GameBridge> RuntimeHost<B> {
             return;
         }
         self.invalidate_body_pair();
-        self.abort_scene(id);
-        for (slot, target) in pair.into_iter().enumerate() {
+        // Discard pending playback first. Only abort/lease output can be retried.
+        for (slot, target) in pair.iter().enumerate() {
             if !valid[slot] {
-                self.retire_pair_member(target, slot);
-                self.pending_init_cmds
-                    .retain(|cmd| !targets_actor(cmd, target.handle));
-                self.cmd_scratch
-                    .retain(|cmd| !targets_actor(cmd, target.handle));
+                self.pending_init_cmds.retain(|cmd| !targets_actor(cmd, target.handle));
+                self.cmd_scratch.retain(|cmd| !targets_actor(cmd, target.handle));
             }
         }
+        self.abort_scene(id);
+        self.preview.cleanup.pair = Some(pair);
+        self.preview.cleanup.commands.extend(self.pending_init_cmds.extract_if(.., |cmd| {
+            pair.iter().enumerate().any(|(slot, t)| !valid[slot] && targets_actor(cmd, t.handle))
+        }));
+        self.retry_preview_cleanup();
+    }
+
+    fn retry_preview_cleanup(&mut self) {
+        let Some(pair) = self.preview.cleanup.pair else { return };
+        let owners = pair.map(|target| self.same_body_owner(target));
+        let cleanup = &mut self.preview.cleanup;
+        // A pairwise release may outlive either owner. Check both again before
+        // replay, but never block a proven actor's independent shell/AI release.
+        cleanup.commands.retain(|cmd| {
+            !pair.iter().enumerate().any(|(i, t)| {
+                owners[i] == Some(false) && targets_actor(cmd, t.handle)
+            })
+        });
+        self.pending_init_cmds.extend(cleanup.commands.extract_if(.., |cmd| {
+            pair.iter().enumerate().all(|(i, t)| {
+                owners[i] == Some(true) || !targets_actor(cmd, t.handle)
+            })
+        }));
+        if cleanup.commands.is_empty() {
+            cleanup.pair = None;
+        }
+    }
+
+    pub(super) fn forget_preview_cleanup(&mut self) {
+        self.preview.cleanup.pair = None;
+        self.preview.cleanup.commands.clear();
     }
 
     pub(super) fn reconcile_preview(&mut self) {

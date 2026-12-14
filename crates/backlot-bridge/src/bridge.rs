@@ -69,6 +69,13 @@ pub trait GameBridge: Send + 'static {
         None
     }
 
+    /// Test an earlier CPed binding independently of drawable readiness and snapshot
+    /// visibility. False proves disappearance or reuse. None defers all cleanup.
+    fn actor_owner_matches(&self, actor: EntityHandle, owner: u64) -> Option<bool> {
+        self.resolve_actor_native_binding(actor)
+            .and_then(|(now, _)| (now != 0).then_some(now == owner))
+    }
+
     /// Query streaming readiness for any tracked resource kind (`Model`, `AnimDict`, `PtfxAsset`).
     fn stream_resource_status(&self, kind: StreamResourceKind, hash: u64) -> StreamResourceStatus {
         match kind {

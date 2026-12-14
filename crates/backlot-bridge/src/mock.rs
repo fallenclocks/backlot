@@ -2705,6 +2705,14 @@ impl GameBridge for MockBridge {
         }
     }
 
+    fn actor_owner_matches(&self, actor: EntityHandle, owner: u64) -> Option<bool> {
+        if !self.is_valid_actor(actor) {
+            return Some(false);
+        }
+        self.resolve_actor_native_binding(actor)
+            .and_then(|(now, _)| (now != 0).then_some(now == owner))
+    }
+
     fn resolve_actor_native_binding(&self, actor: EntityHandle) -> Option<(u64, u64)> {
         self.native_bindings.get(&actor.raw).copied()
     }

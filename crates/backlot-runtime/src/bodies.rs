@@ -41,6 +41,7 @@ enum FitState {
     Waiting,
     RecoverySent(TickId),
     RecoveryFailed,
+    RestorePending,
     RestoreFailed,
 }
 
@@ -134,17 +135,8 @@ impl<B: GameBridge> RuntimeHost<B> {
         })
     }
 
-    pub(super) fn retire_pair_member(&mut self, target: Target, slot: usize) {
-        if self.retained_actor(slot, target).is_some() {
-            // A transient missing binding suspends the fit while the rig rebuilds.
-            return;
-        }
-        if self.bodies.fits[slot].is_some_and(|fit| fit.target == target) {
-            self.bodies.fits[slot] = None;
-        }
-        if slot == 1 && self.bodies.npc == Some(target) {
-            self.bodies.npc = None;
-        }
+    pub(super) fn same_body_owner(&self, target: Target) -> Option<bool> {
+        self.bridge.actor_owner_matches(target.handle, target.binding?.0)
     }
 
     fn retained_actor(&self, slot: usize, target: Target) -> Option<&ActorSnapshot> {
@@ -346,7 +338,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                 "Select a nearby NPC first"
             })?;
         if self.bodies.fits[slot]
-            .is_some_and(|fit| fit.target != actor || fit.state == FitState::RestoreFailed)
+            .is_some_and(|fit| fit.target != actor || matches!(fit.state, FitState::RestorePending | FitState::RestoreFailed))
         {
             self.restore_fit(slot)?;
         }
@@ -364,12 +356,19 @@ impl<B: GameBridge> RuntimeHost<B> {
 
     fn restore_fit(&mut self, slot: usize) -> Result<(), &'static str> {
         if let Some(mut fit) = self.bodies.fits[slot] {
-            if matches!((fit.target.binding, self.fit_binding(fit.target.handle)),
-                (Some(old), Some(now)) if old != now)
-            {
-                // Never issue a release against a replacement CPed.
-                self.bodies.fits[slot] = None;
-                return Ok(());
+            if fit.target.binding.is_some() {
+                match self.same_body_owner(fit.target) {
+                    Some(false) => {
+                        self.bodies.fits[slot] = None;
+                        return Ok(());
+                    }
+                    None => {
+                        fit.state = FitState::RestorePending;
+                        self.bodies.fits[slot] = Some(fit);
+                        return Err("Waiting for actor ownership");
+                    }
+                    Some(true) => {}
+                }
             }
             if !self.dispatch_fit(fit.target.handle, None) {
                 fit.state = FitState::RestoreFailed;
@@ -390,6 +389,7 @@ impl<B: GameBridge> RuntimeHost<B> {
     }
 
     pub(super) fn forget_bodies(&mut self) {
+        self.forget_preview_cleanup();
         self.bodies.fits = [None; 2];
         self.bodies.npc = None;
         self.invalidate_body_pair();
@@ -405,6 +405,10 @@ impl<B: GameBridge> RuntimeHost<B> {
                 continue;
             };
             let target = fit.target;
+            if fit.state == FitState::RestorePending {
+                let _ = self.restore_fit(slot);
+                continue;
+            }
             if fit.state == FitState::RestoreFailed {
                 if !self.main_snapshot.actors.iter().any(|a| target.matches(a)) {
                     let _ = self.restore_fit(slot);
@@ -479,6 +483,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                         FitState::RecoverySent(_) => "Recovering",
                         FitState::Active => "Active",
                         FitState::RecoveryFailed => "Reapply",
+                        FitState::RestorePending => "Restore pending",
                         FitState::RestoreFailed => "Retry restore",
                     };
                     format!("{}: {}", status, self.bodies.presets[fit.choice].name)
@@ -1011,6 +1016,46 @@ mod tests {
             assert_eq!(host.bodies.fits[1].unwrap().state, FitState::RecoveryFailed);
         }
         assert_eq!(host.bridge.pose_override_apply_count(), 2);
+    }
+
+    #[test]
+    fn omitted_preview_member_is_released_by_owner_even_without_snapshot() {
+        let (mut host, _, npc) = preview_fixture();
+        host.handle_builtin_system_action(hash_canonical_str("backlot.sys.preview.play"));
+        for tick in 3..90 {
+            assert!(host.guarded_tick(tick));
+        }
+        assert!(host.bridge.is_kinematic_shell_active(npc));
+        host.main_snapshot.actors.retain(|a| a.handle != npc);
+        host.reconcile_bodies();
+        assert!(host.preview_instance().is_none());
+        assert!(host.bodies.fits[1].is_none());
+        assert!(host.guarded_tick(90));
+        assert!(!host.bridge.is_kinematic_shell_active(npc));
+        assert_eq!(host.bridge.ai_locked_count(), 0);
+        assert!(host.bridge.actor_pose_override_layers(npc)
+            .is_none_or(|layers| !layers.contains_key(&BODY_PROPORTION_MASK)));
+    }
+
+    #[test]
+    fn uncertain_preview_cleanup_waits_for_original_owner() {
+        for owner in [103, 999] {
+            let (mut host, _, npc) = preview_fixture();
+            host.handle_builtin_system_action(hash_canonical_str("backlot.sys.preview.play"));
+            for tick in 3..90 {
+                assert!(host.guarded_tick(tick));
+            }
+            assert!(host.bridge.is_kinematic_shell_active(npc));
+            host.bridge.set_actor_native_binding(npc, 0, 0);
+            assert!(host.guarded_tick(90));
+            assert!(host.preview_instance().is_none());
+            assert!(host.bridge.is_kinematic_shell_active(npc));
+            assert!(host.bodies.fits[1].is_some());
+            host.bridge.set_actor_native_binding(npc, owner, 2);
+            assert!(host.guarded_tick(91));
+            assert_eq!(host.bridge.is_kinematic_shell_active(npc), owner != 103);
+            assert_eq!(host.bodies.fits[1].is_some(), owner == 103);
+        }
     }
 
     #[test]

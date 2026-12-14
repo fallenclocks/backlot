@@ -435,6 +435,7 @@ pub fn read_live_entity_skeleton(
 pub(crate) struct SkeletonIdentity {
     pub entity: u64,
     pub skeleton: usize,
+    pub transforms: usize,
     pub count: u32,
     pub signature: u64,
 }
@@ -1392,6 +1393,7 @@ mod win32 {
                 (seen == total as usize).then_some(super::SkeletonIdentity {
                     entity: entity as u64,
                     skeleton: skel,
+                    transforms,
                     count: total,
                     signature: sig,
                 })
