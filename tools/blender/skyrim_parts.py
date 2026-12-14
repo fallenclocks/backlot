@@ -71,15 +71,21 @@ def main():
     parser.add_argument("--drop-degenerate", action="store_true", help="omit zero-area faces")
     parser.add_argument("--keep-source-hands", action="store_true", help="skip hand fitting")
     parser.add_argument("--out", type=Path, help="new directory for three meshes (default: report only)")
+    parser.add_argument("--save-settings", type=Path, help="new private JSON file for skyrim_recipe.py")
     args = parser.parse_args()
     try:
+        paths = dict(body=args.body, hands=args.hands, feet=args.feet, skeleton=args.skeleton)
+        inputs = {role: importer.read_file(path) for role, path in paths.items()}
+        flags = dict(collapse=args.collapse, drop_degenerate=args.drop_degenerate,
+                     fit_hands=not args.keep_source_hands)
         meshes, report = convert_parts(
-            importer.read_file(args.body), importer.read_file(args.hands),
-            importer.read_file(args.feet), importer.read_file(args.skeleton),
             body_shape=args.body_shape, hand_shape=args.hand_shape, foot_shape=args.foot_shape,
-            meters_per_unit=args.meters_per_unit, collapse=args.collapse,
-            drop_degenerate=args.drop_degenerate, fit_hands=not args.keep_source_hands)
+            meters_per_unit=args.meters_per_unit, **inputs, **flags)
         output = json.dumps(report, indent=2, allow_nan=False)
+        if args.save_settings:
+            import skyrim_recipe as recipe
+            sources = {role: recipe.source(paths[role], data) for role, data in inputs.items()}
+            recipe.save(args.save_settings, recipe.settings(sources, report, meshes, **flags))
         if args.out:
             save_parts(args.out.resolve(), meshes)
         print(output)
