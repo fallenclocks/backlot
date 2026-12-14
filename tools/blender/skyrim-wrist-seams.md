@@ -20,7 +20,15 @@ scale from the skeleton pelvis and therefore produce different bytes.
 
 The diagnostic finds open edges using the triangles retained in each decoded
 export and the original source world rest positions. It groups exact position
-duplicates for edge incidence. The body needs a weighted pelvis on its retained
+duplicates for edge incidence. Opposing split edges sharing a tip may also
+share a vertex within 0.001 mm when skin weights and slots match. A doubled
+interior strip closing at both ends with matching UVs and skin data allows
+0.015 mm. These incidence checks leave source positions unchanged. See
+[male parts](skyrim-male.md) for measured examples and the supported 36-byte
+color layout. The [set picker](skyrim-parts-picker.md) runs the rest check on
+both wrists and ankles.
+
+The body needs a weighted pelvis on its retained
 surface. Separate parts must have no direct pelvis influence. Each hand needs
 weighted hand, index and little finger base joints, and each foot needs a
 weighted foot joint after helper collapse. This rejects accidental reuse of
@@ -29,8 +37,10 @@ with some forearm influence. Every ring weight must map to the same side's
 forearm or hand. A missing, branched or ambiguous ring stops the command.
 The limit is 1,024 distinct positions and 65,535 original-index pairs per side.
 
-Each position must have exactly one counterpart within 0.25 mm, in both
-directions, with matching adjacency around the ring. This diagnostic radius
+Each group must have exactly one counterpart within 0.25 mm in both
+directions, with matching adjacency around the ring. Any copy within range
+of a competing group makes the match ambiguous. Every pair of copies in the
+matched groups must also meet the distance limit. This diagnostic radius
 allows for the source offsets observed on compatible meshes (up to 0.157 mm).
 Crossed CBBE weight endpoints differed by over 4 mm at some wrist vertices.
 No existing QA gate is changed. Geometric compatibility alone cannot prove

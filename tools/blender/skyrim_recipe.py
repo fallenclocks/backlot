@@ -95,7 +95,7 @@ def replay(recipe, out=None):
         if single:
             save_mesh(out, meshes["mesh"])
         else:
-            save_parts(out.resolve(), meshes)
+            save_parts(out, meshes)
     return report
 
 

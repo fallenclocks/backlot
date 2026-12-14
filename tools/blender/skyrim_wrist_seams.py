@@ -142,6 +142,14 @@ def _source(data, shape, scale, joints, retained, *, body):
     return points, rings
 
 
+def _ring_positions(points, rows):
+    # Exact duplicates already belong to one incidence group. Keep each
+    # distinct rounded position so any copy can expose a competing match.
+    positions, first = np.unique(points[np.concatenate(rows)], axis=0, return_index=True)
+    groups = np.repeat(np.arange(len(rows)), [len(row) for row in rows])
+    return positions, groups[first]
+
+
 def _match(body, part, joints):
     a, body_rings = body
     b, part_rings = part
@@ -151,10 +159,16 @@ def _match(body, part, joints):
         label = f"{side} {joints[1]} boundary"
         n = len(left)
         require(n == len(right), f"{label} count mismatch: {n} vs {len(right)}")
-        p = a[[row[0] for row in left]]
-        q = b[[row[0] for row in right]]
-        distance = np.linalg.norm(p[:, None] - q, axis=2) * 1000
-        candidates = distance <= MATCH_MM
+        p, body_group = _ring_positions(a, left)
+        q, part_group = _ring_positions(b, right)
+        # A group is a candidate if ANY pair is close. Check uniqueness
+        # both ways here, then require ALL matched pairs to fit below.
+        candidates = np.zeros((n, n), dtype=bool)
+        for i in range(0, len(p), 128):
+            for j in range(0, len(q), 512):
+                delta = p[i:i+128, None] - q[j:j+512]
+                u, v = np.nonzero(np.linalg.norm(delta, axis=2) * 1000 <= MATCH_MM)
+                candidates[body_group[i + u], part_group[j + v]] = True
         for name, counts in (("body", candidates.sum(1)), ("part", candidates.sum(0))):
             missing, ambiguous = int((counts == 0).sum()), int((counts > 1).sum())
             require(not (missing or ambiguous),

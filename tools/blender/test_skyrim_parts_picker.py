@@ -1,10 +1,12 @@
 """Generated sets only. No reference archives or display required."""
 
 import json
+import runpy
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
 import skyrim_parts_picker as picker
@@ -81,6 +83,47 @@ class DiscoveryTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "uniquely named"):
                 picker.inspect_set({"body": (path, "body.nif")})
 
+    def test_reject_nonlocal_and_first_person_before_io(self):
+        self.enterContext(patch.object(Path, "iterdir", side_effect=AssertionError))
+        self.enterContext(patch.object(picker, "members", side_effect=AssertionError))
+        self.enterContext(patch.object(picker, "read_member", side_effect=AssertionError))
+        for path in (Path("//server/share/mesh.zip"), Path(r"\\server\share\body.nif"),
+                     self.root / "First Person" / "body.nif", self.root / "1stperson" / "skeleton.nif"):
+            with self.subTest(path=path):
+                for action in (picker.discover, picker.skeletons):
+                    with self.assertRaises(ValueError):
+                        action(path, "Male")
+                with self.assertRaises(ValueError):
+                    picker.inspect_set({"body": (self.root / "local.zip", "body.nif"),
+                                        "hands": (path, "hands.nif")})
+                view, callback = Mock(), Mock()
+                picker.PartsPicker.accept_path(view, str(path), callback)
+                callback.assert_not_called()
+                view.invalidate.assert_called_once()
+
+    def test_dangling_destination(self):
+        target = self.root / "Dangling"
+        try:
+            target.symlink_to(self.root / "Missing", target_is_directory=True)
+        except OSError:
+            # Windows without developer mode may deny symlink creation.
+            self.enterContext(patch.object(picker.os.path, "lexists", return_value=True))
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            picker.destination(self.root, target.name)
+
+    def test_direct_launcher_and_dependency_error(self):
+        main = runpy.run_path(str(Path(__file__).with_name("import_skyrim_parts.pyw")))["main"]
+        with patch.object(picker, "PartsPicker") as start:
+            self.assertEqual(main(), 0)
+            start.assert_called_once_with()
+            start.return_value.window.mainloop.assert_called_once()
+        with patch.dict(sys.modules, {"skyrim_parts_picker": None}), \
+                patch.object(sys, "platform", "linux"), patch.object(sys, "stderr") as stderr:
+            self.assertEqual(main(), 1)
+            message = stderr.write.call_args_list[0].args[0]
+            self.assertIn("Tcl/Tk", message)
+            self.assertIn("pip install", message)
+
     def test_local_name_only(self):
         for name in ("", "..", "a/b", "a\\b", "D:escape", "CON", "a ", "x" * 65):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, "letter"):
@@ -120,6 +163,10 @@ class MaleConversionTest(unittest.TestCase):
                 expected, _ = importer.convert(
                     role.encode(), shape=role, skeleton=b"rig", **settings["options"])
                 self.assertEqual((target / f"{role}.bmesh").read_bytes(), expected)
+        with patch.object(Path, "resolve", side_effect=AssertionError):
+            picker.recipe.replay(settings, root / "Lexical")
+            with self.assertRaises(FileExistsError):
+                picker.recipe.replay(settings, root / "Lexical")
         rig.write_bytes(b"changed")
         with self.assertRaisesRegex(ValueError, "changed"):
             picker.export(settings, root, "Invalid", False)

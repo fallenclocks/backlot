@@ -4,7 +4,7 @@
 
 ## Choose the sources
 
-Use Python 3.11+ with Tk and NumPy 2.x. Double-click [import_skyrim_body.pyw](import_skyrim_body.pyw) on Windows or run `python tools/blender/import_skyrim_body.pyw`. Select **Import body set…**. Use local files you have permission to convert. RAR and 7z require Windows' built-in tar.
+Use Python 3.11+ with Tk and NumPy 2.x. Double-click [import_skyrim_parts.pyw](import_skyrim_parts.pyw) on Windows or run `python tools/blender/import_skyrim_parts.pyw`. You can also select **Import body set…** in [import_skyrim_body.pyw](import_skyrim_body.pyw). Use local files you have permission to convert. RAR and 7z require Windows' built-in tar.
 
 1. Select **Female** or **Male**. Changing sex clears both source selections.
 2. Click **Choose body…** and open an archive or a loose third-person body NIF. When several complete sets appear, choose the folder and weight in the list. Weight 0 and weight 1 are separate builds. Save each under its own name.
@@ -19,7 +19,7 @@ Use Python 3.11+ with Tk and NumPy 2.x. Double-click [import_skyrim_body.pyw](im
 
 For loose files, choose e.g. `malebody_0.nif` beside `malehands_0.nif` and `malefeet_0.nif`. Female sets use the prefix `female`. For generic `body.nif`, `hands.nif`, `feet.nif` you must know the intended sex and build. The picker cannot infer those from generic names. A loose `skeleton.nif` is treated as male. Use a matching SSE rig.
 
-An archive with separate body variants and feet but no hands, such as TNG 4.2.7, cannot supply a complete set on its own. Choose a complete prebuilt folder from the same build. Avoid substituting a different endpoint or first-person mesh.
+An archive with separate body variants and feet but no hands, such as TNG 4.2.7, cannot supply a complete set on its own. Choose a complete prebuilt folder from the same build. Avoid substituting a different endpoint or first-person mesh. See [male parts](skyrim-male.md) for tested combinations and details of helper motion lost on export.
 
 ## Check and save
 

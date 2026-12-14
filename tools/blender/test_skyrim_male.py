@@ -52,6 +52,17 @@ class MaleImportTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "mixed influences|count mismatch"):
             match(a, source(part=True))
 
+    def test_nonrepresentative_split_cannot_match_competing_group(self):
+        for index in (0, 1):
+            with self.subTest(split=index):
+                a, b = source(), source(part=True)
+                (a, b)[index][-1][0][4, 0] += .00005
+                # Representatives are 0.25025 mm apart. One rounded copy
+                # also matches the next position at 0.24975 mm.
+                a[-1][0][1, 0] = b[-1][0][1, 0] = 1.025025
+                with self.assertRaisesRegex(ValueError, "ambiguous"):
+                    match(a, b)
+
     def test_interior_slit_requires_matching_skin_uv_and_winding(self):
         # Two opposing copies of a two-edge path, with a common apex behind it.
         points = np.array([[0., 0, 0], [1., 0, 0], [2., 0, 0], [1., .000011, 0], [1., 0, 1]])

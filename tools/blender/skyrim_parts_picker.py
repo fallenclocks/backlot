@@ -22,8 +22,18 @@ SKIP = re.compile(r"1st|first[\W_]*person|collision|3bca|virtualground|smp objec
 FILTER = [("NIF or archive", "*.nif *.zip *.rar *.7z")]
 
 
+def local_path(path):
+    # Reject UNC and device paths lexically before listing, stat or archive reads.
+    require(path.is_absolute() and not str(path).replace("/", "\\").startswith("\\\\"),
+            "Choose an absolute local path. Copy network files to a local folder first.")
+    if path.suffix.lower() == ".nif":
+        require(not SKIP.search(str(path)), "Choose third-person files outside first-person or collision folders.")
+    return path
+
+
 def discover(path, sex):
     """Group by exact parent and build, normalizing only known release role folders."""
+    local_path(path)
     loose = path.suffix.lower() == ".nif"
     names = ([p.name for p in path.parent.iterdir() if p.suffix.lower() == ".nif" and p.is_file()]
              if loose else members(path))
@@ -60,6 +70,7 @@ def discover(path, sex):
 
 
 def skeletons(path, sex):
+    local_path(path)
     names = [name for name in members(path, skeleton=True)
              if PureWindowsPath(name).name.lower() in RIGS[sex] and not SKIP.search(name)]
     require(names, f"No matching skeleton. Choose {RIGS[sex][0]} or {RIGS[sex][1]}.")
@@ -67,6 +78,9 @@ def skeletons(path, sex):
 
 
 def inspect_set(group):
+    for path, name in group.values():
+        local_path(path)
+        require(not SKIP.search(name), "Choose a third-person set.")
     sources, choices = {}, {}
     for role, (path, name) in group.items():
         data = read_member(path, name)
@@ -105,9 +119,9 @@ def destination(parent, name):
             and not name.endswith(" ") and not PureWindowsPath(name).is_reserved(),
             "Start with a letter or digit. Use up to 64 letters, digits, spaces, underscores "
             "or hyphens. Avoid device names and trailing spaces.")
-    require(parent.is_absolute() and not parent.drive.startswith("\\\\"), "Choose a local parent folder.")
+    local_path(parent)
     target = parent / name
-    require(not target.exists(), "Set already exists. Choose another name to keep both sets.")
+    require(not os.path.lexists(target), "Set already exists. Choose another name to keep both sets.")
     return target
 
 
@@ -122,11 +136,12 @@ def export(settings, parent, name, private):
 
 
 class PartsPicker:
-    def __init__(self, parent):
-        self.window = tk.Toplevel(parent)
+    def __init__(self, parent=None):
+        self.window = tk.Toplevel(parent) if parent is not None else tk.Tk()
         self.window.title("Backlot  /  Import a body set")
-        self.window.transient(parent)
-        self.window.grab_set()
+        if parent is not None:
+            self.window.transient(parent)
+            self.window.grab_set()
         panel = self.panel = ttk.Frame(self.window, padding=18)
         panel.pack(fill="both", expand=True)
         panel.columnconfigure(1, weight=1)
@@ -260,10 +275,20 @@ class PartsPicker:
 
         poll()
 
+    def accept_path(self, path, action):
+        if not path:
+            return
+        try:
+            selected = local_path(Path(path))
+        except ValueError as error:
+            self.invalidate()
+            self.show(str(error))
+            return
+        action(selected)
+
     def browse(self, action):
         path = filedialog.askopenfilename(parent=self.window, filetypes=FILTER)
-        if path:
-            action(Path(path))
+        self.accept_path(path, action)
 
     def load_set(self, path):
         self.clear_parts()
@@ -343,8 +368,7 @@ class PartsPicker:
 
     def choose_parent(self):
         path = filedialog.askdirectory(parent=self.window, mustexist=True)
-        if path:
-            self.parent.set(path)
+        self.accept_path(path, lambda selected: self.parent.set(str(selected)))
 
     def write(self):
         args = self.settings, Path(self.parent.get()), self.name.get(), self.private.get()

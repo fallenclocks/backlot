@@ -4,6 +4,8 @@
 
 ## Windows picker
 
+For a complete body, hands and feet, open [import_skyrim_parts.pyw](import_skyrim_parts.pyw) directly or choose **Import body set…** in the single-mesh window. Follow the [multipart walkthrough](skyrim-parts-picker.md) for archive selection, shared scale and checked exports. See [male parts](skyrim-male.md) for HIMBO and TNG compatibility.
+
 Double-click [import_skyrim_body.pyw](import_skyrim_body.pyw) with Python and Tk installed, or run `python tools/blender/import_skyrim_body.pyw` from the checkout.
 
 1. Choose a mesh NIF or a local ZIP, RAR or 7z archive. Use the dropdown to choose a body, hand or foot mesh and check the shape name. The archive stays on disk and selected NIF data is read into memory. RAR and 7z require Windows' built-in tar. If an archive name or layout is unsupported, select a loose NIF.
@@ -11,7 +13,7 @@ Double-click [import_skyrim_body.pyw](import_skyrim_body.pyw) with Python and Tk
 3. Click **Check import**. Enable helper merging or face removal only if the reported loss is acceptable. Check the exported pivot gap, surface adjustment, merged weights and unused vertices. Changing the selection or options invalidates the preview.
 4. Optionally click **Choose sliders** and select a local TRI, OSD or archive. Check the member and compare the displayed pair SHA-256 with any previously reviewed fingerprint. Confirm the exact mesh and position offsets in the source project. OSD lists shape-prefixed candidates, which can include UV or zap data. Choose a source slider and a distinct target channel for each **Add**. Only explicitly added mappings are exported.
 5. Click **Preview mappings** and select each mapped row. The chart shows signed X, Y and Z ranges in millimetres across the exported offsets at full strength. The centre line marks zero. Check the moved vertex count and peak displacement against the intended effect. Click **Use mappings**, then **Check import**. **Review mappings** reopens the selection. Changing the mesh or shape clears it. The picker compares the full output with the preview at check and save time. If a new skeleton or option changes the bytes, preview the mappings again. A changed slider file fails the pair check and requires a fresh selection.
-6. Click **Save mesh** and choose a new `.bmesh` file. Existing files are protected. Repeat for other parts. The picker handles one skinned shape at a time. Use the CLI below for scale overrides or to enforce a previously saved fingerprint on first inspection.
+6. Click **Save mesh** and choose a new `.bmesh` file. Existing files are protected. This single-mesh flow handles one skinned shape at a time. Use the CLI below for scale overrides or to enforce a previously saved fingerprint on first inspection.
 
 ## Save and replay local settings
 
@@ -74,7 +76,7 @@ The fingerprint binds the exact NIF bytes, shape name, source format and entire 
 
 ## Limits and verification
 
-The [NIF reader](skyrim_nif.py) accepts little-endian Gamebryo 20.2.0.7, user 12, stream 100, skinned BSTriShape with NiSkinInstance or BSDismemberSkinInstance, NiSkinData and triangle-list NiSkinPartition. Supported packed strides are 32, 40 and 44 bytes with the exact descriptors in the reader. Inputs are capped at 64 MiB each. See the [NIF schema](https://github.com/niftools/nifxml/blob/develop/nif.xml) and [BodySlide dataset format](https://github.com/ousnius/BodySlide-and-Outfit-Studio/blob/dev/src/components/DiffData.cpp).
+The [NIF reader](skyrim_nif.py) accepts little-endian Gamebryo 20.2.0.7, user 12, stream 100, skinned BSTriShape with NiSkinInstance or BSDismemberSkinInstance, NiSkinData and triangle-list NiSkinPartition. Supported packed strides are 32, 36, 40 and 44 bytes with the exact descriptors in the reader. The 36-byte color layout discards vertex colors and derives normals from geometry. Inputs are capped at 64 MiB each. See the [NIF schema](https://github.com/niftools/nifxml/blob/develop/nif.xml) and [BodySlide dataset format](https://github.com/ousnius/BodySlide-and-Outfit-Studio/blob/dev/src/components/DiffData.cpp).
 
 Unsupported features include classic Skyrim NiTriShape, inline or static geometry, strip partitions, other vertex layouts, joining shapes, weight endpoint interpolation, head TRI, UV morph export, preset or OSP evaluation, texture and shader conversion, and CBPC/SMP simulation. The tool neither reads HKX nor depends on the motion importer.
 
