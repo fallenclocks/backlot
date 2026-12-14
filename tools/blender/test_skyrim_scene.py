@@ -1,0 +1,124 @@
+"""Synthetic ZIP and decoder fixtures only."""
+
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import tomllib
+import unittest
+from unittest.mock import patch
+from zipfile import ZipFile
+
+import skyrim_scene as scene
+
+
+MEMBER = "SKSE/Plugins/OStim/BillyysHuman/scenes/Pair.json"
+PREFIX = "meshes/actors/character/Animations/BillyysHuman/Pair/Take_1_"
+
+
+class SceneTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.out = self.root / "output"
+        self.archive = self.root / "test.zip"
+        self.source = dict(name="Pair", actors=[dict(intendedSex=s, scale=1)
+                                                for s in ("female", "male")],
+                           speeds=[dict(animation="Missing"), dict(animation="Take_1")])
+        self.files = {PREFIX + f"{i}.hkx": bytes([i]) for i in range(2)}
+        self.calls = []
+        self.clock = dict(source_frames=31, source_duration=1.0, source_step=1/30,
+                          fps=30, frames=31, duration_ms=1000, meters_per_unit=.01)
+
+    def write(self):
+        with ZipFile(self.archive, "w") as z:
+            z.writestr(MEMBER, json.dumps(self.source))
+            for name, data in self.files.items():
+                z.writestr(name, data)
+
+    def decode(self, motion, rig, decoder, out, **kwargs):
+        self.calls.append((motion.read_bytes(), rig, kwargs))
+        out.mkdir()
+        (out / "motion.bclip").write_bytes(motion.read_bytes())
+        return dict(self.clock, clip_sha256=str(len(self.calls)))
+
+    def build(self, **options):
+        self.write()
+        with patch.object(scene, "import_files", side_effect=self.decode):
+            return scene.import_scene(self.archive, MEMBER, 1, "M", "F", "decoder", self.out,
+                                      **options)
+
+    def test_manifest_and_order(self):
+        self.files[PREFIX.replace("BillyysHuman", "Other") + "0.hkx"] = b"wrong"
+        result = self.build()
+        self.assertEqual([(b"\0", "F"), (b"\1", "M")], [a[:2] for a in self.calls])
+        self.assertNotIn("bake_affine", self.calls[0][2])
+        self.assertEqual(scene.list_scenes(self.archive, "take_1")[0]["speed"], 1)
+        pack = Path(result["pack"])
+        spec = tomllib.loads((pack / "manifest.toml").read_text())["scenes"][0]
+        self.assertEqual(spec["tags"], ["shared_origin"])
+        self.assertNotIn("trigger", spec)
+        node, = spec["nodes"]
+        self.assertFalse(node["looping"])
+        self.assertEqual(node["duration_sec"], 1.0)
+        self.assertEqual([c["role"] for c in node["clips"]], list(scene.ROLES))
+        self.assertEqual([p.name for p in pack.iterdir() if p.is_file()], ["manifest.toml"])
+        self.assertTrue(Path(result["report"]).is_file())
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            self.build()
+
+    def test_explicit_options(self):
+        self.build(adult=True, bake_affine=True)
+        manifest = (self.out / "pack/manifest.toml").read_text()
+        self.assertEqual(tomllib.loads(manifest)["scenes"][0]["tags"], ["shared_origin", "adult"])
+        self.assertTrue(all(call[2]["bake_affine"] for call in self.calls))
+        self.assertNotIn("garment", manifest)
+
+    def test_unsafe_or_duplicate_member(self):
+        for name in ("../file", "a//b", "C:/file", MEMBER.upper()):
+            self.files[name] = b"x"
+            with self.assertRaises(ValueError):
+                self.build()
+            del self.files[name]
+        self.assertFalse(self.calls)
+
+    def test_unexpected_actor_or_ambiguous_pair(self):
+        for name in (PREFIX + "2.hkx", PREFIX.replace("/Pair/", "/Other/") + "0.hkx"):
+            self.files[name] = b"x"
+            with self.assertRaises(ValueError):
+                self.build()
+            del self.files[name]
+        self.files.pop(PREFIX + "1.hkx")
+        with self.assertRaises(ValueError):
+            self.build()
+        self.assertFalse(self.calls)
+
+    def test_unsupported_placement(self):
+        for key, value in [("furniture", "chair"), ("offset", [1]), ("tags", ["prop"]),
+                           ("actors", self.source["actors"] * 2), ("speeds", [])]:
+            previous = self.source.copy()
+            self.source[key] = value
+            with self.assertRaises(ValueError):
+                self.build()
+            self.source = previous
+        self.source["actors"][0]["scale"] = 1.1
+        with self.assertRaises(ValueError):
+            self.build()
+        self.assertFalse(self.calls)
+
+    def test_mismatch_no_partial_output(self):
+        original = self.decode
+
+        def different(*args, **kwargs):
+            report = original(*args, **kwargs)
+            report["source_step"] += len(self.calls) * .001
+            return report
+
+        self.decode = different
+        with self.assertRaisesRegex(ValueError, "clocks"):
+            self.build()
+        self.assertFalse(self.out.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
