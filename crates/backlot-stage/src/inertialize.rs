@@ -430,6 +430,47 @@ impl ActorInertializer {
         new_pose: &[BonePoseOverride],
         half_life_sec: f32,
     ) {
+        let prev = Self::world_pose(live_world_bones, root, profile, new_pose);
+        self.capture_transition(&prev, new_pose, half_life_sec);
+    }
+
+    /// World samples use hanging-arm local frames. Undo the bridge's T-pose
+    /// basis change before comparing them to canonical shared-origin targets.
+    pub(crate) fn capture_shared_entry(
+        &mut self,
+        live: &[(u16, TransformPod)],
+        root: TransformPod,
+        skel: SkeletonMetrics,
+        target: &[BonePoseOverride],
+        half_life_sec: f32,
+    ) {
+        use backlot_bridge::bones::*;
+        let profile = RigProfile::biped_v1(skel);
+        let mut prev = Self::world_pose(live, root, &profile, target);
+        for (upper, lower, end, axis) in [
+            (SKEL_L_UPPER_ARM, SKEL_L_FOREARM, SKEL_L_HAND, Vec3::X),
+            (SKEL_R_UPPER_ARM, SKEL_R_FOREARM, SKEL_R_HAND, Vec3::NEG_X),
+            (SKEL_L_THIGH, SKEL_L_CALF, SKEL_L_FOOT, Vec3::NEG_Z),
+            (SKEL_R_THIGH, SKEL_R_CALF, SKEL_R_FOOT, Vec3::NEG_Z),
+        ] {
+            let basis = |id| profile.rest_local_bones.iter().find(|p| p.0 == id)
+                .map_or(Quat::IDENTITY, |p| Quat::from_rotation_arc(axis, p.1.position_vec3().normalize()));
+            let (a, b) = (basis(lower), basis(end));
+            for (id, parent, child) in [(upper, Quat::IDENTITY, a), (lower, a, b), (end, b, Quat::IDENTITY)] {
+                if let Some(q) = prev.iter_mut().find(|p| p.bone_id == id).and_then(|p| p.local_rotation.as_mut()) {
+                    *q = (parent.conjugate() * Quat::from_array(*q) * child).normalize().to_array();
+                }
+            }
+        }
+        self.capture_transition(&prev, target, half_life_sec);
+    }
+
+    fn world_pose(
+        live_world_bones: &[(u16, TransformPod)],
+        root: TransformPod,
+        profile: &RigProfile,
+        new_pose: &[BonePoseOverride],
+    ) -> Vec<BonePoseOverride> {
         let root_pos = sanitize_vec3(root.position_vec3());
         let root_rot = sanitize_quat(root.rotation_quat());
 
@@ -618,7 +659,7 @@ impl ActorInertializer {
             });
         }
 
-        self.capture_transition(&prev_overrides, new_pose, half_life_sec);
+        prev_overrides
     }
 
     /// Advance spring decay by `dt` seconds and apply residual offsets onto `target_pose`.
@@ -627,11 +668,30 @@ impl ActorInertializer {
         target_pose: &[BonePoseOverride],
         dt: f32,
     ) -> Vec<BonePoseOverride> {
+        self.apply_with_upper_body_half_life(target_pose, dt, None)
+    }
+
+    /// Let reaching limbs settle more gradually than planted legs during paired entry.
+    pub(crate) fn apply_with_upper_body_half_life(
+        &mut self,
+        target_pose: &[BonePoseOverride],
+        dt: f32,
+        upper_body: Option<f32>,
+    ) -> Vec<BonePoseOverride> {
+        use backlot_bridge::bones::*;
         let safe_dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
         let mut seen_bones = BTreeSet::new();
         let mut out = Vec::with_capacity(target_pose.len());
 
         for ov in target_pose {
+            let half_life = match ov.bone_id {
+                SKEL_L_FOREARM | SKEL_R_FOREARM
+                | SKEL_SPINE0 | SKEL_SPINE1 | SKEL_SPINE2 | SKEL_SPINE3 | SKEL_NECK_1 | SKEL_HEAD
+                | SKEL_L_CLAVICLE | SKEL_L_UPPER_ARM | SKEL_L_HAND
+                | SKEL_R_CLAVICLE | SKEL_R_UPPER_ARM | SKEL_R_HAND =>
+                    upper_body.unwrap_or(self.half_life_sec),
+                _ => self.half_life_sec,
+            };
             seen_bones.insert(ov.bone_id);
             let (target_pos_opt, target_rot_opt) = extract_override_opt(ov);
             let target_rot = target_rot_opt.unwrap_or(Quat::IDENTITY);
@@ -652,7 +712,7 @@ impl ActorInertializer {
                     state.dead_blend_active = true;
                     state.dead_blend_half_life_sec = dead_blend_safe_half_life(
                         jump_rad,
-                        self.half_life_sec,
+                        half_life,
                         self.max_angular_vel_rad_per_sec,
                     );
                     self.active = true;
@@ -661,9 +721,9 @@ impl ActorInertializer {
 
             let (out_pos_opt, out_rot) = if self.active {
                 let mut rot_half_life = if state.dead_blend_active {
-                    self.half_life_sec.max(state.dead_blend_half_life_sec)
+                    half_life.max(state.dead_blend_half_life_sec)
                 } else {
-                    self.half_life_sec
+                    half_life
                 };
                 // Synchronize SE(3) translation damping half-life with dead-blend rotation half-life
                 // so effector translation and rotation do not drift apart during velocity-guarded blends.
@@ -697,12 +757,12 @@ impl ActorInertializer {
                         state.dead_blend_active = true;
                         let safe_hl = dead_blend_safe_half_life(
                             step_rad,
-                            self.half_life_sec,
+                            half_life,
                             self.max_angular_vel_rad_per_sec,
                         );
                         state.dead_blend_half_life_sec =
                             state.dead_blend_half_life_sec.max(safe_hl);
-                        rot_half_life = self.half_life_sec.max(state.dead_blend_half_life_sec);
+                        rot_half_life = half_life.max(state.dead_blend_half_life_sec);
                         new_rot_vel = Vec3::ZERO;
                     }
                 }

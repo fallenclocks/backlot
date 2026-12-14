@@ -948,6 +948,32 @@ impl PairReference {
     }
 }
 
+/// Resolve both clips once for shared playback. The partner sampler only reads
+/// the seven torso/head tracks and uses the same clock as the current actor.
+fn shared_samples<'a>(
+    node: &NodeSpec,
+    lib: &'a BclipLibrary,
+    pack: Option<&str>,
+    roles: &BTreeMap<String, EntityHandle>,
+    world: &WorldSnapshot,
+    profiles: Option<&BTreeMap<EntityHandle, Arc<ResolvedBodyProfile>>>,
+) -> Option<[crate::shared_fit::Actor<'a>; 2]> {
+    let [first, second] = node.clips.as_slice() else { return None };
+    let resolve = |spec: &ClipSpec| {
+        if spec.bone_mask != crate::manifest::SHARED_ORIGIN_MASK {
+            return None;
+        }
+        let handle = roles.get(&spec.role)?;
+        let clip = lib.get_for_pack(pack, spec.bclip_path.as_deref()?)?;
+        let metrics = profiles.and_then(|p| p.get(handle)).map(|p| p.effective_metrics)
+            .or_else(|| world.actors.iter().find(|a| a.handle == *handle).map(|a| a.skeleton))?;
+        Some(crate::shared_fit::Actor {
+            clip, metrics, origin: PairReference::read(clip)?.xy,
+        })
+    };
+    Some([resolve(first)?, resolve(second)?])
+}
+
 /// The two known ground poses before taking a common frame. Never synthesize an
 /// exit on terrain outside the approach, even if the original path becomes blocked.
 #[derive(Debug, Clone, Copy)]
@@ -6900,11 +6926,17 @@ impl SceneRunner {
             .as_ref()
             .map_or(0.0f32, |cf| cf.duration_sec);
 
+        let pair = shared_samples(node, clips, pack_id, roles, world, Some(actor_profiles));
         let mut emit_clip = |clip: &ClipSpec| {
             let Some(bclip_path) = &clip.bclip_path else {
                 return;
             };
-            let Some(bclip) = clips.get_for_pack(pack_id, bclip_path) else {
+            let pair = pair.map(|[a, b]| if clip.role == node.clips[0].role { [a, b] } else { [b, a] });
+            let bclip = if let Some([own, _]) = pair {
+                own.clip
+            } else if let Some(clip) = clips.get_for_pack(pack_id, bclip_path) {
+                clip.as_ref()
+            } else {
                 return;
             };
             let Some(&actor) = roles.get(&clip.role) else {
@@ -6937,8 +6969,13 @@ impl SceneRunner {
                 joaat(&clip.anim_clip) as u64
             };
             let target_actor = world.actors.iter().find(|a| a.handle == actor);
+            let mut entry_guard = None;
             if clip.bone_mask == crate::manifest::SHARED_ORIGIN_MASK {
                 let Some(reference) = PairReference::read(bclip) else { return };
+                if let Some([own, other]) = pair {
+                    entry_guard = crate::shared_fit::fit(&mut sampled.bone_poses, own, other, sample_time, clip_looping)
+                        .map(|guard| (guard, reference.heading));
+                }
                 reference.localize(&mut sampled.bone_poses);
             } else if let Some(src_mm) = bclip.header.source_pelvis_height_mm() {
                 if let Some(target_actor) = target_actor {
@@ -7001,8 +7038,17 @@ impl SceneRunner {
                 || mask_spec.is_some_and(|m| m.mode == BoneMaskMode::Additive);
             let layer_key = bclip_layer_key(bone_mask, additive);
             let inertializer = inertializers.entry((actor, layer_key)).or_default();
-            let inertialized_overrides =
-                inertializer.apply_and_advance(&filtered_overrides, delta_sec);
+            let mut inertialized_overrides = if pair.is_some() && node.inertialize_half_life_sec.is_none() {
+                inertializer.apply_with_upper_body_half_life(&filtered_overrides, delta_sec, Some(0.36))
+            } else {
+                inertializer.apply_and_advance(&filtered_overrides, delta_sec)
+            };
+
+            if inertializer.is_active() {
+                if let Some((guard, heading)) = entry_guard {
+                    guard.constrain(&mut inertialized_overrides, heading);
+                }
+            }
 
             // Hold full weight at the end of a non-looping node that transitions into a successor
             // stage so the pose never dips toward the game's base pose before the edge fires.
@@ -13125,11 +13171,17 @@ impl SceneRunner {
             .map(String::as_str);
         const VEL_SAMPLE_DT: f32 = 1.0 / 60.0;
 
+        let pair = shared_samples(next_node, clip_lib, pack_id, &scene.role_bindings, world, None);
         for clip in Self::resolve_effective_clips(next_node, next_ov) {
             let Some(bclip_path) = &clip.bclip_path else {
                 continue;
             };
-            let Some(bclip) = clip_lib.get_for_pack(pack_id, bclip_path) else {
+            let pair = pair.map(|[a, b]| if clip.role == next_node.clips[0].role { [a, b] } else { [b, a] });
+            let bclip = if let Some([own, _]) = pair {
+                own.clip
+            } else if let Some(clip) = clip_lib.get_for_pack(pack_id, bclip_path) {
+                clip.as_ref()
+            } else {
                 continue;
             };
             let Some(&actor) = scene.role_bindings.get(&clip.role) else {
@@ -13143,6 +13195,11 @@ impl SceneRunner {
             // Capture in exactly the same root-local space as ongoing playback.
             if clip.bone_mask == crate::manifest::SHARED_ORIGIN_MASK {
                 let Some(reference) = PairReference::read(bclip) else { continue };
+                if let Some([own, other]) = pair {
+                    crate::shared_fit::fit(&mut sampled.bone_poses, own, other, t0, clip_looping);
+                    crate::shared_fit::fit(&mut sampled_next.bone_poses, own, other,
+                        t0 + VEL_SAMPLE_DT * clip.rate, clip_looping);
+                }
                 reference.localize(&mut sampled.bone_poses);
                 reference.localize(&mut sampled_next.bone_poses);
             }
@@ -13185,17 +13242,20 @@ impl SceneRunner {
                     .iter()
                     .find(|a| a.handle == actor && !world.bones_for(a).is_empty())
                 {
-                    scene
-                        .inertializers
-                        .entry((actor, layer_key))
-                        .or_default()
-                        .capture_from_world_bones(
-                            world.bones_for(actor_snap),
-                            actor_snap.root,
-                            actor_snap.skeleton,
-                            &new_pose,
-                            half_life_sec,
-                        );
+                    let inertializer = scene.inertializers.entry((actor, layer_key)).or_default();
+                    let capture = if pair.is_some() {
+                        ActorInertializer::capture_shared_entry
+                    } else {
+                        ActorInertializer::capture_from_world_bones
+                    };
+                    capture(
+                        inertializer,
+                        world.bones_for(actor_snap),
+                        actor_snap.root,
+                        actor_snap.skeleton,
+                        &new_pose,
+                        half_life_sec,
+                    );
                 }
             }
         }
@@ -13846,7 +13906,7 @@ impl SceneRunner {
             }
         }
         // Full-body pair takes often start far from a standing rest posture.
-        let default_half_life = if spec.shared_origin() { 0.22 } else { 0.15 };
+        let default_half_life = if spec.shared_origin() { 0.19 } else { 0.15 };
         let half_life = entry_node.inertialize_half_life_sec.unwrap_or(default_half_life);
         Self::capture_node_transition_inertialization(
             scene, entry_node, entry_ov, half_life, clips, world,
