@@ -1,0 +1,60 @@
+---
+title: "Skyrim preview in Story Mode"
+description: "Fit the player and a nearby NPC, preview a paired motion and restore both actors in RDR2 Story Mode."
+---
+
+Try the built-in fits immediately or prepare your own files before launching RDR2. Body sets and motion packs work independently.
+
+- **offline-only** — The pickers convert local assets. Imported geometry stays offline.
+- **wired-but-unverified** — F4 can request native fits and paired playback. This workflow needs in-game testing. Other live features are unchanged.
+
+Use [Backlot in Story Mode](/start/player-guide/) with two adult actors. For conversion, use Windows Python 3.11+ with Tk, NumPy 2.x for both pickers and SciPy for motion. Windows tar handles RAR and 7z. Use trusted files you have permission to convert. Keep sources, settings and exports private.
+
+## Prepare an optional body set
+
+Double-click `tools/blender/import_skyrim_parts.pyw`. Each set needs a body, hands and feet from the same build and weight.
+
+1. Pick **Female** or **Male**, then **Choose body…**. Open the archive and confirm the three shapes in order.
+
+   | Archive | Set | Body, hands and feet |
+   | --- | --- | --- |
+   | UBE SE 2.0 RAR | Female, UBE SE 2.0 Release | `BaseShape`, `Hands`, `Feet` |
+   | HIMBO V5 Core 7z | Male, character assets, weight 0 or 1 | `HIMBO - Body HP`, `HIMBO - Hands`, `HIMBO - Feet` |
+
+2. Use **Choose skeleton…** with a trusted BodySlide and Outfit Studio archive. Select `skeleton_female_sse.nif` for UBE or `skeleton_male_sse.nif` for HIMBO.
+3. Keep **Fit hands to rig** enabled and click **Check set**. Review wrist and ankle gaps. UBE Release may require **Merge helper weights** and **Remove zero-area faces**. These discard independent helper motion and degenerate triangles.
+4. Keep the parent folder at `%LOCALAPPDATA%\Backlot\user\bodies`. Enter a fresh name and click **Save new set**. Repeat for each build, saving `UBE-Release`, `HIMBO0` and `HIMBO1` separately. Each folder should contain `body.bmesh`, `hands.bmesh` and `feet.bmesh`.
+
+TNG 4.2.7 lacks matching hands. Separate attachments can require unsupported joints. Leave them out of this preview.
+
+## Prepare a paired motion
+
+1. Double-click `tools/blender/import_skyrim_scene.pyw`. Open a local Billyy OStim ZIP and search for `BillyySheadpats1_1`. Choose one speed, starting at 0.
+2. Select XP32 Extended 7z for the HDT rigs or supply both loose male and female skeleton HKX files. Choose a trusted local PyNifly reader folder containing `anim_skyrim.py` and its dependencies. Export runs that code with your permissions.
+3. Choose a private output folder outside `Backlot/packs`. For Billyy scale tracks, enable **Bake affine centers**. This approximates joint centers and can lose scale or shear. For mature material only, check **Classify this take as mature** after selecting the take.
+4. Click **Export offline**. Review `report.json` beside `pack/`. Look for `tpose_reference` set to `true` under both `roles.initiator` and `roles.target`. Successful conversion alone cannot guarantee hand contact or alignment.
+5. Click **Copy exported pack** and select the existing game folder `Backlot/packs`. Confirm the new scene folder contains a manifest and two clips. Leave the report outside the game.
+
+## Fit the player and NPC
+
+1. Start Story Mode and find a flat, clear area with an idle adult NPC within 8 m. Open **F4 → Bodies**.
+2. Cycle **Next fit** to **Broad**, **Lean**, **Athletic** or a saved set. Choose **Apply to player**. **Sent** means the request went out. Look for **Active**.
+3. Cycle **Next NPC** and check the displayed number and distance. Choose **Next fit** again for a different build, then **Apply to NPC**.
+
+At startup Backlot reads `body.bmesh` for three session-only adjustments to the native chest, upper arms and thighs, each limited to ±6%. The original meshes and textures stay in place.
+
+## Cast, swap and play
+
+1. Choose **Use selected pair** in **Bodies** to open **Preview**. Cycle **Scene** to your installed take. Check **Initiator** (source actor 0) and **Target** (source actor 1).
+2. Use **Swap roles** to exchange parts while keeping your selected pair. Cycling **Initiator** or **Target** individually clears that explicit selection. Use **Bodies → Use selected pair** again to recover it.
+3. Choose **Play**. Both actors share an open-ground placement and a synchronized timeline. Check where their hands and feet land.
+4. Let the scene end or choose **Cancel**. Both actors keep their fits either way. In **Bodies**, use **Restore player** and **Restore NPC** to clear them.
+
+Clothes stay on. The outerwear check requires an explicitly selected pair, a mature scene rating and the exact scene tag `adult`. Even with all three, exact outfit restoration is unavailable, so Backlot skips clothing changes.
+
+## If something goes wrong
+
+- **Missing fit** — Check for one folder level between `bodies` and `body.bmesh`. Use a simple name such as `HIMBO0`, restart the game and try **Next fit** again.
+- **No scene** — Check for an extra nested `pack/` directory. Restart after installing. Preview needs a two-actor open-ground scene.
+- **Missing - reselect** or **An actor is busy** — Cancel any preview, move closer on level ground, wait for the NPC to finish their activity and select the pair again.
+- **Hands miss** — Check role order, both rigs and the scale bake. Record any remaining gap with the take, speed and fits you used.

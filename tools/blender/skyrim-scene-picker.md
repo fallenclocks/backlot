@@ -1,6 +1,6 @@
 # Offline Skyrim scene picker
 
-Use Python 3.11+ for Windows with Tk. Double-click `import_skyrim_scene.pyw` or run
+Use Python 3.11+ for Windows with Tk, NumPy and SciPy. Double-click `import_skyrim_scene.pyw` or run
 `py -3 tools/blender/import_skyrim_scene.pyw` from the repository. No Blender or game session is needed.
 
 1. Choose a local Billyy or K4 OStim ZIP. Search by name, take or metadata path. Only supported two-actor candidates appear. Decoding may still reject a take.
