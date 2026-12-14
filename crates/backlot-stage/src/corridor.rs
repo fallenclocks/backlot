@@ -2139,7 +2139,7 @@ pub fn solve_corridor_contact_tapered(
     solve_tapered(input, opts, taper, funnel, hyst, true)
 }
 
-/// The measured pass only needs contact and rim radius. An SDF samples
+/// The measured pass needs contact, rim radius and approach weight. An SDF samples
 /// the kinematic centerline for strain, so retain the target in that case.
 pub(crate) fn observe_corridor_contact_tapered(
     input: &CorridorSolveInput,
@@ -2147,9 +2147,9 @@ pub(crate) fn observe_corridor_contact_tapered(
     taper: Option<&TaperedProbeSpec<'_>>,
     funnel: Option<&CorridorFunnelConfig>,
     hyst: Option<&mut CorridorHysteresisState>,
-) -> (CorridorContactTelemetry, f32) {
+) -> (CorridorContactTelemetry, f32, f32) {
     let out = solve_tapered(input, opts, taper, funnel, hyst, opts.corridor_sdf.is_some());
-    (out.base.base.telemetry, out.rim_radius_at_entry_m)
+    (out.base.base.telemetry, out.rim_radius_at_entry_m, out.base.approach_weight)
 }
 
 fn solve_tapered(
@@ -3189,9 +3189,10 @@ mod tests {
         for y in [-0.01, 0.02, 0.08, 0.12, -0.02] {
             input.probe_tip_world.y = y;
             let expected = solve_corridor_contact_tapered(&input, &opts, Some(&taper), None, Some(&mut full));
-            let (tel, rim) = observe_corridor_contact_tapered(&input, &opts, Some(&taper), None, Some(&mut observed));
+            let (tel, rim, approach) = observe_corridor_contact_tapered(&input, &opts, Some(&taper), None, Some(&mut observed));
             assert_eq!(tel, expected.base.base.telemetry);
             assert_eq!(rim, expected.rim_radius_at_entry_m);
+            assert_eq!(approach, expected.base.approach_weight);
             input.prev_depth_m = Some(tel.depth_m);
         }
     }

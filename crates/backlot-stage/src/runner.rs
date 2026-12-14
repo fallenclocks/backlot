@@ -8619,9 +8619,18 @@ impl SceneRunner {
                 safe_dt,
             );
             let mut active_region_mask = 0u32;
-            for &(a_h, b_h, region, _) in corridor_owners.values() {
-                if a_h == actor || b_h == actor {
-                    active_region_mask |= deform_region_mask_for_corridor_region(region);
+            let mut corridor_speed_boost = 0.0_f32;
+            for (key, tel) in corridor_telemetry {
+                // A measured miss or vetoed exit can have substantial velocity,
+                // but it supplies neither a touched region nor friction heat.
+                if !tel.entry_contact && !tel.is_sliding {
+                    continue;
+                }
+                if let Some(&(a_h, b_h, region, _)) = corridor_owners.get(key) {
+                    if a_h == actor || b_h == actor {
+                        active_region_mask |= deform_region_mask_for_corridor_region(region);
+                        corridor_speed_boost = corridor_speed_boost.max(tel.axial_velocity_mps.abs());
+                    }
                 }
             }
             if let Some(parts) = per_actor_part_contacts.get(&actor) {
@@ -8629,15 +8638,6 @@ impl SceneRunner {
                     active_region_mask |= deform_region_mask_for_part(part_name);
                 }
             }
-            let corridor_speed_boost: f32 = corridor_telemetry
-                .iter()
-                .filter_map(|(k, tel)| {
-                    corridor_owners
-                        .get(k)
-                        .filter(|&&(a_h, b_h, _, _)| a_h == actor || b_h == actor)
-                        .map(|_| tel.axial_velocity_mps.abs())
-                })
-                .fold(0.0, f32::max);
             let contact_friction_power = (own_speed_mps + corridor_speed_boost)
                 .clamp(0.0, 2.0)
                 * if active_region_mask != 0 { 1.0 } else { 0.25 };
@@ -12018,6 +12018,7 @@ impl SceneRunner {
                 max_safe_dilation_m: max_safe_dilation_override,
             });
             let mut has_observation = true;
+            let mut measured_weight = 0.0;
             let mut taper_out = solve_corridor_contact_tapered(
                 &solve_input,
                 &ext_opts,
@@ -12072,17 +12073,20 @@ impl SceneRunner {
                     probe_axis_world: live_axis,
                     ..ext_opts.clone()
                 };
-                let (observed, rim) = crate::corridor::observe_corridor_contact_tapered(
+                let (observed, rim, approach) = crate::corridor::observe_corridor_contact_tapered(
                     &actual_input,
                     &actual_opts,
                     taper_spec.as_ref(),
                     funnel_cfg.as_ref(),
                     Some(&mut history.observed),
                 );
-                // A measured miss must also veto a positive authored pose.
+                measured_weight = approach;
+                let approaching_entry = observed.depth_m < 0.0
+                    && observed.axial_velocity_mps >= 0.0
+                    && observed.capture_state == crate::corridor::CorridorCaptureState::Approaching;
                 taper_out.base.base.telemetry = observed;
                 taper_out.rim_radius_at_entry_m = rim;
-                if withdrawing {
+                if withdrawing && !approaching_entry {
                     veto_corridor_contact(
                         &mut taper_out.base.base.telemetry,
                         crate::corridor::CorridorCaptureState::Disengaged,
@@ -12109,12 +12113,23 @@ impl SceneRunner {
                 history.observed.reset();
             }
             let mut ext_out = taper_out.base;
-            // Some deformation consumers infer pressure from depth alone. Keep
-            // the residual for diagnostics and exits, but let tissue relax.
-            let release = corridor_garment_blocked
-                || (withdrawing && has_observation && ext_out.base.telemetry.depth_m >= 0.0);
-            let residual = release.then(|| std::mem::take(&mut ext_out.base.telemetry));
-            let reaction_weight = if release { 0.0 } else { ext_out.approach_weight };
+            // Preserve the authored guide for IK. Reactions use only the live
+            // sample. A probe near the rim can prompt anticipatory opening,
+            // but a radial miss must not supply wall depth or contact pressure.
+            let guide_weight = ext_out.approach_weight;
+            let tel = &mut ext_out.base.telemetry;
+            let release = !tel.entry_contact;
+            let anticipating = tel.capture_state == crate::corridor::CorridorCaptureState::Approaching
+                && tel.axial_velocity_mps >= 0.0;
+            let residual = release.then(|| std::mem::take(tel));
+            if let Some(sample) = residual.as_ref().filter(|_| anticipating) {
+                tel.anticipated_radial_strain = sample.anticipated_radial_strain;
+                tel.effective_probe_radius_m = sample.effective_probe_radius_m;
+            }
+            let reaction_weight = if release { 0.0 } else { measured_weight };
+            let opening_weight = if anticipating { measured_weight } else { reaction_weight };
+            ext_out.approach_weight = opening_weight;
+            ext_out.base.clamped_depth_m = tel.depth_m.max(0.0);
             let eff_rim_radius_m = if taper_out.rim_radius_at_entry_m.is_finite()
                 && taper_out.rim_radius_at_entry_m > 1e-5
             {
@@ -12173,7 +12188,7 @@ impl SceneRunner {
                         available_bone_ids,
                         corridor_world,
                         telemetry: &ext_out.base.telemetry,
-                        approach_weight: reaction_weight,
+                        approach_weight: opening_weight,
                         probe_radius_m: eff_rim_radius_m,
                         dt: world.delta_sec,
                     },
@@ -12222,7 +12237,7 @@ impl SceneRunner {
             }
 
             if let Some(actor_slot) = active_deform_buffer.register_actor(dst_h, tier1_mask) {
-                if !release {
+                if !release || anticipating {
                     emit_corridor_deform_fields(
                         active_deform_buffer,
                         corridor_world,
@@ -12253,7 +12268,7 @@ impl SceneRunner {
             // with strict unity-scale invariant (`local_scale: None`).
             if let Some(so) = soft_out {
                 if !so.bone_overrides.is_empty()
-                    && (reaction_weight > 1e-3 || so.effective_opening > 1e-3)
+                    && (opening_weight > 1e-3 || so.effective_opening > 1e-3)
                 {
                     let (clip_key, mask_key) =
                         if so.resolved_preset == SoftTissueRegionPreset::Oral {
@@ -12440,7 +12455,7 @@ impl SceneRunner {
             let eff_guide_w = if corridor_garment_blocked {
                 0.0
             } else {
-                ext_out.approach_weight.max(contact_capture_w)
+                guide_weight.max(contact_capture_w)
             };
             let raw_eff_w = (clip_w * eff_guide_w * align_gate).clamp(0.0, 1.0);
             let eff_w = if blend_in > 1e-4 && world.delta_sec.is_finite() && world.delta_sec > 1e-6
@@ -19332,6 +19347,16 @@ looping = true
             let sample = runner.corridor_telemetry(sid, "mouth_entry");
             let pair = runner.corridor_telemetry_for_pair(sid, h_init, h_recv, "mouth_entry");
             assert_eq!(sample, pair);
+            if (20..=24).contains(&tick) {
+                // Same authored +35 mm target throughout. Only the recovered
+                // live sample should drive a traveling bulge at that station.
+                let wall = runner.active_deform_buffer().primitives_for_actor(h_recv);
+                let at_target = wall.iter().any(|p| {
+                    p.primitive_kind() == crate::deform_field::DeformPrimitiveKind::CorridorBulge
+                        && (p.center_world[1] - mouth_center.y - raw_depth_m).abs() < 0.001
+                });
+                assert_eq!(at_target, tick == 23, "tick {tick}: {wall:?}");
+            }
             if tick == 21 {
                 let observed = sample.as_ref().unwrap();
                 assert!((observed.depth_m + 0.04).abs() < 1e-5);
@@ -19438,6 +19463,9 @@ looping = true
         assert!(!step_raw(22, 0.035, Vec3::ZERO, &mut live_tip).1);
         live_tip = mouth_center + 0.035 * Vec3::Y;
         assert!(step_raw(23, 0.035, Vec3::ZERO, &mut live_tip).1);
+        // Positive axial depth alone must not drive the wall on a radial miss.
+        live_tip = mouth_center + Vec3::new(0.20, 0.035, 0.0);
+        assert!(!step_raw(24, 0.035, Vec3::ZERO, &mut live_tip).1);
     }
 
     #[test]
