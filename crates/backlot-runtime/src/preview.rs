@@ -312,6 +312,9 @@ impl<B: GameBridge> RuntimeHost<B> {
             return Err("Wait for both full-body poses and reselect the pair");
         }
         let actors = [a.handle, b.handle];
+        let prepared = shared_origin.then(|| backlot_stage::runner::SharedPreview::prepare(
+            &snap, hash, &self.bclip_library, &self.main_snapshot, actors,
+        )).transpose()?;
         let mut leases = [0; 2];
         for (i, actor) in actors.into_iter().enumerate() {
             let Some(id) = self.leases.acquire(
@@ -331,12 +334,14 @@ impl<B: GameBridge> RuntimeHost<B> {
             leases[i] = id;
         }
         let bindings = ROLES.map(String::from).into_iter().zip(actors).collect();
-        let started = self.runner.start_preview(
-            &mut self.manifests,
-            hash,
-            bindings,
-            &mut self.pending_init_cmds,
-        );
+        let started = match prepared {
+            Some(pair) => self.runner.start_shared_preview(
+                &mut self.manifests, pair, bindings, &mut self.pending_init_cmds,
+            ),
+            None => self.runner.start_preview(
+                &mut self.manifests, hash, bindings, &mut self.pending_init_cmds,
+            ),
+        };
         let Some(id) = started.and_then(|sid| self.dispatch_scene_start(sid, hash)) else {
             for held in leases {
                 self.leases.release(held, &mut self.pending_init_cmds);

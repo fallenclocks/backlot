@@ -1050,11 +1050,11 @@ impl SharedPlayback {
         }
         let expected = self.previous + step;
         let wrapped = looping && expected >= duration;
-        let next = if wrapped { expected % duration } else { expected };
+        let next = if wrapped { expected % duration } else { expected.min(duration) };
         if !fresh_pair || (now - next).abs() > 1e-5 {
             self.first_gap.get_or_insert(tick);
         }
-        self.completed |= wrapped;
+        self.completed |= wrapped || (!looping && now == duration && fresh_pair);
         self.previous = now;
     }
 }
@@ -1415,11 +1415,6 @@ fn audit_single_pair(
             entered_playing = true;
         }
         if phase.is_none() && (entered_playing || scene.shared_origin()) {
-            // The runner removes a terminal scene on the tick crossing its duration.
-            if let Some(take) = shared_take {
-                shared_playback.completed |= !take.looping && shared_playback.previous > 0.0
-                    && shared_playback.previous + shared_step >= take.duration_sec;
-            }
             break;
         }
 
@@ -2002,6 +1997,9 @@ fn audit_single_pair(
         issues.push(format!("shared_origin missing fresh paired poses or clock gap at tick {tick}"));
     }
     if scene.shared_origin() && !shared_playback.completed {
+        if let Some(reason) = clips.and_then(|lib| crate::runner::check_shared_clips(lib, pack_id, scene).err()) {
+            issues.push(reason.to_owned());
+        }
         issues.push("shared_origin pair did not play both motion tracks through the take".to_string());
     }
     if max_unexpected_pen_mm > b.max_unexpected_penetration_mm {
@@ -2585,6 +2583,18 @@ mod tests {
             coverage.observe(3, clock, 0.4, 0.1, false, fresh);
             coverage.observe(4, Some(0.3), 0.4, 0.1, false, true);
             assert_eq!(coverage.first_gap, Some(3));
+        }
+    }
+
+    #[test]
+    fn shared_origin_completion_requires_both_layers_on_the_clamped_endpoint() {
+        for fresh in [false, true] {
+            let mut coverage = SharedPlayback::default();
+            coverage.observe(1, Some(0.06), 0.10, 0.06, false, true);
+            assert!(!coverage.completed);
+            coverage.observe(2, Some(0.10), 0.10, 0.06, false, fresh);
+            assert_eq!(coverage.completed, fresh);
+            assert_eq!(coverage.first_gap, (!fresh).then_some(2));
         }
     }
 
