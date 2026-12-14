@@ -30,3 +30,9 @@ python tools/dev/inspect_capture.py target\dev-fast\backlot-cli.exe report.json 
 ```
 
 This read-only tool runs the existing strict tonic-care v2 evaluator. It shows the worst measured tip error, the selected tick, tick gaps and same-tick solver radial offset. Those two distances use different reference geometry. Earlier recordings only have a combined wrist clamp flag. Missing split angles remain unknown. An incomplete window stays rejected even when the supplied fixed boxes are clear. Only a successful exit with `ok: true` passes strict replay.
+
+## Separate grip drift from target error
+
+Run `python tools/dev/inspect_capture.py <cli> <report.json> --tick <n>` to inspect a stored v2 attempt. The measured grip is the observed hand socket transformed into the prop's local frame. The first valid sample establishes the reference. Following samples report `socket_drift_mm` and `socket_reference_tick`. Missing or invalid inputs and discontinuities break the segment. The reference sample has no drift measurement. A rigidly moving hand and prop can have zero drift while the tip misses its target.
+
+`solver_radial_mm` is a corridor estimate. It can come from authored or hybrid geometry. `arm_solver_residual_mm` measures the distance from the winning IK solution to its own goal when those two points were captured. Older reports lack this information. Neither distance measures how closely the game applied a particular arm command. That comparison requires matching the same contact, tick and actor to an observed endpoint. The original strict evaluator still determines the verdict.
