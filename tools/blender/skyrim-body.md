@@ -46,3 +46,44 @@ Run the generated binary fixtures and existing contract tests from the repositor
 python -B tools/blender/test_import_skyrim_body.py
 python -B tools/blender/test_backlot_body_kit.py
 ```
+
+## Check both hands in motion
+
+Use loose hand and skeleton NIFs with the [offline replay](skyrim_hand_motion.py).
+It fits the hands with helper collapse enabled, then reads the exported
+`.bmesh` back for linear blend skinning. Supply a new output folder per pair.
+Use `--shape Hands` for an ambiguous mesh if that is the exact shape name.
+Keep the entire output private because it includes derived geometry.
+
+```powershell
+python -B tools/blender/test_skyrim_hand_motion.py
+foreach ($hand in "cbbe0","cbbe1","ube") {
+    foreach ($rig in "xp32","ygNord","sse") {
+        python -B tools/blender/skyrim_hand_motion.py ".cache/body/$hand.nif" ".cache/body/$rig.nif" --out ".cache/body/replay/$hand-$rig"
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    }
+}
+```
+
+Here the hand files are the two CBBE 3BA third-person weight endpoints
+and UBE Release Hands. The rigs are XP32 female, ygNord female and
+BodySlide SSE female. Both hands need all fifteen weighted finger joints.
+The script drives one side at a time from fitted rest to open palm, fist
+and pinch in ten equal steps, including both endpoints. The wrist stays
+fixed. The pinch aims the curled thumb at an estimated index tip. The
+reported tip gap uses one extrapolated distal segment per digit. It cannot
+establish skin contact or exclude intersections.
+
+Inspect `report.json` for input hashes, fitting options and per-frame counts.
+Each face has a moving reference obtained by applying its three corners'
+mean skinning matrix to both rest edges. The projected area ratio is one
+under rigid motion. Negative values flag local reversals and zero indicates
+no projected area. A missing reference stops the run. Counts are diagnostic,
+so a completed run can still report reversals. No motion repair is applied.
+
+Each sweep saves its worst frame alongside `hands.bmesh`, for example
+`L-fist.npz`. Rank by most reversed faces, most zero projections, then
+lowest ratio, retaining the first frame on ties. Load with `numpy.load`
+to inspect `step`, the complete `posed` vertex array in meters, and the
+triangle array `faces`. Both `reversed_ids` and `zero_ids` index that array
+from zero. The opposite hand remains at rest.
