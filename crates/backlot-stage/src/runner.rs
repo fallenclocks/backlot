@@ -11445,8 +11445,9 @@ impl SceneRunner {
             // displacement to a tip already in range can drive it through
             // the end of the corridor, falsely rejecting legitimate entry.
             let remaining_reach_m = (target_entry_depth - pre_raw_local_y).max(0.0);
+            let taper = smootherstep01((remaining_reach_m / target_entry_depth).clamp(0.0, 1.0));
             let effective_setback_m =
-                (geom_setback_m * setback_rise * capture_hemi_w * radial_capture_w * reach_gate)
+                (geom_setback_m * setback_rise * capture_hemi_w * radial_capture_w * reach_gate * taper)
                     .min(remaining_reach_m);
             let pre_eff_local_y = pre_raw_local_y + effective_setback_m;
             let pre_entry_r = (corridor.entry_radius_m * corridor_parent_scale).max(1e-4);
