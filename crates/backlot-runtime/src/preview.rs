@@ -35,7 +35,16 @@ impl From<&ActorSnapshot> for Member {
 struct Playing {
     id: SceneInstanceId,
     leases: [u64; 2],
+    pinned: Option<[bodies::Target; 2]>,
     original_clock: Option<(bool, f32)>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Pair {
+    #[default]
+    Automatic,
+    Reselect,
+    Selected([bodies::Target; 2]),
 }
 
 #[derive(Debug, Default)]
@@ -43,6 +52,21 @@ pub(super) struct Preview {
     scene: Option<(InternedId, u64)>,
     cast: [Option<Member>; 2],
     playing: Option<Playing>,
+    // Explicit Bodies selection remains pinned across scene cycling and role swaps.
+    body_pair: Pair,
+    cleanup: DeferredRelease,
+}
+
+#[derive(Debug)]
+struct DeferredRelease {
+    pair: Option<[bodies::Target; 2]>,
+    commands: Vec<SceneCommand>,
+}
+
+impl Default for DeferredRelease {
+    fn default() -> Self {
+        Self { pair: None, commands: Vec::with_capacity(128) }
+    }
 }
 
 // Support only contracts we can validate from a snapshot. Never bypass a
@@ -163,17 +187,69 @@ impl<B: GameBridge> RuntimeHost<B> {
             });
         if let Some((&id, scene)) = choice {
             self.preview.scene = Some((id, snap.generation));
-            self.preview.cast = [None; 2];
-            self.cycle_role(0, scene);
-            self.cycle_role(1, scene);
+            if self.preview.body_pair == Pair::Automatic {
+                self.preview.cast = [None; 2];
+                self.cycle_role(0, scene);
+                self.cycle_role(1, scene);
+            }
         } else {
             self.preview.scene = None;
             self.preview.cast = [None; 2];
         }
     }
 
+    pub(super) fn invalidate_body_pair(&mut self) {
+        if self.preview.body_pair != Pair::Automatic {
+            self.preview.body_pair = Pair::Reselect;
+            self.preview.cast = [None; 2];
+        }
+    }
+
+    pub(super) fn select_body_pair(&mut self) -> Result<(), &'static str> {
+        self.reconcile_preview();
+        if self.preview.playing.is_some() {
+            return Err("Cancel the active preview first");
+        }
+        // Suppress automatic casting even if this request fails. A subsequent
+        // Play must never silently substitute a different actor.
+        self.preview.body_pair = Pair::Reselect;
+        self.preview.cast = [None; 2];
+        let pair = self
+            .body_pair()
+            .ok_or("Select an available nearby NPC first")?;
+        if self.preview.scene.is_none() {
+            self.select_scene(false);
+        }
+        if self.preview.scene.is_none() {
+            return Err("Load an open-ground pair scene");
+        }
+        self.preview.body_pair = Pair::Selected(pair);
+        self.preview.cast = pair.map(|target| {
+            self.main_snapshot
+                .actors
+                .iter()
+                .find(|a| target.matches(a))
+                .map(Member::from)
+        });
+        if let Some(index) = self
+            .menu_host
+            .tabs()
+            .iter()
+            .position(|t| t.id_hash == hash_canonical_str(TAB))
+        {
+            self.ui_ctrl.drawer.clear_search();
+            self.ui_ctrl.drawer.selected_tab = index;
+            self.ui_ctrl.drawer.selected_item = 0;
+            self.ui_ctrl.drawer.scroll_offset = 0;
+        }
+        Ok(())
+    }
+
     fn play_preview(&mut self) -> Result<SceneInstanceId, &'static str> {
         self.reconcile_preview();
+        if self.preview.cleanup.pair.is_some() {
+            return Err("Waiting for previous actor release");
+        }
         if self.safe_mode_active || self.preview.playing.is_some() {
             return Err("Exit safe mode or cancel the current preview");
         }
@@ -187,6 +263,11 @@ impl<B: GameBridge> RuntimeHost<B> {
             .get(&hash)
             .filter(|s| generation == snap.generation && supported(s))
             .ok_or("Packs changed. Select the scene again")?;
+        let pinned = match self.preview.body_pair {
+            Pair::Automatic => None,
+            Pair::Selected(pair) if self.body_pair() == Some(pair) => Some(pair),
+            _ => return Err("Reselect the pair in Bodies"),
+        };
         let a = self.member(0).ok_or("Reselect initiator")?;
         let b = self.member(1).ok_or("Reselect target")?;
         if a.handle.raw == b.handle.raw
@@ -227,9 +308,84 @@ impl<B: GameBridge> RuntimeHost<B> {
         self.preview.playing = Some(Playing {
             id,
             leases,
+            pinned,
             original_clock: None,
         });
         Ok(id)
+    }
+
+    // Validate the bindings captured at Play, independent of subsequent menu
+    // changes and role swaps. Abort is immediate (no fading release). Let the
+    // remaining actor and global scene resources unwind normally.
+    pub(super) fn validate_playing_pair(&mut self) {
+        self.retry_preview_cleanup();
+        let Some(playing) = self.preview.playing.as_ref() else {
+            return;
+        };
+        let Some(pair) = playing.pinned else { return };
+        let id = playing.id;
+        let valid = [
+            self.pair_member_current(pair[0], 0),
+            self.pair_member_current(pair[1], 1),
+        ];
+        if valid == [true; 2] {
+            return;
+        }
+        self.invalidate_body_pair();
+        // Discard pending playback first. Only abort/lease output can be retried.
+        for (slot, target) in pair.iter().enumerate() {
+            if !valid[slot] {
+                for pending in [&mut self.pending_init_cmds, &mut self.cmd_scratch] {
+                    self.preview.cleanup.commands.extend(pending.extract_if(.., |cmd| {
+                        matches!(cmd, SceneCommand::RestoreActorAppearance { actor, .. }
+                            if *actor == target.handle)
+                    }));
+                    pending.retain(|cmd| !targets_actor(cmd, target.handle));
+                }
+            }
+        }
+        self.abort_scene(id);
+        self.preview.cleanup.pair = Some(pair);
+        self.preview.cleanup.commands.extend(self.pending_init_cmds.extract_if(.., |cmd| {
+            pair.iter().enumerate().any(|(slot, t)| !valid[slot] && targets_actor(cmd, t.handle))
+        }));
+        self.retry_preview_cleanup();
+    }
+
+    fn retry_preview_cleanup(&mut self) {
+        let Some(pair) = self.preview.cleanup.pair else { return };
+        let owners = pair.map(|target| self.same_body_owner(target));
+        let cleanup = &mut self.preview.cleanup;
+        // A pairwise release may outlive either owner. Check both again before
+        // replay, but never block a proven actor's independent shell/AI release.
+        cleanup.commands.retain(|cmd| {
+            let retired = pair.iter().enumerate().any(|(i, t)| {
+                owners[i] == Some(false) && targets_actor(cmd, t.handle)
+            });
+            if retired {
+                if let SceneCommand::RestoreActorAppearance { actor, scene } = cmd {
+                    self.bridge.discard_appearance_snapshot(*actor, *scene);
+                }
+            }
+            !retired
+        });
+        self.pending_init_cmds.extend(cleanup.commands.extract_if(.., |cmd| {
+            pair.iter().enumerate().all(|(i, t)| {
+                owners[i] == Some(true) || !targets_actor(cmd, t.handle)
+            })
+        }));
+        if cleanup.commands.is_empty() {
+            cleanup.pair = None;
+        }
+    }
+
+    pub(super) fn forget_preview_cleanup(&mut self) {
+        self.preview.cleanup.pair = None;
+        for cmd in self.preview.cleanup.commands.drain(..) {
+            if let SceneCommand::RestoreActorAppearance { actor, scene } = cmd {
+                self.bridge.discard_appearance_snapshot(actor, scene);
+            }
+        }
     }
 
     pub(super) fn reconcile_preview(&mut self) {
@@ -332,7 +488,10 @@ impl<B: GameBridge> RuntimeHost<B> {
             self.select_scene(false);
         }
         let snap = self.manifests.current();
-        if self.preview.cast == [None; 2] && self.preview_instance().is_none() {
+        if self.preview.body_pair == Pair::Automatic
+            && self.preview.cast == [None; 2]
+            && self.preview_instance().is_none()
+        {
             if let Some(scene) = self
                 .preview
                 .scene
@@ -417,6 +576,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                     .filter(|(_, g)| *g == snap.generation)
                     .and_then(|(h, _)| snap.scenes.get(&h))
                 {
+                    self.preview.body_pair = Pair::Automatic;
                     self.cycle_role(i - 1, scene);
                 } else {
                     self.push_toast_warning("Preview", "Select a scene first");
@@ -428,6 +588,57 @@ impl<B: GameBridge> RuntimeHost<B> {
             },
         }
         true
+    }
+}
+
+// Actor-scoped commands from SceneRunner start/abort and lease release must
+// not reach an entity that inherited the previous cast member's raw handle.
+fn targets_actor(cmd: &SceneCommand, retired: EntityHandle) -> bool {
+    use SceneCommand::*;
+    match cmd {
+        SnapshotActorAppearance { actor, .. }
+        | RestoreActorAppearance { actor, .. }
+        | SetAmbientAiLock { actor, .. }
+        | SetKinematicSceneShell { actor, .. }
+        | ExtractFromScenario { actor, .. }
+        | NavigateToAnchor { actor, .. }
+        | CancelNavigation { actor }
+        | PlayLayeredClip { actor, .. }
+        | StopLayeredClip { actor, .. }
+        | SetTwoBoneIkPin { actor, .. }
+        | SetSixDofEffector { actor, .. }
+        | SetPelvisOffset { actor, .. }
+        | SetEuphoriaStiffness { actor, .. }
+        | SetGazeTarget { actor, .. }
+        | SetFacialExpression { actor, .. }
+        | SetPlaybackRate { actor, .. }
+        | ApplyBonePoseOverrides { actor, .. }
+        | AttachProp { actor, .. }
+        | DetachProp { actor, .. }
+        | TriggerAudioCue { actor, .. }
+        | SwapVariation { actor, .. }
+        | SetGarmentState { actor, .. }
+        | ApplyGarmentAction { actor, .. }
+        | ResetActorCloth { actor, .. }
+        | SetPedIkControl { actor, .. }
+        | SetEuphoriaVelocityHandoff { actor, .. }
+        | SetWearableProp { actor, .. }
+        | SetLethalInterception { actor, .. }
+        | SetFirstPersonHeadVisibility { actor, .. }
+        | SetActorRootTransform { actor, .. } => *actor == retired,
+        SetPairwiseNoCollision { a, b, .. }
+        | SetBidirectionalPacify { a, b, .. }
+        | InjectClothColliders {
+            target_actor: a,
+            source_actor: b,
+            ..
+        }
+        | TriggerNativeWitnessAlert {
+            witness: a,
+            subject: b,
+            ..
+        } => *a == retired || *b == retired,
+        _ => false,
     }
 }
 
