@@ -17,3 +17,20 @@ These files retain private shader and resource metadata. Keep them outside packs
 The F4 DX12 inspector is a separate read-only test of the imported meshes before native conversion. **Check outfits** records upper and lower slot IDs independently of the exact outfit restore check. Neither operation assigns a drawable to an actor.
 
 In the private run, all 20 resource tests passed. The checker sleeve and three foot pairs produced eight files. Direct readback matched the source UVs, translated positions and packed normals of all 5,352 high-detail foot vertices and 349,520 BC7 bytes per foot texture. The host device served 1,055,659 bytes in total across eight resources, rejected reads past EOF and released all handles. No game-side request was observed.
+
+## Upper and lower body pairs on 2026-12-14
+
+First use remains **offline-only**. Set `BACKLOT_RSC8_TEMPLATE` to the private reference ZIP, `BACKLOT_PRIVATE_SETS` to the textured package parent and `BACKLOT_RSC8_BODIES` to an existing empty output directory. Run once per package, replacing UBE with HIMBO0-TNG and HIMBO1-TNG for the other two.
+
+```powershell
+python -B tools/dev/rsc8_body.py $env:BACKLOT_RSC8_TEMPLATE --body-set "$env:BACKLOT_PRIVATE_SETS/UBE" --out-dir $env:BACKLOT_RSC8_BODIES
+python -B tools/dev/asset_trace.py $env:BACKLOT_ASSET_HARVEST --profile rdr2 --correlate
+```
+
+Each folder uses the first ten hex digits of the SHA-256 of the raw body-set.json. The host VFS served all 12 private resources. At highest detail, the upper and lower pairs together contained 4,619 vertices and 8,307 triangles for UBE, 4,861 and 9,012 for HIMBO0, and 4,809 and 8,911 for HIMBO1. Shared waist positions, UVs, packed normals and weights agreed at each matching detail level. All six diffuse dictionaries matched the 349,520 source BC7 bytes per dictionary. Reduction loses detail. Mixed detail levels, the rest pose on each skeleton and the full material set still need validation. Separate hands and feet are outside this conversion.
+
+The actor transaction is **wired-but-unverified**. It requires a distinct same-model actor already wearing all four IDs. Tests cover independent restoration, failed changes and handle reuse. The transaction cannot register the first pair. Host VFS reads and texture lookup results cannot prove a MetaPed binding.
+
+Point `BACKLOT_ASSET_HARVEST` at a private Sledgehammer harvest. The December 13 recording links both texture queries to a shared reader and a drawable-store sibling. Both stores occur under the local pack manifest path. A writer for their shared reference is reachable from the DLC cache path. These are graph relationships only. The next requirement is evidence for registering and unloading a new resource and its MetaPed metadata after Story Mode confirmation, followed by a game-side read and independent actor checks. Do not assume startup paths are safe to call during play. Use repeatable `--anchor name=hex` arguments for other profiles and validate their topology independently.
+
+Two December 11 Sledgehammer gameplay traces (375.4 and 399.9 seconds) corroborate the timing. The first movement episodes began at 85.8 and 85.5 seconds. Each trace sampled the candidate writer once at 34.4 seconds. The last manifest child samples were at 35.4 and 35.5 seconds and the last DLC parent samples at 58.9 and 59.2 seconds. The texture lookup appeared in five and two later sample windows respectively. Neither trace sampled the drawable sibling. Sampling can miss calls. Neither trace demonstrates a runtime registration API or tells us when the safety gate opened.
