@@ -50,7 +50,7 @@ The [NIF reader](skyrim_nif.py) accepts little-endian Gamebryo 20.2.0.7, user 12
 
 Unsupported features include classic Skyrim NiTriShape, inline or static geometry, strip partitions, other vertex layouts, joining shapes, weight endpoint interpolation, head TRI, UV morph export, preset or OSP evaluation, texture and shader conversion, and CBPC/SMP simulation. The tool neither reads HKX nor depends on the motion importer.
 
-A successful round trip establishes binary compatibility only. A complete body pack still needs rig and pose checks, watertight geometry, authored material regions and correctives, measured septum clearance, corridor grids, calibration and visual review. This tool produces no pack, body profile or live verification.
+A successful round trip establishes binary compatibility only. A complete body pack still needs rig and pose checks, watertight geometry, authored material regions and correctives, measured septum clearance, corridor grids, calibration and visual review. This tool produces no pack, body profile or live verification. Run the [body requirements check](body-requirements.md) on saved exports to identify missing measurements.
 
 Run the generated binary fixtures and existing contract tests from the repository root.
 
