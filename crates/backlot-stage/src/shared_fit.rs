@@ -656,7 +656,11 @@ mod tests {
             }
         }
         let mut init = ActorInertializer::default();
-        init.capture_shared_entry(&live, TransformPod::IDENTITY, skel, &target, 0.19);
+        init.capture_shared_entry(
+            &live, TransformPod::IDENTITY, skel,
+            backlot_bridge::ActorStateFlags::BONES_LIVE_WORLD_SPACE,
+            &target, 0.19,
+        );
         let start = native_hand(init.apply_with_upper_body_half_life(&target, 0.0, Some(0.30)));
         assert!(start.position_vec3().distance(hand.position_vec3()) < 1e-5);
         assert!(start.rotation_quat().dot(hand.rotation_quat()).abs() > 0.99999);

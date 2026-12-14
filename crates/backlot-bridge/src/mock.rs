@@ -2387,6 +2387,7 @@ impl MockBridge {
 /// Solve MockBridge FK bone transforms while normalizing canonical rest-relative `SKEL_Pelvis`
 /// translations (`-1.20 < z < 0.45 m`) by `rest_pelvis_z` + proportional leg scale, matching
 /// `backlot_stage::pose_eval` and `grounding` so `.bclip` actors never evaluate underground.
+/// Shared-origin layers instead preserve root and pelvis deltas in physical metres.
 fn solve_mock_fk_bones(
     root: TransformPod,
     skel: SkeletonMetrics,
@@ -2444,7 +2445,22 @@ fn solve_mock_fk_bones_filtered(
             }
             if !*additive {
                 let mut adjusted = Vec::with_capacity(overrides.len());
+                let shared_origin = *mask_hash == crate::hash_canonical_str("shared_origin_full_body");
                 for ov in overrides {
+                    if shared_origin {
+                        // Mirror the native shared layer. Child offsets include authored bind
+                        // lengths, so inherit the actor's lengths while retaining rotations.
+                        let mut a = *ov;
+                        a.local_translation = ov.local_translation
+                            .filter(|t| t.iter().all(|v| v.is_finite()))
+                            .and_then(|[x, y, z]| match ov.bone_id {
+                                crate::bones::SKEL_ROOT => Some([x, y, z]),
+                                SKEL_PELVIS => Some([x, y, rest_pelvis_z + z]),
+                                _ => None,
+                            });
+                        adjusted.push(a);
+                        continue;
+                    }
                     if ov.bone_id == crate::bones::SKEL_PELVIS {
                         if let Some(t) = ov.local_translation {
                             if t[2].is_finite() && t[2] < 0.45 && t[2] > -1.20 {
@@ -3512,6 +3528,45 @@ mod tests {
     use super::*;
     use crate::command_queue::CommandChannel;
     use crate::types::SkeletonMetrics;
+
+    #[test]
+    fn shared_origin_keeps_pair_metres_and_actor_child_lengths_across_statures() {
+        use crate::bones::{SKEL_ROOT, SKEL_SPINE0};
+        use glam::{Quat, Vec3};
+
+        let pose = [
+            (SKEL_ROOT, [0.1, 0.0, 0.0]),
+            (SKEL_PELVIS, [0.0, -0.3, 0.1]),
+            (SKEL_SPINE0, [0.0, 0.0, 0.5]),
+        ]
+        .map(|(bone_id, translation)| BonePoseOverride {
+            bone_id,
+            local_rotation: (bone_id == SKEL_SPINE0).then(|| Quat::from_rotation_x(0.3).to_array()),
+            local_translation: Some(translation),
+            local_scale: None,
+            weight: 1.0,
+        });
+        let map = BTreeMap::from([(
+            crate::hash_canonical_str("shared_origin_full_body"),
+            (false, 1.0, pose.to_vec()),
+        )]);
+        for skel in [
+            SkeletonMetrics::from_measurements_mm(750, 1200, 1400, 340, 330, 70),
+            SkeletonMetrics::from_measurements_mm(1100, 1700, 2000, 500, 490, 90),
+        ] {
+            let rest = solve_mock_fk_bones(TransformPod::IDENTITY, skel, &BTreeMap::new());
+            let posed = solve_mock_fk_bones(TransformPod::IDENTITY, skel, &map);
+            for id in [SKEL_PELVIS, SKEL_SPINE0] {
+                let before = rest.iter().find(|p| p.0 == id).unwrap().1;
+                let after = posed.iter().find(|p| p.0 == id).unwrap().1;
+                let delta = after.position_vec3() - before.position_vec3();
+                assert!(delta.distance(Vec3::new(0.1, -0.3, 0.1)) < 1e-5, "{id}: {delta:?}");
+                if id == SKEL_SPINE0 {
+                    assert!(after.rotation_quat().dot(Quat::from_rotation_x(0.3)).abs() > 0.99999);
+                }
+            }
+        }
+    }
 
     #[test]
     fn six_dof_effector_tracks_and_clears_on_zero_weights() {
