@@ -48,6 +48,7 @@ struct Joint {
 struct Rig {
     rest: [(u16, Vec3); 22],
     chest: Joint,
+    spine: [Joint; 4],
     localized: bool,
 }
 
@@ -74,16 +75,19 @@ impl Rig {
                 z,
                 1.0,
             ));
+        let pelvis = Joint {
+            source: t + Vec3::Z * (height as f32 * 0.001),
+            native,
+            rotation,
+        };
         let mut rig = Self {
             rest: default_biped_rest_positions(metrics),
             localized: height == 0,
-            chest: Joint {
-                source: t + Vec3::Z * (height as f32 * 0.001),
-                native,
-                rotation,
-            },
+            chest: pelvis,
+            spine: [pelvis; 4],
         };
-        for &id in &SPINE[1..] {
+        for (i, &id) in SPINE[1..].iter().enumerate() {
+            rig.spine[i] = rig.chest;
             rig.chest = rig.child(poses, rig.chest, id)?;
         }
         Some(rig)
@@ -156,7 +160,18 @@ pub(crate) fn fit(
         0.095,
     );
     let radius = (actor.metrics.effective_arm_radius_mm() as f32 * 0.001).max(0.020);
-    let goals = ARMS.map(|ids| fit_arm(poses, &rig, ids, head, &skull, radius));
+    // Freeze the source residuals before changing either shoulder.
+    // A one-shot starts with the partner's arms still sweeping into the
+    // take. Delay forward weight transfer until the hands have settled.
+    // Loop clocks wrap, so they must never restart an entry ramp.
+    let recruitment = if looping {
+        1.0
+    } else {
+        smootherstep01((time - 0.25) / 0.65)
+    };
+    let arms = ARMS.map(|ids| Reach::plan(poses, &rig, ids, head, recruitment));
+    let shift = assist_spine(poses, &rig, &arms);
+    let goals = arms.map(|arm| arm?.fit(poses, &rig, shift, &skull, radius));
     Some(EntryGuard {
         goals,
         toward: (partner.origin - actor.origin).normalize_or_zero(),
@@ -165,38 +180,151 @@ pub(crate) fn fit(
     })
 }
 
-fn fit_arm(
-    poses: &mut [BonePoseOverride],
-    rig: &Rig,
+#[derive(Clone, Copy)]
+struct Reach {
     ids: [u16; 4],
-    head: Joint,
-    skull: &OrientedCapsule,
-    radius: f32,
-) -> Option<(Vec3, f32)> {
-    let [clavicle, upper, lower, hand] = ids;
-    let base = rig.child(poses, rig.chest, clavicle)?;
-    let shoulder = rig.child(poses, base, upper)?;
-    let elbow = rig.child(poses, shoulder, lower)?;
-    let wrist = rig.child(poses, elbow, hand)?;
-    let residual = wrist.source - head.source;
-    // Fade over one hand length outside the head/hand contact envelope.
-    let weight = smootherstep01((0.34 - residual.length()) / 0.13);
-    if weight <= 0.0 {
-        return None;
+    joints: [Joint; 4],
+    target: Vec3,
+    weight: f32,
+    lean: [Vec3; 2],
+    shrug: Vec3,
+}
+
+// Two spine segments share the load. Restore chest orientation at the top
+// so the correction doesn't introduce roll in the head or the other arm.
+fn assist_spine(poses: &mut [BonePoseOverride], rig: &Rig, arms: &[Option<Reach>; 2]) -> Vec3 {
+    let mut lean = [Vec3::ZERO; 2];
+    for arm in arms.iter().flatten() {
+        lean[0] += arm.lean[0];
+        lean[1] += arm.lean[1];
+    }
+    if lean == [Vec3::ZERO; 2] {
+        return Vec3::ZERO;
+    }
+    let [pelvis, lower, mid, upper] = rig.spine;
+    let a = Quat::from_scaled_axis(lean[0].clamp_length_max(0.14));
+    let b = Quat::from_scaled_axis(lean[1].clamp_length_max(0.12)) * a;
+    for (id, local) in [
+        (
+            SKEL_SPINE0,
+            pelvis.rotation.conjugate() * a * lower.rotation,
+        ),
+        (
+            SKEL_SPINE1,
+            (a * lower.rotation).conjugate() * b * mid.rotation,
+        ),
+        (
+            SKEL_SPINE3,
+            (b * upper.rotation).conjugate() * rig.chest.rotation,
+        ),
+    ] {
+        // Rig construction requires all three tracks.
+        if let Some(p) = poses.iter_mut().find(|p| p.bone_id == id) {
+            p.local_rotation = Some(local.normalize().to_array());
+        }
+    }
+    lower.native + a * (mid.native - lower.native) + b * (rig.chest.native - mid.native)
+        - rig.chest.native
+}
+
+impl Reach {
+    fn plan(
+        poses: &[BonePoseOverride],
+        rig: &Rig,
+        ids: [u16; 4],
+        head: Joint,
+        recruitment: f32,
+    ) -> Option<Self> {
+        let [clavicle, upper, lower, hand] = ids;
+        let base = rig.child(poses, rig.chest, clavicle)?;
+        let shoulder = rig.child(poses, base, upper)?;
+        let elbow = rig.child(poses, shoulder, lower)?;
+        let wrist = rig.child(poses, elbow, hand)?;
+        let residual = wrist.source - head.source;
+        // Fade over one hand length outside the head/hand contact envelope.
+        let weight = smootherstep01((0.34 - residual.length()) / 0.13);
+        if weight <= 0.0 {
+            return None;
+        }
+
+        let goal = head.native + residual;
+        let reach = shoulder.native.distance(elbow.native) + elbow.native.distance(wrist.native);
+        let delta = goal - shoulder.native;
+        let direction = delta.try_normalize()?;
+        // Stay near the soft extension region without driving a straight elbow.
+        let deficit = (delta.length() - 0.97 * reach).max(0.0);
+        let demand = recruitment * weight * smootherstep01(deficit / 0.025) * deficit.min(0.12);
+        // Damped least squares along the reach direction. The clavicle is more
+        // mobile than the lumbar spine, so let it contribute with a higher gain.
+        // Chest counter-rotation leaves only the offset up to the chest
+        // available as a spine lever. The clavicle rotates the upper-arm root.
+        let j0 = (rig.chest.native - rig.spine[1].native).cross(direction);
+        let j1 = (rig.chest.native - rig.spine[2].native).cross(direction);
+        let jc = (shoulder.native - base.native).cross(direction);
+        let scale = demand
+            / (j0.length_squared() + j1.length_squared() + 6.0 * jc.length_squared() + 0.0025);
+        let lean = [j0 * scale, j1 * scale];
+        let shrug = (jc * (6.0 * scale)).clamp_length_max(0.40);
+        let target = wrist.native + (goal - wrist.native).clamp_length_max(0.30 + 2.0 * demand);
+        Some(Self {
+            ids,
+            joints: [base, shoulder, elbow, wrist],
+            target,
+            weight,
+            lean,
+            shrug,
+        })
     }
 
-    let target = wrist.native + (head.native + residual - wrist.native).clamp_length_max(0.30);
-    solve_arm(
-        poses,
-        ids,
-        [base, shoulder, elbow, wrist],
-        target,
-        weight,
-        Some((skull, radius)),
-    )?;
-    let shoulder = rig.child(poses, base, upper)?;
-    let elbow = rig.child(poses, shoulder, lower)?;
-    Some((rig.child(poses, elbow, hand)?.native, weight))
+    fn fit(
+        self,
+        poses: &mut [BonePoseOverride],
+        rig: &Rig,
+        shift: Vec3,
+        skull: &OrientedCapsule,
+        radius: f32,
+    ) -> Option<(Vec3, f32)> {
+        let Self {
+            ids,
+            joints: [mut base, mut shoulder, mut elbow, mut wrist],
+            target,
+            weight,
+            shrug,
+            ..
+        } = self;
+        let [clavicle, upper, lower, hand] = ids;
+        if shrug != Vec3::ZERO {
+            let rotation = Quat::from_scaled_axis(shrug);
+            let local = shoulder.native - base.native;
+            let movement = rotation * local - local;
+            base.rotation = (rotation * base.rotation).normalize();
+            poses
+                .iter_mut()
+                .find(|p| p.bone_id == clavicle)?
+                .local_rotation = Some(
+                (rig.chest.rotation.conjugate() * base.rotation)
+                    .normalize()
+                    .to_array(),
+            );
+            shoulder.native += movement;
+            elbow.native += movement;
+            wrist.native += movement;
+        }
+        for joint in [&mut base, &mut shoulder, &mut elbow, &mut wrist] {
+            joint.native += shift;
+        }
+        solve_arm(
+            poses,
+            ids,
+            [base, shoulder, elbow, wrist],
+            target,
+            weight,
+            Some((skull, radius)),
+        )?;
+        let shoulder = rig.child(poses, base, upper)?;
+        let elbow = rig.child(poses, shoulder, lower)?;
+        Some((rig.child(poses, elbow, hand)?.native, weight))
+    }
 }
 
 pub(crate) struct EntryGuard {
@@ -417,6 +545,80 @@ mod tests {
         let after = native_hand(poses);
         assert!(after.position_vec3().distance(head - Vec3::X * 0.16) < 0.001);
         assert!(after.rotation_quat().dot(before.rotation_quat()).abs() > 0.99999);
+    }
+
+    #[test]
+    fn unreachable_wrist_uses_bounded_lean_without_stretch_or_lower_body_motion() {
+        let mut a = clip(Vec3::ZERO);
+        let forearm = a
+            .tracks
+            .iter_mut()
+            .find(|p| p.bone_id == SKEL_L_FOREARM)
+            .unwrap();
+        forearm.rotations = Some(vec![Quat::IDENTITY.to_array(); 2]);
+        let b = clip(Vec3::new(0.84, 0., -0.19));
+        let own = Actor {
+            metrics: SkeletonMetrics::preset_5ft0(),
+            ..actor(&a)
+        };
+        let other = Actor {
+            metrics: SkeletonMetrics::preset_6ft5(),
+            ..actor(&b)
+        };
+        let mut poses = a.sample(0.5).bone_poses;
+        let original = poses.clone();
+        let guard = fit(&mut poses, own, other, 1.0, false).unwrap();
+        let replay = |mut samples: Vec<BonePoseOverride>| {
+            for p in &mut samples {
+                p.local_translation = None;
+            }
+            retarget_tpose_overrides_to_default_biped(own.metrics, &mut samples);
+            solve_fk_world_bones(TransformPod::IDENTITY, own.metrics, &samples)
+        };
+        let start = replay(original);
+        let end = replay(poses);
+        let before = |id| start.iter().find(|p| p.0 == id).unwrap().1;
+        let after = |id| end.iter().find(|p| p.0 == id).unwrap().1;
+        let wrist = after(SKEL_L_HAND);
+        // Authored wrist (.66,0,1.46) sits 18 cm inward from the partner's head.
+        let goal = Vec3::new(0.66, 0., 1.62);
+        let unreachable = before(SKEL_L_UPPER_ARM).position_vec3().distance(goal)
+            - before(SKEL_L_UPPER_ARM)
+                .position_vec3()
+                .distance(before(SKEL_L_HAND).position_vec3());
+        assert!(unreachable > 0.055);
+        assert!(wrist.position_vec3().distance(goal) < unreachable - 0.025);
+        assert!(wrist.position_vec3().distance(guard.goals[0].unwrap().0) < 1e-5);
+        for id in [SKEL_PELVIS, SKEL_L_FOOT, SKEL_R_FOOT] {
+            assert_eq!(before(id), after(id));
+        }
+        for (parent, child) in [
+            (SKEL_L_UPPER_ARM, SKEL_L_FOREARM),
+            (SKEL_L_FOREARM, SKEL_L_HAND),
+        ] {
+            let old = before(parent)
+                .position_vec3()
+                .distance(before(child).position_vec3());
+            let new = after(parent)
+                .position_vec3()
+                .distance(after(child).position_vec3());
+            assert!((old - new).abs() < 1e-5);
+        }
+        for id in [SKEL_SPINE3, SKEL_L_HAND] {
+            assert!(
+                before(id)
+                    .rotation_quat()
+                    .dot(after(id).rotation_quat())
+                    .abs()
+                    > 0.99999
+            );
+        }
+        assert!(
+            after(SKEL_L_CLAVICLE)
+                .rotation_quat()
+                .angle_between(before(SKEL_L_CLAVICLE).rotation_quat())
+                <= 0.401
+        );
     }
 
     #[test]
