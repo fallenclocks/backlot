@@ -7,6 +7,7 @@ import zipfile
 
 try:
     from import_skyrim_body import convert
+    from skyrim_morph_dialog import MorphDialog
     from skyrim_nif import Nif, require
     from skyrim_picker import members, read_member, save_mesh, summary
 except ModuleNotFoundError as error:
@@ -27,11 +28,12 @@ class Picker:
         ttk.Label(panel, text="Import a Skyrim SE mesh", font=("Segoe UI", 16, "bold")).grid(
             row=0, columnspan=3, sticky="w")
         ttk.Label(panel, text="Choose local files or archives. Export one shape with skin weights. "
-                  "Use the CLI for morphs.").grid(row=1, columnspan=3, sticky="w", pady=(4, 16))
+                  "Morphs are optional.").grid(row=1, columnspan=3, sticky="w", pady=(4, 16))
         self.paths = [None, None]
         self.items = [[], []]
         self.boxes = []
         self.mesh = None
+        self.morphs = None
         self.output = None
         self.status = tk.StringVar(value="Choose a body, hands or feet to start.")
         for i, title in enumerate(("Mesh", "Skeleton")):
@@ -53,7 +55,7 @@ class Picker:
         ttk.Label(panel, text="Shape").grid(row=6, column=0, sticky="w")
         self.shape = ttk.Combobox(panel, state="readonly")
         self.shape.grid(row=6, column=1, sticky="ew")
-        self.shape.bind("<<ComboboxSelected>>", lambda event: self.invalidate())
+        self.shape.bind("<<ComboboxSelected>>", lambda event: self.set_morphs(None))
         self.collapse, self.drop, self.fit = tk.BooleanVar(), tk.BooleanVar(), tk.BooleanVar(value=True)
         for i, (flag, text) in enumerate((
             (self.fit, "Fit hands and fingers to the selected skeleton"),
@@ -62,7 +64,15 @@ class Picker:
         )):
             ttk.Checkbutton(panel, text=text, variable=flag, command=self.invalidate).grid(
                 row=7 + i, columnspan=3, sticky="w", pady=(9 if not i else 2, 0))
-        ttk.Separator(panel).grid(row=10, columnspan=3, sticky="ew", pady=14)
+        morph_bar = ttk.Frame(panel)
+        morph_bar.grid(row=10, columnspan=3, sticky="ew", pady=10)
+        ttk.Button(morph_bar, text="Choose sliders…", command=self.browse_sliders).pack(side="left")
+        self.edit = ttk.Button(morph_bar, text="Review mappings", state="disabled",
+                               command=lambda: self.run(lambda: self.dialog(self.morphs.path, self.morphs)))
+        self.edit.pack(side="left", padx=6)
+        ttk.Button(morph_bar, text="Clear", command=lambda: self.set_morphs(None)).pack(side="left")
+        self.slider_label = ttk.Label(morph_bar, text="No mapped sliders", wraplength=350)
+        self.slider_label.pack(side="left", padx=10)
         ttk.Label(panel, textvariable=self.status, wraplength=660, justify="left").grid(
             row=11, columnspan=3, sticky="nw")
         panel.rowconfigure(11, minsize=110)
@@ -120,6 +130,7 @@ class Picker:
         label = self.rig_label if i else self.mesh_label
         label.configure(text=f"{self.paths[i].name}  ·  {name}" if len(self.items[i]) > 1 else name)
         if not i:
+            self.set_morphs(None)
             self.mesh = None
             self.shape.set("")
             self.shape.configure(values=())
@@ -137,18 +148,43 @@ class Picker:
         self.rig_label.configure(text="Optional for meshes with a pelvis")
         self.invalidate()
 
-    def preview(self):
+    def set_morphs(self, selection):
         self.invalidate()
+        self.morphs = selection
+        self.edit.configure(state="normal" if selection else "disabled")
+        self.slider_label.configure(text=f"{len(selection.morph_map)} mapped  /  {Path(selection.member).name}"
+                                    if selection else "No mapped sliders")
+
+    def browse_sliders(self):
+        path = filedialog.askopenfilename(parent=self.root, title="Select position sliders",
+                                          filetypes=[("Sliders or archive", "*.tri *.osd *.zip *.7z *.rar")])
+        if path:
+            self.run(lambda: self.dialog(Path(path)))
+
+    def dialog(self, path, previous=None):
+        self.invalidate()
+        MorphDialog(self.root, path, self.mesh, self.options(), self.set_morphs, previous)
+
+    def options(self):
         require(self.mesh is not None, "Choose a skinned mesh first.")
+        name = self.items[0][self.boxes[0].current()]
+        require(read_member(self.paths[0], name) == self.mesh, "Mesh changed. Choose the mesh again.")
         skeleton = None
         if self.paths[1]:
             index = self.boxes[1].current()
             require(index >= 0, "Select a skeleton from the archive.")
             skeleton = read_member(self.paths[1], self.items[1][index])
-        data, report = convert(self.mesh, shape=self.shape.get(), skeleton=skeleton,
-                               collapse=self.collapse.get(), drop_degenerate=self.drop.get(),
-                               fit_hands=self.fit.get())
-        self.status.set(summary(report))
+        return dict(shape=self.shape.get(), skeleton=skeleton, collapse=self.collapse.get(),
+                    drop_degenerate=self.drop.get(), fit_hands=self.fit.get())
+
+    def preview(self):
+        self.invalidate()
+        converter = self.morphs.checked_convert if self.morphs else convert
+        data, report = converter(self.mesh, **self.options())
+        text = summary(report)
+        if self.morphs:
+            text += f"\nSlider pair checked    /    {len(report['mapped_morphs'])} mapped channels"
+        self.status.set(text)
         self.output = data
         self.save.configure(state="normal")
 
@@ -158,6 +194,12 @@ class Picker:
                                             filetypes=[("Backlot mesh", "*.bmesh")], initialfile=name + ".bmesh",
                                             confirmoverwrite=False)
         if path:
+            if self.morphs:
+                reviewed = self.output
+                self.preview()
+                if reviewed != self.output:
+                    self.invalidate()
+                    raise ValueError("Import changed. Check the import again before saving.")
             save_mesh(Path(path), self.output)
             self.status.set(f"Saved {path}")
 
