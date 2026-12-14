@@ -2342,6 +2342,10 @@ fn collect_doctor_snapshot(
             paths.backlot_root.join("Backlot.asi"),
         ),
         (
+            "Backlot/BacklotCore.dll",
+            paths.backlot_root.join("BacklotCore.dll"),
+        ),
+        (
             "Backlot/BacklotMenu.asi",
             paths.backlot_root.join("BacklotMenu.asi"),
         ),
@@ -2525,6 +2529,20 @@ fn build_doctor_bundle(
     Ok(entries.len())
 }
 
+fn doctor_install_hint(files: &[String]) -> Option<String> {
+    let has = |name: &str| files.iter().any(|file| file == name);
+    if !has("Backlot/Backlot.asi") {
+        return Some("Check --game-root points to the game folder containing Backlot/Backlot.asi. If the file is missing, reinstall the Backlot release there.".into());
+    }
+    if !has("Backlot/BacklotCore.dll") {
+        return Some("Backlot/BacklotCore.dll is missing. Close the game and restore the matching DLL beside Backlot.asi from the same Backlot release.".into());
+    }
+    if !has("version.dll") && !has("dinput8.dll") {
+        return Some("No version.dll or dinput8.dll found in the game folder. Check your ASI loader setup if Backlot fails to start.".into());
+    }
+    None
+}
+
 fn run_doctor_report(args: &[String]) -> DiagnosticReport {
     let mut report = DiagnosticReport::new("doctor");
     let game_root = PathBuf::from(flag_value(args, "--game-root").unwrap_or("."));
@@ -2558,11 +2576,7 @@ fn run_doctor_report(args: &[String]) -> DiagnosticReport {
             snap.plugin_count,
             snap.data_root
         ),
-        hint: if !asi_present {
-            Some("Pass `--game-root <GAME_DIR>` pointing to your GTA6.exe / RDR2.exe folder.".into())
-        } else {
-            None
-        },
+        hint: doctor_install_hint(&snap.present_files),
     });
 
     report.push(Diagnostic {
@@ -2572,13 +2586,16 @@ fn run_doctor_report(args: &[String]) -> DiagnosticReport {
         field: Some("ipc".into()),
         message: if let Some(st) = &live_ipc.status {
             format!(
-                "connected=true port={} target={} tick={} active_scenes={} packs={} plugins={}",
-                live_ipc.port, st.game_build, st.tick, st.active_scenes, st.loaded_packs, st.loaded_plugins
+                "connected=true port={} target={} tick={} active_scenes={} packs={} plugins={} attached={} core_generation={}",
+                live_ipc.port, st.game_build, st.tick, st.active_scenes, st.loaded_packs,
+                st.loaded_plugins, st.attached, st.core_generation
             )
         } else {
-            format!("connected=false port={} (game offline)", live_ipc.port)
+            format!("connected=false port={} (session state unknown)", live_ipc.port)
         },
-        hint: None,
+        hint: live_ipc.status.is_none().then(|| {
+            "No runtime reply. This is expected with the game closed. If Story Mode is running, check the IPC port and BacklotLoader.log.".into()
+        }),
     });
 
     if let Some(lines) = &snap.loader_log_tail {
@@ -2717,6 +2734,21 @@ mod doctor_tests {
     }
 
     #[test]
+    fn doctor_distinguishes_incomplete_installs_from_alternative_loaders() {
+        let mut files = vec![];
+        assert!(doctor_install_hint(&files).unwrap().contains("--game-root"));
+        files.push("Backlot/Backlot.asi".into());
+        assert!(doctor_install_hint(&files).unwrap().contains("BacklotCore.dll"));
+        files.push("Backlot/BacklotCore.dll".into());
+        assert!(doctor_install_hint(&files).unwrap().contains("ASI loader"));
+        for loader in ["version.dll", "dinput8.dll"] {
+            files.push(loader.into());
+            assert_eq!(doctor_install_hint(&files), None);
+            files.pop();
+        }
+    }
+
+    #[test]
     fn doctor_bundle_creates_redacted_zip_and_returns_failure_on_failed_selftest() {
         let dir = std::env::temp_dir().join(format!("backlot_doctor_bundle_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -2779,6 +2811,10 @@ mod doctor_tests {
 
         let snap = collect_doctor_snapshot(&game, Some(data.clone()), 10);
         assert!(snap.present_files.iter().any(|f| f == "Backlot/Backlot.asi"));
+        assert!(snap.missing_files.iter().any(|f| f == "Backlot/BacklotCore.dll"));
+        fs::write(game.join("Backlot/BacklotCore.dll"), b"core").unwrap();
+        let updated = collect_doctor_snapshot(&game, Some(data.clone()), 10);
+        assert!(updated.present_files.iter().any(|f| f == "Backlot/BacklotCore.dll"));
         assert_eq!(snap.pack_count, 1);
         assert_eq!(
             snap.loader_log_tail.as_ref().unwrap()[0],
