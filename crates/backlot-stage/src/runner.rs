@@ -11904,7 +11904,9 @@ impl SceneRunner {
             // hide a successful reach. Keep the withdrawal gate and leave the
             // open-loop target and hysteresis independent of this observation.
             if (has_open_loop_base_bclip || geom_setback_m > 1e-4)
-                && pre_eff_local_y >= 0.0
+                // Cooperative target rotation may move the entry plane past
+                // the probe after the initial approach depth was computed.
+                && (pre_eff_local_y >= 0.0 || taper_out.base.base.telemetry.entry_contact)
                 && !corridor_garment_blocked
             {
                 // TransformPod::rotation_quat substitutes identity for invalid
