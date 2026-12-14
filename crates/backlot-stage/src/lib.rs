@@ -44,6 +44,7 @@ pub mod npc_graft;
 pub mod nudge;
 pub mod pack_loader;
 pub mod pose_composer;
+pub mod prop_tracks;
 pub mod pose_eval;
 pub mod pose_match;
 pub mod rig_profile;

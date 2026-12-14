@@ -1,0 +1,243 @@
+{
+  "schema_version": 1,
+  "pack_id": "backlot.study",
+  "scene_id": "handoff",
+  "prop_id": "cup",
+  "fps": 30,
+  "keys": [
+    {
+      "tick": 1,
+      "world": {
+        "position": [
+          -0.37,
+          0,
+          1.12
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ]
+      }
+    },
+    {
+      "tick": 22,
+      "world": {
+        "position": [
+          -0.32,
+          0,
+          1.14
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ]
+      }
+    },
+    {
+      "tick": 52,
+      "world": {
+        "position": [
+          0,
+          0,
+          1
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ]
+      }
+    },
+    {
+      "tick": 66,
+      "world": {
+        "position": [
+          0.02,
+          0,
+          1.01
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ]
+      }
+    },
+    {
+      "tick": 78,
+      "world": {
+        "position": [
+          0.06,
+          0,
+          1.02
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ]
+      }
+    },
+    {
+      "tick": 100,
+      "world": {
+        "position": [
+          0.32,
+          0,
+          1.1
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ]
+      }
+    },
+    {
+      "tick": 114,
+      "world": {
+        "position": [
+          0.35,
+          0,
+          1.13
+        ],
+        "rotation": [
+          0,
+          0.20791169081775931,
+          0,
+          0.9781476007338057
+        ]
+      }
+    },
+    {
+      "tick": 126,
+      "world": {
+        "position": [
+          0.35,
+          0,
+          1.13
+        ],
+        "rotation": [
+          0,
+          0.20791169081775931,
+          0,
+          0.9781476007338057
+        ]
+      }
+    },
+    {
+      "tick": 136,
+      "world": {
+        "position": [
+          0.32,
+          0,
+          1.1
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ]
+      }
+    },
+    {
+      "tick": 156,
+      "world": {
+        "position": [
+          0.2,
+          0,
+          0.75
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ]
+      }
+    },
+    {
+      "tick": 180,
+      "world": {
+        "position": [
+          0.2,
+          0,
+          0.75
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ]
+      }
+    }
+  ],
+  "contacts": [
+    {
+      "id": "giver.right",
+      "kind": "giver",
+      "start": 1,
+      "end": 72,
+      "fade_in": 22,
+      "fade_out": 15,
+      "mode": "leader",
+      "local_m": [
+        -0.044,
+        0,
+        0.055
+      ]
+    },
+    {
+      "id": "receiver.left",
+      "kind": "receiver",
+      "start": 52,
+      "end": 165,
+      "fade_in": 22,
+      "fade_out": 15,
+      "mode": "leader",
+      "local_m": [
+        0,
+        0.044,
+        0.066
+      ]
+    },
+    {
+      "id": "receiver.right",
+      "kind": "receiver",
+      "start": 60,
+      "end": 165,
+      "fade_in": 22,
+      "fade_out": 15,
+      "mode": "leader",
+      "local_m": [
+        0,
+        -0.044,
+        0.066
+      ]
+    },
+    {
+      "id": "support.table",
+      "kind": "support",
+      "start": 156,
+      "end": 180,
+      "fade_in": 0,
+      "fade_out": 0,
+      "mode": "leader",
+      "local_m": [
+        0,
+        0,
+        0
+      ]
+    }
+  ]
+}

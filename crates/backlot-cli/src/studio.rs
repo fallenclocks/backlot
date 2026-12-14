@@ -47,6 +47,8 @@ use backlot_stage::{
 };
 use serde::{Deserialize, Serialize};
 
+#[path = "studio_prop_tracks.rs"]
+mod studio_prop_tracks;
 const STUDIO_HTML: &str = include_str!("studio_ui.html");
 const MAX_CONCURRENT_HTTP_WORKERS: usize = 32;
 const NUDGE_STORE_FILENAME: &str = ".backlot_studio_nudges.json";
@@ -4035,6 +4037,17 @@ fn dispatch_http_request(
             "text/html; charset=utf-8",
             STUDIO_HTML.as_bytes().to_vec(),
         ),
+        ("GET", "/studio-prop-tracks.js") => (
+            "200 OK",
+            "text/javascript; charset=utf-8",
+            include_bytes!("studio_prop_tracks.js").to_vec(),
+        ),
+        ("GET", "/api/prop-study") => (
+            "200 OK",
+            "application/json",
+            studio_prop_tracks::STUDY.to_vec(),
+        ),
+        ("POST", "/api/prop-sample") => studio_prop_tracks::preview(body),
         ("GET", "/api/pack") => {
             let resp = if default_ipc_port == DEFAULT_STUDIO_IPC_PORT {
                 handle_pack_api(pack_path)
