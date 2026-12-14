@@ -5511,6 +5511,15 @@ impl Win32Rage9Ops {
         self.live_owner(ped).map(|now| now == owner)
     }
 
+    /// A positive owner mismatch proves reuse even when the model read failed.
+    /// Losing the owner probe alone must leave the old actor's release pending.
+    fn release_identity_unknown(&self, ped: i32) -> bool {
+        match self.cached_owner_status(ped) {
+            None => true,
+            Some(same) => same && self.model_unavailable(ped),
+        }
+    }
+
     fn cached_owner_current(&self, ped: i32) -> bool {
         !self.model_unavailable(ped) && self.cached_owner_status(ped) == Some(true)
     }
@@ -5529,6 +5538,7 @@ impl Win32Rage9Ops {
         }
         if let Some(old) = self.live_skeleton_cache.remove(&ped) {
             if old.entity_ptr != 0 && (self.is_scene_ped(ped)
+                || self.pending_releases.iter().any(|(a, _)| Self::resolve_entity_id(*a) == ped)
                 || self.pending_anim_plays.iter().any(|item| item.ped == ped)
                 || self.pending_prop_attaches.iter().any(|item| Self::resolve_entity_id(item.actor) == ped))
             {
@@ -8759,8 +8769,9 @@ impl Rage9NativeOps for Win32Rage9Ops {
 
     fn defer_scene_release(&mut self, actor: EntityHandle, release: SceneRelease) -> bool {
         let ped = Self::resolve_entity_id(actor);
-        if !self.model_unavailable(ped) || self.retired_peds.contains(&ped)
+        if self.retired_peds.contains(&ped)
             || !self.gate_allows_native(rdr2_natives::DOES_ENTITY_EXIST)
+            || !self.release_identity_unknown(ped)
         {
             return false;
         }
@@ -8776,7 +8787,7 @@ impl Rage9NativeOps for Win32Rage9Ops {
 
     fn forget_vanished_actor(&mut self, actor: EntityHandle) {
         let ped = Self::resolve_entity_id(actor);
-        if !self.model_unavailable(ped) {
+        if !self.release_identity_unknown(ped) {
             self.forget_scene_ped(ped);
         }
     }
@@ -21272,11 +21283,17 @@ mod tests {
 
     #[test]
     #[allow(unsafe_code)]
-    fn ordinary_scene_releases_wait_for_the_original_model() {
+    fn ordinary_scene_releases_wait_for_the_original_model_and_owner() {
         scene_ped_mock!();
         let actor = EntityHandle::new(3100, 1);
         *PEDS.lock().unwrap() = vec![77, 3100];
-        for recovered in [123, 456] {
+        for (lost_owner, recovered_model, recovered_owner) in [
+            (false, 123, 0x10000),
+            (false, 456, 0x10000),
+            (true, 123, 0x10000),
+            (true, 123, 0x20000),
+        ] {
+            let original = recovered_model == 123 && recovered_owner == 0x10000;
             MODEL.store(123, Ordering::SeqCst);
             let mut bridge = Rage9Bridge::new(make_ops());
             let mut snap = WorldSnapshot::default();
@@ -21286,9 +21303,17 @@ mod tests {
             assert_eq!(bridge.execute_commands(1, &[stamp(
                 SceneCommand::SnapshotActorAppearance { actor, scene: 8 },
             )]), 0);
-            MODEL.store(0, Ordering::SeqCst);
+            if lost_owner {
+                bridge.ops_mut().test_owner = Some((9999, 0x10000));
+            } else {
+                MODEL.store(0, Ordering::SeqCst);
+            }
             CALL_LOG.lock().unwrap().clear();
             bridge.capture_snapshot(2, &mut snap);
+            assert_eq!(bridge.ops().model_unavailable(3100), !lost_owner);
+            bridge.ops_mut().forget_vanished_actor(actor);
+            assert!(bridge.ops().kinematic_shell_peds.contains(&3100));
+            assert!(bridge.ops().scene_holds.iter().any(|h| h.ped == 3100));
             let releases = [
                 stamp(SceneCommand::SetKinematicSceneShell { actor, enabled: false, disable_native_ik: false }),
                 stamp(SceneCommand::SetAmbientAiLock { actor, locked: false }),
@@ -21300,16 +21325,18 @@ mod tests {
             assert!(calls_for(rdr2_natives::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, 3100).is_empty());
             assert_eq!(bridge.ops().inner.active_outfits().len(), 1);
             assert!(bridge.ops().is_scene_ped(3100));
-            MODEL.store(recovered, Ordering::SeqCst);
+            assert_eq!(bridge.ops().pending_releases.len(), 3);
+            MODEL.store(recovered_model, Ordering::SeqCst);
+            bridge.ops_mut().test_owner = Some((3100, recovered_owner));
             bridge.capture_snapshot(4, &mut snap);
             bridge.capture_snapshot(5, &mut snap);
             for hash in [rdr2_natives::FREEZE_ENTITY_POSITION, rdr2_natives::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS] {
                 let calls = calls_for(hash, 3100);
-                assert_eq!(calls.len(), usize::from(recovered == 123));
+                assert_eq!(calls.len(), usize::from(original));
                 assert!(calls.iter().all(|args| args[1] == 0));
             }
             assert_eq!(bridge.ops().inner.recorded_calls().iter().any(|call|
-                matches!(call, RecordedNativeCall::RestoreOutfitSnapshot(_))), recovered == 123);
+                matches!(call, RecordedNativeCall::RestoreOutfitSnapshot(_))), original);
             assert!(bridge.ops().inner.active_outfits().is_empty());
             assert!(bridge.ops().pending_releases.is_empty());
             assert!(!bridge.ops().is_scene_ped(3100));
