@@ -283,9 +283,38 @@ fn peak_explanation(peak: &backlot_stage::reach_diagnostics::Peak, limit: f32) -
         ),
         None => "Cause unresolved. Check competing contacts and shared root offsets.".into(),
     };
+    let excess = peak.after_mm - limit;
+    let amount = if excess < 0.001 {
+        format!("{excess:.3e}")
+    } else {
+        format!("{excess:.3}")
+    };
     Some(format!(
-        "Tick {} exceeds the limit by {:.3} mm. {reason}",
-        peak.tick, peak.after_mm - limit
+        "Tick {} exceeds the limit by {amount} mm. {reason}",
+        peak.tick
+    ))
+}
+
+fn worst_contact_line(
+    pairs: &[backlot_stage::reach_diagnostics::PairReach],
+    contacts: &[backlot_stage::motion_events::Timing],
+    limit: f32,
+) -> Option<String> {
+    let (index, peak) = pairs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, pair)| Some((i, pair.full.peak.as_ref()?)))
+        .max_by(|a, b| a.1.after_mm.total_cmp(&b.1.after_mm))?;
+    let reason = peak_explanation(peak, limit)?;
+    let t = &contacts[index];
+    let measured = if peak.after_mm - limit < 0.001 {
+        format!("{} mm against {limit} mm", peak.after_mm)
+    } else {
+        format!("{:.3} mm against {limit:.3} mm", peak.after_mm)
+    };
+    Some(format!(
+        "Worst full-take contact (pair {index}) {}/{} to {}/{} at {measured}. {reason}",
+        t.a.role, t.a.bone, t.b.role, t.b.bone
     ))
 }
 
@@ -380,17 +409,8 @@ pub(crate) fn run(path: &Path, reach: bool, limit: Option<f32>, format: OutputFo
                 for (role, end) in &r.missing_chains {
                     println!("{role} {end} missing chain");
                 }
-                if let Some((index, peak)) = r.pairs.iter().enumerate()
-                    .filter_map(|(i, pair)| Some((i, pair.full.peak.as_ref()?)))
-                    .max_by(|a, b| a.1.after_mm.total_cmp(&b.1.after_mm))
-                {
-                    if let Some(reason) = peak_explanation(peak, r.limit_mm) {
-                        let t = &e.contacts[index];
-                        println!(
-                            "Worst full-take contact (pair {index}) {}/{} to {}/{} at {:.3} mm against {:.3} mm. {reason}",
-                            t.a.role, t.a.bone, t.b.role, t.b.bone, peak.after_mm, r.limit_mm
-                        );
-                    }
+                if let Some(line) = worst_contact_line(&r.pairs, &e.contacts, r.limit_mm) {
+                    println!("{line}");
                 }
                 for (index, p) in r.pairs.iter().enumerate() {
                     for (label, summary) in [("full", Some(&p.full)), ("active", p.active.as_ref())]
@@ -439,6 +459,42 @@ mod tests {
         peak.bounds.anatomy_mm = 5.;
         peak.bounds.minimum_mm = peak.bounds.budget_mm;
         assert!(peak_explanation(&peak, 5.).unwrap().contains("unresolved"));
+    }
+
+    #[test]
+    fn worst_contact_reports_the_full_take_pair_and_tiny_excess() {
+        use backlot_stage::{
+            motion_events::Timing,
+            reach_bounds::Bounds,
+            reach_diagnostics::{PairReach, Peak, Summary},
+            support_alignment::Anchor,
+        };
+        let summary = |tick, after_mm| Summary {
+            peak: Some(Peak {
+                tick,
+                before_mm: 10.,
+                after_mm,
+                bounds: Bounds { budget_mm: 0., anatomy_mm: 0., minimum_mm: 0. },
+            }),
+            ..Summary::default()
+        };
+        let pairs = [
+            PairReach { full: summary(3, 5.0001), active: Some(summary(3, 5.0001)) },
+            PairReach { full: summary(8, 5. + 1. / 4096.), active: None },
+            PairReach { full: summary(1, 4.), active: None },
+        ];
+        let contacts = ["left", "right", "center"].map(|role| Timing {
+            a: Anchor { role: role.into(), bone: "SKEL_R_Hand".into() },
+            b: Anchor { role: "partner".into(), bone: "SKEL_L_Hand".into() },
+            detected: vec![],
+            annotated: false,
+            intervals: vec![],
+            active_ticks: 0,
+        });
+        assert_eq!(
+            worst_contact_line(&pairs, &contacts, 5.).unwrap(),
+            "Worst full-take contact (pair 1) right/SKEL_R_Hand to partner/SKEL_L_Hand at 5.000244 mm against 5 mm. Tick 8 exceeds the limit by 2.441e-4 mm. Cause unresolved. Check competing contacts and shared root offsets."
+        );
     }
 
     fn fixture() -> Bclip {
