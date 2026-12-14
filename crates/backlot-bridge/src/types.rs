@@ -1069,6 +1069,9 @@ bitflags! {
         const USING_SCENARIO = 1 << 9;
         /// Entity is currently attached to a prop/seat/vehicle (`IS_ENTITY_ATTACHED`).
         const ATTACHED_TO_PROP = 1 << 10;
+        /// Native capture substituted a reference skeleton for missing live
+        /// transforms. These bones are usable for planning only.
+        const BONES_REFERENCE_FALLBACK = 1 << 13;
     }
 }
 

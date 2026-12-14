@@ -27,7 +27,7 @@ use backlot_bridge::{
 };
 use glam::{Mat3, Quat, Vec3};
 
-use crate::grip_clearance::{ProbeGripClearance, ProbeGripKey};
+use crate::grip_clearance::ProbeGripClearance;
 use crate::ik::EffectorAlignMode;
 
 /// Anatomical elbow flexion bounds (rad): `[2°, 145°]`.
@@ -775,6 +775,38 @@ impl SolvedRig {
                 self.rot[bi] = (self.rot[pi] * locals[bi]).normalize();
             }
         }
+    }
+
+    /// Recompose the arm underlay after each emitted local spine blend.
+    /// The clavicle offset already spans any intermediate spine joints.
+    fn blended_shoulder(&self, is_left: bool) -> (Vec3, Quat) {
+        let first = RigBone::Spine1 as usize;
+        let mut pos = self.pos[first];
+        let mut rot = self.rot[first];
+        for bone in [RigBone::Spine2, RigBone::Spine3] {
+            let i = bone as usize;
+            let p = bone.parent().unwrap() as usize;
+            pos += rot * self.parent_local_offset[i];
+            let base = self.base_local_rot[i];
+            let weight = self.bone_weight[i].clamp(0.0, 1.0);
+            let local = if self.touched[i] && weight > 1e-4 {
+                let solved = (self.rot[p].conjugate() * self.rot[i]).normalize();
+                base.slerp(solved, weight).normalize()
+            } else {
+                base
+            };
+            rot = (rot * local).normalize();
+        }
+        let (clavicle, upper) = if is_left {
+            (RigBone::LClavicle, RigBone::LUpperArm)
+        } else {
+            (RigBone::RClavicle, RigBone::RUpperArm)
+        };
+        let ci = clavicle as usize;
+        pos += rot * self.parent_local_offset[ci];
+        let clav = (rot * self.clav_spine_bridge_rot[usize::from(!is_left)]
+            * self.base_local_rot[ci]).normalize();
+        (pos + clav * self.parent_local_offset[upper as usize], clav)
     }
 
     /// Recompute world positions of children from current `self.rot` preserving exact parent-child
@@ -1588,14 +1620,15 @@ fn solve_arm_pre_expression(
             // blend weight. The full-strength wrist would be at the goal
             // even while the emitted hand is still near its starting pose.
             let grip_frame = grip.map(|plan| {
-                let upper_world = blend_quat(rig.rot[ui], u_solved, pos_w);
-                let fore_local = blend_quat(
-                    rig.base_local_rot[fi],
-                    (u_solved.conjugate() * f_solved).normalize(),
-                    pos_w,
-                );
+                let (shoulder, clav) = rig.blended_shoulder(is_left);
+                let parent = rig.rot[upper.parent().unwrap() as usize];
+                let upper_local = (parent.conjugate() * u_solved).normalize();
+                let upper_world = (clav * rig.base_local_rot[ui].slerp(upper_local, pos_w)).normalize();
+                let fore_local = rig.base_local_rot[fi]
+                    .slerp((u_solved.conjugate() * f_solved).normalize(), pos_w)
+                    .normalize();
                 let fore_world = (upper_world * fore_local).normalize();
-                let wrist = shoulder_pos + upper_world * rig.parent_local_offset[fi]
+                let wrist = shoulder + upper_world * rig.parent_local_offset[fi]
                     + fore_world * rig.parent_local_offset[hi];
                 (plan, wrist, fore_world)
             });
@@ -1943,7 +1976,7 @@ pub fn solve_scene_island_with_pelvis(
     dt_sec: f32,
     pelvis_local: impl Fn(&IslandActorInput<'_>) -> Option<Vec3>,
 ) -> Vec<IslandActorSolution> {
-    solve_scene_island_with_leg_frame(actor_inputs, goals, obstacles, cache, dt_sec, None, |input| {
+    solve_scene_island_with_leg_frame(actor_inputs, goals, obstacles, cache, dt_sec, |_, _| None, |input| {
         pelvis_local(input).map(|pelvis_local| IslandLegFrame {
             pelvis_local,
             pelvis_rotation: None,
@@ -1954,13 +1987,13 @@ pub fn solve_scene_island_with_pelvis(
 
 /// Resolve a leg pin in the final parent frame. Translation-only callers retain
 /// the measured orientation. Keep the upper body and arm cache in the live frame.
-pub(crate) fn solve_scene_island_with_leg_frame(
+pub(crate) fn solve_scene_island_with_leg_frame<'a>(
     actor_inputs: &[IslandActorInput<'_>],
     goals: &[IslandLimbGoal],
     obstacles: &[WorldObstacle],
     cache: &mut IslandTemporalCache,
     dt_sec: f32,
-    grip_plans: Option<&BTreeMap<ProbeGripKey, ProbeGripClearance>>,
+    grip_for: impl Fn(EntityHandle, bool) -> Option<&'a ProbeGripClearance>,
     leg_frame: impl Fn(&IslandActorInput<'_>) -> Option<IslandLegFrame>,
 ) -> Vec<IslandActorSolution> {
     let tick_scale = island_tick_scale(dt_sec);
@@ -2074,14 +2107,7 @@ pub(crate) fn solve_scene_island_with_leg_frame(
                         obstacles,
                         cache,
                         tick_scale,
-                        grip_plans.and_then(|plans| {
-                            let hand = if is_left { SKEL_L_HAND } else { SKEL_R_HAND };
-                            plans.iter().find_map(|(key, grip)| {
-                                (key.0 == actor && grip.source_bone_id == hand
-                                    && grip.last_hand_entry_clearance_m.is_finite())
-                                    .then_some(grip)
-                            })
-                        }),
+                        grip_for(actor, is_left),
                     );
                     solved_masks[idx] |= if is_left {
                         SOLVED_LIMB_L_HAND
@@ -2353,6 +2379,46 @@ pub fn eval_open_loop_bone_world_cached(
 mod tests {
     use super::*;
     use backlot_bridge::{ActorStateFlags, AnatomyIdentityKey, WearableFlags};
+
+    #[test]
+    fn grip_frame_blends_each_spine_local_before_the_clavicle_bridge() {
+        let actor = make_actor(1, [0.0; 3], 0.0, SkeletonMetrics::preset_average());
+        let input = IslandActorInput {
+            actor: &actor,
+            base_local_overrides: &[],
+            base_weight: 1.0,
+            live_bones: &[],
+        };
+        let mut rig = SolvedRig::from_input(&input, Vec3::ZERO, None);
+        let s1 = RigBone::Spine1 as usize;
+        let s2 = RigBone::Spine2 as usize;
+        let s3 = RigBone::Spine3 as usize;
+        rig.rot[s1] = Quat::IDENTITY;
+        rig.base_local_rot[s2] = Quat::from_rotation_x(0.1);
+        rig.base_local_rot[s3] = Quat::from_rotation_y(-0.2);
+        rig.rot[s2] = Quat::from_rotation_x(0.5);
+        rig.rot[s3] = rig.rot[s2] * Quat::from_rotation_y(0.2);
+        rig.touched[s2] = true;
+        rig.touched[s3] = true;
+        rig.bone_weight[s2] = 0.25;
+        rig.bone_weight[s3] = 0.75;
+        let r2 = Quat::from_rotation_x(0.2);
+        let r3 = r2 * Quat::from_rotation_y(0.1);
+        let p3 = rig.pos[s1] + rig.parent_local_offset[s2] + r2 * rig.parent_local_offset[s3];
+        for (left, c, u) in [
+            (true, RigBone::LClavicle, RigBone::LUpperArm),
+            (false, RigBone::RClavicle, RigBone::RUpperArm),
+        ] {
+            let bridge = Quat::from_rotation_z(if left { 0.3 } else { -0.3 });
+            rig.clav_spine_bridge_rot[usize::from(!left)] = bridge;
+            let parent = r3 * bridge * rig.base_local_rot[c as usize];
+            let expected = p3 + r3 * rig.parent_local_offset[c as usize]
+                + parent * rig.parent_local_offset[u as usize];
+            let (pos, rot) = rig.blended_shoulder(left);
+            assert!(pos.distance(expected) < 1e-6);
+            assert!(rot.dot(parent).abs() > 0.999999);
+        }
+    }
 
     #[test]
     fn nearby_roll_must_improve_alignment_and_reject_impossible_swing() {
@@ -2716,7 +2782,7 @@ mod tests {
                 }];
                 let rotation = Quat::IDENTITY.slerp(tilt, weight);
                 let solved = solve_scene_island_with_leg_frame(
-                    &inputs, &goals, &[], &mut cache, REF_DT, None, |_| Some(IslandLegFrame {
+                    &inputs, &goals, &[], &mut cache, REF_DT, |_, _| None, |_| Some(IslandLegFrame {
                         pelvis_local: current_local_pelvis,
                         pelvis_rotation: Some(rotation),
                         feet_relative: [None; 2],

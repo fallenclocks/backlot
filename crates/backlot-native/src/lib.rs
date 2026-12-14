@@ -7976,6 +7976,9 @@ impl Rage9NativeOps for Win32Rage9Ops {
                     }
                 }
             }
+            if live_bones.is_none() {
+                flags.insert(ActorStateFlags::BONES_REFERENCE_FALLBACK);
+            }
             let (bones, skel_metrics) = match (&cached_skel, live_bones) {
                 (Some(cached), Some(lb)) => {
                     flags.insert(ActorStateFlags::BONES_LIVE_WORLD_SPACE);
