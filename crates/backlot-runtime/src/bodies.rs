@@ -1132,6 +1132,10 @@ mod tests {
         let mut pack = backlot_stage::parse_manifest_toml(
             &std::fs::read_to_string(base.join("manifest.toml")).unwrap(),
         ).unwrap();
+        pack.pack.content_rating = backlot_stage::manifest::ContentRating::Mature;
+        pack.pack.tags.push("adult".into());
+        pack.scenes[0].content_rating = backlot_stage::manifest::ContentRating::Mature;
+        pack.scenes[0].tags.push("adult".into());
         let node = &mut pack.scenes[0].nodes[0];
         node.looping = false;
         for time_sec in [0.0, node.duration_sec - 0.1] {
@@ -1150,7 +1154,10 @@ mod tests {
         assert!(host.ui_ctrl.drawer.search_query.is_empty());
         let check = |h: &RuntimeHost<MockBridge>| {
             assert!(!h.stamped_scratch.iter().any(|s| matches!(s.command,
-                SceneCommand::SetGarmentState { .. } | SceneCommand::SwapVariation { .. }
+                SceneCommand::SnapshotActorAppearance { .. }
+                    | SceneCommand::RestoreActorAppearance { .. }
+                    | SceneCommand::SetGarmentState { .. }
+                    | SceneCommand::SwapVariation { .. }
                     | SceneCommand::ApplyGarmentAction { .. }
             )));
             for (handle, scale) in [(player, 1.05), (npc, 0.97)] {
@@ -1172,6 +1179,7 @@ mod tests {
             .active_scene(host.preview_instance().unwrap())
             .unwrap();
         check(&host);
+        assert_eq!(scene.outerwear_status([npc, player]), None);
         assert_eq!(scene.role_bindings["initiator"], npc);
         assert_eq!(scene.role_bindings["target"], player);
         for t in 4..90 {
@@ -1277,14 +1285,27 @@ mod tests {
             .is_none_or(|layers| !layers.contains_key(&BODY_PROPORTION_MASK)));
     }
 
+    // An independent restore can be pending when the preview loses its owner.
+    // Exercise the real snapshot ledger without making F4 own an outfit.
+    fn preview_with_queued_restore() -> (RuntimeHost<MockBridge>, EntityHandle) {
+        let (mut host, _, npc) = preview_fixture();
+        host.handle_builtin_system_action(hash_canonical_str("backlot.sys.preview.play"));
+        for tick in 3..89 {
+            assert!(host.guarded_tick(tick));
+        }
+        assert_eq!(host.bridge.unclosed_appearance_snapshots(), 0);
+        let scene = SceneInstanceId::MAX;
+        host.pending_init_cmds.push(SceneCommand::SnapshotActorAppearance { actor: npc, scene });
+        assert!(host.guarded_tick(89));
+        assert_eq!(host.bridge.unclosed_appearance_snapshots(), 1);
+        host.pending_init_cmds.push(SceneCommand::RestoreActorAppearance { actor: npc, scene });
+        (host, npc)
+    }
+
     #[test]
     fn uncertain_preview_cleanup_waits_for_original_owner() {
         for owner in [103, 999] {
-            let (mut host, _, npc) = preview_fixture();
-            host.handle_builtin_system_action(hash_canonical_str("backlot.sys.preview.play"));
-            for tick in 3..90 {
-                assert!(host.guarded_tick(tick));
-            }
+            let (mut host, npc) = preview_with_queued_restore();
             assert!(host.bridge.is_kinematic_shell_active(npc));
             host.bridge.set_actor_native_binding(npc, 0, 0);
             assert!(host.guarded_tick(90));
@@ -1302,11 +1323,7 @@ mod tests {
     #[test]
     fn missing_model_or_seed_defers_release_until_identity_recovers() {
         for missing_model in [true, false] {
-            let (mut host, _, npc) = preview_fixture();
-            host.handle_builtin_system_action(hash_canonical_str("backlot.sys.preview.play"));
-            for tick in 3..90 {
-                assert!(host.guarded_tick(tick));
-            }
+            let (mut host, npc) = preview_with_queued_restore();
             let a = host.main_snapshot.actors.iter_mut().find(|a| a.handle == npc).unwrap();
             if missing_model {
                 a.archetype_hash = 0;
@@ -1329,6 +1346,9 @@ mod tests {
                 | SceneCommand::SetKinematicSceneShell { actor, .. }
                 | SceneCommand::SetAmbientAiLock { actor, .. } if *actor == npc)));
             assert!(host.guarded_tick(90));
+            assert!(host.stamped_scratch.iter().any(|s| matches!(s.command,
+                SceneCommand::RestoreActorAppearance { actor, scene: SceneInstanceId::MAX } if actor == npc
+            )));
             assert!(!host.stamped_scratch.iter().any(|s| matches!(s.command,
                 SceneCommand::SetActorRootTransform { actor, .. } if actor == npc
             )));
@@ -1342,11 +1362,7 @@ mod tests {
     #[test]
     fn changed_seed_or_model_at_same_address_discards_cleanup_and_fit() {
         for deferred in [false, true] {
-            let (mut host, _, npc) = preview_fixture();
-            host.handle_builtin_system_action(hash_canonical_str("backlot.sys.preview.play"));
-            for tick in 3..90 {
-                assert!(host.guarded_tick(tick));
-            }
+            let (mut host, npc) = preview_with_queued_restore();
             assert!(host.bridge.unclosed_appearance_snapshots() > 0);
             if deferred {
                 host.bridge.set_actor_native_binding(npc, 0, 0);

@@ -52,7 +52,7 @@ Imported `shared_origin` scenes require **Bodies → Use selected pair** and a c
 3. Choose **Play**. Both actors share an open-ground placement and a synchronized timeline. Check where their hands and feet land.
 4. Let the scene end or choose **Cancel**. Both actors keep their fits either way. In **Bodies**, use **Restore player** and **Restore NPC** to clear them.
 
-Clothes stay on. The outerwear check requires an explicitly selected pair, a mature scene rating and the exact scene tag `adult`. Even with all three, exact outfit restoration is unavailable, so Backlot skips clothing changes.
+Both actors keep their clothes on in every F4 preview, even when a scene is marked mature and tagged `adult`. For more reliable hand contact, choose adults of similar heights because passing the collision audit cannot guarantee that hands will reach when heights differ greatly.
 
 ## If something goes wrong
 
