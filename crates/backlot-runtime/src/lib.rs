@@ -2540,7 +2540,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                 command,
             });
         }
-        self.bridge.execute_commands(tick, &self.stamped_scratch);
+        self.execute_stamped_commands(tick, false);
         self.cmd_scratch.clear();
         self.stamped_scratch.clear();
     }
@@ -2592,6 +2592,15 @@ impl<B: GameBridge> RuntimeHost<B> {
     fn log_fresh_op_report(&mut self, fresh: OpReport) {
         for op in fresh.unsupported_ops() {
             self.op_report_lines_logged = self.op_report_lines_logged.saturating_add(1);
+            let reason = match op {
+                BridgeOp::PreviewAppearanceLocked => Some("Preview or shared-origin scene preserves this actor's clothing."),
+                BridgeOp::OutfitCaptureUnavailable => Some("Scene wardrobe change blocked because exact outfit recovery is unavailable."),
+                _ => None,
+            };
+            if let Some(reason) = reason {
+                self.log_msg("WARN", "bridge", reason);
+                continue;
+            }
             warn!(
                 op = op.name(),
                 capability = op.capability().name(),
@@ -2610,6 +2619,10 @@ impl<B: GameBridge> RuntimeHost<B> {
         }
         for op in fresh.failed_ops() {
             self.op_report_lines_logged = self.op_report_lines_logged.saturating_add(1);
+            if op == BridgeOp::OutfitRestore {
+                self.log_msg("WARN", "bridge", "Outfit restore failed. The original actor or exact component readback could not be verified.");
+                continue;
+            }
             warn!(op = op.name(), "op failed in the live backend");
             self.log_msg(
                 "WARN",
@@ -2841,6 +2854,65 @@ impl<B: GameBridge> RuntimeHost<B> {
             ),
         );
         Ok(report)
+    }
+
+    #[cfg(not(feature = "menu"))]
+    fn preserves_appearance(&self, actor: EntityHandle) -> bool {
+        self.runner.preserves_appearance(actor)
+    }
+
+    fn allow_garment_write(&mut self, actor: EntityHandle) -> bool {
+        if !self.preserves_appearance(actor) {
+            return true;
+        }
+        self.note_op_report(OpReport::unsupported(BridgeOp::PreviewAppearanceLocked));
+        false
+    }
+
+    fn execute_stamped_commands(&mut self, tick: TickId, notify: bool) {
+        // Commands may predate a preview started on this same tick.
+        let mut batch = std::mem::take(&mut self.stamped_scratch);
+        batch.retain(|stamped| match stamped.command {
+            SceneCommand::SetGarmentState { actor, .. }
+            | SceneCommand::SwapVariation { actor, .. }
+            | SceneCommand::ApplyGarmentAction { actor, .. } => self.allow_garment_write(actor),
+            _ => true,
+        });
+        let dropped = self.bridge.execute_commands(tick, &batch);
+        let report = self.bridge.take_op_report();
+        self.note_op_report(report);
+        // The bridge reports refusals per operation, not per actor. Never publish
+        // a speculative cache entry or hook if this batch cannot confirm the write.
+        let uncertain = dropped != 0 || [
+            BridgeOp::GarmentState, BridgeOp::GarmentCategoryAction,
+            BridgeOp::GarmentUncategorizedSlot, BridgeOp::GarmentExpressionSquash,
+            BridgeOp::GarmentSubMeshMask, BridgeOp::OutfitCaptureUnavailable,
+            BridgeOp::OutfitRestore,
+        ].into_iter().any(|op| report.is_failed(op) || report.is_unsupported(op));
+        if !uncertain {
+            // Keep hook work bounded even for a plugin that floods the command queue.
+            let mut remaining = 32;
+            for (index, stamped) in batch.iter().enumerate() {
+                let SceneCommand::SetGarmentState { actor, slot, state, .. } = stamped.command else {
+                    continue;
+                };
+                let previous = self.garment_states.insert((actor, slot), state);
+                if notify && remaining > 0 && previous != Some(state)
+                    && !BridgeOp::is_garment_action_record(&batch, index)
+                {
+                    remaining -= 1;
+                    let event = HookEvent::new(
+                        HookKind::OnGarmentStateChanged, tick, 0,
+                        pack_opaque_handle(actor.raw, actor.gen),
+                        (u64::from(slot) << 8) | u64::from(state),
+                    );
+                    // This tick's commands have run. Use the hot query view and the
+                    // terminal hook depth so a callback cannot feed back into itself.
+                    let _ = self.dispatch_hook_into_depth(&event, false, 4, true, 0.0);
+                }
+            }
+        }
+        self.stamped_scratch = batch;
     }
 
     fn resolve_garment_variant(&self, actor: EntityHandle, slot_u8: u8, state_u8: u8) -> (i32, i32, f32) {
@@ -3318,8 +3390,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                 }
                 CreatorOverlayAction::CycleGarmentState { slot, state } => {
                     let target = self.main_snapshot.player_handle;
-                    if target.is_valid() {
-                        self.garment_states.insert((target, slot), state);
+                    if target.is_valid() && self.allow_garment_write(target) {
                         let (drawable, texture, thickness_mm) =
                             self.resolve_garment_variant(target, slot, state);
                         self.pending_init_cmds.push(SceneCommand::SetGarmentState {
@@ -3939,7 +4010,9 @@ impl<B: GameBridge> RuntimeHost<B> {
                     raw: actor_raw as u32,
                     gen: 0,
                 });
-            self.garment_states.insert((actor, slot), state);
+            if !self.allow_garment_write(actor) {
+                continue;
+            }
             let (drawable, texture, thickness_mm) =
                 self.resolve_garment_variant(actor, slot, state);
             self.pending_init_cmds.push(SceneCommand::SetGarmentState {
@@ -9489,7 +9562,9 @@ impl<B: GameBridge> RuntimeHost<B> {
                     ));
                 }
                 DeferredPluginAction::SetGarmentState { actor, slot, state } => {
-                    self.garment_states.insert((actor, slot), state);
+                    if depth >= 4 || !self.allow_garment_write(actor) {
+                        continue;
+                    }
                     let (drawable, texture, thickness_mm) =
                         self.resolve_garment_variant(actor, slot, state);
                     let out_cmds = if in_tick {
@@ -9505,18 +9580,6 @@ impl<B: GameBridge> RuntimeHost<B> {
                         texture,
                         thickness_mm,
                     });
-                    if depth < 4 {
-                        custom_events.push((
-                            HookEvent::new(
-                                HookKind::OnGarmentStateChanged,
-                                tick,
-                                0,
-                                pack_opaque_handle(actor.raw, actor.gen),
-                                ((slot as u64) << 8) | (state as u64),
-                            ),
-                            0,
-                        ));
-                    }
                 }
                 DeferredPluginAction::SetCustomMeter {
                     actor_handle,
@@ -10965,30 +11028,12 @@ impl<B: GameBridge> RuntimeHost<B> {
             let t_brg_exec = std::time::Instant::now();
             let pre_len = pre_tick_pending_len.min(self.pending_init_cmds.len());
             for command in self.pending_init_cmds.drain(..pre_len) {
-                if let SceneCommand::SetGarmentState {
-                    actor,
-                    slot,
-                    state,
-                    ..
-                } = &command
-                {
-                    self.garment_states.insert((*actor, *slot), *state);
-                }
                 self.stamped_scratch.push(StampedCommand {
                     issued_tick: tick,
                     command,
                 });
             }
             for command in self.cmd_scratch.drain(..) {
-                if let SceneCommand::SetGarmentState {
-                    actor,
-                    slot,
-                    state,
-                    ..
-                } = &command
-                {
-                    self.garment_states.insert((*actor, *slot), *state);
-                }
                 self.stamped_scratch.push(StampedCommand {
                     issued_tick: tick,
                     command,
@@ -10998,23 +11043,12 @@ impl<B: GameBridge> RuntimeHost<B> {
             // teardown `stop_clip` commands emitted by `OnSceneEnd` hooks) AFTER `cmd_scratch`
             // so earlier commands from the same tick can never overwrite them.
             for command in self.pending_init_cmds.drain(..) {
-                if let SceneCommand::SetGarmentState {
-                    actor,
-                    slot,
-                    state,
-                    ..
-                } = &command
-                {
-                    self.garment_states.insert((*actor, *slot), *state);
-                }
                 self.stamped_scratch.push(StampedCommand {
                     issued_tick: tick,
                     command,
                 });
             }
-            self.bridge.execute_commands(tick, &self.stamped_scratch);
-            let op_report = self.bridge.take_op_report();
-            self.note_op_report(op_report);
+            self.execute_stamped_commands(tick, true);
             timing.bridge_us = timing
                 .bridge_us
                 .saturating_add(t_brg_exec.elapsed().as_micros() as u64);
@@ -21579,6 +21613,7 @@ end
         assert!(host.reported_ops().is_unsupported(BridgeOp::GarmentState));
         assert_eq!(bridge_lines("'garment_state'"), 1);
         assert_eq!(host.bridge.actor_garment_state(actor, 3), None);
+        assert!(!host.garment_states.contains_key(&(actor, 3)));
 
         // A second op the backend cannot do gets its own single line; the first stays at one.
         host.bridge.set_capability(Capability::SkeletonPose, false);
@@ -21601,6 +21636,14 @@ end
         host.note_op_report(OpReport::unsupported(BridgeOp::BonePoseOverrides));
         assert_eq!(host.op_report_lines_logged(), 3);
         assert_eq!(bridge_lines("'bone_pose_overrides'"), 1);
+
+        let mut wardrobe = OpReport::unsupported(BridgeOp::OutfitCaptureUnavailable);
+        wardrobe.record(BridgeOp::OutfitRestore, backlot_bridge::OpOutcome::Failed);
+        host.note_op_report(wardrobe);
+        host.note_op_report(wardrobe);
+        assert_eq!(bridge_lines("exact outfit recovery is unavailable"), 1);
+        assert_eq!(bridge_lines("Outfit restore failed"), 1);
+        assert_eq!(bridge_lines("garment_uncategorized_slot"), 0);
 
         // What plugins are told follows the bridge on the next dispatch.
         host.refresh_full_hook_query_state(121, 0.0);

@@ -90,6 +90,11 @@ fn range(scene: &SceneSpec) -> f32 {
 }
 
 impl<B: GameBridge> RuntimeHost<B> {
+    pub(super) fn preserves_appearance(&self, actor: EntityHandle) -> bool {
+        self.runner.preserves_appearance(actor)
+            || self.preview.cleanup.pair.is_some_and(|pair| pair.iter().any(|t| t.handle == actor))
+    }
+
     pub(crate) fn preview_instance(&self) -> Option<SceneInstanceId> {
         let id = self.preview.playing.as_ref()?.id;
         self.runner.active_scene(id).map(|_| id)
@@ -825,6 +830,32 @@ mod tests {
         assert!(h.play_preview().is_err());
         assert_eq!(h.runner.active_count(), 0);
         assert_eq!(h.leases.active_count(), 0);
+    }
+
+    #[test]
+    fn preview_blocks_wardrobe_from_creator_ipc_plugins_and_earlier_queue() {
+        let (mut h, extra) = fixture();
+        let player = h.main_snapshot.player_handle;
+        let partner = h.member(1).unwrap().handle;
+        let action = |actor| DeferredPluginAction::SetGarmentState { actor, slot: 3, state: 1 };
+        h.apply_deferred_actions_into(vec![action(player)], 1, false);
+        h.play_preview().unwrap();
+        h.ui_ctrl.creator.push_action(CreatorOverlayAction::CycleGarmentState { slot: 3, state: 2 });
+        h.process_creator_overlay_actions();
+        let batch = DrainedIpcDevtools {
+            garments: vec![(u64::from(partner.raw), 3, 1)],
+            ..Default::default()
+        };
+        assert_eq!(h.apply_ipc_devtools_batch(batch, &BacklotPaths::resolve(".", None)), 0);
+        h.apply_deferred_actions_into(vec![action(partner), action(extra)], 1, false);
+        assert!(h.garment_states.is_empty());
+        assert!(h.guarded_tick(2));
+        for actor in [player, partner] {
+            assert_eq!(h.bridge.actor_garment_state(actor, 3), None);
+            assert!(!h.garment_states.contains_key(&(actor, 3)));
+        }
+        assert_eq!(h.garment_states.get(&(extra, 3)), Some(&1));
+        assert!(h.reported_ops().is_unsupported(BridgeOp::PreviewAppearanceLocked));
     }
 
     #[test]
