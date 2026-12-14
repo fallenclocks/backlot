@@ -87,3 +87,31 @@ lowest ratio, retaining the first frame on ties. Load with `numpy.load`
 to inspect `step`, the complete `posed` vertex array in meters, and the
 triangle array `faces`. Both `reversed_ids` and `zero_ids` index that array
 from zero. The opposite hand remains at rest.
+
+### Inspect the fit and worst poses
+
+Add `--preview` to a replay with a fresh output folder. This offline-only
+option uses NumPy and writes a self-contained `preview.html`. Keep it private.
+Its vector drawings contain derived geometry.
+
+```powershell
+python -B tools/blender/skyrim_hand_motion.py .cache/body/ube.nif .cache/body/xp32.nif --out .cache/body/inspect --preview
+python -B tools/blender/test_skyrim_hand_preview.py
+```
+
+Open the HTML locally. Each hand uses one camera and scale for six views.
+
+- Compare source rest, the weighted fit before correction, and the decoded
+  export. Amber tracks the same initially flagged faces in all three panels.
+  The count excludes neighboring triangles affected indirectly by the guard.
+- Check palm, fist and pinch at their respective worst steps. The minimum
+  is the signed area ratio. Red marks reversed triangles and cyan marks zero
+  projections. Each panel uses the same snapshot saved to its `.npz` file.
+- Toggle highlights to inspect the surface. Hover for a zero-based ID or
+  expand the counts to see all IDs, including hidden and overlapping faces.
+  Browser zoom preserves the outlines. Visibility uses approximate centroid
+  depth sorting. The images cannot establish contact or rule out collisions.
+
+The preview reads the current fit and replay in memory. It never combines
+an existing folder with new inputs. Match the displayed mesh SHA-256 to
+`report.json` when comparing runs.
