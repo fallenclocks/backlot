@@ -59,6 +59,8 @@ For a verified textured import, choose **Inspect mesh** in **Bodies** to see a D
 
 **Apply** still adjusts the native chest, upper arms and thighs by at most ±6%. The inspector draws separately from the character. **Check outfits** reports the current upper and lower body tags on two consistent reads and records their hashes under `outfit_capture`. A plus means the tag is present. A minus indicates an absent tag. Neither confirms a mesh swap.
 
+The experimental **Apply player mesh** and **Apply NPC mesh** actions require a third actor of the same model already wearing the selected upper and lower mesh and texture IDs. Backlot cannot register a new pair in Story Mode yet. **Mesh not registered** leaves the actor unchanged. These actions require **Remove clothing on Apply** to be off.
+
 ## Cast, swap and play
 
 Imported `shared_origin` scenes require **Bodies → Use selected pair** and a complete measured pose for both actors. If either pose disappears, playback stops. Wait for both rigs to recover and select the pair again.

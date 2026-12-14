@@ -129,7 +129,8 @@ fn range(scene: &SceneSpec) -> f32 {
 
 impl<B: GameBridge> RuntimeHost<B> {
     pub(super) fn preserves_appearance(&self, actor: EntityHandle) -> bool {
-        self.runner.preserves_appearance(actor)
+        self.native_mesh_bound(actor)
+            || self.runner.preserves_appearance(actor)
             || self.preview.playing.as_ref().and_then(|p| p.pinned)
                 .is_some_and(|pair| pair.iter().any(|t| t.handle == actor))
             || self.preview.cleanup.pair.is_some_and(|pair| pair.iter().any(|t| t.handle == actor))
@@ -325,6 +326,7 @@ impl<B: GameBridge> RuntimeHost<B> {
     }
 
     fn coats_available(&self) -> bool {
+        if self.native_mesh_pending() { return false; }
         let snap = self.manifests.current();
         matches!(self.preview.body_pair, Pair::Selected(pair) if self.body_pair() == Some(pair))
             && self.preview.scene.is_some_and(|(hash, generation)| {
@@ -441,7 +443,7 @@ impl<B: GameBridge> RuntimeHost<B> {
             }
             return Err("Scene start rejected");
         };
-        let coats = if requested && shared_origin && pinned.is_some_and(|pair| {
+        let coats = if requested && !self.native_mesh_pending() && shared_origin && pinned.is_some_and(|pair| {
             pair.iter().enumerate().all(|(slot, t)| {
                 actors.contains(&t.handle) && self.pair_member_current(*t, slot)
             })

@@ -6266,6 +6266,8 @@ impl<B: GameBridge> RuntimeHost<B> {
             }
         }
 
+        #[cfg(feature = "menu")]
+        self.append_native_assets(&mut snap)?;
         self.vfs_snapshot = Arc::new(self.fi_device.publish(snap, lazy_patches)?);
         for conflict in &self.vfs_snapshot.conflicts {
             self.log_msg(
@@ -6909,6 +6911,8 @@ impl<B: GameBridge> RuntimeHost<B> {
             .stop_all(Some(&mut self.manifests.ledger), &mut self.cmd_scratch);
         self.leases.clear_all(&mut self.cmd_scratch);
         self.flush_pending_and_scratch_commands(tick);
+        #[cfg(feature = "menu")]
+        self.release_native_meshes();
         #[cfg(feature = "menu")]
         if let Err(reason) = self.remove_test_actor() {
             self.push_toast_warning("Test actor removal pending", reason);

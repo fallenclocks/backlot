@@ -11,6 +11,7 @@ mod inspect;
 #[derive(Clone, Default)]
 pub(super) struct Package {
     pub identity: Arc<str>,
+    pub(super) source_hashes: [String; 2],
     pub summary: String,
     /// Immutable verified parts in body, hands, feet order.
     pub(crate) payload: Arc<[LoadedPart]>,
@@ -181,7 +182,7 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
-fn digest(data: &[u8]) -> String {
+pub(super) fn digest(data: &[u8]) -> String {
     hex(&Sha256::digest(data))
 }
 
@@ -411,6 +412,13 @@ pub(super) fn verify(dir: &Path, budget: &mut u64) -> Result<([f32; 3], Package)
     let mut scales = None;
     let mut maps = 0;
     let mut materials = 0;
+    let source_hashes = [
+        m.parts.body.sha256.clone(),
+        match &m.parts.body.textures.diffuse {
+            Map::Resolved { sha256, .. } => sha256.clone(),
+            Map::Neutral { .. } => String::new(),
+        },
+    ];
     let mut payload = Vec::with_capacity(3);
     for (role, p) in [
         ("body", m.parts.body),
@@ -487,6 +495,7 @@ pub(super) fn verify(dir: &Path, budget: &mut u64) -> Result<([f32; 3], Package)
             arm,
             leg,
             payload: payload.into(),
+            source_hashes,
             identity: digest(&bytes).into(),
             summary: format!(
                 "{} W{weight} | {materials} mats | {maps} maps, {} neutral",
