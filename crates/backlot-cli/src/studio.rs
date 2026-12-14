@@ -2607,6 +2607,9 @@ pub fn handle_sim_api(pack_path: &Path, req: SimRequest) -> Result<SimResponse, 
             })
             .collect();
         bridge.execute_commands(tick, &stamped);
+        if chosen_scene.tags.iter().any(|tag| tag == "shared_origin") {
+            backlot_stage::pose_eval::refresh_mock_pose_roots(&bridge, &mut snap);
+        }
 
         let init_y = snap
             .actors
