@@ -35,6 +35,7 @@ impl From<&ActorSnapshot> for Member {
 struct Playing {
     id: SceneInstanceId,
     leases: [u64; 2],
+    pinned: Option<[bodies::Target; 2]>,
     original_clock: Option<(bool, f32)>,
 }
 
@@ -246,11 +247,11 @@ impl<B: GameBridge> RuntimeHost<B> {
             .get(&hash)
             .filter(|s| generation == snap.generation && supported(s))
             .ok_or("Packs changed. Select the scene again")?;
-        match self.preview.body_pair {
-            Pair::Automatic => {}
-            Pair::Selected(pair) if self.body_pair() == Some(pair) => {}
+        let pinned = match self.preview.body_pair {
+            Pair::Automatic => None,
+            Pair::Selected(pair) if self.body_pair() == Some(pair) => Some(pair),
             _ => return Err("Reselect the pair in Bodies"),
-        }
+        };
         let a = self.member(0).ok_or("Reselect initiator")?;
         let b = self.member(1).ok_or("Reselect target")?;
         if a.handle.raw == b.handle.raw
@@ -291,9 +292,39 @@ impl<B: GameBridge> RuntimeHost<B> {
         self.preview.playing = Some(Playing {
             id,
             leases,
+            pinned,
             original_clock: None,
         });
         Ok(id)
+    }
+
+    // Validate the bindings captured at Play, independent of subsequent menu
+    // changes and role swaps. Abort is immediate (no fading release). Let the
+    // remaining actor and global scene resources unwind normally.
+    pub(super) fn validate_playing_pair(&mut self) {
+        let Some(playing) = self.preview.playing.as_ref() else {
+            return;
+        };
+        let Some(pair) = playing.pinned else { return };
+        let id = playing.id;
+        let valid = [
+            self.pair_member_current(pair[0], 0),
+            self.pair_member_current(pair[1], 1),
+        ];
+        if valid == [true; 2] {
+            return;
+        }
+        self.invalidate_body_pair();
+        self.abort_scene(id);
+        for (slot, target) in pair.into_iter().enumerate() {
+            if !valid[slot] {
+                self.retire_pair_member(target, slot);
+                self.pending_init_cmds
+                    .retain(|cmd| !targets_actor(cmd, target.handle));
+                self.cmd_scratch
+                    .retain(|cmd| !targets_actor(cmd, target.handle));
+            }
+        }
     }
 
     pub(super) fn reconcile_preview(&mut self) {
@@ -496,6 +527,57 @@ impl<B: GameBridge> RuntimeHost<B> {
             },
         }
         true
+    }
+}
+
+// Actor-scoped commands from SceneRunner start/abort and lease release must
+// not reach an entity that inherited the previous cast member's raw handle.
+fn targets_actor(cmd: &SceneCommand, retired: EntityHandle) -> bool {
+    use SceneCommand::*;
+    match cmd {
+        SnapshotActorAppearance { actor, .. }
+        | RestoreActorAppearance { actor, .. }
+        | SetAmbientAiLock { actor, .. }
+        | SetKinematicSceneShell { actor, .. }
+        | ExtractFromScenario { actor, .. }
+        | NavigateToAnchor { actor, .. }
+        | CancelNavigation { actor }
+        | PlayLayeredClip { actor, .. }
+        | StopLayeredClip { actor, .. }
+        | SetTwoBoneIkPin { actor, .. }
+        | SetSixDofEffector { actor, .. }
+        | SetPelvisOffset { actor, .. }
+        | SetEuphoriaStiffness { actor, .. }
+        | SetGazeTarget { actor, .. }
+        | SetFacialExpression { actor, .. }
+        | SetPlaybackRate { actor, .. }
+        | ApplyBonePoseOverrides { actor, .. }
+        | AttachProp { actor, .. }
+        | DetachProp { actor, .. }
+        | TriggerAudioCue { actor, .. }
+        | SwapVariation { actor, .. }
+        | SetGarmentState { actor, .. }
+        | ApplyGarmentAction { actor, .. }
+        | ResetActorCloth { actor, .. }
+        | SetPedIkControl { actor, .. }
+        | SetEuphoriaVelocityHandoff { actor, .. }
+        | SetWearableProp { actor, .. }
+        | SetLethalInterception { actor, .. }
+        | SetFirstPersonHeadVisibility { actor, .. }
+        | SetActorRootTransform { actor, .. } => *actor == retired,
+        SetPairwiseNoCollision { a, b, .. }
+        | SetBidirectionalPacify { a, b, .. }
+        | InjectClothColliders {
+            target_actor: a,
+            source_actor: b,
+            ..
+        }
+        | TriggerNativeWitnessAlert {
+            witness: a,
+            subject: b,
+            ..
+        } => *a == retired || *b == retired,
+        _ => false,
     }
 }
 
