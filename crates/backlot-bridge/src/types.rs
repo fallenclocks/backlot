@@ -1069,6 +1069,9 @@ bitflags! {
         const USING_SCENARIO = 1 << 9;
         /// Entity is currently attached to a prop/seat/vehicle (`IS_ENTITY_ATTACHED`).
         const ATTACHED_TO_PROP = 1 << 10;
+        /// The native fit is published for this actor's current skeleton. Costume changes
+        /// can clear this flag while the runtime retains the user's selected fit.
+        const BODY_FIT_ACTIVE = 1 << 11;
     }
 }
 

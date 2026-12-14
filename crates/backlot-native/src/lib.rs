@@ -3393,6 +3393,15 @@ struct CachedLiveSkeleton {
 }
 
 impl CachedLiveSkeleton {
+    fn identity(&self) -> cr_skeleton_hook::SkeletonIdentity {
+        cr_skeleton_hook::SkeletonIdentity {
+            entity: self.entity_ptr,
+            skeleton: self.cr_skeleton_ptr,
+            count: self.total_bones,
+            signature: self.skeleton_sig_hash,
+        }
+    }
+
     #[inline]
     fn composite_parent_index(&self, bone: &LiveRestBone) -> i16 {
         self.composite_parents
@@ -3458,6 +3467,7 @@ impl CachedLiveSkeleton {
 
 #[derive(Debug, Clone)]
 struct ActiveSkeletonLayerEntry {
+    fit_identity: Option<cr_skeleton_hook::SkeletonIdentity>,
     bone_mask: InternedId,
     weight: f32,
     owns_full_body_root: bool,
@@ -5040,6 +5050,7 @@ impl Win32Rage9Ops {
         self.active_skeleton_actors
             .retain(|actor, _| Self::resolve_entity_id(*actor) != ped);
         if self.active_skeleton_actors.len() != before {
+            self.skeleton_queue.revoke_writes();
             self.skeleton_state_dirty = true;
             if !self.in_command_batch {
                 let tick = self.skeleton_tick.saturating_add(1);
@@ -5332,6 +5343,49 @@ impl Win32Rage9Ops {
         self.garment_submesh_masks.get(&(ped, slot_id)).copied()
     }
 
+    /// Validate every fit, even actors omitted from the nearby-ped snapshot. A handle
+    /// can be recycled while both its raw ID and its generation remain unchanged.
+    fn validate_body_fits(&mut self) {
+        let va = self.handle_to_entity_va;
+        let layout = &self.skeleton_layout;
+        let enabled = self.pose_outcome(true).is_applied();
+        let mut changed = false;
+        self.active_skeleton_actors.retain(|actor, state| {
+            let Some(fit) = state.layers.get(&BODY_LAYER) else { return true };
+            let ped = Self::resolve_entity_id(*actor);
+            let live = enabled.then(|| cr_skeleton_hook::live_identity(va, ped, layout)).flatten();
+            if live.is_some() && live == fit.fit_identity {
+                return true;
+            }
+            self.skeleton_queue.revoke_writes();
+            self.live_skeleton_cache.remove(&ped);
+            state.layers.remove(&BODY_LAYER);
+            state.update_collision_weight();
+            changed = true;
+            state.has_any_active_work()
+        });
+        self.skeleton_state_dirty |= changed;
+    }
+
+    fn invalidate_replaced_fit(&mut self, ped: i32, identity: Option<cr_skeleton_hook::SkeletonIdentity>) {
+        let actor = EntityHandle::new(ped as u32, 1);
+        let Some(state) = self.active_skeleton_actors.get_mut(&actor) else { return };
+        let Some(fit) = state.layers.get(&BODY_LAYER) else { return };
+        if identity.is_some() && identity == fit.fit_identity {
+            return;
+        }
+        self.skeleton_queue.revoke_writes();
+        state.layers.remove(&BODY_LAYER);
+        state.update_collision_weight();
+        if !state.has_any_active_work() {
+            self.active_skeleton_actors.remove(&actor);
+        }
+        self.skeleton_state_dirty = true;
+        if !self.in_command_batch {
+            self.publish_active_skeleton_actors(self.skeleton_tick);
+        }
+    }
+
     fn resolve_or_refresh_cached_skeleton(&mut self, entity_id: i32) -> Option<CachedLiveSkeleton> {
         if entity_id == 0 || self.handle_to_entity_va == 0 || !self.skeleton_layout.is_verified() {
             return None;
@@ -5385,6 +5439,7 @@ impl Win32Rage9Ops {
                 }
             }
         }
+        self.invalidate_replaced_fit(entity_id, Some(cached.identity()));
         self.live_skeleton_cache.insert(entity_id, cached.clone());
         if prev_yaw != Some(cached.canon_to_rest_yaw_deg) {
             self.record_native_trace(
@@ -5876,16 +5931,9 @@ impl Win32Rage9Ops {
     }
 
     fn publish_active_skeleton_actors(&mut self, tick: u64) {
-        self.skeleton_state_dirty = false;
         self.skeleton_tick = tick;
-        self.last_published_skeleton_tick = tick;
-        if self.active_skeleton_actors.is_empty() {
-            self.skeleton_queue.clear(tick);
-            set_cr_skeleton_has_active_overrides(false);
-            return;
-        }
         let actors_map = &self.active_skeleton_actors;
-        let _ = self.skeleton_queue.publish_tick(tick, |dst| {
+        let published = self.skeleton_queue.publish_tick(tick, |dst| {
             let mut next_pre_ik_slot = 0usize;
             for state in actors_map.values() {
                 if !state.has_any_active_work() {
@@ -5996,6 +6044,13 @@ impl Win32Rage9Ops {
                 });
             }
         });
+        self.skeleton_state_dirty = !published;
+        if published {
+            self.last_published_skeleton_tick = tick;
+        } else {
+            // All spare slots are pinned. Fail closed until the next publication succeeds.
+            self.skeleton_queue.revoke_writes();
+        }
         set_cr_skeleton_has_active_overrides(self.skeleton_queue.has_active_overrides());
     }
 
@@ -6170,6 +6225,7 @@ impl Win32Rage9Ops {
     fn flush_ped_variation(&mut self, ped: i32) -> bool {
         // UPDATE_PED_VARIATION reallocates CPedDrawable / crSkeleton: invalidate cached pointers
         // immediately so worker-thread crSkeleton hooks never write into freed memory.
+        self.invalidate_replaced_fit(ped, None);
         self.live_skeleton_cache.remove(&ped);
         if self.mode == LiveBackendMode::StubFallback {
             return true;
@@ -7514,9 +7570,11 @@ impl Rage9NativeOps for Win32Rage9Ops {
         // accurately freezes `foot_floor_z` during 30-tick refreshes and sibling layers/actors are
         // never wiped mid-frame. Only clear `skeleton_queue` when zero active layers remain.
         self.skeleton_tick = tick;
-        if self.active_skeleton_actors.is_empty() && self.skeleton_queue.has_active_overrides() {
-            self.skeleton_queue.clear(tick);
-            set_cr_skeleton_has_active_overrides(false);
+        self.validate_body_fits();
+        if self.skeleton_state_dirty
+            || (self.active_skeleton_actors.is_empty() && self.skeleton_queue.has_active_overrides())
+        {
+            self.publish_active_skeleton_actors(tick);
         }
 
         out.clear_in_place();
@@ -7862,6 +7920,11 @@ impl Rage9NativeOps for Win32Rage9Ops {
             } else {
                 None
             };
+            if !self.skeleton_state_dirty && self.active_skeleton_actors.get(&handle)
+                .is_some_and(|s| s.layers.contains_key(&BODY_LAYER))
+            {
+                flags.insert(ActorStateFlags::BODY_FIT_ACTIVE);
+            }
             let height_above_ground = self
                 .call_native_readonly(rdr2_natives::GET_ENTITY_HEIGHT_ABOVE_GROUND, &[ped_arg])
                 .map(|r| f32::from_bits(r[0] as u32))
@@ -9498,6 +9561,9 @@ impl Rage9NativeOps for Win32Rage9Ops {
             let mut changed = false;
             if let Some(state) = self.active_skeleton_actors.get_mut(&actor) {
                 if state.layers.remove(&layer_key).is_some() {
+                    if body_fit {
+                        self.skeleton_queue.revoke_writes();
+                    }
                     changed = true;
                     if !state.has_any_active_work() {
                         self.active_skeleton_actors.remove(&actor);
@@ -9539,7 +9605,9 @@ impl Rage9NativeOps for Win32Rage9Ops {
             });
             if !usable
                 || (self.mode != LiveBackendMode::StubFallback
-                    && self.pose_outcome(true) != OpOutcome::Applied)
+                    && (!self.pose_outcome(true).is_applied()
+                        || cr_skeleton_hook::live_identity(self.handle_to_entity_va, ped, &self.skeleton_layout)
+                            != cached_skel.as_ref().map(CachedLiveSkeleton::identity)))
             {
                 return self.pose_outcome(false);
             }
@@ -9973,6 +10041,7 @@ impl Rage9NativeOps for Win32Rage9Ops {
         state.layers.insert(
             layer_key,
             ActiveSkeletonLayerEntry {
+                fit_identity: cached_skel.as_ref().filter(|_| body_fit).map(CachedLiveSkeleton::identity),
                 bone_mask,
                 weight: clamped_w,
                 owns_full_body_root,
@@ -20453,13 +20522,9 @@ mod tests {
         )
     }
 
-    #[test]
-    fn body_fit_is_scale_only_atomic_persistent_and_independent_per_actor() {
+    fn test_body_fit() -> [BonePoseOverride; 5] {
         use backlot_bridge::bones::*;
-        let mut ops = Win32Rage9Ops::new_stub_fallback();
-        let a = EntityHandle::new(77, 1);
-        let b = EntityHandle::new(88, 1);
-        let mut fit = [
+        [
             SKEL_SPINE3,
             SKEL_L_UPPER_ARM,
             SKEL_R_UPPER_ARM,
@@ -20472,7 +20537,108 @@ mod tests {
             local_rotation: None,
             local_scale: Some([1.03; 3]),
             weight: 1.0,
-        });
+        })
+    }
+
+    #[test]
+    fn body_fit_stage2_rejects_pinned_stale_writes_and_retries_after_release() {
+        let mut ops = Win32Rage9Ops::new_stub_fallback();
+        let actor = EntityHandle::new(77, 1);
+        let cached = cached_test_skeleton(&ops, 77, 1);
+        let id = cached.identity();
+        ops.live_skeleton_cache.insert(77, cached);
+        let _ = ops.apply_bone_pose_overrides(
+            actor, BODY_LAYER.0, BODY_LAYER.1, false, 1.0, &test_body_fit(),
+        );
+        let queue = Arc::clone(&ops.skeleton_queue);
+        let native = RageTransformV {
+            translation: [0.3, -0.5, 1.2, 0.0],
+            rotation: [0.0, 0.6, 0.0, 0.8],
+            ..RageTransformV::IDENTITY
+        };
+        let mut locals = vec![native; id.count as usize];
+        let applied = queue.try_apply_stage2_for_transform_v_skeleton(
+            id.skeleton, id.count, true, &mut locals,
+        );
+        assert!(applied.matched && applied.self_collision.is_none());
+        let writes = &ops.active_skeleton_actors[&actor].layers[&BODY_LAYER].resolved_layers[0].writes;
+        for (i, tf) in locals.iter().enumerate() {
+            assert_eq!(tf.rotation, native.rotation);
+            assert_eq!(tf.translation, native.translation);
+            let scale = if writes.iter().any(|w| usize::from(w.bone_index) == i) {
+                1.03
+            } else {
+                1.0
+            };
+            assert_eq!(tf.scale, [scale, scale, scale, 1.0]);
+        }
+
+        let mut pins = Vec::new();
+        for tick in 2..64 {
+            pins.push(queue.acquire_snapshot());
+            ops.publish_active_skeleton_actors(tick);
+            if ops.skeleton_state_dirty {
+                break;
+            }
+        }
+        assert!(ops.skeleton_state_dirty);
+        let last = ops.last_published_skeleton_tick;
+        assert!(!queue.has_active_overrides());
+        let _ = ops.apply_bone_pose_overrides(actor, BODY_LAYER.0, BODY_LAYER.1, false, 0.0, &[]);
+        assert!(ops.skeleton_state_dirty);
+        assert_eq!(ops.last_published_skeleton_tick, last);
+        locals.fill(native);
+        assert!(!pins.last().unwrap().apply_stage2_pre_skin_for_transform_v_skeleton(
+            id.skeleton, id.count, true, &mut locals,
+        ).matched);
+        assert!(locals.iter().all(|tf| tf.scale == native.scale));
+        drop(pins);
+        ops.begin_command_batch(100);
+        ops.end_command_batch(100);
+        assert!(!ops.skeleton_state_dirty);
+        assert_eq!(ops.last_published_skeleton_tick, 100);
+        assert!(queue.acquire_snapshot().frame().actors.is_empty());
+    }
+
+    #[test]
+    fn body_fit_expires_on_replaced_actor_skeleton_or_variation_only() {
+        let mut ops = Win32Rage9Ops::new_stub_fallback();
+        let actor = EntityHandle::new(77, 1);
+        let cached = cached_test_skeleton(&ops, 77, 1);
+        let id = cached.identity();
+        ops.live_skeleton_cache.insert(77, cached);
+        let apply = |ops: &mut Win32Rage9Ops, layer: (u64, u64)| {
+            let _ = ops.apply_bone_pose_overrides(
+                actor, layer.0, layer.1, false, 1.0, &test_body_fit(),
+            );
+        };
+        apply(&mut ops, (3, 4));
+        use cr_skeleton_hook::SkeletonIdentity;
+        for changed in [
+            SkeletonIdentity { entity: id.entity + 1, ..id },
+            SkeletonIdentity { skeleton: id.skeleton + 1, ..id },
+            SkeletonIdentity { count: id.count + 1, ..id },
+            SkeletonIdentity { signature: id.signature ^ 1, ..id },
+        ] {
+            apply(&mut ops, BODY_LAYER);
+            ops.invalidate_replaced_fit(77, Some(id));
+            assert!(ops.active_skeleton_actors[&actor].layers.contains_key(&BODY_LAYER));
+            ops.invalidate_replaced_fit(77, Some(changed));
+            assert!(!ops.active_skeleton_actors[&actor].layers.contains_key(&BODY_LAYER));
+            assert!(ops.active_skeleton_actors[&actor].layers.contains_key(&(3, 4)));
+        }
+        apply(&mut ops, BODY_LAYER);
+        assert!(ops.flush_ped_variation(77));
+        assert!(!ops.active_skeleton_actors[&actor].layers.contains_key(&BODY_LAYER));
+        assert!(!ops.live_skeleton_cache.contains_key(&77));
+    }
+
+    #[test]
+    fn body_fit_is_scale_only_atomic_persistent_and_independent_per_actor() {
+        let mut ops = Win32Rage9Ops::new_stub_fallback();
+        let a = EntityHandle::new(77, 1);
+        let b = EntityHandle::new(88, 1);
+        let mut fit = test_body_fit();
         let apply = |ops: &mut Win32Rage9Ops, actor, writes: &[BonePoseOverride]| {
             let _ = ops.apply_bone_pose_overrides(
                 actor,
