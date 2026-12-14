@@ -19,8 +19,63 @@ NOISE_MM = 0.001
 WRIST = ("Forearm", "Hand")
 
 
+def _boundary_neighbors(group, faces):
+    triangles = group[faces]
+    edges = np.concatenate([triangles[:, [0, 1]], triangles[:, [1, 2]], triangles[:, [2, 0]]])
+    _, first, counts = np.unique(np.sort(edges, axis=1), axis=0, return_index=True,
+                                 return_counts=True)
+    directed = set()
+    neighbors = {}
+    for a, b in edges[first[counts == 1]]:
+        directed.add((a, b))
+        neighbors.setdefault(a, set()).add(b)
+        neighbors.setdefault(b, set()).add(a)
+    return neighbors, directed
+
+
+def _boundary_groups(points, uv, weights, slots, faces):
+    # Some exporters round the two copies of a split vertex differently.
+    # Reconcile only opposing boundary edges with a shared tip, for incidence
+    # alone. Never move a vertex or coalesce adjacent points of a seam.
+    referenced = np.unique(faces)
+    _, first, inverse = np.unique(points[referenced], axis=0, return_index=True, return_inverse=True)
+    first = referenced[first]
+    group = np.full(len(points), -1, dtype=int)
+    group[referenced] = inverse.ravel()
+    neighbors, directed = _boundary_neighbors(group, faces)
+    mates = {}
+    for ends in neighbors.values():
+        if len(ends) != 2:
+            continue
+        a, b = sorted(ends)
+        if b in neighbors[a] or len(neighbors[a]) != 2 or len(neighbors[b]) != 2:
+            continue
+        if any(((end, a) in directed) == ((end, b) in directed)
+               for end in neighbors[a] & neighbors[b]):
+            continue
+        i, j = first[a], first[b]
+        gap = np.linalg.norm(points[i] - points[j]) * 1000
+        # A doubled interior edge strip can have larger rounding errors.
+        # It must close on both ends and carry the same UV and skin data.
+        interior = (neighbors[a] == neighbors[b] and uv is not None
+                    and np.array_equal(uv[i], uv[j]) and gap <= 0.015)
+        if ((gap <= NOISE_MM or interior) and np.array_equal(weights[i], weights[j])
+                and np.array_equal(slots[i], slots[j])):
+            require(mates.get(a, b) == b and mates.get(b, a) == a, "ambiguous split edges")
+            mates[a], mates[b] = b, a
+    if mates:
+        merged = np.arange(len(first))
+        for a, b in mates.items():
+            merged[a] = min(a, b)
+        group[referenced] = merged[group[referenced]]
+        require((np.diff(np.sort(group[faces], axis=1), axis=1) != 0).all(),
+                "collapsed split edge")
+        neighbors, _ = _boundary_neighbors(group, faces)
+    return group, neighbors
+
+
 def _source(data, shape, scale, joints, retained, *, body):
-    _, world, binds, (pos, _, _, weights, slots, faces) = Nif(data).mesh(shape)
+    _, world, binds, (pos, uv, _, weights, slots, faces) = Nif(data).mesh(shape)
     if retained is not None:
         # The exporter preserves vertex numbering but may drop triangles.
         faces = np.asarray(retained)
@@ -30,17 +85,7 @@ def _source(data, shape, scale, joints, retained, *, body):
         faces = faces.reshape(-1, 3)
     points = (pos @ world[:3, :3].T + world[:3, 3]) @ importer.AXES.T * scale
     require(np.isfinite(points).all(), "invalid source rest position")
-    # Weld exact UV splits only for edge incidence. Keep original indices
-    # for measurements, even when the two files split different vertices.
-    _, group = np.unique(points, axis=0, return_inverse=True)
-    group = group.ravel()
-    triangles = group[faces]
-    edges = np.concatenate([triangles[:, [0, 1]], triangles[:, [1, 2]], triangles[:, [2, 0]]])
-    edges, counts = np.unique(np.sort(edges, axis=1), axis=0, return_counts=True)
-    neighbors = {}
-    for a, b in edges[counts == 1]:
-        neighbors.setdefault(a, set()).add(b)
-        neighbors.setdefault(b, set()).add(a)
+    group, neighbors = _boundary_groups(points, uv, weights, slots, faces)
 
     copies = {key: [] for key in neighbors}
     referenced = np.unique(faces)
@@ -121,6 +166,9 @@ def _match(body, part, joints):
         for row, j in zip(left, match, strict=True):
             require(len(pairs) + len(row) * len(right[j]) <= 65535, f"too many {label} duplicates")
             pairs.extend(product(row, right[j]))
+        src, dst = np.asarray(pairs).T
+        require((np.linalg.norm(a[src] - b[dst], axis=1) * 1000 <= MATCH_MM).all(),
+                f"{label} split copy outside {MATCH_MM} mm")
         result[side] = pairs
     return result
 
