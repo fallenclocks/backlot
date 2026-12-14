@@ -205,11 +205,17 @@ pub enum BridgeOp {
     GarmentSubMeshMask = 8,
     /// Drawing a bound custom-body mesh.
     CustomBodyDraw = 9,
+    /// Preview or shared-origin animation owns the actor and preserves appearance.
+    PreviewAppearanceLocked = 10,
+    /// Scene lease lacks a complete outfit snapshot.
+    OutfitCaptureUnavailable = 11,
+    /// Restoration failed or the original owner could no longer be verified.
+    OutfitRestore = 12,
 }
 
 impl BridgeOp {
     /// Every reported op, in id order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 13] = [
         Self::BonePoseOverrides,
         Self::TwoBoneIkPin,
         Self::SixDofEffector,
@@ -220,6 +226,9 @@ impl BridgeOp {
         Self::GarmentExpressionSquash,
         Self::GarmentSubMeshMask,
         Self::CustomBodyDraw,
+        Self::PreviewAppearanceLocked,
+        Self::OutfitCaptureUnavailable,
+        Self::OutfitRestore,
     ];
 
     /// The snake_case name used in logs.
@@ -235,6 +244,9 @@ impl BridgeOp {
             Self::GarmentExpressionSquash => "garment_expression_squash",
             Self::GarmentSubMeshMask => "garment_sub_mesh_mask",
             Self::CustomBodyDraw => "custom_body_draw",
+            Self::PreviewAppearanceLocked => "preview_appearance_locked",
+            Self::OutfitCaptureUnavailable => "outfit_capture_unavailable",
+            Self::OutfitRestore => "outfit_restore",
         }
     }
 
@@ -248,7 +260,10 @@ impl BridgeOp {
             | Self::SixDofEffector
             | Self::PelvisOffset => Capability::SkeletonPose,
             Self::GarmentState => Capability::GarmentState,
-            Self::GarmentCategoryAction
+            Self::PreviewAppearanceLocked
+            | Self::OutfitCaptureUnavailable
+            | Self::OutfitRestore
+            | Self::GarmentCategoryAction
             | Self::GarmentUncategorizedSlot
             | Self::GarmentExpressionSquash
             | Self::GarmentSubMeshMask => Capability::GarmentCategory,

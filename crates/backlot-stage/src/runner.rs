@@ -2785,6 +2785,13 @@ impl SceneRunner {
         }
     }
 
+    /// Includes preview and shared-origin scenes, which intentionally skip native snapshots.
+    pub fn preserves_appearance(&self, actor: EntityHandle) -> bool {
+        self.active.values().any(|scene| {
+            scene.preserve_appearance && scene.role_bindings.values().any(|&h| h == actor)
+        })
+    }
+
     pub fn is_actor_in_scene(&self, actor: EntityHandle) -> bool {
         self.active
             .values()

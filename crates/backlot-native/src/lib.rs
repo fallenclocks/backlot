@@ -736,6 +736,11 @@ pub trait Rage9NativeOps: Send + std::fmt::Debug + 'static {
 
     fn is_entity_valid(&self, handle: EntityHandle) -> bool;
 
+    /// Return and clear any failed appearance release resumed during snapshot capture.
+    fn take_deferred_outfit_failure(&mut self) -> bool {
+        false
+    }
+
     /// Accept a release for later only while the original actor cannot be verified.
     /// On success the backend takes ownership of any appearance snapshot.
     fn defer_scene_release(&mut self, _actor: EntityHandle, _release: SceneRelease) -> bool {
@@ -4881,6 +4886,7 @@ pub struct Win32Rage9Ops {
     // At most 64 tracked plus 64 snapshot actors. Capacity is reserved once.
     ped_models: Vec<PedModel>,
     pending_releases: Vec<(EntityHandle, SceneRelease)>,
+    deferred_outfit_failure: bool,
     // A drawable rebuild can outlive the rig cache. Keep the original CPed
     // until a fresh rig is bound or disappearance/reuse has been proved.
     suspended_owners: [(i32, u64); 64],
@@ -5006,6 +5012,7 @@ impl Win32Rage9Ops {
             retired_peds: [0; 64],
             ped_models: Vec::with_capacity(128),
             pending_releases: Vec::with_capacity(64 * 8),
+            deferred_outfit_failure: false,
             suspended_owners: [(0, 0); 64],
             retirement_overflow: false,
             kinematic_shell_peds: BTreeSet::new(),
@@ -5123,6 +5130,7 @@ impl Win32Rage9Ops {
                 return true;
             }
             if let SceneRelease::Appearance(handle) = release {
+                self.deferred_outfit_failure = true;
                 self.inner.free_outfit_snapshot(handle);
             }
             false
@@ -5172,6 +5180,7 @@ impl Win32Rage9Ops {
                 SceneRelease::AmbientAi => self.set_ambient_ai_lock(actor, false),
                 SceneRelease::Appearance(handle) => {
                     if !self.restore_outfit_snapshot(handle) {
+                        self.deferred_outfit_failure = true;
                         self.record_native_trace("DEFERRED_OUTFIT_RESTORE", format!("ped={ped}"), false);
                     }
                 }
@@ -8912,6 +8921,10 @@ impl Rage9NativeOps for Win32Rage9Ops {
             format!("ped={ped} enabled={enabled} ik_allow={ik_allow}"),
             true,
         );
+    }
+
+    fn take_deferred_outfit_failure(&mut self) -> bool {
+        core::mem::take(&mut self.deferred_outfit_failure)
     }
 
     fn defer_scene_release(&mut self, actor: EntityHandle, release: SceneRelease) -> bool {
@@ -13250,7 +13263,7 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
                     |(&(_, other), partner)| other == scene && partner.is_none()))
             });
             if blocked {
-                self.note_op_outcome(cmd, OpOutcome::Unsupported);
+                self.op_report.record(BridgeOp::OutfitCaptureUnavailable, OpOutcome::Unsupported);
                 *dropped += 1;
                 return;
             }
@@ -13270,8 +13283,10 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
                 let Some(Some(handle)) = self.outfit_pool.remove(&(*actor, *scene)) else { return };
                 if !self.is_valid_entity(*actor) {
                     self.ops.free_outfit_snapshot(handle);
+                    self.op_report.record(BridgeOp::OutfitRestore, OpOutcome::Failed);
                     *dropped += 1;
                 } else if !self.ops.restore_outfit_snapshot(handle) {
+                    self.op_report.record(BridgeOp::OutfitRestore, OpOutcome::Failed);
                     *dropped += 1;
                 }
             }
@@ -13370,6 +13385,7 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
                 thickness_mm,
             } => {
                 if !self.is_valid_entity(*actor) {
+                    self.note_op_outcome(cmd, OpOutcome::Failed);
                     *dropped += 1;
                     return;
                 }
@@ -13391,6 +13407,7 @@ impl<O: Rage9NativeOps> Rage9Bridge<O> {
                 thickness_mm,
             } => {
                 if !self.is_valid_entity(*actor) {
+                    self.note_op_outcome(cmd, OpOutcome::Failed);
                     *dropped += 1;
                     return;
                 }
@@ -14101,6 +14118,9 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
     }
 
     fn take_op_report(&mut self) -> OpReport {
+        if self.ops.take_deferred_outfit_failure() {
+            self.op_report.record(BridgeOp::OutfitRestore, OpOutcome::Failed);
+        }
         self.op_report.take()
     }
 
@@ -14745,6 +14765,7 @@ mod tests {
         let handle = bridge.outfit_pool[&(actor, 100)].unwrap();
         assert!(bridge.ops_mut().free_outfit_snapshot(handle));
         assert_eq!(bridge.execute_commands(4, &restore_cmds[..1]), 1);
+        assert!(bridge.take_op_report().is_failed(BridgeOp::OutfitRestore));
         assert_eq!(bridge.execute_commands(5, &restore_cmds[..1]), 0);
         assert_eq!(bridge.active_outfit_count(), 0);
         assert!(bridge.ops().active_outfits().is_empty());
@@ -21507,6 +21528,19 @@ mod tests {
             assert_eq!(bridge.execute_commands(1, &[stamp(SceneCommand::SwapVariation {
                 actor, slot: 1, drawable: 2, texture: 0,
             })]), 1);
+            assert_eq!(bridge.execute_commands(1, &[stamp(SceneCommand::ApplyGarmentAction {
+                actor,
+                slot_id: 3,
+                state_id: 2,
+                action: GarmentActionKind::RemoveCategory {
+                    category_hash: rdr2_natives::PED_CATEGORY_COATS,
+                    drop_as_prop: false,
+                },
+                thickness_mm: 0.0,
+            })]), 1);
+            let report = bridge.take_op_report();
+            assert!(report.is_unsupported(BridgeOp::OutfitCaptureUnavailable));
+            assert!(!report.is_unsupported(BridgeOp::GarmentUncategorizedSlot));
             let stop = stamp(SceneCommand::RestoreActorAppearance { actor, scene: 8 });
             assert_eq!(bridge.execute_commands(1, &[stop.clone(), stop]), 0);
             assert_eq!(bridge.read_only_outfit_count(), 0);
@@ -21540,6 +21574,8 @@ mod tests {
             bridge.ops_mut().test_owner = Some((3100, recovered_owner));
             bridge.capture_snapshot(4, &mut snap);
             bridge.capture_snapshot(5, &mut snap);
+            assert!(bridge.take_op_report().is_failed(BridgeOp::OutfitRestore));
+            assert!(bridge.take_op_report().is_empty());
             for hash in [rdr2_natives::FREEZE_ENTITY_POSITION, rdr2_natives::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS] {
                 let calls = calls_for(hash, 3100);
                 assert_eq!(calls.len(), usize::from(original));
