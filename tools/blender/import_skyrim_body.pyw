@@ -6,6 +6,7 @@ from tkinter import filedialog, messagebox, ttk
 import zipfile
 
 try:
+    import skyrim_recipe as recipe
     from import_skyrim_body import convert
     from skyrim_morph_dialog import MorphDialog
     from skyrim_nif import Nif, require
@@ -81,6 +82,9 @@ class Picker:
         ttk.Button(actions, text="Check import", command=lambda: self.run(self.preview)).pack(side="left")
         self.save = ttk.Button(actions, text="Save mesh…", state="disabled", command=lambda: self.run(self.export))
         self.save.pack(side="left", padx=(10, 0))
+        self.save_options = ttk.Button(actions, text="Save settings\u2026", state="disabled",
+                                       command=lambda: self.run(self.export_settings))
+        self.save_options.pack(side="left", padx=(10, 0))
 
     def run(self, action):
         self.root.configure(cursor="watch")
@@ -88,7 +92,7 @@ class Picker:
         try:
             action()
         except FileExistsError:
-            self.status.set("That file already exists. Choose another filename to keep both meshes.")
+            self.status.set("That file already exists. Choose another filename to keep both files.")
         except (ValueError, OSError, OverflowError, RuntimeError, zipfile.BadZipFile) as error:
             text = str(error)
             if "use --collapse" in text:
@@ -106,6 +110,8 @@ class Picker:
     def invalidate(self):
         self.output = None
         self.save.configure(state="disabled")
+        self.settings = None
+        self.save_options.configure(state="disabled")
         self.status.set("Check the import to review geometry, joint alignment and any data loss.")
 
     def browse(self, i):
@@ -179,14 +185,40 @@ class Picker:
 
     def preview(self):
         self.invalidate()
-        converter = self.morphs.checked_convert if self.morphs else convert
-        data, report = converter(self.mesh, **self.options())
+        options = self.options()
+        slider = self.morphs.options() if self.morphs else {}
+        data, report = convert(self.mesh, **options, **slider)
+        if self.morphs:
+            self.morphs.verify_preview(data)
+        sources = {}
+        for i, role in enumerate(("mesh", "skeleton")):
+            if self.paths[i]:
+                member = self.items[i][self.boxes[i].current()]
+                raw = self.mesh if i == 0 else options["skeleton"]
+                sources[role] = recipe.source(self.paths[i], raw, member)
+        if self.morphs:
+            role = Path(self.morphs.member).suffix.lower()[1:]
+            sources[role] = recipe.source(self.morphs.path, slider[role], self.morphs.member)
+        self.settings = recipe.settings(
+            sources, report, {"mesh": data}, collapse=options["collapse"],
+            drop_degenerate=options["drop_degenerate"], fit_hands=options["fit_hands"])
         text = summary(report)
         if self.morphs:
             text += f"\nSlider pair checked    /    {len(report['mapped_morphs'])} mapped channels"
         self.status.set(text)
         self.output = data
         self.save.configure(state="normal")
+        self.save_options.configure(state="normal")
+
+    def export_settings(self):
+        path = filedialog.asksaveasfilename(parent=self.root, title="Save private local import settings",
+                                            defaultextension=".json", filetypes=[("JSON", "*.json")],
+                                            confirmoverwrite=False)
+        if path:
+            for role, record in self.settings["sources"].items():
+                recipe.read_source(role, record)
+            recipe.save(Path(path), self.settings)
+            self.status.set(f"Saved {path}. Replay with skyrim_recipe.py.")
 
     def export(self):
         name = Path(self.items[0][self.boxes[0].current()]).stem

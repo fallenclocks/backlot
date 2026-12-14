@@ -2,10 +2,12 @@
 
 from dataclasses import dataclass, replace
 import hashlib
+import lzma
 import os
 from pathlib import Path
 import subprocess
 import zipfile
+import zlib
 
 import numpy as np
 
@@ -14,15 +16,15 @@ from import_skyrim_body import convert
 from skyrim_nif import MAX_BYTES, require
 
 
-def _tar(path, member=None):
+def _tar(path, member=None, *, extract=False):
     # Windows ships libarchive's tar. Never run a program found in a mod folder.
     require(os.name == "nt", "Open a loose file or ZIP here. RAR and 7z need Windows tar.")
     exe = Path(os.environ["SystemRoot"]) / "System32" / "tar.exe"
-    limit = MAX_BYTES if member else 8 * 1024 * 1024
-    args = [exe, "-tf", path]
-    if member:
+    limit = MAX_BYTES if extract else 8 * 1024 * 1024
+    args = [exe, "-xqOf" if extract else "-tf", path]
+    if member is not None:
         require(not any(c in member for c in "*?[]\\\r\n"), "Choose a loose file for this member name.")
-        args = [exe, "-xqOf", path, "--", member]
+        args.extend(["--", member])
     with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW) as proc:
         data = proc.stdout.read(limit + 1)
@@ -73,14 +75,21 @@ def read_member(path, name):
     if ext == ".zip":
         with zipfile.ZipFile(path) as archive:
             require(archive.namelist().count(name) == 1, "Archive member missing or duplicated.")
-            with archive.open(name) as stream:
-                data = stream.read(MAX_BYTES + 1)
+            try:
+                with archive.open(name) as stream:
+                    data = stream.read(MAX_BYTES + 1)
+            except (zlib.error, EOFError, lzma.LZMAError) as error:
+                raise ValueError(f"Cannot decompress {name}. Check the ZIP or use a loose file.") from error
     elif ext in (".nif", ".tri", ".osd"):
         require(name == path.name, "Loose file name changed.")
         with path.open("rb") as stream:
             data = stream.read(MAX_BYTES + 1)
     else:
-        data = _tar(path, name)
+        require(ext in (".rar", ".7z"), "Choose a supported archive.")
+        # Ask tar for every match, including descendants and aliases such as ./mesh.nif.
+        require(_tar(path, name).splitlines() == [name.encode("utf-8")],
+                "Archive member missing or ambiguous. Choose a loose file instead.")
+        data = _tar(path, name, extract=True)
     require(0 < len(data) <= MAX_BYTES, "Missing or oversized input file.")
     return data
 
@@ -109,9 +118,12 @@ class MorphSelection:
 
     def checked_convert(self, mesh, **options):
         raw, report = convert(mesh, **options, **self.options())
+        self.verify_preview(raw)
+        return raw, report
+
+    def verify_preview(self, raw):
         require(hashlib.sha256(raw).hexdigest() == self.preview_sha256,
                 "Output differs from the morph preview. Review mappings and preview again.")
-        return raw, report
 
 
 def add_mapping(mapping, sources, source, target):

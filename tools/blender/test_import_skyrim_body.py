@@ -8,11 +8,13 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import backlot_body_kit as kit  # noqa: E402
 import import_skyrim_body as imp  # noqa: E402
 import skyrim_picker as picker  # noqa: E402
+import skyrim_recipe as recipe  # noqa: E402
 
 
 IDENTITY = (1, 0, 0, 0, 1, 0, 0, 0, 1)
@@ -250,6 +252,72 @@ class TestSkyrimBody(unittest.TestCase):
             self.assertIn(b"slider pair mismatch", result.stderr)
             self.assertFalse(out.exists())
 
+    def test_saved_settings_check_inputs_and_output_before_writing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            source, rig = root / "mesh.nif", root / "rig.nif"
+            source.write_bytes(nif())
+            rig.write_bytes(nif(skeleton_only=True))
+            path = root / "settings.json"
+            cmd = [sys.executable, "-B", imp.__file__, source, "--skeleton", rig,
+                   "--meters-per-unit", ".02", "--save-settings", path]
+            subprocess.check_output(cmd)
+            saved = json.loads(path.read_text())
+            with self.assertRaises(FileExistsError):
+                recipe.save(path, saved)
+            out = root / "result.bmesh"
+            replay = [sys.executable, "-B", recipe.__file__, path, "--out", out]
+            subprocess.check_output(replay)
+            self.assertEqual(out.read_bytes(), imp.convert(nif(), skeleton=rig.read_bytes(),
+                                                           meters_per_unit=.02)[0])
+            with self.assertRaises(FileExistsError):
+                recipe.replay(saved, out)
+            saved["options"]["meters_per_unit"] = .03
+            with self.assertRaisesRegex(ValueError, "Output changed"):
+                recipe.replay(saved, root / "reject.bmesh")
+            self.assertFalse((root / "reject.bmesh").exists())
+            source.write_bytes(nif(x=-8))
+            failed = subprocess.run(replay[:-1] + [root / "reject.bmesh"], capture_output=True)
+            self.assertEqual(failed.returncode, 2)
+            self.assertIn(b"mesh changed", failed.stderr)
+            self.assertFalse((root / "reject.bmesh").exists())
+
+    def test_tar_replay_checks_exact_unique_name_before_extracting(self):
+        raw, report = imp.convert(nif())
+        for ext in (".rar", ".7z"):
+            path = Path("source" + ext).absolute()
+            saved = recipe.settings({"mesh": recipe.source(path, nif(), "mesh.nif")}, report,
+                                    {"mesh": raw}, collapse=False, drop_degenerate=False, fit_hands=True)
+            for listing in (b"mesh.nif/abc.nif\n", b"mesh.nif\nmesh.nif\n",
+                            b"mesh.nif/abc.nif\nmesh.nif\n", b"./mesh.nif\nmesh.nif\n"):
+                with patch.object(picker, "_tar", return_value=listing) as tar:
+                    with self.assertRaisesRegex(ValueError, "mesh changed.*missing or ambiguous"):
+                        recipe.replay(saved)
+                    tar.assert_called_once_with(path, "mesh.nif")
+            with patch.object(picker, "_tar", side_effect=[b"mesh.nif\r\n", nif()]) as tar:
+                self.assertEqual(recipe.replay(saved)["shape"], "Body")
+                tar.assert_called_with(path, "mesh.nif", extract=True)
+
+    def test_corrupt_zip_member_warns_before_replay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            path = root / "source.zip"
+            name = "body.nif"
+            with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr(name, nif())
+            raw, report = imp.convert(picker.read_member(path, name))
+            saved = recipe.settings({"mesh": recipe.source(path, nif(), name)}, report, {"mesh": raw},
+                                    collapse=False, drop_degenerate=False, fit_hands=True)
+            # Local ZIP header without extra fields, then a reserved DEFLATE block type.
+            data = bytearray(path.read_bytes())
+            data[30 + len(name)] |= 0b110
+            path.write_bytes(data)
+            with self.assertRaisesRegex(ValueError, "Cannot decompress"):
+                picker.read_member(path, name)
+            with self.assertRaisesRegex(ValueError, "mesh changed or unavailable.*Cannot decompress"):
+                recipe.replay(saved, root / "reject.bmesh")
+            self.assertFalse((root / "reject.bmesh").exists())
+
     def test_cli_never_overwrites(self):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "source.nif"
@@ -398,17 +466,29 @@ class TestSkyrimBody(unittest.TestCase):
                        str(side), "--expect-slider-pair", pin, "--morph", f"{key}={CHANNEL}", "--out", str(output)]
                 self.assertTrue(json.loads(subprocess.check_output(cmd))["slider_pair_checked"])
                 self.assertEqual(raw, output.read_bytes())
+                role = side.suffix[1:].lower()
+                records = {"mesh": recipe.source(path, nif(), "body.nif"),
+                           role: recipe.source(path, side.read_bytes(), name)}
+                saved = recipe.settings(records, checked, {"mesh": raw}, collapse=False,
+                                        drop_degenerate=False, fit_hands=True)
+                repeat = folder / (role + ".bmesh")
+                self.assertTrue(recipe.replay(saved, repeat)["slider_pair_checked"])
+                self.assertEqual(repeat.read_bytes(), raw)
                 with self.assertRaisesRegex(ValueError, "slider pair mismatch"):
                     imp.convert(nif(x=-9), **selection.options())
             with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr("body.nif", nif())
                 archive.writestr(names[1], osd[:-4] + pack("f", 4))
+            with self.assertRaisesRegex(ValueError, "osd changed"):
+                recipe.replay(saved, folder / "reject.bmesh")
+            self.assertFalse((folder / "reject.bmesh").exists())
             with self.assertRaisesRegex(ValueError, "slider pair mismatch"):
                 imp.convert(nif(), **selection.options())
             with self.assertRaisesRegex(ValueError, "Slider file changed"):
                 picker.slider_options(path, names[0])
 
             with self.assertRaisesRegex(ValueError, "member missing"):
-                picker.read_member(path, "body.nif")
+                picker.read_member(path, "missing.nif")
 
     def test_picker_checks_actual_preview_after_rig_or_option_change(self):
         finger = b"NPC L Finger12 [LF12]"
