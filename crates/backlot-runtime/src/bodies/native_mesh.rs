@@ -1,11 +1,8 @@
 //! Native slots are independently reversible. A verified file does not prove registration.
 use super::*;
-use backlot_bridge::{
-    bridge::{
-        BodyBinding, BodySlotCommand as Command, BodySlotError as Error, BodySlotSource,
-        BodySlotStatus as Status, RenderedBodySlots,
-    },
-    joaat,
+use backlot_bridge::bridge::{
+    BodyBinding, BodySlotCommand as Command, BodySlotError as Error, BodySlotSource,
+    BodySlotStatus as Status, PreparedBody, RenderedBodySlots, StreamedTextureStatus,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -34,18 +31,18 @@ impl Slot {
     }
 }
 
-fn ids(identity: &str) -> Option<[u32; 4]> {
+fn prepared(identity: &str, female: bool) -> Option<PreparedBody> {
     if !package::valid_digest(identity) {
         return None;
     }
-    let mut name = *b"bl_0000000000_u_ab";
-    name[3..13].copy_from_slice(&identity.as_bytes()[..10]);
-    Some(
-        [(b'u', 15), (b'u', 18), (b'l', 15), (b'l', 18)].map(|(side, n)| {
-            name[14] = side;
-            joaat(std::str::from_utf8(&name[..n]).expect("ASCII identifier"))
-        }),
-    )
+    Some(PreparedBody {
+        stem: identity.as_bytes()[..10].try_into().ok()?,
+        female,
+    })
+}
+
+fn ids(identity: &str) -> Option<[u32; 4]> {
+    prepared(identity, false)?.ids()
 }
 
 pub(super) fn unique_ids(selected: &str, presets: &[Preset]) -> Result<[u32; 4], &'static str> {
@@ -127,7 +124,11 @@ impl<B: GameBridge> RuntimeHost<B> {
             return format!("{} / {}", self.bodies.presets[i].name, state.result);
         }
         if state.result.is_empty() {
-            "Check registration".into()
+            if self.prepared_body_candidate(self.bodies.choice).is_some() {
+                "Check startup assets".into()
+            } else {
+                "Check registration".into()
+            }
         } else {
             state.result.into()
         }
@@ -231,15 +232,38 @@ impl<B: GameBridge> RuntimeHost<B> {
             return Err("Restore mesh first");
         }
         self.log_streaming_evidence(choice, keys, bound.actor, gate);
-        let source = self.source_for(bound, keys, gate)?;
+        // Only an explicit F4 command can try the first binding. The cold
+        // byte comparison covers the complete catalog and both native reads
+        // must agree that the new texture dictionaries exist in this session.
+        let command = if let Some(female) = self.prepared_body_candidate(choice) {
+            for id in [keys[1], keys[3]] {
+                if !gate.is_confirmed() {
+                    return Err("Story Mode required");
+                }
+                match self.bridge.streamed_texture_status(id) {
+                    Some(StreamedTextureStatus::Loaded | StreamedTextureStatus::Registered) => {}
+                    Some(StreamedTextureStatus::Missing) => return Err("Startup texture missing"),
+                    None => return Err("Texture check unavailable"),
+                }
+            }
+            let pkg = self.bodies.presets[choice].package.as_ref().unwrap();
+            let src = prepared(&pkg.identity, female).ok_or("Invalid mesh identity")?;
+            if prior.is_some() {
+                Command::ChangePrepared(src)
+            } else {
+                Command::BeginPrepared(src)
+            }
+        } else {
+            let source = self.source_for(bound, keys, gate)?;
+            if prior.is_some() {
+                Command::Change(source)
+            } else {
+                Command::Begin(source)
+            }
+        };
         if !gate.is_confirmed() || self.same_body_owner(target) != Some(true) {
             return Err("Actor unavailable");
         }
-        let command = if prior.is_some() {
-            Command::Change(source)
-        } else {
-            Command::Begin(source)
-        };
         let tx = Transaction {
             target,
             applied: prior.and_then(|t| t.applied),
@@ -391,18 +415,27 @@ impl<B: GameBridge> RuntimeHost<B> {
 mod tests {
     use super::*;
     use backlot_bridge::{
-        bridge::RenderedBodySlot, AnimDictHash, AnimDictStatus, BridgeCapabilities, MockBridge,
-        SurfaceHit,
+        bridge::RenderedBodySlot, joaat, AnimDictHash, AnimDictStatus, BridgeCapabilities,
+        MockBridge, SurfaceHit,
     };
 
     struct Probe {
         mock: MockBridge,
         witness: EntityHandle,
         rendered: RenderedBodySlots,
+        textures: Option<(u32, u32)>,
         commands: Vec<(EntityHandle, Command)>,
     }
 
     impl GameBridge for Probe {
+        fn streamed_texture_status(&self, id: u32) -> Option<StreamedTextureStatus> {
+            let (a, b) = self.textures?;
+            Some(if id == a || id == b {
+                StreamedTextureStatus::Registered
+            } else {
+                StreamedTextureStatus::Missing
+            })
+        }
         fn capabilities(&self) -> BridgeCapabilities {
             self.mock.capabilities()
         }
@@ -444,8 +477,8 @@ mod tests {
         ) -> Result<Status, Error> {
             self.commands.push((target.actor, cmd));
             Ok(match cmd {
-                Command::Begin(_) => Status::Pending,
-                Command::Change(_) => Status::RolledBack,
+                Command::Begin(_) | Command::BeginPrepared(_) => Status::Pending,
+                Command::Change(_) | Command::ChangePrepared(_) => Status::RolledBack,
                 Command::Poll => Status::Applied,
                 Command::Restore => Status::Restored,
             })
@@ -492,6 +525,7 @@ mod tests {
                 witness: npc,
                 rendered,
                 commands: vec![],
+                textures: None,
             },
             &[],
         );
@@ -565,5 +599,43 @@ mod tests {
         h.release_native_meshes();
         assert!(!h.native_mesh_pending());
         assert!(h.bridge.commands.iter().all(|(actor, _)| *actor != witness));
+
+        // A matching directory alone cannot authorize even the initial attempt.
+        h.bridge.witness = EntityHandle::INVALID;
+        h.bodies.startup_matched = true;
+        assert_eq!(h.start_native_mesh(0, &gate), Err("Mesh not registered"));
+        native_assets::startup::mount_fixture(&mut h, 0);
+        let sent = h.bridge.commands.len();
+        assert_eq!(
+            h.start_native_mesh(0, &gate),
+            Err("Texture check unavailable")
+        );
+        h.bridge.textures = Some((ua, 0));
+        assert_eq!(
+            h.start_native_mesh(0, &gate),
+            Err("Startup texture missing")
+        );
+        assert_eq!(h.bridge.commands.len(), sent);
+        h.bridge.textures = Some((ua, la));
+        for i in 0..2 {
+            h.start_native_mesh(i, &gate).unwrap();
+            assert!(
+                matches!(h.bridge.commands.last(), Some((_, Command::BeginPrepared(src))) if src.ids()==Some([u,ua,l,la]))
+            );
+            assert_eq!(h.native_label(i), "Pending");
+        }
+        h.last_tick += 1;
+        h.poll_native_meshes();
+        assert!(h.native_label(0).contains("Applied"));
+        h.start_native_mesh(1, &gate).unwrap();
+        assert!(matches!(
+            h.bridge.commands.last(),
+            Some((_, Command::ChangePrepared(_)))
+        ));
+        assert!(h.native_label(1).contains("Rolled back"));
+        h.restore_native_mesh(0).unwrap();
+        assert!(!h.native_mesh_bound(player) && h.native_mesh_bound(npc));
+        h.release_native_meshes();
+        assert!(!h.native_mesh_pending());
     }
 }

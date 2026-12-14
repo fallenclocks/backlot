@@ -11,6 +11,7 @@ mod inspect;
 #[derive(Clone, Default)]
 pub(super) struct Package {
     pub identity: Arc<str>,
+    pub(super) female: bool,
     pub(super) source_hashes: [String; 2],
     pub summary: String,
     /// Immutable verified parts in body, hands, feet order.
@@ -497,6 +498,7 @@ pub(super) fn verify(dir: &Path, budget: &mut u64) -> Result<([f32; 3], Package)
             payload: payload.into(),
             source_hashes,
             identity: digest(&bytes).into(),
+            female: m.sex == "female",
             summary: format!(
                 "{} W{weight} | {materials} mats | {maps} maps, {} neutral",
                 m.sex,

@@ -1,5 +1,6 @@
 //! Cold host-side resource transport. Report and envelope checks do not prove
 //! a native binding, a decoded payload, or registration with the game.
+pub(crate) mod startup;
 use super::*;
 use backlot_bridge::bridge::StreamedTextureStatus;
 use backlot_vfs::{VfsError, VfsMountEntry, VfsMountSnapshot, VfsOrigin};

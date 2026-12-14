@@ -59,7 +59,9 @@ For a verified textured import, choose **Inspect mesh** in **Bodies** to see a D
 
 **Apply** still adjusts the native chest, upper arms and thighs by at most ±6%. The inspector draws separately from the character. **Check outfits** reports the current upper and lower body tags on two consistent reads and records their hashes under `outfit_capture`. A plus means the tag is present. A minus indicates an absent tag. Neither confirms a mesh swap.
 
-The experimental **Apply player mesh** and **Apply NPC mesh** actions require a third actor of the same model already wearing the selected upper and lower mesh and texture IDs. Backlot cannot register a new pair in Story Mode yet. **Mesh not registered** leaves the actor unchanged. These actions require **Remove clothing on Apply** to be off.
+The experimental **Apply player mesh** and **Apply NPC mesh** actions require **Remove clothing on Apply** to be off. Backlot checks for a matching startup catalog and visible texture dictionaries. With a matching catalog, a compatible actor can try the mesh without another actor wearing it first. Otherwise, the original path requires a third actor of the same model already wearing the matching pair. **Mesh not registered** or **Startup texture missing** leaves the actor unchanged.
+
+Backlot cannot load new assets into RDR2 on its own yet. **Pending** means the game has time to update. **Applied** means Backlot read both expected body slots and confirmed the rest of the outfit stayed the same. Visual fit still needs a separate check. **Restore player mesh** and **Restore NPC mesh** act independently.
 
 ## Cast, swap and play
 

@@ -9,7 +9,7 @@ mod fitting;
 mod inspect_ui;
 mod package;
 mod native_mesh;
-mod native_assets;
+pub(crate) mod native_assets;
 mod test_actor;
 use catalog::Preset;
 pub(crate) use favorite::{Event, Save};
@@ -88,6 +88,7 @@ impl Target {
 pub(super) struct Bodies {
     native: [native_mesh::Slot; 2],
     assets: native_assets::Assets,
+    startup_matched: bool,
     view: inspect_ui::View,
     degrees: u16,
     presets: Vec<Preset>,
@@ -133,6 +134,7 @@ impl Default for Bodies {
             test_actor: Default::default(),
             native: Default::default(),
             assets: Default::default(),
+            startup_matched: false,
             clothing: Box::default(),
         }
     }
@@ -151,7 +153,13 @@ impl<B: GameBridge> RuntimeHost<B> {
             }
             self.bodies.presets.extend(catalog::load(dir));
             self.bodies.favorite = favorite::Favorites::load(dir);
-            self.bodies.assets = native_assets::load(dir, &dir.join("native-bodies"), &self.bodies.presets);
+            let native = dir.join("native-bodies");
+            self.bodies.assets = native_assets::load(dir, &native, &self.bodies.presets);
+            self.bodies.startup_matched = self.last_backlot_paths.as_ref().is_some_and(|paths| {
+                native_assets::startup::matches_install(
+                    &paths.game_root, &native, &self.bodies.presets, &self.bodies.assets,
+                )
+            });
         }
     }
 

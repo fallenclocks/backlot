@@ -22,6 +22,8 @@ mod preview;
 #[cfg(feature = "menu")]
 mod bodies;
 #[cfg(feature = "menu")]
+pub use bodies::native_assets::startup::prepare_body_startup;
+#[cfg(feature = "menu")]
 mod contact_inspector;
 pub mod safe_mode;
 

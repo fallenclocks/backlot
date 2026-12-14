@@ -161,10 +161,41 @@ pub struct BodySlotSource {
     pub lower_albedo: u32,
 }
 
+/// Identity of a verified startup package. Only the first ten lowercase
+/// hex digits of the manifest digest become resource names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreparedBody {
+    pub stem: [u8; 10],
+    pub female: bool,
+}
+
+impl PreparedBody {
+    /// Upper drawable and albedo followed by lower drawable and albedo.
+    pub fn ids(self) -> Option<[u32; 4]> {
+        if !self.stem.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return None;
+        }
+        let mut name = *b"bl_0000000000_u_ab";
+        name[3..13].copy_from_slice(&self.stem);
+        let ids = [(b'u', 15), (b'u', 18), (b'l', 15), (b'l', 18)].map(|(side, n)| {
+            name[14] = side;
+            crate::joaat(std::str::from_utf8(&name[..n]).expect("ASCII resource name"))
+        });
+        if ids.iter().enumerate().any(|(i, id)| {
+            matches!(*id, 0 | u32::MAX) || ids[..i].contains(id)
+        }) {
+            return None;
+        }
+        Some(ids)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BodySlotCommand {
     Begin(BodySlotSource),
     Change(BodySlotSource),
+    BeginPrepared(PreparedBody),
+    ChangePrepared(PreparedBody),
     Poll,
     Restore,
 }
@@ -200,7 +231,7 @@ pub trait GameBridge: Send + 'static {
         None
     }
 
-    /// Native registration witness transaction. Never treats a package hash as proof.
+    /// Actor-local transaction. Never treats a package hash as proof.
     fn body_slot_transaction(&mut self, _target: BodyBinding, _command: BodySlotCommand)
         -> Result<BodySlotStatus, BodySlotError>
     {
