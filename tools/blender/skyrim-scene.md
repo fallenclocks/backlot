@@ -47,6 +47,14 @@ no automatic trigger. Keep all derived clips local unless licensed to share.
   OStim navigation,
   actions, expressions and script behavior are never replayed. Timing comes
   from the HKX tracks. The node uses the standing support profile.
+- Each take plays once without looping, even when its source repeats. The
+  private report records each role's peak decoded pelvis displacement
+  (`max_pelvis_delta_m`) and minimum skeleton scale (`min_live_scale`).
+  Displacement uses the starting horizontal position and rest-relative height.
+  Native playback limits displacement to 0.65 m times the live skeleton scale.
+  Export rejects takes above 0.65 m for either role. The picker warns above
+  0.52 m because actors at scale 0.8 can lose motion. Check both actors
+  against the report before previewing on smaller rigs.
 - The reader accepts ordinary single-disk ZIPs without comments, up to 512 MiB
   and 50,000 entries. It reads only bounded metadata and the two selected
   motions. Supported namespaces are BillyysHuman, BillyysLesbian, BillyysFemDom

@@ -31,7 +31,7 @@ class SceneTests(unittest.TestCase):
         self.calls = []
         self.clock = dict(source_frames=31, source_duration=1.0, source_step=1/30,
                           fps=30, frames=31, duration_ms=1000, meters_per_unit=.01,
-                          bind_pelvis_xy_source_units=[0, 0])
+                          max_pelvis_delta_m=.1, bind_pelvis_xy_source_units=[0, 0])
 
     def write(self):
         with ZipFile(self.archive, "w") as z:
@@ -142,7 +142,7 @@ class SceneTests(unittest.TestCase):
             self.build()
         self.assertFalse(self.calls)
 
-    def build_synthetic(self, xy=(0, 0), separation_cm=0, vertical=False):
+    def build_synthetic(self, xy=(0, 0), separation_cm=0, vertical=False, travel_cm=10, z_cm=0):
         self.write()
         (self.root / "anim_skyrim.py").touch()
 
@@ -151,6 +151,11 @@ class SceneTests(unittest.TestCase):
             sk.reference_pose[sk.bones.index("com")].translation = [x, y, 95]
             root = anim.tracks[anim.bone_names.index("root")]
             root.translations[0][0] += dx
+            root.translations[1][0] += dx
+            if dx:
+                root.translations[1][0] = root.translations[0][0] + travel_cm
+                for t in root.translations:
+                    t[2] = z_cm
             if tilt:
                 root.rotations[0] = [2 ** -.5, 0, 0, 2 ** -.5]
             raw = json.dumps(dict(skeleton=sk, animation=anim), default=vars)
@@ -159,8 +164,26 @@ class SceneTests(unittest.TestCase):
         results = [decoded(0, 0, 0, False), decoded(*xy, separation_cm, vertical)]
         with (patch("import_hkx.hkx_hash", return_value="synthetic"),
               patch("import_hkx.subprocess.run", side_effect=results)):
-            scene.import_scene(self.archive, MEMBER, 1, self.root / "M", self.root / "F",
-                               self.root, self.out)
+            return scene.import_scene(self.archive, MEMBER, 1, self.root / "M", self.root / "F",
+                                      self.root, self.out)
+
+    def test_decoded_pelvis_limit(self):
+        # Starting Z remains part of the displacement. A 25/60 triangle reaches 65 cm.
+        with self.assertRaisesRegex(ValueError, "target: decoded pelvis displacement"):
+            self.build_synthetic(separation_cm=20, travel_cm=25.03, z_cm=-60)
+        self.assertFalse(self.out.exists())
+        result = self.build_synthetic(separation_cm=20, travel_cm=25.02, z_cm=-60)
+        roles = json.loads((self.out / "report.json").read_text())["roles"]
+        self.assertEqual(roles["initiator"]["max_pelvis_delta_m"], .1)
+        self.assertAlmostEqual(roles["initiator"]["min_live_scale"], .1 / .65)
+        self.assertEqual(roles["target"]["max_pelvis_delta_m"], .65)
+        self.assertEqual(roles["target"]["min_live_scale"], 1)
+        warning, = result["warnings"]
+        self.assertIn("target", warning)
+
+    def test_small_rig_boundary(self):
+        result = self.build_synthetic(separation_cm=20, travel_cm=52)
+        self.assertEqual(result["warnings"], [])
 
     def test_pair_requires_common_bind_xy(self):
         for xy in ((10, 0), (0, 10)):

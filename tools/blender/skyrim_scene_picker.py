@@ -114,11 +114,12 @@ def export(paths, row, fingerprint, adult, bake):
     scene = result["scene"]
     require(re.fullmatch(r"pair_[0-9a-f]{16}", scene), "Unexpected scene ID.")
     names = ["manifest.toml", *(f"clips/{scene}_{role}.bclip" for role in ROLES)]
-    return out, scene, {name: digest(out / "pack" / name) for name in names}
+    hashes = {name: digest(out / "pack" / name) for name in names}
+    return out, scene, hashes, result["warnings"]
 
 
 def install(bundle, folder):
-    out, scene, hashes = bundle
+    out, scene, hashes, _ = bundle
     parent = local(folder)
     require(parent.name.lower() == "packs" and parent.parent.name.lower() == "backlot",
             "Select the existing Backlot/packs folder.")
@@ -266,6 +267,9 @@ class Picker:
         self.bundle = bundle
         self.copy.configure(state="normal")
         self.status.set(f"Exported {bundle[1]} to {bundle[0]}  •  Private report.json stays here.")
+
+        if bundle[3]:
+            messagebox.showwarning("Smaller actors may lose pelvis motion", "\n".join(bundle[3]))
 
     def copy_pack(self):
         folder = filedialog.askdirectory(title="Select Backlot/packs", mustexist=True)

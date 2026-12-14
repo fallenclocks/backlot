@@ -21,6 +21,7 @@ class PickerTests(unittest.TestCase):
         case = fixtures.SceneTests()
         case.setUp()
         self.addCleanup(case.doCleanups)
+        case.clock["max_pelvis_delta_m"] = .5205
         case.write()
         rows, fingerprint = picker.scan(case.archive)
         reader = self.root / "anim_skyrim.py"
@@ -34,7 +35,9 @@ class PickerTests(unittest.TestCase):
             case.archive.write_bytes(b"changed")
             with self.assertRaisesRegex(ValueError, "Archive changed"):
                 picker.export(paths, rows[0], fingerprint, False, False)
-        out, scene, hashes = bundle
+        out, scene, hashes, warnings = bundle
+        self.assertEqual(len(warnings), 2)
+        self.assertIn("initiator", warnings[0])
         self.assertTrue((out / "report.json").is_file())
         (out / "pack" / "extra").touch()
         with self.assertRaises(ValueError):
@@ -74,7 +77,10 @@ class PickerTests(unittest.TestCase):
         root.update()
         self.assertEqual(ui.selection, 0)
         ui.adult.set(True)
-        ui.built((self.root, "pair", {}))
+        with patch.object(picker.messagebox, "showwarning") as warn:
+            ui.built((self.root, "pair", {}, ["target needs scale 0.9"]))
+            warn.assert_called_once()
+            self.assertIn("target needs scale 0.9", warn.call_args.args[1])
         ui.tree.selection_set("1")
         root.update()
         self.assertFalse(ui.adult.get())
