@@ -179,6 +179,11 @@ fn real_tonic_scene_joins_only_observed_pose_and_same_tick_boxes() {
         tick += 1;
         assert!(tick < 240, "tonic attachment was never active");
         assert!(host.guarded_tick(tick));
+        // Make the first Cast meter snapshot available at tick 2 on every test run.
+        // Otherwise worker scheduling changes the breathing phase during the reach.
+        if tick == 1 {
+            host.flush_cast_worker();
+        }
         if resolve_query(&p, tick, &host.runner, &host.main_snapshot).is_ok() {
             break;
         }
