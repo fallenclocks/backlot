@@ -4268,7 +4268,8 @@ impl<B: GameBridge> RuntimeHost<B> {
             self.loaded_author_body_profiles.clear();
             self.load_user_body_profiles_from_dir(&paths.user_dir);
             self.rebuild_runner_body_profiles();
-            self.rebuild_vfs_from_packs(&[], &BTreeMap::new());
+            self.rebuild_vfs_from_packs(&[], &BTreeMap::new())
+                .map_err(|e| e.to_string())?;
             self.unload_loaded_plugins();
             self.mod_storage_root = Some(paths.user_dir.join("mods"));
             self.log_msg(
@@ -4353,7 +4354,8 @@ impl<B: GameBridge> RuntimeHost<B> {
                 })
                 .collect();
             let filtered = apply_user_overrides(qset.loaded.packs, &merged_overrides);
-            self.apply_loaded_packs_with_dirs(&filtered, &pack_dirs, tick);
+            self.apply_loaded_packs_with_dirs(&filtered, &pack_dirs, tick)
+                .map_err(|e| e.to_string())?;
         } else {
             self.quarantined_packs.clear();
             #[cfg(feature = "menu")]
@@ -4362,7 +4364,8 @@ impl<B: GameBridge> RuntimeHost<B> {
             self.local_sdf_library = Arc::new(LocalSdfLibrary::new());
             self.runner.set_local_sdf_library(None);
             self.loaded_author_body_profiles.clear();
-            self.rebuild_vfs_from_packs(&[], &BTreeMap::new());
+            self.rebuild_vfs_from_packs(&[], &BTreeMap::new())
+                .map_err(|e| e.to_string())?;
         }
 
         self.load_user_body_profiles_from_dir(&paths.user_dir);
@@ -5834,7 +5837,11 @@ impl<B: GameBridge> RuntimeHost<B> {
 
     /// Hot-swap active pack manifests, flush dict refcount diffs to the bridge, and return the new generation.
     pub fn swap_packs(&mut self, next_packs: &[PackManifest], tick: TickId) -> u64 {
-        self.swap_packs_with_dirs(next_packs, &BTreeMap::new(), tick)
+        if let Err(err) = self.rebuild_vfs_from_packs(next_packs, &BTreeMap::new()) {
+            self.log_msg("WARN", "vfs", &format!("Pack swap rejected: {err}"));
+            return self.manifests.current().generation;
+        }
+        self.commit_packs(next_packs, tick)
     }
 
     fn load_pack_sdfs_into(
@@ -5891,7 +5898,8 @@ impl<B: GameBridge> RuntimeHost<B> {
         filtered: &[PackManifest],
         pack_dirs: &BTreeMap<String, std::path::PathBuf>,
         tick: TickId,
-    ) -> u64 {
+    ) -> Result<u64, backlot_vfs::VfsError> {
+        self.rebuild_vfs_from_packs(filtered, pack_dirs)?;
         self.bclip_library.clear();
         let mut sdf_lib = LocalSdfLibrary::new();
         self.loaded_author_body_profiles.clear();
@@ -6046,17 +6054,11 @@ impl<B: GameBridge> RuntimeHost<B> {
         });
         self.rebuild_runner_body_profiles();
 
-        self.swap_packs_with_dirs(filtered, pack_dirs, tick)
+        Ok(self.commit_packs(filtered, tick))
     }
 
-    fn swap_packs_with_dirs(
-        &mut self,
-        next_packs: &[PackManifest],
-        pack_dirs: &BTreeMap<String, std::path::PathBuf>,
-        tick: TickId,
-    ) -> u64 {
+    fn commit_packs(&mut self, next_packs: &[PackManifest], tick: TickId) -> u64 {
         let next_gen = self.manifests.swap_packs(next_packs, &mut self.cmd_scratch);
-        self.rebuild_vfs_from_packs(next_packs, pack_dirs);
         self.register_pack_anim_names();
         self.bridge_anim_names_synced = false;
         self.hook_query_cold_dirty = true;
@@ -6070,7 +6072,7 @@ impl<B: GameBridge> RuntimeHost<B> {
         &mut self,
         packs: &[PackManifest],
         pack_dirs: &BTreeMap<String, std::path::PathBuf>,
-    ) {
+    ) -> Result<(), backlot_vfs::VfsError> {
         let mut base_builder = VfsMountBuilder::new();
         let mut mounted_count = 0usize;
         let mut carve_outs = Vec::new();
@@ -6078,21 +6080,14 @@ impl<B: GameBridge> RuntimeHost<B> {
         let mut swap_sources: Vec<(&str, &[WorldSwapSpec])> = Vec::new();
         let mut audio_ovr_sources: Vec<(&str, &[backlot_audio::AudioOverrideSpec])> = Vec::new();
         let prev_station = self.radio.active_station_id().map(ToString::to_string);
-        self.radio.clear();
         let mut grouped_patches: BTreeMap<String, Vec<(&str, MetaPatchSpec)>> = BTreeMap::new();
 
         for pack in packs {
             let pid = pack.pack.id.as_str();
             if let Some(dir) = pack_dirs.get(pid) {
                 for m in &pack.vfs_mounts {
-                    match base_builder.mount_pack_file(pid, dir, m) {
-                        Ok(()) => mounted_count += 1,
-                        Err(err) => self.log_msg(
-                            "WARN",
-                            "vfs",
-                            &format!("pack `{pid}` vfs_mount skipped: {err}"),
-                        ),
-                    }
+                    base_builder.mount_pack_file(pid, dir, m)?;
+                    mounted_count += 1;
                 }
             }
             for mlo in &pack.mlo_carve_outs {
@@ -6104,9 +6099,6 @@ impl<B: GameBridge> RuntimeHost<B> {
             }
             if !pack.audio_overrides.is_empty() {
                 audio_ovr_sources.push((pid, &pack.audio_overrides));
-            }
-            for st in &pack.radio_stations {
-                self.radio.register_station(st.clone());
             }
             for patch in &pack.meta_patches {
                 let target = patch
@@ -6141,43 +6133,11 @@ impl<B: GameBridge> RuntimeHost<B> {
             }
         }
 
-        let base_snap = base_builder.build();
-        let mut final_builder = VfsMountBuilder::new();
-        for (vpath, entry) in &base_snap.entries {
-            match &entry.origin {
-                backlot_vfs::VfsOrigin::FilePath(p) => {
-                    if let Some(base_dir) = pack_dirs.get(&entry.owner_pack) {
-                        if let Ok(rel) = p.strip_prefix(base_dir) {
-                            let spec = backlot_vfs::VfsMountSpec {
-                                virtual_path: vpath.clone(),
-                                source_path: rel.to_string_lossy().into_owned(),
-                                priority: entry.priority,
-                                format: entry.format.clone(),
-                            };
-                            let _ = final_builder.mount_pack_file(
-                                entry.owner_pack.clone(),
-                                base_dir,
-                                &spec,
-                            );
-                        }
-                    }
-                }
-                backlot_vfs::VfsOrigin::VirtualBytes(bytes) => {
-                    let _ = final_builder.mount_virtual_bytes(
-                        entry.owner_pack.clone(),
-                        vpath,
-                        entry.priority,
-                        entry.format.clone(),
-                        bytes.clone(),
-                    );
-                }
-            }
-        }
-
+        let mut snap = base_builder.build();
         let mut lazy_patches: BTreeMap<String, Vec<backlot_vfs::PendingMetaPatchRule>> =
             BTreeMap::new();
         for (vpath, plist) in &grouped_patches {
-            if let Ok(Some(raw_bytes)) = base_snap.read_virtual(vpath) {
+            if let Some(raw_bytes) = snap.read_virtual(vpath)? {
                 let txt = String::from_utf8_lossy(&raw_bytes);
                 let trimmed = txt.trim_start();
                 let refs: Vec<(&str, &MetaPatchSpec)> =
@@ -6201,13 +6161,12 @@ impl<B: GameBridge> RuntimeHost<B> {
                     let _ = doc.apply_patches(&refs);
                     (false, doc.to_json_bytes().unwrap_or_default())
                 };
-                let _ = final_builder.mount_virtual_bytes(
-                    "backlot.vfs.patched",
-                    vpath,
-                    1000,
-                    Some(if is_xml { "xml" } else { "json" }.to_string()),
-                    encoded,
-                );
+                if let Some(entry) = snap.entries.get_mut(vpath).filter(|entry| entry.priority <= 1000) {
+                    entry.owner_pack = "backlot.vfs.patched".to_string();
+                    entry.priority = 1000;
+                    entry.format = Some(if is_xml { "xml" } else { "json" }.to_string());
+                    entry.origin = backlot_vfs::VfsOrigin::VirtualBytes(encoded);
+                }
             } else {
                 // VS3 Guardrail #2: NEVER construct an empty MetaDocument::new() that would shadow
                 // an unmounted base game `.ymt`/`.meta`. Register lazy open-time patches over
@@ -6223,11 +6182,8 @@ impl<B: GameBridge> RuntimeHost<B> {
             }
         }
 
-        let snap = final_builder.build();
-        if let Err(err) = self.fi_device.rebuild_from_snapshot(&snap, lazy_patches) {
-            self.log_msg("WARN", "vfs", &format!("BacklotFiDevice rebuild failed: {err}"));
-        }
-        for conflict in &base_snap.conflicts {
+        self.vfs_snapshot = Arc::new(self.fi_device.publish(snap, lazy_patches)?);
+        for conflict in &self.vfs_snapshot.conflicts {
             self.log_msg(
                 "WARN",
                 "vfs",
@@ -6242,13 +6198,19 @@ impl<B: GameBridge> RuntimeHost<B> {
             "vfs",
             &format!(
                 "VFS rebuilt: mounts={} patched_docs={} mlo_carve_outs={} world_swap_packs={}",
-                snap.len(),
+                self.vfs_snapshot.len(),
                 grouped_patches.len(),
                 carve_outs.len(),
                 swap_sources.len()
             ),
         );
 
+        self.radio.clear();
+        for pack in packs {
+            for st in &pack.radio_stations {
+                self.radio.register_station(st.clone());
+            }
+        }
         if let Some(st) = prev_station {
             let _ = self.radio.tune(Some(&st));
         }
@@ -6260,7 +6222,7 @@ impl<B: GameBridge> RuntimeHost<B> {
         self.world_swaps = WorldSwapEngine::from_pack_rules(swap_sources);
         self.mlo_carve_outs = carve_outs;
         self.pool_plan = plan;
-        self.vfs_snapshot = Arc::new(snap);
+        Ok(())
     }
 
     fn index_pack_audio_cues(&mut self, packs: &[PackManifest]) {
@@ -6806,7 +6768,16 @@ impl<B: GameBridge> RuntimeHost<B> {
             })
             .collect();
         let filtered = apply_user_overrides(qset.loaded.packs, &self.user_overrides);
-        let gen = self.apply_loaded_packs_with_dirs(&filtered, &pack_dirs, tick);
+        let gen = match self.apply_loaded_packs_with_dirs(&filtered, &pack_dirs, tick) {
+            Ok(gen) => gen,
+            Err(err) => return Some(Err(backlot_stage::PackLoadIssue {
+                code: "vfs_preload",
+                pack_id: None,
+                path: None,
+                message: err.to_string(),
+                hint: Some("Previous pack generation retained".into()),
+            })),
+        };
         if let Some(paths) = self.last_backlot_paths.clone() {
             self.load_user_body_profiles_from_dir(&paths.user_dir);
             self.rebuild_runner_body_profiles();
@@ -10596,7 +10567,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                                 backlot_native::NativeDeformFieldPod::from_bytes(&pod.to_bytes());
                             count += 1;
                         }
-                        let (actor_entity_ptr, vertex_buffer_hash) = self
+                        let (actor_entity_ptr, _skeleton_signature) = self
                             .bridge
                             .resolve_actor_native_binding(entry.actor_id)
                             .unwrap_or((0, 0));
@@ -10605,7 +10576,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                                 actor: entry.actor_id,
                                 actor_slot: entry.actor_slot,
                                 actor_entity_ptr,
-                                vertex_buffer_hash,
+                                vertex_buffer_hash: 0,
                                 primitive_offset: 0,
                                 primitive_count: 0,
                                 tier1_region_mask: entry.tier1_coverage.tier1_region_mask,
@@ -20881,7 +20852,7 @@ looping = true
         bridge.set_actor_bones(h_actor, default_biped_bones(TransformPod::IDENTITY, skel));
         let ptr_val = 0x0000_7FF0_CAFE_4200u64;
         let vb_hash = 0x1122_3344_5566_7788u64;
-        bridge.set_actor_native_binding(h_actor, ptr_val, vb_hash);
+        bridge.set_actor_native_binding(h_actor, ptr_val, 0xCAFE);
 
         let mut host = RuntimeHost::new(bridge, &[]);
         host.main_snapshot = WorldSnapshot::with_capacity(2, 64, 1, 1);
@@ -20929,7 +20900,7 @@ looping = true
         let _ = host.apply_custom_body_request(u64::from(h_actor.raw), None, false, false);
 
         // Inject an active Tier 2 deform field for h_actor across two ticks and verify
-        // RuntimeHost resolves native CPed* + vb_hash and carries previous-tick primitives forward.
+        // RuntimeHost resolves the native CPed* and carries previous-tick primitives forward.
         let pod_t1 = backlot_stage::DeformFieldPod::new(
             backlot_stage::DeformPrimitiveKind::Indent,
             [0.0, 0.0, 1.0],
@@ -20965,7 +20936,7 @@ looping = true
                 &host.prev_tier2_snapshot.actors,
                 &host.prev_tier2_snapshot.primitives,
             );
-            let (ep, vb) = host
+            let (ep, _signature) = host
                 .bridge
                 .resolve_actor_native_binding(h_actor)
                 .expect("mock native binding");
@@ -20975,7 +20946,7 @@ looping = true
                     actor: h_actor,
                     actor_slot: 0,
                     actor_entity_ptr: ep,
-                    vertex_buffer_hash: vb,
+                    vertex_buffer_hash: 0,
                     primitive_offset: 0,
                     primitive_count: 0,
                     tier1_region_mask: 0,
@@ -20995,7 +20966,7 @@ looping = true
         assert_eq!(snap.prev_tick, 10);
         assert_eq!(snap.actors.len(), 1);
         assert_eq!(snap.actors[0].actor_entity_ptr, ptr_val);
-        assert_eq!(snap.actors[0].vertex_buffer_hash, vb_hash);
+        assert_eq!(snap.actors[0].vertex_buffer_hash, 0);
         assert_eq!(snap.prev_actors.len(), 1);
         assert_eq!(snap.prev_primitives.len(), 1);
 
@@ -21075,6 +21046,17 @@ ops = [{ op = "set_field", field = "BareBodyHash", value = 998877 }]
         let bridge = MockBridge::new(1.0 / 60.0);
         let mut host = RuntimeHost::new(bridge, &[]);
         host.load_from_paths(&paths, 1).expect("load_from_paths");
+
+        let old_generation = host.manifests.current().generation;
+        let old_snapshot = Arc::clone(&host.vfs_snapshot);
+        std::fs::remove_file(pack_dir.join("vfs/bodies/graft_pelvis.ydd")).unwrap();
+        assert!(host.reload_packs_from_paths_with_skip(&paths, &BTreeSet::new(), 2).is_err());
+        assert_eq!(old_generation, host.manifests.current().generation);
+        assert!(Arc::ptr_eq(&old_snapshot, &host.vfs_snapshot));
+        assert_eq!(
+            host.vfs_snapshot.read_virtual("platform:/models/cdimages/graft_pelvis.ydd").unwrap(),
+            Some(rsc7)
+        );
 
         // Guardrail #2: unmounted base file is NOT shadowed by an empty MetaDocument in vfs_snapshot.
         assert_eq!(
