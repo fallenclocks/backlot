@@ -32,6 +32,16 @@ The default run prints JSON after encoding and decoding in memory. Multiple shap
 - **Geometry.** UVs retain source ordering. Normals come from packed data or area-weighted faces. The dominant target supplies a region hint and skin or limb material. Repeated triangle indices fail. Distinct vertices can coincide at rest. By default those zero-area faces also fail. `--drop-degenerate` omits them while preserving all vertex numbers and reports dropped faces and unused vertices. This may remove faces that would open under a morph.
 - **Morphs.** Supply either a RaceMenu TRIP `.tri` or a BodySlide v1 `.osd`. Inspect `position_sliders` or `osd_candidates`. OSD candidates use the full dataset key starting with the shape name. Prefix matching alone cannot establish ownership or distinguish position, zap and UV data. Check the source slider project and map only verified position offsets. For example, use `--osd .cache/body/body.osd --morph "BodyMyCorrective=belly_bulge"`. Repeat `--morph` for distinct canonical channels. The importer transforms sparse position deltas as vectors and writes zero normal deltas. Check `mapped_deltas` and `missing_channels`. Matching indices cannot prove identical topology or semantic equivalence. No mapping is inferred or certified.
 
+### Reuse a reviewed slider pair
+
+First check the source project or distribution for the exact mesh, shape and position sliders. Keep the report's `slider_pair_sha256` from that review. Pass this saved value to `--expect-slider-pair` on later imports. For example, if `$pair` contains the reviewed value, run
+
+```powershell
+python tools/blender/import_skyrim_body.py .cache/body/body.nif --shape Body --collapse --tri .cache/body/body.tri --expect-slider-pair $pair --morph "MyCorrective=belly_bulge" --out .cache/body/repeat.bmesh
+```
+
+The fingerprint binds the exact NIF bytes, shape name, source format and entire TRI or OSD file. A change anywhere in either file, even metadata or a different shape, requires a fresh review. A mismatch stops the import before writing. The report sets `slider_pair_checked` only when the supplied fingerprint matched. Without a pin, the original format and index checks still apply. These sparse formats contain no base vertex list. Computing a fingerprint from an unknown pair cannot establish compatibility. Review mapping choices, skeleton and scale separately.
+
 ## Limits and verification
 
 The [NIF reader](skyrim_nif.py) accepts little-endian Gamebryo 20.2.0.7, user 12, stream 100, skinned BSTriShape with NiSkinInstance or BSDismemberSkinInstance, NiSkinData and triangle-list NiSkinPartition. Supported packed strides are 32, 40 and 44 bytes with the exact descriptors in the reader. Inputs are capped at 64 MiB each. See the [NIF schema](https://github.com/niftools/nifxml/blob/develop/nif.xml) and [BodySlide dataset format](https://github.com/ousnius/BodySlide-and-Outfit-Studio/blob/dev/src/components/DiffData.cpp).
@@ -45,4 +55,6 @@ Run the generated binary fixtures and existing contract tests from the repositor
 ```powershell
 python -B tools/blender/test_import_skyrim_body.py
 python -B tools/blender/test_backlot_body_kit.py
+# Requires Cargo. Compare every index, position and normal offset after Rust decoding.
+python -B tools/blender/test_skyrim_slider_readback.py
 ```
