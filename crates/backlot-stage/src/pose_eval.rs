@@ -903,6 +903,22 @@ pub fn evaluate_pose_layer_stack_into(
     scratch: &mut PoseEvalScratch,
     input: &PoseLayerStackInput<'_>,
 ) -> ActorRigPose {
+    evaluate_stack(scratch, input, false)
+}
+
+/// Paired takes own foot placement and provide pelvis displacements in metres.
+pub fn evaluate_shared_origin_stack_into(
+    scratch: &mut PoseEvalScratch,
+    input: &PoseLayerStackInput<'_>,
+) -> ActorRigPose {
+    evaluate_stack(scratch, input, true)
+}
+
+fn evaluate_stack(
+    scratch: &mut PoseEvalScratch,
+    input: &PoseLayerStackInput<'_>,
+    shared: bool,
+) -> ActorRigPose {
     let skel = input.skel;
     let root = input.root;
     let posture = input.posture;
@@ -919,9 +935,16 @@ pub fn evaluate_pose_layer_stack_into(
         &mut scratch.layers,
         &[input.base_layers, pre_expr_slice, input.additive_layers],
         rest_pelvis_z,
-        pelvis_scale,
+        if shared { 1.0 } else { pelvis_scale },
     );
 
+    if shared {
+        for layer in scratch.layers.iter_mut().take(input.base_layers.len()) {
+            if !layer.additive {
+                retarget_pre_expr_ik_overrides_to_default_biped(skel, &mut layer.overrides);
+            }
+        }
+    }
     let mut fk_layers: Vec<(&[BonePoseOverride], bool, f32)> =
         Vec::with_capacity(1 + scratch.layers.len());
     if !base_overrides.is_empty() {
@@ -960,7 +983,7 @@ pub fn evaluate_pose_layer_stack_into(
         }
     }
 
-    if matches!(posture, PostureState::Standing | PostureState::Wall) {
+    if !shared && matches!(posture, PostureState::Standing | PostureState::Wall) {
         let cur_l =
             find_bone_idx(&scratch.bones, SKEL_L_FOOT).map(|i| scratch.bones[i].1.position_vec3());
         let cur_r =

@@ -1157,7 +1157,7 @@ impl SceneSpec {
             && self.approach.capture_radius_m.is_none_or(|v| (0.25..=2.0).contains(&v))
             && self.approach.warp_duration_sec.is_none_or(|v| (0.05..=1.0).contains(&v))
             && self.allowed_anchors == ["open_ground"]
-            && !self.nodes.is_empty()
+            && self.nodes.len() == 1
             && self.nodes.iter().all(|node| {
                 node.postures.len() == 2
                     && self.roles.iter().all(|r| node.postures.contains_key(&r.slot))
@@ -1166,6 +1166,9 @@ impl SceneSpec {
                         && p.surface_offset_m == 0.0
                         && p.facing_override_deg.is_none()
                 }) && node.clips.len() == 2
+                    && node.clips[0].rate.is_finite()
+                    && node.clips[0].rate > 0.0
+                    && node.clips[0].rate == node.clips[1].rate
                     && self.roles.iter().all(|role| {
                         node.clips.iter().any(|c| {
                             c.role == role.slot

@@ -2869,16 +2869,41 @@ pub fn handle_sim_api(pack_path: &Path, req: SimRequest) -> Result<SimResponse, 
                 }
             }
 
-            let mut pose = evaluate_actor_rig_pose_with_layers(
-                role_name,
-                actor_h,
-                actor_snap.root,
-                skel,
-                eval_posture,
-                &effective_layers,
-                pelvis_off,
-                &pins,
-            );
+            let mut pose = if has_active_bclip && chosen_scene.tags.iter().any(|t| t == "shared_origin") {
+                use backlot_stage::pose_eval::{
+                    evaluate_shared_origin_stack_into, PoseEvalScratch, PoseLayerStackInput,
+                };
+                evaluate_shared_origin_stack_into(
+                    &mut PoseEvalScratch::default(),
+                    &PoseLayerStackInput {
+                        role: role_name,
+                        actor: actor_h,
+                        root: actor_snap.root,
+                        skel,
+                        posture: eval_posture,
+                        base_layers: &effective_layers,
+                        pre_expr_ik_layer: None,
+                        additive_layers: &[],
+                        pelvis_offset_m: pelvis_off,
+                        ik_pins: &pins,
+                        effectors: &[],
+                        reactive_layers: &[],
+                        facial_state: Default::default(),
+                        facial_layers: &[],
+                    },
+                )
+            } else {
+                evaluate_actor_rig_pose_with_layers(
+                    role_name,
+                    actor_h,
+                    actor_snap.root,
+                    skel,
+                    eval_posture,
+                    &effective_layers,
+                    pelvis_off,
+                    &pins,
+                )
+            };
             pose.posture = actor_posture;
             let vol = if actor_h == initiator {
                 build_studio_actor_volume(&pose, skel, directional_a, req.actor_a_refit_mode)
