@@ -17,6 +17,10 @@ pub mod diagnostics;
 pub mod ipc_server;
 pub mod perf_hud;
 mod pose_capture;
+#[cfg(feature = "menu")]
+mod preview;
+#[cfg(feature = "menu")]
+mod contact_inspector;
 pub mod safe_mode;
 
 pub use diagnostics::{
@@ -1283,6 +1287,10 @@ pub struct RuntimeHost<B: GameBridge> {
     #[cfg(feature = "menu")]
     pub menu_host: backlot_menu::MenuHost,
     #[cfg(feature = "menu")]
+    preview: preview::Preview,
+    #[cfg(feature = "menu")]
+    inspector: contact_inspector::Inspector,
+    #[cfg(feature = "menu")]
     pub ui_ctrl: BacklotUiController,
     #[cfg(feature = "menu")]
     native_mcm: NativeDatabindingMenuBackend,
@@ -1539,6 +1547,10 @@ impl<B: GameBridge> RuntimeHost<B> {
             event_pipeline: EventInterceptionPipeline::default(),
             #[cfg(feature = "menu")]
             menu_host: backlot_menu::MenuHost::new(),
+            #[cfg(feature = "menu")]
+            preview: preview::Preview::default(),
+            #[cfg(feature = "menu")]
+            inspector: contact_inspector::Inspector::default(),
             #[cfg(feature = "menu")]
             ui_ctrl: BacklotUiController::new(),
             #[cfg(feature = "menu")]
@@ -3057,7 +3069,7 @@ impl<B: GameBridge> RuntimeHost<B> {
     pub fn sync_creator_overlay_timeline(&mut self) {
         self.ui_ctrl.creator.timeline.paused = self.runner.is_paused();
         self.ui_ctrl.creator.timeline.playback_rate = self.runner.playback_rate();
-        if let Some((sid, node_id, norm_phase)) = self.runner.primary_scene_timeline() {
+        if let Some((sid, node_id, norm_phase)) = self.creator_timeline() {
             self.ui_ctrl.creator.timeline.active_scene_id = Some(sid);
             self.ui_ctrl.creator.timeline.active_node_id = node_id;
             self.ui_ctrl.creator.timeline.normalized_phase = norm_phase;
@@ -3254,6 +3266,11 @@ impl<B: GameBridge> RuntimeHost<B> {
 
         for action in actions {
             handled += 1;
+            if !self.allow_creator_playback(&action) {
+                self.sync_creator_overlay_timeline();
+                self.push_toast_warning("Playback locked", "Another scene is running");
+                continue;
+            }
             match action {
                 CreatorOverlayAction::TogglePause => {
                     let next = !self.runner.is_paused();
@@ -3272,7 +3289,11 @@ impl<B: GameBridge> RuntimeHost<B> {
                 }
                 CreatorOverlayAction::SetPhaseWarp(code) => {
                     let profile = PhaseWarpProfile::from_u8(code).unwrap_or_default();
-                    self.runner.set_scene_phase_warp_all(profile);
+                    if let Some(sid) = self.preview_instance() {
+                        let _ = self.runner.set_scene_phase_warp(sid, profile);
+                    } else {
+                        self.runner.set_scene_phase_warp_all(profile);
+                    }
                 }
                 CreatorOverlayAction::JumpToNode { scene_id, node_id } => {
                     let _ = self.runner.jump_to_node(
@@ -4512,6 +4533,7 @@ impl<B: GameBridge> RuntimeHost<B> {
             });
         }
 
+        self.register_preview_tab(owner);
         let mut remaining = backlot_menu::MAX_MENU_ITEMS.saturating_sub(self.menu_host.item_count());
         let mut push_sys_item =
             |menu: &mut backlot_menu::MenuHost, item: MenuItem| -> bool {
@@ -4929,6 +4951,10 @@ impl<B: GameBridge> RuntimeHost<B> {
 
     #[cfg(feature = "menu")]
     fn handle_builtin_system_action(&mut self, item_id_hash: u64) {
+        if self.handle_preview_action(item_id_hash) {
+            self.sync_builtin_system_tabs();
+            return;
+        }
         if item_id_hash == hash_canonical_str("backlot.sys.action.hot_reload") {
             if let Some(paths) = self.last_backlot_paths.clone() {
                 let pack_res =
@@ -6864,6 +6890,8 @@ impl<B: GameBridge> RuntimeHost<B> {
                 torn_down += 1;
             }
         }
+        #[cfg(feature = "menu")]
+        self.reconcile_preview();
         self.runner.clear_fading_releases_silent();
         self.direct_clips
             .stop_all(Some(&mut self.manifests.ledger), &mut self.cmd_scratch);
@@ -8311,6 +8339,8 @@ impl<B: GameBridge> RuntimeHost<B> {
         tick: TickId,
         in_tick: bool,
     ) {
+        #[cfg(feature = "menu")]
+        self.reconcile_preview();
         if !self.hooks.has_active_listeners(HookKind::OnSceneEnd) {
             return;
         }
@@ -10474,6 +10504,9 @@ impl<B: GameBridge> RuntimeHost<B> {
                     self.0.dispatch_micro_post_ik(&abi_ctx);
                 }
             }
+            // A plugin can start another scene after F9 input, before this very tick.
+            #[cfg(feature = "menu")]
+            self.reconcile_preview();
             let micro_adapter = self
                 .hooks
                 .has_micro_solve_hooks()
@@ -10490,6 +10523,8 @@ impl<B: GameBridge> RuntimeHost<B> {
                     .map(|a| a as &dyn backlot_stage::MicroSolveHooks),
                 &mut self.cmd_scratch,
             );
+            #[cfg(feature = "menu")]
+            self.record_preview_contacts(tick);
             {
                 let deform_buf = self.runner.active_deform_buffer();
                 let active_backend = match backlot_native::active_render_backend() {
@@ -10550,6 +10585,8 @@ impl<B: GameBridge> RuntimeHost<B> {
                         .copy_from_reusing_capacity(&self.curr_tier2_snapshot);
                 }
             }
+            #[cfg(feature = "menu")]
+            self.reconcile_preview();
             self.publish_custom_meshes(tick);
             for marker in self.runner.drain_bclip_markers() {
                 if marker.kind == BclipMarkerKind::AudioCue && !marker.name.is_empty() {
@@ -11777,40 +11814,48 @@ impl<B: GameBridge> RuntimeHost<B> {
                     );
                     let mut iy = insp_y + (5.0 * lay.ui_scale).round();
                     let iscale = (0.85 * lay.ui_scale).clamp(0.75, 1.5);
-                    dl.push_text(
-                        lay.x + pad_x,
-                        iy,
-                        iscale,
-                        OverlayColor::CYAN,
-                        "LIVE INSPECTOR & LOGS",
-                    );
-                    iy += line_step;
-                    dl.push_text(
-                        lay.x + pad_x,
-                        iy,
-                        iscale,
-                        OverlayColor::WHITE,
-                        format!("P: {player_line}"),
-                    );
-                    iy += line_step;
-                    dl.push_text(
-                        lay.x + pad_x,
-                        iy,
-                        iscale,
-                        OverlayColor::WHITE,
-                        format!("F: {focus_line} | {anim_line}"),
-                    );
-                    iy += line_step;
-                    for (_, line) in recent_logs.iter().take(2) {
-                        let col = if line.contains("[ERROR]") {
-                            OverlayColor::RED
-                        } else if line.contains("[WARN]") {
-                            OverlayColor::AMBER
-                        } else {
-                            OverlayColor::WHITE
-                        };
-                        dl.push_text(lay.x + pad_x, iy, iscale, col, line);
+                    if let Some(lines) = self.inspector.lines() {
+                        for (idx, line) in lines.into_iter().enumerate() {
+                            let color = if idx == 0 { OverlayColor::CYAN } else { OverlayColor::WHITE };
+                            dl.push_text(lay.x + pad_x, iy, iscale, color, line);
+                            iy += line_step;
+                        }
+                    } else {
+                        dl.push_text(
+                            lay.x + pad_x,
+                            iy,
+                            iscale,
+                            OverlayColor::CYAN,
+                            "LIVE INSPECTOR & LOGS",
+                        );
                         iy += line_step;
+                        dl.push_text(
+                            lay.x + pad_x,
+                            iy,
+                            iscale,
+                            OverlayColor::WHITE,
+                            format!("P: {player_line}"),
+                        );
+                        iy += line_step;
+                        dl.push_text(
+                            lay.x + pad_x,
+                            iy,
+                            iscale,
+                            OverlayColor::WHITE,
+                            format!("F: {focus_line} | {anim_line}"),
+                        );
+                        iy += line_step;
+                        for (_, line) in recent_logs.iter().take(2) {
+                            let col = if line.contains("[ERROR]") {
+                                OverlayColor::RED
+                            } else if line.contains("[WARN]") {
+                                OverlayColor::AMBER
+                            } else {
+                                OverlayColor::WHITE
+                            };
+                            dl.push_text(lay.x + pad_x, iy, iscale, col, line);
+                            iy += line_step;
+                        }
                     }
                 }
             }
@@ -13032,6 +13077,7 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                     };
                     if self.host.ui_ctrl.creator.visible {
                         let consumed = match mapped_vk {
+                            key if is_fresh_press && self.host.inspector.key(key) => true,
                             0x26 => {
                                 self.host.ui_ctrl.creator.move_up();
                                 true
