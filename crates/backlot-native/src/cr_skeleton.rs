@@ -6072,12 +6072,12 @@ impl CrSkeletonWriteQueue {
         self.active_actor_count.store(0, Ordering::Release);
         self.single_actor_skel_ptr.store(0, Ordering::Release);
         self.actor_ptr_bloom.store(0, Ordering::Release);
-        self.pre_ik_poses.clear_all();
     }
 
     /// Clear all active overrides (e.g., when no animation or pose layer is active).
     pub fn clear(&self, tick: u64) {
         self.revoke_writes();
+        self.pre_ik_poses.clear_all();
         let _ = self.inner.publish_with(|slot| {
             slot.write_epoch = self.write_epoch.load(Ordering::Acquire);
             slot.frame.tick = tick;
