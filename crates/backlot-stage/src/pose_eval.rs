@@ -20,6 +20,7 @@ use crate::{
 
 /// Pair the emitted local poses with physical roots already applied by the mock.
 /// Capturing a second snapshot would advance navigation and streaming again.
+#[cfg(any(test, feature = "mock"))]
 pub fn refresh_mock_pose_roots(
     bridge: &backlot_bridge::MockBridge,
     snapshot: &mut backlot_bridge::WorldSnapshot,
