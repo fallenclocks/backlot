@@ -3,7 +3,8 @@
 //!
 //! Exports the C-ABI v1 lifecycle symbols (`backlot_core_abi_version`, `backlot_core_init`,
 //! `backlot_core_on_fiber_tick`, `backlot_core_prepare_unload_on_fiber`,
-//! `backlot_core_shutdown`, `backlot_core_headless_self_test`) and never pins itself via
+//! `backlot_core_shutdown`, `backlot_core_headless_self_test`) and the optional supervisor
+//! finalizer `backlot_core_preparation_status`. The module never pins itself via
 //! `GET_MODULE_HANDLE_EX_FLAG_PIN`, allowing clean `FreeLibrary` unloads across reloads.
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]

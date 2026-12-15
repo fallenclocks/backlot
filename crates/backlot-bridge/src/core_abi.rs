@@ -22,6 +22,21 @@ pub const SYM_CORE_ABI_VERSION: &[u8] = b"backlot_core_abi_version\0";
 pub const SYM_CORE_INIT: &[u8] = b"backlot_core_init\0";
 pub const SYM_CORE_ON_FIBER_TICK: &[u8] = b"backlot_core_on_fiber_tick\0";
 pub const SYM_CORE_PREPARE_UNLOAD_ON_FIBER: &[u8] = b"backlot_core_prepare_unload_on_fiber\0";
+/// Optional v1 extension. The supervisor calls this after fiber preparation and before
+/// trampoline drain to stop skeleton arming, close its slot, and read the preparation result.
+/// Older cores omit it. Older shims leave slot closure to the core shutdown fallback.
+pub const SYM_CORE_PREPARATION_STATUS: &[u8] = b"backlot_core_preparation_status\0";
+pub type FnCorePreparationStatus = unsafe extern "C" fn(instance: *mut c_void) -> u8;
+
+/// Wire values for the optional preparation result. Zero denotes no acknowledgment.
+pub mod preparation {
+    pub const PENDING: u8 = 0;
+    pub const PREPARED: u8 = 1;
+    pub const TIMED_OUT: u8 = 2;
+    pub const GATE_TRIPPED: u8 = 3;
+    pub const RESTORE_FAILED: u8 = 4;
+    pub const NOT_NEEDED: u8 = 5;
+}
 pub const SYM_CORE_SHUTDOWN: &[u8] = b"backlot_core_shutdown\0";
 pub const SYM_CORE_HEADLESS_SELF_TEST: &[u8] = b"backlot_core_headless_self_test\0";
 
@@ -269,6 +284,7 @@ mod tests {
         assert!(SYM_CORE_INIT.ends_with(b"\0"));
         assert!(SYM_CORE_ON_FIBER_TICK.ends_with(b"\0"));
         assert!(SYM_CORE_PREPARE_UNLOAD_ON_FIBER.ends_with(b"\0"));
+        assert!(SYM_CORE_PREPARATION_STATUS.ends_with(b"\0"));
         assert!(SYM_CORE_SHUTDOWN.ends_with(b"\0"));
         assert!(SYM_CORE_HEADLESS_SELF_TEST.ends_with(b"\0"));
     }

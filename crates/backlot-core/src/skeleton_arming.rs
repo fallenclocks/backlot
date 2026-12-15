@@ -6,7 +6,7 @@
 //!
 //! 1. the fiber parks a plan (or says there is none) before the session's first step;
 //! 2. the bootstrap thread installs the plan once, and only while the gate is confirmed;
-//! 3. the fiber closes the slot when the session ends, taking the hook out again.
+//! 3. the supervisor closes the slot before trampoline drain, or at shutdown on older shims.
 //!
 //! Every transition happens under one mutex and the install itself runs while that mutex is
 //! held. A teardown that races an install therefore waits for it and then removes the hook,
@@ -73,16 +73,7 @@ pub(crate) enum ArmOutcome {
     RevokedOnTrip,
 }
 
-/// Result of [`DeferredHookSlot::close`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CloseOutcome {
-    /// An installed hook was removed.
-    Uninstalled,
-    /// A plan that was never armed was dropped.
-    PlanDropped,
-    /// There was nothing to remove.
-    NothingInstalled,
-}
+pub(crate) use backlot_runtime::SkeletonClose as CloseOutcome;
 
 /// Meeting point for a plan `P` that installs into a hook `D`. See the module docs.
 #[derive(Debug)]

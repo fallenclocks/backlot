@@ -1,0 +1,76 @@
+schema_version = 1
+pack_id = "backlot.poc.tonic-care"
+scene_id = "tonic_care_feed"
+
+# Solved local XYZ angles at the start and end of the steady hold (25 builds, 60 fps).
+# The target turns toward the vial during the solve. Its final Z angle spans
+# -2.30 to -1.13 degrees at 3 s, within one degree of the midpoint.
+[[rotation]]
+id = "initiator_head_1s"
+role = "initiator"
+bone = "SKEL_Head"
+at_sec = 1.0
+degrees_xyz = [10.83, -1.61, -2.28]
+tolerance_deg = 1.0
+
+[[rotation]]
+id = "initiator_head_3s"
+role = "initiator"
+bone = "SKEL_Head"
+at_sec = 3.0
+degrees_xyz = [13.37, -2.47, -2.48]
+tolerance_deg = 1.0
+
+# After blend-in, maximum horizontal drift was 0.293 mm for the giver
+# and below 0.001 mm for the recipient.
+[[plant]]
+id = "initiator_L_foot"
+role = "initiator"
+bone = "SKEL_L_Foot"
+from_sec = 1.0
+to_sec = 3.0
+max_drift_mm = 1.0
+
+[[plant]]
+id = "initiator_R_foot"
+role = "initiator"
+bone = "SKEL_R_Foot"
+from_sec = 1.0
+to_sec = 3.0
+max_drift_mm = 1.0
+
+[[rotation]]
+id = "target_head_1s"
+role = "target"
+bone = "SKEL_Head"
+at_sec = 1.0
+degrees_xyz = [-16.87, -1.87, -3.88]
+tolerance_deg = 1.0
+
+[[rotation]]
+id = "target_head_3s"
+role = "target"
+bone = "SKEL_Head"
+at_sec = 3.0
+degrees_xyz = [-24.57, 1.55, -1.72]
+tolerance_deg = 1.0
+
+[[plant]]
+id = "target_L_foot"
+role = "target"
+bone = "SKEL_L_Foot"
+from_sec = 1.0
+to_sec = 3.0
+max_drift_mm = 1.0
+
+[[plant]]
+id = "target_R_foot"
+role = "target"
+bone = "SKEL_R_Foot"
+from_sec = 1.0
+to_sec = 3.0
+max_drift_mm = 1.0
+
+# Vial contact is live-verified (9.71 mm mean tip-to-mouth error). During shared
+# entry_contact frames 110–139 at 60 fps, fixed marker gaps were 38.78–84.87 mm
+# offline and 3.98–40.01 mm with --stage1-ik. The 65 mm depth is axial.

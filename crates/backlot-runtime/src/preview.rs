@@ -614,6 +614,15 @@ impl<B: GameBridge> RuntimeHost<B> {
         self.preview.recovery.is_some()
     }
 
+    pub(super) fn owns_preview_coats(&self) -> bool {
+        self.coat_restore_pending()
+            || self
+                .preview
+                .playing
+                .as_ref()
+                .is_some_and(|p| p.coats.is_some())
+    }
+
     fn recover_coats(&mut self, retry: bool) {
         let Some((pair, mut tx)) = self.preview.recovery.take() else { return };
         let owners = self.coat_owners(pair, &mut tx);

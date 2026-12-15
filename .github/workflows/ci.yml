@@ -83,6 +83,7 @@ jobs:
           dumpbin /exports target\release\backlot_core.dll | findstr /C:"backlot_core_init"
           dumpbin /exports target\release\backlot_core.dll | findstr /C:"backlot_core_on_fiber_tick"
           dumpbin /exports target\release\backlot_core.dll | findstr /C:"backlot_core_prepare_unload_on_fiber"
+          dumpbin /exports target\release\backlot_core.dll | findstr /C:"backlot_core_preparation_status"
           dumpbin /exports target\release\backlot_core.dll | findstr /C:"backlot_core_shutdown"
           dumpbin /exports target\release\backlot_loader.dll | findstr /C:"DllMain"
           dumpbin /exports target\release\backlot_loader.dll | findstr /C:"GetFileVersionInfoW"

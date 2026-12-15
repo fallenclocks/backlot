@@ -39,6 +39,22 @@ Choose 30, 60 or 120 Hz. Per-tick reports can be large. Each pair's `contact_tra
 
 The `offline_fk` source reconstructs the final pose from the animated layers. In `supports`, compare the feet before and after IK alongside the pelvis offset, clip and leg weights. A missing measurement stays absent. The contact trace leaves budgets and solver choices unchanged.
 
+## Trace shared-origin entry
+
+Use `--contact-trace --out-report trace.json` on a `shared_origin` scene. For each pair, group `contact_trace.entry_stages` by `tick` and `role`. Follow `sampled`, `inertialized`, `guard` (head approach), `floor`, `blend`, `torso_guard`, `paired` and `final` in order. The final pose includes Stage 1 when enabled. Intermediate stages require both shared clip layers on the same tick.
+
+Each `gaps_mm` matrix has four rows in left forearm, left hand, right forearm, right hand order. Columns correspond to the partner's pelvis, belly and chest. Negative gaps mean overlap. Compare `radii_mm` in row order and `torso_radii_mm` in column order to distinguish changing proxy dimensions from changing motion.
+
+For an offline-only comparison, repeat the command with one `--entry-ablation` option.
+
+| Value | Change |
+| --- | --- |
+| `off` | Skip entry inertialization and its guards. |
+| `advance` | Advance the clip clock during alignment. |
+| `uniform` | Use the ordinary half-life for the upper body. |
+
+The JSON report records the requested `entry_ablation` at the top level and on each scene where it applied. Other scenes emit a warning and omit the scene field. Diagnostic runs always return a nonzero exit code and mark every pair, scene and report as non-passing. Compare measured gaps and issues, then remove the flag for a normal audit.
+
 ## Inspect stored evidence
 
 ```powershell

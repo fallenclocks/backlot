@@ -64,6 +64,9 @@ pub(super) fn unique_ids(selected: &str, presets: &[Preset]) -> Result<[u32; 4],
     Ok(keys)
 }
 
+pub(super) const NO_WEARER: &str = "No matching wearer";
+pub(super) const NO_TEXTURE: &str = "Startup texture missing";
+
 fn binding(target: Target) -> Option<BodyBinding> {
     let model = u32::try_from(target.model).ok()?;
     let owner = target.binding?.0;
@@ -190,7 +193,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                 });
             }
         }
-        Err("No matching wearer")
+        Err(NO_WEARER)
     }
 
     fn start_native_mesh(
@@ -241,7 +244,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                 }
                 match self.bridge.streamed_texture_status(id) {
                     Some(StreamedTextureStatus::Loaded | StreamedTextureStatus::Registered) => {}
-                    Some(StreamedTextureStatus::Missing) => return Err("Startup texture missing"),
+                    Some(StreamedTextureStatus::Missing) => return Err(NO_TEXTURE),
                     None => return Err("Texture check unavailable"),
                 }
             }
@@ -275,7 +278,7 @@ impl<B: GameBridge> RuntimeHost<B> {
         self.native_command(slot, tx, command)
     }
 
-    fn mesh_result(&mut self, slot: usize, message: &'static str, choice: Option<usize>) {
+    pub(super) fn mesh_result(&mut self, slot: usize, message: &'static str, choice: Option<usize>) {
         let actor = self.bodies.native[slot].current.map_or_else(
             || {
                 if slot == 0 {
@@ -393,13 +396,34 @@ impl<B: GameBridge> RuntimeHost<B> {
         }
     }
 
+    /// The off switch comes first. With no actor wearing the pair yet, a set
+    /// that is staged on the host is a first use, and only the lifecycle may
+    /// attempt that. It keeps the vanilla body and logs why when it cannot.
+    fn apply_native_mesh(
+        &mut self,
+        slot: usize,
+        gate: &backlot_bridge::SafetyGate,
+    ) -> Result<(), &'static str> {
+        self.native_bodies_on()?;
+        if self.first_use_active(slot) {
+            return Err("Actor busy");
+        }
+        match self.start_native_mesh(slot, gate) {
+            Err(NO_WEARER | NO_TEXTURE) if self.first_use_staged() => {
+                self.request_first_use(slot, gate)
+            }
+            other => other,
+        }
+    }
+
     pub(super) fn native_action(&mut self, index: usize, gate: &backlot_bridge::SafetyGate) {
         let slot = index % 2;
         let result = if !gate.is_confirmed() {
             Err("Story Mode required")
         } else if index < 2 {
-            self.start_native_mesh(slot, gate)
+            self.apply_native_mesh(slot, gate)
         } else {
+            self.restore_first_use(slot);
             self.restore_native_mesh(slot)
         };
         if let Err(msg) = result {
@@ -529,6 +553,7 @@ mod tests {
             },
             &[],
         );
+        h.bodies.assets.switch_on_for_tests();
         h.bridge.capture_snapshot(1, &mut h.main_snapshot);
         h.bodies.npc = Some(
             h.fit_target(

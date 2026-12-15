@@ -1532,6 +1532,8 @@ struct FirstPersonRunnerState {
 /// Synchronous main-tick runner managing 1–10 high-fidelity concurrent N-actor scenes.
 #[derive(Debug)]
 pub struct SceneRunner {
+    #[cfg(any(test, feature = "mock"))]
+    pub(crate) entry_probe: Option<Box<crate::contact_diagnostics::EntryProbe>>,
     canonical_pelvis: bool,
     next_instance_id: SceneInstanceId,
     max_concurrent: usize,
@@ -2377,6 +2379,8 @@ impl SceneRunner {
     pub fn new(max_concurrent: usize) -> Self {
         Self {
             canonical_pelvis: false,
+            #[cfg(any(test, feature = "mock"))]
+            entry_probe: None,
             next_instance_id: 1,
             max_concurrent,
             active: BTreeMap::new(),
@@ -3123,9 +3127,14 @@ impl SceneRunner {
             out_cmds,
         );
         let pack_id = snapshot.scene_packs.get(&scene.scene_hash).map(String::as_str);
+        let contact_rules =
+            resolve_node_contact_rules(next_node, &scene.snapshot.contact_profiles, pack_id);
         if let Some(clip_lib) = clips {
             let has_outgoing_edge = spec.edges.iter().any(|e| e.from == next_node.id);
             Self::emit_node_bclip_overrides(
+                #[cfg(any(test, feature = "mock"))]
+                self.entry_probe.as_deref_mut(),
+                &contact_rules,
                 id,
                 next_node,
                 next_ov,
@@ -3154,8 +3163,6 @@ impl SceneRunner {
                 out_cmds,
             );
         }
-        let contact_rules =
-            resolve_node_contact_rules(next_node, &scene.snapshot.contact_profiles, pack_id);
         let no_warp_protected = BTreeSet::new();
         let scene_enter_cmds_start = out_cmds.len();
         Self::emit_node_pelvis_offsets(
@@ -5044,7 +5051,12 @@ impl SceneRunner {
                 }
             }
             // Both tracks start at frame zero once the common frame has settled.
-            let dt_scaled = if scene.pair_align_blend.is_some() && spec.shared_origin() {
+            #[cfg(any(test, feature = "mock"))]
+            let advance = self.entry_probe.as_ref().and_then(|p| p.ablation)
+                == Some(crate::contact_diagnostics::EntryAblation::Advance);
+            #[cfg(not(any(test, feature = "mock")))]
+            let advance = false;
+            let dt_scaled = if scene.pair_align_blend.is_some() && spec.shared_origin() && !advance {
                 0.0
             } else {
                 effective_delta_sec * rate_scale
@@ -5188,10 +5200,15 @@ impl SceneRunner {
                 out_cmds,
             );
             let clip_start = out_cmds.len();
+            let contact_rules =
+                resolve_node_contact_rules(node, &snapshot.contact_profiles, pack_id);
             let mut paired_contact = 0.0;
             if let Some(clip_lib) = clips {
                 let has_outgoing_edge = spec.edges.iter().any(|e| e.from == node.id);
                 paired_contact = Self::emit_node_bclip_overrides(
+                    #[cfg(any(test, feature = "mock"))]
+                    self.entry_probe.as_deref_mut(),
+                    &contact_rules,
                     id,
                     node,
                     active_ov,
@@ -5225,8 +5242,6 @@ impl SceneRunner {
                 elapsed: scene.node_elapsed_sec,
                 commands: clip_start..out_cmds.len(),
             });
-            let contact_rules =
-                resolve_node_contact_rules(node, &snapshot.contact_profiles, pack_id);
             let warp_active = scene.warp_duration_sec > 1e-4
                 && scene.warp_elapsed_sec < scene.warp_duration_sec;
             let warp_decay = if warp_active {
@@ -7198,6 +7213,9 @@ impl SceneRunner {
 
     #[allow(clippy::too_many_arguments)]
     fn emit_node_bclip_overrides(
+        #[cfg(any(test, feature = "mock"))]
+        mut probe: Option<&mut crate::contact_diagnostics::EntryProbe>,
+        contact_rules: &[ContactRuleSpec],
         scene_id: SceneInstanceId,
         node: &NodeSpec,
         ov: Option<&PartialOverrideSpec>,
@@ -7244,6 +7262,7 @@ impl SceneRunner {
             return 0.0;
         }
         let mut emitted = [None; 2];
+        let mut entry = [None; 2];
         let mut emit_clip = |clip: &ClipSpec| {
             let Some(bclip_path) = &clip.bclip_path else {
                 return;
@@ -7361,24 +7380,62 @@ impl SceneRunner {
                 || mask_spec.is_some_and(|m| m.mode == BoneMaskMode::Additive);
             let layer_key = bclip_layer_key(bone_mask, additive);
             let inertializer = inertializers.entry((actor, layer_key)).or_default();
-            let mut inertialized_overrides = if pair.is_some() && node.inertialize_half_life_sec.is_none() {
+            #[cfg(any(test, feature = "mock"))]
+            let (skip_entry, uniform) = {
+                use crate::contact_diagnostics::EntryAblation;
+                let mode = probe.as_ref().and_then(|p| p.ablation);
+                (mode == Some(EntryAblation::Off), mode == Some(EntryAblation::Uniform))
+            };
+            #[cfg(not(any(test, feature = "mock")))]
+            let (skip_entry, uniform) = (false, false);
+            #[cfg(any(test, feature = "mock"))]
+            let mut stages = probe.as_deref_mut().filter(|p| p.capture && pair.is_some())
+                .map(|p| {
+                    p.clip_hashes.insert(actor, clip_hash);
+                    p.layers.entry(actor).or_default()
+                });
+            #[cfg(any(test, feature = "mock"))]
+            if let Some(s) = &mut stages {
+                s[0].clone_from(&filtered_overrides);
+            }
+            let mut inertialized_overrides = if pair.is_some() && skip_entry {
+                filtered_overrides
+            } else if pair.is_some() && node.inertialize_half_life_sec.is_none() && !uniform {
                 inertializer.apply_with_upper_body_half_life(&filtered_overrides, delta_sec, Some(0.36))
             } else {
                 inertializer.apply_and_advance(&filtered_overrides, delta_sec)
             };
 
-            if inertializer.is_active() {
+            #[cfg(any(test, feature = "mock"))]
+            if let Some(s) = &mut stages {
+                s[1].clone_from(&inertialized_overrides);
+            }
+            let mut available = [1.0; 2];
+            if let Some(hands) = &node.paired_hands {
+                if let Some((side, _)) = hands.marker(&clip.role) {
+                    available[side] = 1.0 - crate::shared_fit::paired_weight(hands, sampled.time_sec);
+                }
+            }
+            if inertializer.is_shared_entry() && !skip_entry {
                 if let Some((guard, heading)) = entry_guard {
-                    guard.constrain(&mut inertialized_overrides, heading);
+                    guard.constrain(&mut inertialized_overrides, heading, available);
                 }
             }
 
+            #[cfg(any(test, feature = "mock"))]
+            if let Some(s) = &mut stages {
+                s[2].clone_from(&inertialized_overrides);
+            }
             if let Some([own, _]) = pair.filter(|_| {
                 node.posture_for_role(&clip.role) == Some(PostureState::Standing)
             }) {
                 crate::shared_fit::clear_floor(&mut inertialized_overrides, own.metrics);
             }
 
+            #[cfg(any(test, feature = "mock"))]
+            if let Some(s) = &mut stages {
+                s[3].clone_from(&inertialized_overrides);
+            }
             // Hold full weight at the end of a non-looping node that transitions into a successor
             // stage so the pose never dips toward the game's base pose before the edge fires.
             // A shared take has no successor. Its final frame must remain visible
@@ -7450,8 +7507,29 @@ impl SceneRunner {
             } else {
                 weight
             };
-            // A partially weighted layer mixes with an unknown native pose.
-            // Wait until both actors have full authority over their chains.
+            if let Some([own, _]) = pair.filter(|_| !additive) {
+                let remaining = if skip_entry { 0.0 } else { inertializer.entry_weight() };
+                let mut entry_weights = available.map(|w| w * remaining);
+                let root = out_cmds.iter().rev().find_map(|cmd| match cmd {
+                    SceneCommand::SetActorRootTransform { actor: h, position, rotation, .. }
+                        if *h == actor => Some(TransformPod { position: *position, rotation: *rotation }),
+                    _ => None,
+                }).unwrap_or(actor_root);
+                for (side, limb) in [crate::manifest::IkLimb::LeftHand, crate::manifest::IkLimb::RightHand]
+                    .into_iter().enumerate()
+                {
+                    if entry_weights[side] > 0.0 && (crate::shared_fit::anchored_arm(node, &clip.role, side)
+                        || node.ik_pins.iter().any(|p| p.source_role == clip.role && p.limb == limb)
+                        || node.effectors.iter().any(|e| e.source_role == clip.role
+                            && crate::shared_fit::may_drive_arm(side, &e.source_bone)))
+                    {
+                        entry_weights[side] = 0.0;
+                    }
+                }
+                entry[usize::from(clip.role != node.clips[0].role)] =
+                    Some((out_cmds.len(), own.metrics, root, entry_weights, weight));
+            }
+            // Explicit paired markers still require full authority on both chains.
             if let (Some(hands), Some([own, _])) = (&node.paired_hands, pair.filter(|_| weight == 1.0)) {
                 let index = usize::from(clip.role != hands.role);
                 if let (Some((side, offset)), Some(reference)) =
@@ -7462,6 +7540,11 @@ impl SceneRunner {
                         side, offset: Vec3::from_array(offset),
                     }));
                 }
+            }
+            #[cfg(any(test, feature = "mock"))]
+            if let Some(s) = stages {
+                s[4].clone_from(&blended_overrides);
+                s[5].clone_from(&blended_overrides);
             }
             prev_bclip_poses.insert((actor, layer_key), blended_overrides.clone());
             if !active_bclips.contains(&(actor, clip_hash, bone_mask)) {
@@ -7491,6 +7574,40 @@ impl SceneRunner {
 
         for clip in Self::resolve_effective_clips(node, ov) {
             emit_clip(clip);
+        }
+
+        if let [Some((i, a, ra, wa, la)), Some((j, b, rb, wb, lb))] = entry {
+            if let Ok([SceneCommand::ApplyBonePoseOverrides { actor: ha, bone_mask: ma, overrides: pa, .. },
+                       SceneCommand::ApplyBonePoseOverrides { actor: hb, bone_mask: mb, overrides: pb, .. }])
+                = out_cmds.get_disjoint_mut([i, j])
+            {
+                use crate::shared_fit::EntryGuard;
+                let authority = smootherstep01(la.min(lb));
+                if wa != [0.0; 2] {
+                    if let Some(torso) = EntryGuard::torso(pb, b, rb) {
+                        EntryGuard::clear_torso(pa, a, ra, &torso, contact_rules, wa.map(|w| w * authority));
+                    }
+                }
+                if wb != [0.0; 2] {
+                    if let Some(torso) = EntryGuard::torso(pa, a, ra) {
+                        EntryGuard::clear_torso(pb, b, rb, &torso, contact_rules, wb.map(|w| w * authority));
+                    }
+                }
+                for (actor, mask, poses, weights) in [(*ha, *ma, pa, wa), (*hb, *mb, pb, wb)] {
+                    #[cfg(any(test, feature = "mock"))]
+                    if let Some(stages) = probe.as_deref_mut().and_then(|p| p.layers.get_mut(&actor)) {
+                        stages[5].clone_from(poses);
+                    }
+                    if weights != [0.0; 2] {
+                        if let Some(layer) = last_emitted_bclips.get_mut(&(actor, mask)) {
+                            layer.overrides.copy_from_slice(poses);
+                        }
+                        if let Some(prev) = prev_bclip_poses.get_mut(&(actor, bclip_layer_key(mask, false))) {
+                            prev.copy_from_slice(poses);
+                        }
+                    }
+                }
+            }
         }
 
         let mut paired_contact = 0.0;
@@ -13731,17 +13848,13 @@ impl SceneRunner {
                 });
 
             if let Some(prev_pose) = prev_pose_opt {
-                scene
-                    .inertializers
-                    .entry((actor, layer_key))
-                    .or_default()
-                    .capture_transition_with_next_sample(
-                        &prev_pose,
-                        &new_pose,
-                        &new_pose_next,
-                        VEL_SAMPLE_DT,
-                        half_life_sec,
-                    );
+                let inertializer = scene.inertializers.entry((actor, layer_key)).or_default();
+                let capture = if pair.is_some() {
+                    ActorInertializer::capture_shared_transition
+                } else {
+                    ActorInertializer::capture_transition_with_next_sample
+                };
+                capture(inertializer, &prev_pose, &new_pose, &new_pose_next, VEL_SAMPLE_DT, half_life_sec);
             } else if !additive {
                 if let Some(actor_snap) = world
                     .actors

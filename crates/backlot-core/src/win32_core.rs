@@ -4,20 +4,23 @@ use core::ffi::c_void;
 use std::{
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU8, Ordering},
+        Arc, Mutex, OnceLock, TryLockError,
     },
     thread::JoinHandle,
     time::Duration,
 };
 
+use backlot_bridge::core_abi::preparation::{
+    GATE_TRIPPED, NOT_NEEDED, PENDING, PREPARED, RESTORE_FAILED, TIMED_OUT,
+};
 use backlot_bridge::{
     decode_ipc_line, BacklotCoreHostV1, DetourSlotId, StudioIpcRequest, StudioIpcResponse,
     BACKLOT_CORE_ABI_VERSION, HOST_FLAG_SCRIPTHOOK_FIBER,
 };
 
 use crate::skeleton_arming::{
-    should_prepare_skeleton_hook, ArmOutcome, DeferredHookSlot, Uninstall,
+    should_prepare_skeleton_hook, ArmOutcome, CloseOutcome, DeferredHookSlot, Uninstall,
 };
 
 impl Uninstall for backlot_native::CrSkeletonUpdateDetour {
@@ -206,7 +209,7 @@ enum CoreSessionKind {
         shared_state: Arc<Mutex<Option<DirectFiberSessionState>>>,
         detour: Option<backlot_native::DirectScriptFiberDetour>,
         fiber_halted: Arc<AtomicBool>,
-        fiber_restored: Arc<AtomicBool>,
+        fiber_status: Arc<AtomicU8>,
         unload_requested: Arc<AtomicBool>,
         stop_arm: Arc<AtomicBool>,
         arm_thread: Option<JoinHandle<()>>,
@@ -217,6 +220,7 @@ enum CoreSessionKind {
         meta: CoreMeta,
         state: Arc<Mutex<ScriptHookState>>,
         slot: Arc<DeferredHookSlot<DeferredSkeletonArming, backlot_native::CrSkeletonUpdateDetour>>,
+        closed: OnceLock<CloseOutcome>,
         hooks_gate: Arc<ProcessHooksGate>,
         stop_arm: Arc<AtomicBool>,
         arm_thread: Option<JoinHandle<()>>,
@@ -224,11 +228,27 @@ enum CoreSessionKind {
     StubFallback {
         stop: Arc<AtomicBool>,
         worker: Option<JoinHandle<()>>,
+        logs_dir: PathBuf,
     },
 }
 
 struct CoreInstance {
     kind: CoreSessionKind,
+    preparation: AtomicU8,
+}
+
+fn direct_restore_attempt(bound: bool, attempts: &mut u8, restore: impl FnOnce() -> bool) -> u8 {
+    if !bound {
+        return NOT_NEEDED;
+    }
+    *attempts += 1;
+    if restore() {
+        PREPARED
+    } else if *attempts >= 3 {
+        RESTORE_FAILED
+    } else {
+        PENDING
+    }
 }
 
 unsafe fn utf8_from_raw(ptr: *const u8, len: usize) -> Option<String> {
@@ -596,12 +616,12 @@ fn try_start_direct_rage(meta: &CoreMeta) -> Result<CoreSessionKind, String> {
 
     let shared_state: Arc<Mutex<Option<DirectFiberSessionState>>> = Arc::new(Mutex::new(None));
     let fiber_halted = Arc::new(AtomicBool::new(false));
-    let fiber_restored = Arc::new(AtomicBool::new(false));
+    let fiber_status = Arc::new(AtomicU8::new(PENDING));
     let unload_requested = Arc::new(AtomicBool::new(false));
 
     let cb_state = Arc::clone(&shared_state);
     let cb_halted = Arc::clone(&fiber_halted);
-    let cb_restored = Arc::clone(&fiber_restored);
+    let cb_status = Arc::clone(&fiber_status);
     let cb_unload = Arc::clone(&unload_requested);
     let mut restore_attempts = 0u8;
 
@@ -611,9 +631,15 @@ fn try_start_direct_rage(meta: &CoreMeta) -> Result<CoreSessionKind, String> {
             let gate = backlot_native::global_safety_gate();
             if gate.is_tripped() {
                 backlot_native::shim_host::shim_trip_process_gate();
+                if cb_unload.load(Ordering::Acquire)
+                    || backlot_native::shim_host::shim_is_shutdown_requested()
+                    || crate::LIFECYCLE.is_shutdown_requested()
+                {
+                    cb_status.store(GATE_TRIPPED, Ordering::Release);
+                }
                 return;
             }
-            if cb_halted.load(Ordering::Acquire) || cb_restored.load(Ordering::Acquire) {
+            if cb_halted.load(Ordering::Acquire) || cb_status.load(Ordering::Acquire) != PENDING {
                 return;
             }
             let mut guard = match cb_state.try_lock() {
@@ -633,16 +659,18 @@ fn try_start_direct_rage(meta: &CoreMeta) -> Result<CoreSessionKind, String> {
                 || backlot_native::shim_host::shim_is_shutdown_requested()
                 || crate::LIFECYCLE.is_shutdown_requested()
             {
-                if st.fiber_bound {
-                    if restore_attempts >= 3 || !backlot_native::global_safety_gate().is_confirmed() {
-                        return;
-                    }
-                    restore_attempts += 1;
-                    if !st.session.restore_game_state() {
-                        return;
-                    }
-                }
-                cb_restored.store(true, Ordering::Release);
+                sync_shutdown_gate();
+                let gate = backlot_native::global_safety_gate();
+                let status = if gate.is_tripped() {
+                    GATE_TRIPPED
+                } else if !gate.is_confirmed() {
+                    NOT_NEEDED
+                } else {
+                    direct_restore_attempt(st.fiber_bound, &mut restore_attempts, || {
+                        st.session.restore_game_state()
+                    })
+                };
+                cb_status.store(status, Ordering::Release);
                 return;
             }
 
@@ -790,13 +818,19 @@ fn try_start_direct_rage(meta: &CoreMeta) -> Result<CoreSessionKind, String> {
         shared_state,
         detour: Some(detour),
         fiber_halted,
-        fiber_restored,
+        fiber_status,
         unload_requested,
         stop_arm,
         arm_thread,
         hooks_gate,
         cr_skeleton_detour,
     })
+}
+
+fn sync_shutdown_gate() {
+    if backlot_native::shim_host::shim_is_process_gate_tripped() {
+        backlot_native::global_safety_gate().trip();
+    }
 }
 
 fn start_stub_fallback(meta: &CoreMeta) -> CoreSessionKind {
@@ -821,6 +855,8 @@ fn start_stub_fallback(meta: &CoreMeta) -> CoreSessionKind {
     let worker = std::thread::Builder::new()
         .name("backlot-core-stub".into())
         .spawn(move || {
+            // Only this worker drives the pinned, non-native stub bridge.
+            session.host.bridge.bind_current_thread_as_script_fiber();
             while !stop_worker.load(Ordering::Acquire)
                 && !session.is_halted_by_safety_gate()
                 && !backlot_native::global_safety_gate().is_tripped()
@@ -837,12 +873,16 @@ fn start_stub_fallback(meta: &CoreMeta) -> CoreSessionKind {
                 }
                 std::thread::sleep(Duration::from_millis(16));
             }
-            let _ = session.restore_game_state();
-            session.shutdown();
+            sync_shutdown_gate();
+            session.shutdown_stub();
         })
         .ok();
 
-    CoreSessionKind::StubFallback { stop, worker }
+    CoreSessionKind::StubFallback {
+        stop,
+        worker,
+        logs_dir: meta.logs_dir.clone(),
+    }
 }
 
 fn start_scripthook_core(meta: CoreMeta) -> CoreSessionKind {
@@ -880,6 +920,7 @@ fn start_scripthook_core(meta: CoreMeta) -> CoreSessionKind {
             shut_down: false,
         })),
         slot,
+        closed: OnceLock::new(),
         hooks_gate,
         stop_arm,
         arm_thread,
@@ -962,7 +1003,11 @@ pub unsafe extern "C" fn backlot_core_init(host: *const BacklotCoreHostV1) -> *m
             }
         };
 
-        Box::into_raw(Box::new(CoreInstance { kind })).cast::<c_void>()
+        Box::into_raw(Box::new(CoreInstance {
+            kind,
+            preparation: AtomicU8::new(PENDING),
+        }))
+        .cast::<c_void>()
     }))
     .unwrap_or(core::ptr::null_mut())
 }
@@ -1050,49 +1095,107 @@ pub unsafe extern "C" fn backlot_core_prepare_unload_on_fiber(instance: *mut c_v
         if instance.is_null() {
             return;
         }
+        sync_shutdown_gate();
         let core = &*(instance as *const CoreInstance);
-        match &core.kind {
+        let status = match &core.kind {
             CoreSessionKind::DirectRage {
                 unload_requested,
-                fiber_restored,
+                fiber_status,
                 fiber_halted,
+                shared_state,
                 ..
             } => {
                 unload_requested.store(true, Ordering::Release);
-                if fiber_halted.load(Ordering::Acquire)
-                    || !backlot_native::global_safety_gate().is_confirmed()
-                {
-                    return;
-                }
-                for _ in 0..75 {
-                    if fiber_restored.load(Ordering::Acquire) {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-            }
-            CoreSessionKind::ScriptHookFiber { state, slot, .. } => {
-                if let Ok(mut st) = state.lock() {
-                    if !st.restored {
-                        if let Some(session) = st.session.as_mut() {
-                            let _ = session.restore_game_state();
+                let never_bound = shared_state
+                    .try_lock()
+                    .is_ok_and(|s| s.as_ref().is_none_or(|st| !st.fiber_bound));
+                if never_bound || !backlot_native::global_safety_gate().is_confirmed() {
+                    NOT_NEEDED
+                } else if fiber_halted.load(Ordering::Acquire) || shared_state.is_poisoned() {
+                    RESTORE_FAILED
+                } else {
+                    for _ in 0..75 {
+                        if fiber_status.load(Ordering::Acquire) != PENDING
+                            || backlot_native::global_safety_gate().is_tripped()
+                        {
+                            break;
                         }
-                        st.restored = true;
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    match fiber_status.load(Ordering::Acquire) {
+                        PENDING => TIMED_OUT,
+                        status => status,
                     }
                 }
-                let _ = slot.close();
             }
-            CoreSessionKind::StubFallback { .. } => {}
-        }
+            CoreSessionKind::ScriptHookFiber {
+                state, stop_arm, ..
+            } => {
+                stop_arm.store(true, Ordering::Release);
+                match state.try_lock() {
+                    Err(TryLockError::Poisoned(_) | TryLockError::WouldBlock) => RESTORE_FAILED,
+                    Ok(st)
+                        if st.session.is_none()
+                            || !backlot_native::global_safety_gate().is_confirmed() =>
+                    {
+                        NOT_NEEDED
+                    }
+                    Ok(mut st) => {
+                        if !st.restored {
+                            st.restored =
+                                st.session.as_mut().is_some_and(|s| s.restore_game_state());
+                        }
+                        if st.restored {
+                            PREPARED
+                        } else {
+                            RESTORE_FAILED
+                        }
+                    }
+                }
+            }
+            CoreSessionKind::StubFallback { .. } => PREPARED,
+        };
+        sync_shutdown_gate();
+        let status = if backlot_native::global_safety_gate().is_tripped() {
+            GATE_TRIPPED
+        } else {
+            status
+        };
+        core.preparation.store(status, Ordering::Release);
     }));
+}
+
+/// The supervisor stops arming and closes the skeleton slot before trampoline drain.
+/// Closure can wait for an install, so it must never run on the script fiber.
+#[no_mangle]
+pub unsafe extern "C" fn backlot_core_preparation_status(instance: *mut c_void) -> u8 {
+    std::panic::catch_unwind(|| {
+        let Some(core) = (instance as *const CoreInstance).as_ref() else {
+            return PENDING;
+        };
+        if let CoreSessionKind::ScriptHookFiber {
+            stop_arm,
+            closed,
+            slot,
+            ..
+        } = &core.kind
+        {
+            stop_arm.store(true, Ordering::Release);
+            closed.get_or_init(|| slot.close());
+        }
+        core.preparation.load(Ordering::Acquire)
+    })
+    .unwrap_or(PENDING)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn backlot_core_shutdown(instance: *mut c_void) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         crate::LIFECYCLE.request_detach();
+        sync_shutdown_gate();
         if !instance.is_null() {
             let mut boxed = Box::from_raw(instance as *mut CoreInstance);
+            let status = boxed.preparation.load(Ordering::Acquire);
             match &mut boxed.kind {
                 CoreSessionKind::DirectRage {
                     shared_state,
@@ -1109,24 +1212,32 @@ pub unsafe extern "C" fn backlot_core_shutdown(instance: *mut c_void) {
                     if let Some(h) = arm_thread.take() {
                         let _ = h.join();
                     }
-                    if let Ok(mut sk_guard) = cr_skeleton_detour.lock() {
-                        if let Some(mut sk_det) = sk_guard.take() {
-                            sk_det.uninstall();
+                    let skeleton = match cr_skeleton_detour
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .take()
+                    {
+                        Some(mut detour) => {
+                            detour.uninstall();
+                            CloseOutcome::Uninstalled
                         }
-                    }
+                        None => CloseOutcome::NothingInstalled,
+                    };
                     if let Some(mut det) = detour.take() {
                         det.uninstall();
                     }
                     hooks_gate.close_and_uninstall();
-                    if let Ok(mut guard) = shared_state.lock() {
-                        if let Some(mut st) = guard.take() {
-                            st.session.shutdown();
-                        }
+                    let mut guard = shared_state.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(mut st) = guard.take() {
+                        st.session
+                            .shutdown_after_fiber("DirectRage", skeleton, status);
                     }
                 }
                 CoreSessionKind::ScriptHookFiber {
+                    meta,
                     state,
                     slot,
+                    closed,
                     hooks_gate,
                     stop_arm,
                     arm_thread,
@@ -1136,19 +1247,40 @@ pub unsafe extern "C" fn backlot_core_shutdown(instance: *mut c_void) {
                     if let Some(h) = arm_thread.take() {
                         let _ = h.join();
                     }
-                    let _ = slot.close();
+                    // Closing takes a mutex and may uninstall a hook. Keep it off the fiber.
+                    let skeleton = *closed.get_or_init(|| slot.close());
                     hooks_gate.close_and_uninstall();
-                    if let Ok(mut st) = state.lock() {
-                        st.shut_down = true;
-                        if let Some(mut session) = st.session.take() {
-                            session.shutdown();
-                        }
+                    let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+                    st.shut_down = true;
+                    if let Some(mut session) = st.session.take() {
+                        session.shutdown_after_fiber("ScriptHookFiber", skeleton, status);
+                    } else if let Ok(log) = crate::StructuredFileLogger::new(
+                        &meta.logs_dir,
+                        crate::DEFAULT_MAX_LOG_BYTES,
+                    ) {
+                        let _ = log.log(
+                            "INFO",
+                            "shutdown",
+                            &format!("ScriptHookFiber NotNeeded, skeleton_hook={skeleton:?}"),
+                        );
                     }
                 }
-                CoreSessionKind::StubFallback { stop, worker } => {
+                CoreSessionKind::StubFallback {
+                    stop,
+                    worker,
+                    logs_dir,
+                } => {
                     stop.store(true, Ordering::Release);
-                    if let Some(h) = worker.take() {
-                        let _ = h.join();
+                    if !worker.take().is_some_and(|h| h.join().is_ok()) {
+                        if let Ok(log) =
+                            crate::StructuredFileLogger::new(logs_dir, crate::DEFAULT_MAX_LOG_BYTES)
+                        {
+                            let _ = log.log(
+                                "ERROR",
+                                "shutdown",
+                                "StubFallback Failed: worker unavailable or panicked",
+                            );
+                        }
                     }
                 }
             }
@@ -1223,4 +1355,74 @@ pub unsafe extern "C" fn backlot_core_headless_self_test(host: *const BacklotCor
         }
     }))
     .unwrap_or(-99)
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+
+    #[test]
+    fn direct_restore_distinguishes_unbound_retry_exhaustion_and_success() {
+        let mut attempts = 0;
+        assert_eq!(
+            direct_restore_attempt(false, &mut attempts, || panic!("unbound fiber")),
+            NOT_NEEDED
+        );
+        assert_eq!(attempts, 0);
+        for expected in [PENDING, PENDING, RESTORE_FAILED] {
+            assert_eq!(
+                direct_restore_attempt(true, &mut attempts, || false),
+                expected
+            );
+        }
+        assert_eq!(attempts, 3);
+        assert_eq!(direct_restore_attempt(true, &mut 0, || true), PREPARED);
+    }
+
+    #[test]
+    fn scripthook_preparation_busy_or_poisoned_state_is_failure_without_timeout() {
+        let state = Arc::new(Mutex::new(ScriptHookState {
+            session: None,
+            restored: false,
+            shut_down: false,
+        }));
+        let stop_arm = Arc::new(AtomicBool::new(false));
+        let slot = Arc::new(DeferredHookSlot::new());
+        let mut core = CoreInstance {
+            kind: CoreSessionKind::ScriptHookFiber {
+                meta: CoreMeta {
+                    game_root: PathBuf::new(),
+                    exe_name: String::new(),
+                    logs_dir: PathBuf::new(),
+                    core_generation: 1,
+                    core_dll_path: None,
+                    loaded_unix_ms: 0,
+                    last_reload_error: None,
+                },
+                state: state.clone(),
+                slot: slot.clone(),
+                closed: OnceLock::new(),
+                hooks_gate: Arc::new(ProcessHooksGate::default()),
+                stop_arm: stop_arm.clone(),
+                arm_thread: None,
+            },
+            preparation: AtomicU8::new(PENDING),
+        };
+        let ptr = std::ptr::from_mut(&mut core).cast();
+        let prepare = || unsafe {
+            backlot_core_prepare_unload_on_fiber(ptr);
+            backlot_core_preparation_status(ptr)
+        };
+        let guard = state.lock().unwrap();
+        assert_eq!(prepare(), RESTORE_FAILED);
+        assert!(stop_arm.load(Ordering::Acquire));
+        assert!(!slot.park(None), "supervisor closed the slot before drain");
+        drop(guard);
+        assert_eq!(prepare(), NOT_NEEDED);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = state.lock().unwrap();
+            panic!("simulate failed fiber");
+        }));
+        assert_eq!(prepare(), RESTORE_FAILED);
+    }
 }

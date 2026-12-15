@@ -1,5 +1,10 @@
 //! Cold host-side checks cover dictionary identities and source texture bytes.
 //! The native binding and game registration require independent proof.
+//!
+//! Native bodies are off unless `<user>/native-bodies.toml` turns them on. See
+//! [`lifecycle`] for the switch and for the RDR2 route behind the game-neutral
+//! loader.
+pub(in crate::bodies) mod lifecycle;
 mod payload;
 mod probe;
 pub(crate) mod startup;
@@ -22,6 +27,8 @@ pub(super) struct Assets {
     sets: BTreeMap<Arc<str>, Vec<VfsMountEntry>>,
     metadata: Option<[VfsMountEntry; 2]>,
     pending_checks: Vec<usize>,
+    switch: lifecycle::Switch,
+    loader: backlot_bridge::body_loading::BodyLoader,
 }
 
 impl std::fmt::Debug for Assets {
@@ -196,7 +203,19 @@ fn read_set(
     Some(files)
 }
 
+/// The off switch is read first. While it is off nothing under `root` is opened.
 pub(super) fn load(user: &Path, root: &Path, presets: &[Preset]) -> Assets {
+    let switch = lifecycle::read_switch(user);
+    let mut out = if switch == lifecycle::Switch::On {
+        load_sets(user, root, presets)
+    } else {
+        Assets::default()
+    };
+    out.switch = switch;
+    out
+}
+
+fn load_sets(user: &Path, root: &Path, presets: &[Preset]) -> Assets {
     let mut out = Assets::default();
     if ![user, root]
         .iter()
@@ -270,6 +289,15 @@ impl Assets {
         self.sets
             .get(identity)
             .is_some_and(|files| files.iter().all(|f| Self::same_preload(snap, f)))
+    }
+
+    fn staged_bytes(&self, identity: &str) -> u64 {
+        self.sets.get(identity).into_iter().flatten().fold(0, |sum, f| {
+            sum + match &f.origin {
+                VfsOrigin::Preloaded(bytes) => bytes.len() as u64,
+                _ => 0,
+            }
+        })
     }
 }
 
@@ -410,7 +438,7 @@ mod tests {
         let sets = std::path::PathBuf::from(std::env::var_os("BACKLOT_PRIVATE_SETS").unwrap());
         let user = sets.parent().unwrap();
         let presets = catalog::load(user);
-        let assets = load(user, &root, &presets);
+        let assets = load_sets(user, &root, &presets);
         let mut snap = VfsMountSnapshot::default();
         assets.append(&mut snap).unwrap();
         assert_eq!(snap.len(), 14);
