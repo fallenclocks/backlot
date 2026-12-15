@@ -96,11 +96,21 @@ impl MotionExpectations {
         if scenes.next().is_some()
             || *pack != file.pack_id
             || scene.id != file.scene_id
-            || !scene.shared_origin()
-            || !scene.valid_shared_origin_pair()
+            || !(if scene.shared_origin() {
+                scene.valid_shared_origin_pair()
+            } else {
+                scene.approach.pair_align_facing
+                    && scene.roles.len() == 2
+                    && scene.roles.iter().all(|r| r.required)
+                    && scene.edges.is_empty()
+                    && matches!(scene.nodes.as_slice(), [n] if n.id == scene.entry_node
+                        && n.clips.len() == 2 && n.duration_sec.is_finite() && n.duration_sec > 0.
+                        && n.clips[0].rate.is_finite() && n.clips[0].rate > 0.
+                        && n.clips[0].rate == n.clips[1].rate)
+            })
         {
             return Err(format!(
-                "expected exactly one non-looping shared_origin pair matching {}:{}",
+                "expected one single-node pair matching {}:{} with non-looping shared_origin or pair_align_facing = true",
                 file.pack_id, file.scene_id
             ));
         }
@@ -120,10 +130,12 @@ impl MotionExpectations {
                 || !d.is_finite()
                 || d <= 0.
                 || duration.is_some_and(|v| v != d)
-                || clip.header.flags.contains(BclipFlags::LOOPING)
+                || clip.header.flags.contains(BclipFlags::LOOPING) != node.looping
+                || (!scene.shared_origin()
+                    && (node.duration_sec * node.clips[0].rate - d).abs() > 1e-5)
             {
                 return Err(format!(
-                    "ambiguous, looping or mismatched clip for {}",
+                    "ambiguous clip or mismatched duration/looping for {}",
                     role.slot
                 ));
             }
@@ -141,7 +153,7 @@ impl MotionExpectations {
         let mut specs = Vec::new();
         for r in file.rotation {
             if r.at_sec == 0.0 {
-                return Err(format!("{}: at_sec = 0 is reserved for zero-time pair alignment. Choose a positive rotation time within half a tick of a weighted sample.", r.id));
+                return Err(format!("{}: at_sec = 0 has no weighted playback sample during pair alignment. Choose a positive rotation time within half a tick of a weighted sample.", r.id));
             }
             let t = target(r.role, r.bone.clone())?;
             let mut tracks = channels[t.role.as_str()]
@@ -203,6 +215,11 @@ impl MotionExpectations {
         }
         let mut ids = std::collections::BTreeSet::new();
         for s in &specs {
+            if !scene.shared_origin()
+                && (!(0.0..duration).contains(&s.start) || !(0.0..duration).contains(&s.end))
+            {
+                return Err(format!("{}: expected times in the first playback period [0, {duration}) seconds, excluding the endpoint", s.id));
+            }
             if s.id.trim().is_empty()
                 || !ids.insert(&s.id)
                 || !s.limit.is_finite()
@@ -463,7 +480,7 @@ impl Checks<'_> {
         let incomplete = self.invalid
             || playback.first_gap.is_some()
             || !playback.completed
-            || self.previous != self.duration;
+            || (!playback.half_open && self.previous != self.duration);
         self.states.into_iter().map(|s| {
             let mut r = s.result;
             if incomplete || !s.covered_start || !s.covered_end

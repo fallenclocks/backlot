@@ -1,0 +1,1 @@
+From the repository root, run `cargo run -p backlot-cli -- audit showcase/phase1-pocs/tonic-care/packs/backlot.poc.tonic-care --expect showcase/phase1-pocs/tonic-care/expectations.toml --matrix full --fps 60` to check both head poses and all four planted feet during the first loop. Live QA verifies vial contact separately.
