@@ -102,10 +102,10 @@ def _read(path):
     return points, max(groups.values(), key=len)
 
 
-def _reduce(points, faces, cap):
+def _reduce(points, faces, cap, locked=frozenset()):
     def cost(edge):
         (p, n, uv, w), (q, m, st, v) = (points[i] for i in edge)
-        return math.dist(p, q) + .02*math.dist(uv, st) + .002*math.dist(n, m) + abs(w-v)*.00002
+        return math.dist(p, q) + .02*math.dist(uv, st) + .002*math.dist(n, m) + min(abs(w-v), 255)*.00002
 
     while True:
         used = {i for tri in faces for i in tri}
@@ -119,7 +119,7 @@ def _reduce(points, faces, cap):
         for k, tri in enumerate(faces):
             for i in tri:
                 incident[i].add(k)
-        paired = set()
+        paired = set(locked)
         removed = 0
         for a, b in sorted(edges, key=lambda e: (cost(e), e)):
             if a in paired or b in paired or incident[a].isdisjoint(incident[b]):
@@ -139,6 +139,9 @@ def _reduce(points, faces, cap):
                         break
                     changes[k] = new
                 else:
+                    vanished = {k for k, new in changes.items() if new is None}
+                    if any(i in locked and incident[i] <= vanished for k in vanished for i in faces[k]):
+                        continue
                     for k, new in changes.items():
                         for i in faces[k]:
                             incident[i].discard(k)
