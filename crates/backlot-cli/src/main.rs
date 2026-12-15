@@ -12,6 +12,7 @@ mod package_cli;
 mod physics_test_cli;
 mod qa_cli;
 mod scaffold;
+mod key_clip_cli;
 mod smooth_clip_cli;
 mod store;
 mod studio;
@@ -170,6 +171,10 @@ fn manifest_parse_diagnostic(
             Some("schema_version".to_owned()),
             None,
             "Use schema_version = 1 or 2 after checking the pack against schemas/manifest.schema.json.",
+        ),
+        Error::InvalidPairedHands(scene) => (
+            Some(format!("{scene}.paired_hands")), None,
+            "Use two different roles and hand bones in a schema v2 shared_origin pair. Keep both blends inside the clip and give each arm one controller.",
         ),
         Error::InvalidSharedOrigin(scene) => (
             Some(scene.clone()), None,
@@ -1676,7 +1681,7 @@ struct Cli {
 enum Commands {
     /// Scaffold a new mod, animation pack, or C-ABI/Lua plugin project.
     New {
-        /// Template: `lua-plugin`, `cpp-plugin`, `rust-plugin`, `anim-pack`, or `override-pack`.
+        /// Choose `lua-plugin`, `cpp-plugin`, `rust-plugin`, `anim-pack`, `pair`, `reach`, or `override-pack`.
         template: String,
         /// Project / mod identifier or slug (e.g. `demo-lua` or `acme.cool-mod`).
         name: String,
@@ -1758,7 +1763,16 @@ enum Commands {
         #[arg(long)]
         tick: u32,
     },
-    /// Audit pack contact geometry & body-matrix coverage (`14` volumes / `22` bones).
+    /// Audit contact geometry, motion expectations and body-matrix coverage.
+    #[command(after_help = "Example:
+  backlot-cli audit hello --expect hello/expectations.toml --review review.html --matrix full --fps 60
+
+--expect checks local rotation, planted drift and contact gaps on a single shared-origin pair.
+--review saves a self-contained offline HTML replay of the evaluated poses.
+--glb take.glb --glb-pair 5 saves every solved sample for one ordered matrix pair.
+Choose one non-looping shared_origin scene, a new .glb path and a one-based pair number.
+Use --out-report <report.json> for measurements, or --render-sheet <dir> for static views.
+Add --metrics-only to omit keyframes from the JSON report. Incompatible with --contact-trace.")]
     Audit {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -1787,6 +1801,16 @@ enum Commands {
     InspectClip {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
+    },
+    /// Bake local XYZ rotation keys into an existing non-looping T-pose clip.
+    KeyClip {
+        input: PathBuf,
+        /// Schema v1 TOML with [[rotation]] keys spanning the whole clip.
+        #[arg(long)]
+        keys: PathBuf,
+        /// Destination clip. In-place edits keep a .bak sibling.
+        #[arg(long, short = 'o')]
+        out: PathBuf,
     },
     /// Re-fit a `.bclip` whose frames are straight-line blends of fewer keys (for example 30 fps motion doubled to 60 fps) so velocity is continuous through each key.
     #[command(
@@ -2115,6 +2139,9 @@ fn main() -> ExitCode {
         Some(Commands::InspectClip { args }) => {
             let fmt = resolve_cli_format(cli.format, &args);
             cmd_inspect_clip(&args, fmt)
+        }
+        Some(Commands::KeyClip { input, keys, out }) => {
+            key_clip_cli::run(&input, &keys, &out, resolve_cli_format(cli.format, &[]))
         }
         Some(Commands::SmoothClip {
             input,

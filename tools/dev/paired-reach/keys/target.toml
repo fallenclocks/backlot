@@ -1,0 +1,32 @@
+schema_version = 1
+
+[[rotation]]
+bone = "SKEL_Head"
+interpolation = "smooth"
+keys = [
+    { frame = 0, degrees_xyz = [0.0, 0.0, 0.0] },
+    { frame = 30, degrees_xyz = [0.0, 0.0, 0.0] },
+    { frame = 60, degrees_xyz = [0.0, 0.0, 0.0] },
+    { frame = 90, degrees_xyz = [22.0, 0.0, 0.0] },
+    { frame = 120, degrees_xyz = [-6.0, 0.0, 0.0] },
+]
+
+[[rotation]]
+bone = "SKEL_L_UpperArm"
+interpolation = "smooth"
+keys = [
+    { frame = 0, degrees_xyz = [0.0, 70.0, 0.0] },
+    { frame = 45, degrees_xyz = [-22.0, 90.0, 0.0] },
+    { frame = 75, degrees_xyz = [-22.0, 90.0, 0.0] },
+    { frame = 120, degrees_xyz = [0.0, 70.0, 0.0] },
+]
+
+[[rotation]]
+bone = "SKEL_L_Forearm"
+interpolation = "smooth"
+keys = [
+    { frame = 0, degrees_xyz = [0.0, 0.0, 0.0] },
+    { frame = 45, degrees_xyz = [0.0, 0.0, -98.0] },
+    { frame = 75, degrees_xyz = [0.0, 0.0, -98.0] },
+    { frame = 120, degrees_xyz = [0.0, 0.0, 0.0] },
+]

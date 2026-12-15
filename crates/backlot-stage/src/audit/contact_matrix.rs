@@ -70,6 +70,7 @@ fn composed_motion_keeps_the_same_verdict_at_every_traced_tick() {
                         Some(&clips),
                         &builds[i],
                         (scene.roles.len() > 1).then_some(&builds[j]),
+                        false,
                         &cfg,
                     )
                 };
