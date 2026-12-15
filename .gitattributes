@@ -2,3 +2,5 @@ templates/** text eol=lf
 store/** text eol=lf
 schemas/** text eol=lf
 
+engine-packs/*.json text eol=lf
+run-directions/*.json text eol=lf
