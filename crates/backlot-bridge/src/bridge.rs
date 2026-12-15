@@ -126,9 +126,87 @@ pub struct RenderedBodySlots {
     pub lower: Option<RenderedBodySlot>,
 }
 
+/// Native texture dictionary evidence only. This does not prove drawable registration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamedTextureStatus {
+    Missing,
+    Registered,
+    Loaded,
+}
+
+/// A specific live actor, not a persistent save identity.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct BodyBinding {
+    pub actor: EntityHandle,
+    pub owner: u64,
+    pub model: u32,
+}
+
+impl core::fmt::Debug for BodyBinding {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("BodyBinding")
+            .field("actor", &self.actor)
+            .field("model", &self.model)
+            .finish_non_exhaustive()
+    }
+}
+
+/// IDs select an already-rendered pair. They are never passed directly to setters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BodySlotSource {
+    pub witness: BodyBinding,
+    pub upper_drawable: u32,
+    pub upper_albedo: u32,
+    pub lower_drawable: u32,
+    pub lower_albedo: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodySlotCommand {
+    Begin(BodySlotSource),
+    Change(BodySlotSource),
+    Poll,
+    Restore,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodySlotStatus {
+    Applied,
+    /// Poll on a later snapshot. No repeated application is needed.
+    Pending,
+    /// The original is still held. Poll for readback or explicitly retry Restore.
+    RecoveryPending,
+    Restored,
+    /// Begin was undone, or Change was undone to the last verified pair.
+    RolledBack,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodySlotError {
+    GateClosed,
+    StaleActor,
+    OwnerChanged,
+    Unsupported,
+    Unavailable,
+    Busy,
+    Conflict,
+}
+
 /// Engine-agnostic contract implemented by `MockBridge` (headless CI/macOS)
 /// and `backlot-native` (Windows RAGE 8/9 script fiber).
 pub trait GameBridge: Send + 'static {
+    /// Read-only. Unknown includes unavailable handlers and inconsistent observations.
+    fn streamed_texture_status(&self, _id: u32) -> Option<StreamedTextureStatus> {
+        None
+    }
+
+    /// Native registration witness transaction. Never treats a package hash as proof.
+    fn body_slot_transaction(&mut self, _target: BodyBinding, _command: BodySlotCommand)
+        -> Result<BodySlotStatus, BodySlotError>
+    {
+        Err(BodySlotError::Unsupported)
+    }
+
     fn test_actor(&mut self, _command: TestActorCommand) -> Result<TestActorStatus, &'static str> {
         Err("Unavailable")
     }

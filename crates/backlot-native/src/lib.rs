@@ -19,6 +19,8 @@ mod pose_capture;
 pub mod ragdoll_bounds;
 pub mod rdr2_natives;
 mod test_actor;
+mod body_slots;
+use backlot_bridge::bridge::{BodyBinding, BodySlotCommand, BodySlotError, BodySlotStatus, StreamedTextureStatus};
 use backlot_bridge::bridge::{TestActorCommand, TestActorStatus};
 pub mod safety_gate;
 pub mod scripthook_rdr2;
@@ -769,6 +771,22 @@ pub struct SixDofEffectorParams {
 /// The skeleton pose and garment methods return an [`OpOutcome`]: what the backend did with
 /// the request, so a request it cannot carry out is never mistaken for one it applied.
 pub trait Rage9NativeOps: Send + std::fmt::Debug + 'static {
+    /// Read-only. Unknown includes unavailable handlers and inconsistent observations.
+    fn streamed_texture_status(&self, _id: u32) -> Option<StreamedTextureStatus> {
+        None
+    }
+
+    fn owns_body_transaction(&self, _target: BodyBinding) -> bool { false }
+
+    fn retire_recycled_body_slots(&mut self, _generations: &BTreeMap<u32, u32>) {}
+
+    /// Native registration witness transaction. Never treats a package hash as proof.
+    fn body_slot_transaction(&mut self, _target: BodyBinding, _command: BodySlotCommand)
+        -> Result<BodySlotStatus, BodySlotError>
+    {
+        Err(BodySlotError::Unsupported)
+    }
+
     fn test_actor(&mut self, _command: TestActorCommand) -> Result<TestActorStatus, &'static str> {
         Err("Unavailable")
     }
@@ -4913,6 +4931,7 @@ const SESSION_PROBE_NATIVES: [u64; 3] = [
 /// `StubFallback` execution. All live native calls execute inside MSVC SEH + script-fiber guards.
 #[derive(Debug)]
 pub struct Win32Rage9Ops {
+    body_slots: Box<[Option<body_slots::Transaction>; 2]>,
     test_actor: test_actor::Slot,
     mode: LiveBackendMode,
     /// When bound, every live native call is refused unless this gate allows it.
@@ -4955,6 +4974,8 @@ pub struct Win32Rage9Ops {
     test_skeleton_snapshots: BTreeMap<i32, LiveEntitySkeletonSnapshot>,
     #[cfg(test)]
     test_owner: Option<(i32, u64)>,
+    #[cfg(test)]
+    test_witness: [Option<(i32, u64)>; 2],
     /// Last measured capsule-center-to-ground offset per ped (`GET_ENTITY_HEIGHT_ABOVE_GROUND`)
     /// so `set_actor_root_transform` is the exact vertical inverse of `capture_snapshot`.
     last_ground_offset_m: BTreeMap<i32, f32>,
@@ -5048,6 +5069,7 @@ impl Win32Rage9Ops {
         Self {
             mode: LiveBackendMode::StubFallback,
             safety_gate: None,
+            body_slots: Box::new([None, None]),
             test_actor: test_actor::Slot::default(),
             inner: StubNativeOps::default(),
             scripthook: None,
@@ -5087,6 +5109,8 @@ impl Win32Rage9Ops {
             test_skeleton_snapshots: BTreeMap::new(),
             #[cfg(test)]
             test_owner: None,
+            #[cfg(test)]
+            test_witness: [None; 2],
             last_ground_offset_m: BTreeMap::new(),
             last_player_ped_id: 0,
             scene_holds: Vec::new(),
@@ -5592,7 +5616,7 @@ impl Win32Rage9Ops {
     fn live_owner(&self, ped: i32) -> Option<u64> {
         #[cfg(test)]
         if let Some((id, owner)) = self.test_owner {
-            return (ped == id).then_some(owner);
+            return (ped == id).then_some(owner).or_else(|| self.test_witness.iter().flatten().find(|v| v.0 == ped).map(|v| v.1));
         }
         cr_skeleton_hook::live_owner(self.handle_to_entity_va, ped)
     }
@@ -6445,6 +6469,81 @@ impl Win32Rage9Ops {
         Ok(count)
     }
 
+    /// Rendered indices include non-shop tags. Require every output even for
+    /// tags that are only being fingerprinted, including zero-valued tints.
+    fn read_rendered_tags(&self, ped: i32, snaps: &mut [Rdr2ComponentSnapshot]) -> Result<(), &'static str> {
+        use crate::scripthook_rdr2::arg_i32;
+        for (idx, slot) in snaps.iter_mut().enumerate() {
+            let category_hash = self.call_native_readonly(
+                rdr2_natives::GET_META_PED_COMPONENT_CATEGORY,
+                &[arg_i32(ped), idx as u64, 0],
+            ).ok_or("category")?[0] as u32;
+            if matches!(category_hash, 0 | u32::MAX) {
+                return Err("category");
+            }
+            let mut drawable_slot = u64::MAX;
+            let mut albedo_slot = u64::MAX;
+            let mut normal_slot = u64::MAX;
+            let mut material_slot = u64::MAX;
+            let guid = self.call_native_readonly(
+                rdr2_natives::GET_META_PED_ASSET_GUID,
+                &[
+                    arg_i32(ped),
+                    idx as u64,
+                    (&raw mut drawable_slot) as usize as u64,
+                    (&raw mut albedo_slot) as usize as u64,
+                    (&raw mut normal_slot) as usize as u64,
+                    (&raw mut material_slot) as usize as u64,
+                ],
+            );
+
+            let mut palette_slot = u64::MAX;
+            let mut tint0_slot = u64::MAX;
+            let mut tint1_slot = u64::MAX;
+            let mut tint2_slot = u64::MAX;
+            let tint = self.call_native_readonly(
+                rdr2_natives::GET_META_PED_ASSET_TINT,
+                &[
+                    arg_i32(ped),
+                    idx as u64,
+                    (&raw mut palette_slot) as usize as u64,
+                    (&raw mut tint0_slot) as usize as u64,
+                    (&raw mut tint1_slot) as usize as u64,
+                    (&raw mut tint2_slot) as usize as u64,
+                ],
+            );
+
+            if !guid.is_some_and(|r| r[0] as u32 == 1)
+                || [drawable_slot, albedo_slot, normal_slot, material_slot]
+                    .iter().any(|&v| v as u32 == u32::MAX)
+            {
+                return Err("GUID");
+            }
+            if !tint.is_some_and(|r| r[0] as u32 == 1)
+                || palette_slot as u32 == u32::MAX
+                || [tint0_slot, tint1_slot, tint2_slot].iter().any(|&v| v as u32 > 255)
+            {
+                return Err("tint");
+            }
+            *slot = Rdr2ComponentSnapshot {
+                kind: ExactComponentKind::Retained,
+                component_hash: 0,
+                category_hash,
+                wearable_state_hash: 0,
+                drawable_hash: drawable_slot as u32,
+                albedo_hash: albedo_slot as u32,
+                normal_hash: normal_slot as u32,
+                material_hash: material_slot as u32,
+                palette_hash: palette_slot as u32,
+                tint0: tint0_slot as i32,
+                tint1: tint1_slot as i32,
+                tint2: tint2_slot as i32,
+                layer_order: rdr2_natives::rdr2_wardrobe_category_layer_order(category_hash),
+            };
+        }
+        Ok(())
+    }
+
     /// The diagnostic reader can skip unknown records. Exact captures cannot.
     fn read_shop_components(&self, ped: i32, exact: bool, snaps: &mut [Rdr2ComponentSnapshot; 128]) -> Result<usize, &'static str> {
         if self.mode == LiveBackendMode::StubFallback || ped == 0 {
@@ -6468,80 +6567,16 @@ impl Win32Rage9Ops {
         // Keep repeated non-clothing tags as separate fingerprints, including
         // direct drawables that never had a shop component.
         let mut len = 0;
-        let render_count = if exact { count } else { 0 };
-        for idx in 0..render_count {
-            let category_hash = self.call_native_readonly(
-                rdr2_natives::GET_META_PED_COMPONENT_CATEGORY,
-                &[arg_i32(ped), arg_i32(idx), 0],
-            ).ok_or("category")?[0] as u32;
-            if matches!(category_hash, 0 | u32::MAX) {
-                return Err("category");
+        if exact {
+            len = count as usize;
+            self.read_rendered_tags(ped, &mut snaps[..len])?;
+            for (i, item) in snaps[..len].iter().enumerate() {
+                if fitting_clothing(item.category_hash)
+                    && snaps[..i].iter().any(|c| c.category_hash == item.category_hash)
+                {
+                    return Err("duplicate garment");
+                }
             }
-            if fitting_clothing(category_hash)
-                && snaps[..len].iter().any(|c| c.category_hash == category_hash)
-            {
-                return Err("duplicate garment");
-            }
-            let mut drawable_slot = u64::MAX;
-            let mut albedo_slot = u64::MAX;
-            let mut normal_slot = u64::MAX;
-            let mut material_slot = u64::MAX;
-            let guid = self.call_native_readonly(
-                rdr2_natives::GET_META_PED_ASSET_GUID,
-                &[
-                    arg_i32(ped),
-                    arg_i32(idx),
-                    (&raw mut drawable_slot) as usize as u64,
-                    (&raw mut albedo_slot) as usize as u64,
-                    (&raw mut normal_slot) as usize as u64,
-                    (&raw mut material_slot) as usize as u64,
-                ],
-            );
-
-            let mut palette_slot = u64::MAX;
-            let mut tint0_slot = u64::MAX;
-            let mut tint1_slot = u64::MAX;
-            let mut tint2_slot = u64::MAX;
-            let tint = self.call_native_readonly(
-                rdr2_natives::GET_META_PED_ASSET_TINT,
-                &[
-                    arg_i32(ped),
-                    arg_i32(idx),
-                    (&raw mut palette_slot) as usize as u64,
-                    (&raw mut tint0_slot) as usize as u64,
-                    (&raw mut tint1_slot) as usize as u64,
-                    (&raw mut tint2_slot) as usize as u64,
-                ],
-            );
-
-            if !guid.is_some_and(|r| r[0] as u32 == 1)
-                || [drawable_slot, albedo_slot, normal_slot, material_slot]
-                    .iter().any(|&v| v as u32 == u32::MAX)
-            {
-                return Err("GUID");
-            }
-            if !tint.is_some_and(|r| r[0] as u32 == 1)
-                || palette_slot as u32 == u32::MAX
-                || [tint0_slot, tint1_slot, tint2_slot].iter().any(|&v| v as u32 > 255)
-            {
-                return Err("tint");
-            }
-            snaps[len] = Rdr2ComponentSnapshot {
-                kind: ExactComponentKind::Retained,
-                component_hash: 0,
-                category_hash,
-                wearable_state_hash: 0,
-                drawable_hash: drawable_slot as u32,
-                albedo_hash: albedo_slot as u32,
-                normal_hash: normal_slot as u32,
-                material_hash: material_slot as u32,
-                palette_hash: palette_slot as u32,
-                tint0: tint0_slot as i32,
-                tint1: tint1_slot as i32,
-                tint2: tint2_slot as i32,
-                layer_order: rdr2_natives::rdr2_wardrobe_category_layer_order(category_hash),
-            };
-            len += 1;
         }
         for idx in 0..count {
             let mut out_flag = [0u64; 16];
@@ -6895,6 +6930,10 @@ impl Win32Rage9Ops {
             }
             LiveBackendMode::DirectRage => {
                 let mut ctx = ScrNativeCallContext::new();
+                // An unwritten TXD result must not look like a definite false.
+                if matches!(canonical_hash, rdr2_natives::DOES_STREAMED_TXD_EXIST | rdr2_natives::HAS_STREAMED_TXD_LOADED) {
+                    ctx.result_storage[0] = 2;
+                }
                 for &arg in args {
                     if !ctx.push_u64(arg) {
                         return None;
@@ -8908,6 +8947,49 @@ impl Rage9NativeOps for Win32Rage9Ops {
                 self.inner.release_anim_dict(dict);
             }
         }
+    }
+
+    fn streamed_texture_status(&self, id: u32) -> Option<StreamedTextureStatus> {
+        use rdr2_natives::{DOES_STREAMED_TXD_EXIST, HAS_STREAMED_TXD_LOADED};
+        let safe = || self.safety_gate.is_some_and(SafetyGate::is_confirmed);
+        if !safe() || self.mode != LiveBackendMode::DirectRage || matches!(id, 0 | u32::MAX)
+            || !self.native_resolvable(DOES_STREAMED_TXD_EXIST)
+            || !self.native_resolvable(HAS_STREAMED_TXD_LOADED)
+        {
+            return None;
+        }
+        let exists = self.call_native_readonly(DOES_STREAMED_TXD_EXIST, &[id.into()])?[0];
+        let loaded = self.call_native_readonly(HAS_STREAMED_TXD_LOADED, &[id.into()])?[0];
+        if !safe() {
+            return None;
+        }
+        match (exists, loaded) {
+            (0, 0) => Some(StreamedTextureStatus::Missing),
+            (1, 0) => Some(StreamedTextureStatus::Registered),
+            (1, 1) => Some(StreamedTextureStatus::Loaded),
+            _ => None,
+        }
+    }
+
+    fn owns_body_transaction(&self, target: BodyBinding) -> bool {
+        self.body_slots.iter().flatten().any(|tx| tx.binding == target)
+    }
+
+    fn retire_recycled_body_slots(&mut self, generations: &BTreeMap<u32, u32>) {
+        for slot in self.body_slots.iter_mut() {
+            if slot.as_ref().is_some_and(|tx| {
+                let actor = tx.binding.actor;
+                generations.get(&actor.raw).is_some_and(|&generation| generation != actor.gen)
+            }) {
+                *slot = None;
+            }
+        }
+    }
+
+    fn body_slot_transaction(&mut self, target: BodyBinding, command: BodySlotCommand)
+        -> Result<BodySlotStatus, BodySlotError>
+    {
+        self.update_body_slots(target, command)
     }
 
     fn rendered_body_slots(&self, actor: EntityHandle) -> Result<RenderedBodySlots, &'static str> {
@@ -14631,6 +14713,7 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
             self.known_generations
                 .insert(vehicle.handle.raw, vehicle.handle.gen);
         }
+        self.ops.retire_recycled_body_slots(&self.known_generations);
         for (&dict, status) in &mut self.dict_states {
             *status = self.ops.anim_dict_status(dict);
         }
@@ -14732,6 +14815,41 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
         {
             self.ops.forget_vanished_actor(actor);
         }
+    }
+
+    fn streamed_texture_status(&self, id: u32) -> Option<StreamedTextureStatus> {
+        if !self.check_fiber_affinity() {
+            return None;
+        }
+        self.ops.streamed_texture_status(id)
+    }
+
+    fn body_slot_transaction(&mut self, target: BodyBinding, command: BodySlotCommand)
+        -> Result<BodySlotStatus, BodySlotError>
+    {
+        if !self.enforce_fiber_affinity() {
+            return Err(BodySlotError::Unavailable);
+        }
+        self.ops.retire_recycled_body_slots(&self.known_generations);
+        let actor = target.actor;
+        if !actor.is_valid() || actor.gen == 0 {
+            return Err(BodySlotError::StaleActor);
+        }
+        match self.known_generations.get(&actor.raw) {
+            Some(&generation) if generation != actor.gen => return Err(BodySlotError::OwnerChanged),
+            None if !matches!(command, BodySlotCommand::Restore | BodySlotCommand::Poll)
+                || !self.ops.owns_body_transaction(target) => return Err(BodySlotError::StaleActor),
+            _ => {}
+        }
+        if let BodySlotCommand::Begin(src) | BodySlotCommand::Change(src) = command {
+            let witness = src.witness.actor;
+            if !witness.is_valid() || witness.gen == 0
+                || self.known_generations.get(&witness.raw) != Some(&witness.gen)
+            {
+                return Err(BodySlotError::StaleActor);
+            }
+        }
+        self.ops.body_slot_transaction(target, command)
     }
 
     fn rendered_body_slots(&self, actor: EntityHandle) -> Result<RenderedBodySlots, &'static str> {
