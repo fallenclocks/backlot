@@ -31,6 +31,10 @@ struct Saved {
 }
 
 impl Clothing {
+    pub(super) fn fitting_in_progress(&self) -> bool {
+        self.pending.is_some() || self.has_snapshot()
+    }
+
     pub(super) fn has_snapshot(&self) -> bool {
         self.saved.is_some()
     }
@@ -146,7 +150,9 @@ impl<B: GameBridge> RuntimeHost<B> {
     }
 
     fn request_clothing(&mut self, slot: usize, immediate: bool) -> Result<(), &'static str> {
-        let reason = if self.bodies.clothing[slot].saved.is_some() {
+        let reason = if self.bodies.native[slot].active() {
+            "Restore native mesh first"
+        } else if self.bodies.clothing[slot].saved.is_some() {
             "Dress before removing again"
         } else if self.bodies.clothing[slot].pending.is_some() {
             "Waiting for fit"
@@ -319,6 +325,9 @@ impl<B: GameBridge> RuntimeHost<B> {
 
     pub(crate) fn dress_before_scene(&mut self) -> Result<(), &'static str> {
         self.bodies.remove_on_apply = false;
+        if self.bodies.native.iter().any(|s| s.transitioning()) {
+            return Err("Wait for native mesh confirmation");
+        }
         if self.coat_restore_pending() {
             return Err("Retry outfit restoration before playing");
         }

@@ -8,11 +8,13 @@ mod favorite;
 mod fitting;
 mod inspect_ui;
 mod package;
+mod native_mesh;
+mod native_assets;
 mod test_actor;
 use catalog::Preset;
 pub(crate) use favorite::{Event, Save};
 
-const ACTIONS: [&str; 20] = [
+const ACTIONS: [&str; 24] = [
     "backlot.sys.bodies.next",
     "backlot.sys.bodies.player.apply",
     "backlot.sys.bodies.player.restore",
@@ -33,6 +35,10 @@ const ACTIONS: [&str; 20] = [
     "backlot.sys.bodies.spawn.remove",
     "backlot.sys.bodies.inspect",
     "backlot.sys.bodies.rotate",
+    "backlot.sys.bodies.player.mesh",
+    "backlot.sys.bodies.npc.mesh",
+    "backlot.sys.bodies.player.mesh.restore",
+    "backlot.sys.bodies.npc.mesh.restore",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +86,8 @@ impl Target {
 
 #[derive(Debug)]
 pub(super) struct Bodies {
+    native: [native_mesh::Slot; 2],
+    assets: native_assets::Assets,
     view: inspect_ui::View,
     degrees: u16,
     presets: Vec<Preset>,
@@ -123,6 +131,8 @@ impl Default for Bodies {
             remove_on_apply: false,
             body_logs: std::collections::VecDeque::with_capacity(32),
             test_actor: Default::default(),
+            native: Default::default(),
+            assets: Default::default(),
             clothing: Box::default(),
         }
     }
@@ -141,6 +151,7 @@ impl<B: GameBridge> RuntimeHost<B> {
             }
             self.bodies.presets.extend(catalog::load(dir));
             self.bodies.favorite = favorite::Favorites::load(dir);
+            self.bodies.assets = native_assets::load(dir, &dir.join("native-bodies"), &self.bodies.presets);
         }
     }
 
@@ -326,6 +337,7 @@ impl<B: GameBridge> RuntimeHost<B> {
             })
             .map(|(t, _)| t);
         if next != previous {
+            self.restore_native_mesh(1)?;
             self.restore_fit(1)?;
             self.invalidate_body_pair();
             self.bodies.npc = next;
@@ -513,6 +525,7 @@ impl<B: GameBridge> RuntimeHost<B> {
 
     pub(super) fn body_restore_pending(&self) -> bool {
         self.has_test_actor()
+            || self.native_mesh_pending()
             || self.coat_restore_pending()
             || self.bodies.fits.iter().any(Option::is_some)
             || self.bodies.clothing.iter().any(fitting::Clothing::has_snapshot)
@@ -520,6 +533,7 @@ impl<B: GameBridge> RuntimeHost<B> {
 
     pub(super) fn forget_bodies(&mut self) {
         self.forget_preview_cleanup();
+        self.bodies.native = Default::default();
         self.bodies.test_actor = test_actor::OwnedActor {
             disabled: true,
             ..Default::default()
@@ -538,6 +552,7 @@ impl<B: GameBridge> RuntimeHost<B> {
         self.flush_body_logs();
         self.bodies.favorite.poll();
         self.validate_playing_pair();
+        self.poll_native_meshes();
         for slot in 0..2 {
             let Some(mut fit) = self.bodies.fits[slot] else {
                 continue;
@@ -693,9 +708,18 @@ impl<B: GameBridge> RuntimeHost<B> {
             ("Remove test actor", self.test_actor_label()),
             ("Inspect mesh", self.bodies.view.label().into()),
             ("Rotate mesh", format!("{} deg", self.bodies.degrees)),
+            ("Apply player mesh", self.native_label(0)),
+            ("Apply NPC mesh", self.native_label(1)),
+            ("Restore player mesh", self.native_label(0)),
+            ("Restore NPC mesh", self.native_label(1)),
         ];
         for (i, (label, value)) in rows.into_iter().enumerate() {
-            if i >= 18 && self.bodies.view == inspect_ui::View::Off {
+            if (20..22).contains(&i) && !self.native_package_available()
+                || i >= 22 && !self.bodies.native[i - 22].active()
+            {
+                continue;
+            }
+            if (18..20).contains(&i) && self.bodies.view == inspect_ui::View::Off {
                 let preset = &self.bodies.presets[self.bodies.choice];
                 if preset.package.is_none() && preset.error.is_none() {
                     continue;
@@ -711,6 +735,11 @@ impl<B: GameBridge> RuntimeHost<B> {
                     label: label.into(),
                     value: MenuValue::Action,
                     priority: match i {
+                        0 => 105,
+                        20 => 104,
+                        21 => 103,
+                        22 => 102,
+                        23 => 101,
                         18 => 99,
                         19 => 98,
                         10 => 96,
@@ -735,7 +764,11 @@ impl<B: GameBridge> RuntimeHost<B> {
             id_hash: hash_canonical_str("backlot.sys.bodies.mode"),
             owner_id,
             tab_id_hash,
-            label: "Proportions only".into(),
+            label: if self.native_package_available() || self.native_mesh_pending() {
+                "Fit actions".into()
+            } else {
+                "Proportions only".into()
+            },
             value: MenuValue::ReadOnly("No mesh swap".into()),
             priority: 99,
         });
@@ -849,6 +882,10 @@ impl<B: GameBridge> RuntimeHost<B> {
         else {
             return false;
         };
+        if i >= 20 {
+            self.native_action(i - 20, backlot_native::safety_gate::global_safety_gate());
+            return true;
+        }
         if i >= 18 {
             self.inspect_action(i == 19);
             return true;

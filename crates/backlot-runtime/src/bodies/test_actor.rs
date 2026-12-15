@@ -126,6 +126,7 @@ impl<B: GameBridge> RuntimeHost<B> {
         {
             return Err("Cast busy");
         }
+        if self.bodies.native[1].active() { return Err("Restore the NPC mesh first"); }
         if self.bodies.fits[1].is_some() || self.bodies.clothing[1].has_snapshot() {
             return Err("Restore the NPC fit first");
         }
@@ -241,6 +242,7 @@ impl<B: GameBridge> RuntimeHost<B> {
             return Ok(());
         }
         let actor = self.bodies.test_actor.state.handle();
+        if !self.cast_busy() { self.restore_native_mesh(1)?; }
         if self.cast_busy()
             || actor.is_some_and(|a| {
                 self.actor_busy(a)
