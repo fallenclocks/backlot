@@ -4,7 +4,7 @@ Please review this engineering plan independently. The target is a Windows x64 s
 
 ## Goal and limits
 
-Convert a locally owned, clothed character body before launch, then switch the upper and lower meshes and diffuse maps for just the player or selected adult NPC during play. Preserve the head, other clothing, other actors, and each target's own restore point. No stock replacements, changes to game archives, third-party code copied into the project, private assets in distribution or dependence on a third-party loader in the final design. The game must first report 30 consecutive clean Story Mode samples before Backlot can install anything beyond its script-fiber entry point. Unknown means disabled. A trip latches and permits no further game calls. No blocking, allocation or file reads on the hot path.
+Convert a locally owned, clothed character body before launch, then switch the upper and lower meshes and diffuse maps for just the player or selected NPC during play. Preserve the head, other clothing, other actors, and each target's own restore point. No stock replacements, changes to game archives, third-party code copied into the project, private assets in distribution or dependence on a third-party loader in the final design. The game must first report 30 consecutive clean Story Mode samples before Backlot can install anything beyond its script-fiber entry point. Unknown means disabled. A trip latches and permits no further game calls. No blocking, allocation or file reads on the hot path. Consider how your proposed asset-loading architecture could eventually support custom clothing, hair, props, skeletons, animations and environments. Keep the immediate implementation focused on imported character bodies.
 
 ## Current evidence
 
