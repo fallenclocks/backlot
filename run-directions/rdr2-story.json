@@ -1,0 +1,155 @@
+{
+  "schema": "sledgehammer.run-directions/1",
+  "id": "rdr2-story",
+  "version": 1,
+  "maintained_in": "fallenclocks/backlot",
+  "game": { "pack": "rage", "title": "rdr2", "exe": "RDR2.exe" },
+  "mode": "Story Mode only, single player. Before the session starts the developer loads a Story Mode save, gets off the horse and stands on flat open ground away from people, animals, camps, roads and water, with no weapon in hand. Key bindings are the game's defaults for keyboard and mouse.",
+  "never": [
+    "Never choose Online anywhere, in the pause menu or on any other screen. These directions are for Story Mode only.",
+    "Never choose anything in the pause menu, and never save, load or start a new game.",
+    "Never draw, aim or fire a weapon, never get on a horse or into a vehicle, and never greet, antagonise, rob or attack anyone.",
+    "Never use, eat, drink, give, drop or discard anything in the satchel, and never buy, sell or craft.",
+    "If a mission, a cutscene, a conversation or a prompt to take part in something appears, answer unknown and stop. The developer puts the game back."
+  ],
+  "limits": { "max_minutes": 30, "max_actions": 300 },
+  "states": [
+    {
+      "id": "world",
+      "looks_like": "The game world on foot, in third or first person, with the round minimap in the lower left corner. No menu, book, bag or prompt covers the view.",
+      "note": "The camera action switches between third and first person. Both are this state."
+    },
+    {
+      "id": "map",
+      "looks_like": "The full-screen map, drawn like an old paper map: roads, rivers, railways and region names."
+    },
+    {
+      "id": "satchel",
+      "looks_like": "The satchel: a leather bag opened flat, with category tabs and rows of item pictures.",
+      "note": "Look only. Choose nothing in it."
+    },
+    {
+      "id": "journal",
+      "looks_like": "The journal: an open handwritten book with pencil drawings that fills most of the screen."
+    },
+    {
+      "id": "pause",
+      "looks_like": "The pause menu: a dark screen with a short list of large entries such as Map, Story and Settings.",
+      "note": "Reached only by mistake. Leave it with pause.close and choose nothing in it, least of all an entry that leads online."
+    }
+  ],
+  "start": "world",
+  "actions": [
+    { "id": "map.open", "from": "world", "to": "map", "steps": [{ "press": "M" }], "settle_ms": 3000 },
+    {
+      "id": "map.close",
+      "from": "map",
+      "to": "world",
+      "steps": [{ "press": "ESC" }],
+      "settle_ms": 2500,
+      "note": "If the picture shows the pause menu and not the world, leave it with pause.close."
+    },
+    {
+      "id": "satchel.open",
+      "from": "world",
+      "to": "satchel",
+      "steps": [{ "hold": "B", "ms": 600 }],
+      "settle_ms": 2500,
+      "note": "Held for a moment: the game may want a hold and not a tap."
+    },
+    { "id": "satchel.close", "from": "satchel", "to": "world", "steps": [{ "press": "ESC" }], "settle_ms": 2500 },
+    {
+      "id": "journal.open",
+      "from": "world",
+      "to": "journal",
+      "steps": [{ "press": "J" }],
+      "settle_ms": 4000,
+      "note": "The character takes the book out first, so the screen changes late."
+    },
+    { "id": "journal.close", "from": "journal", "to": "world", "steps": [{ "press": "ESC" }], "settle_ms": 3500 },
+    { "id": "jump", "from": "world", "to": "world", "steps": [{ "press": "SPACE" }], "settle_ms": 2500 },
+    {
+      "id": "camera.cycle",
+      "from": "world",
+      "to": "world",
+      "steps": [{ "press": "V" }],
+      "settle_ms": 2000,
+      "note": "Each press moves to the next camera view: three distances in third person, then first person."
+    },
+    {
+      "id": "idle",
+      "from": "world",
+      "to": "world",
+      "steps": [],
+      "settle_ms": 2500,
+      "note": "The matched negative of every wish that starts in the world: the same wait with no input."
+    },
+    { "id": "pause.close", "from": "pause", "to": "world", "steps": [{ "press": "ESC" }], "settle_ms": 2500 },
+    {
+      "id": "back",
+      "from": "*",
+      "to": "?",
+      "steps": [{ "press": "ESC" }],
+      "settle_ms": 2500,
+      "note": "Recovery: backs out of one menu level. In the world it opens the pause menu."
+    }
+  ],
+  "wishes": [
+    {
+      "id": "ui.map.open",
+      "action": "map.open",
+      "negative": "idle",
+      "competing": ["satchel.open", "journal.open"],
+      "domain": "cap.ui",
+      "note": "The code that opens the full-screen map, apart from the code any menu runs. A scene that is playing has to know when a menu covers the world."
+    },
+    {
+      "id": "ui.satchel.open",
+      "action": "satchel.open",
+      "negative": "idle",
+      "competing": ["map.open", "journal.open"],
+      "domain": "cap.ui",
+      "note": "The code that opens the satchel, apart from the code any menu runs."
+    },
+    {
+      "id": "ui.journal.open",
+      "action": "journal.open",
+      "negative": "idle",
+      "competing": ["map.open", "satchel.open"],
+      "domain": "cap.ui",
+      "note": "The code that starts the journal. The character takes the book out before it fills the screen, so a body animation starts here too."
+    },
+    {
+      "id": "player.jump",
+      "action": "jump",
+      "negative": "idle",
+      "competing": ["camera.cycle"],
+      "domain": "cap.player",
+      "note": "The start of a jump on foot: the request that takes the body out of its standing pose."
+    },
+    {
+      "id": "camera.cycle",
+      "action": "camera.cycle",
+      "negative": "idle",
+      "competing": ["jump"],
+      "domain": "cap.camera",
+      "note": "The code that switches the camera view. First person hides parts of the body, so a body replacement has to follow it."
+    },
+    {
+      "id": "player.crouch",
+      "domain": "cap.player",
+      "note": "Crouching and standing up again. One key does both, so the two need states a picture can tell apart before anyone writes the input."
+    },
+    {
+      "id": "player.whistle",
+      "domain": "cap.player",
+      "note": "Whistling for the horse. The horse then runs over for many seconds, so it needs a plan of its own before anyone writes the input."
+    },
+    {
+      "id": "ui.weapon_wheel.open",
+      "domain": "cap.ui",
+      "note": "Opening the weapon wheel, which slows the world. Letting the key go picks a weapon and can draw it, so nobody has written the input yet."
+    }
+  ],
+  "values": []
+}
