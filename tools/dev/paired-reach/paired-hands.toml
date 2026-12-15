@@ -1,0 +1,11 @@
+[scenes.nodes.paired_hands]
+role = "initiator"
+bone = "SKEL_R_Hand"
+offset_m = [-0.12, 0.0, 0.0]
+other_role = "target"
+other_bone = "SKEL_L_Hand"
+other_offset_m = [0.12, 0.0, 0.0]
+from_sec = 1.6
+to_sec = 2.4
+blend_sec = 1.1
+max_correction_m = 0.22

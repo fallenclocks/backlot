@@ -20,7 +20,7 @@
 ## What You Can Build
 
 - **Choreographed multi-character scenes**: grappling, martial-arts combos, social encounters, vehicle interactions. Scenes branch on player input, parry windows, and NPC state.
-- **Characters that fit each other**: scenes automatically adapt to different heights (5'0" vs. 6'5") without stretching meshes or floating feet.
+- **Check how characters fit together.** Compare foot drift and contact gaps across different heights in the offline audit. Verify the fit separately in the game.
 - **A living world**: NPCs that remember favors and grudges, track custom meters (stamina, composure, injuries, reputation), and react to witnesses.
 - **Compatibility add-ons**: swap one animation, camera angle, or audio cue in someone else's pack with a tiny conditional override, no cloning required.
 - **Gameplay plugins**: input overrides, interaction prompts, radial-wheel entries, and HUD meters registered through a safe SDK, with no DirectX or memory-offset work.
@@ -31,7 +31,7 @@
 
 | I am a... | Start here | You get |
 | :--- | :--- | :--- |
-| **Animator / pack maker** | [Animator & Pack Creator Guide](https://backlot-docs.clocks.workers.dev/animators/animator-guide/) | 1-click Blender exporter (`create_starter_rig.py`, BVH/Mixamo import), `manifest.toml` scenes, typed `[sockets]`, `[contact_profiles]`, `[[contact_drivers]]`, `[[spring_bones]]`, `[garment_states]`, `.bsdf` SDFs, `backlot-cli audit`, **Backlot Live Studio** |
+| **Animator / pack maker** | [Review your first pair](docs/src/content/docs/animators/first-pair.md) · [Animator & Pack Creator Guide](https://backlot-docs.clocks.workers.dev/animators/animator-guide/) | 1-click Blender exporter (`create_starter_rig.py`, BVH/Mixamo import), `manifest.toml` scenes, typed `[sockets]`, `[contact_profiles]`, `[[contact_drivers]]`, `[[spring_bones]]`, `[garment_states]`, `.bsdf` SDFs, `backlot-cli audit`, **Backlot Live Studio** |
 | **Lua / framework modder** | [Plugin SDK Guide](https://backlot-docs.clocks.workers.dev/plugins/plugin-sdk-guide/) · [Lua Reference](https://backlot-docs.clocks.workers.dev/plugins/lua-api-reference/) · [Cookbook](https://backlot-docs.clocks.workers.dev/plugins/lua-cookbook/) | Sandboxed Lua 5.4 (`93` `host.*` APIs incl. `host.log`, `27` tiered/mutable hooks, `types/backlot.lua`), sync RPC (`export`/`call_export`), 1-line `play_clip`, native prompts (`register_native_prompt`), live MCM menu getters (`get_menu_*`), `plugin.toml`, declarative `menu.toml`, scoped leases (`appearance`) & consequences, `conformance` |
 | **Native C++ / Rust dev** | [Plugin SDK Guide](https://backlot-docs.clocks.workers.dev/plugins/plugin-sdk-guide/) · [Headers](include/README.md) | C-ABI `v0.12` (`plugin_sdk.h`, `backlot_sdk.hpp`, `backlot-plugin-abi`), `AddressLib`, `NativeCrossmap` |
 | **Player / modpack curator** | [Player & Modpack Guide](https://backlot-docs.clocks.workers.dev/start/player-guide/) | Drop-in `Backlot/packs` & `Backlot/plugins`, `backlot-loader`, persistent `%LOCALAPPDATA%\Backlot`, `overrides.toml`, `menu_settings.json` |
@@ -92,6 +92,24 @@ The full per-feature breakdown and a list of confirmed gaps are in [Roadmap & St
 ## Quickstart
 
 Requires [Rust (stable)](https://rustup.rs/). Python 3 is needed only for the Blender exporter demo.
+
+### Optional PowerShell quickstart for animators
+
+From the checkout root, build the CLI and run two local commands to create and review a pair. Use a fresh `motion-demo/hello` folder. No game or Blender installation is needed.
+
+```powershell
+cargo build --profile dev-fast -p backlot-cli
+if ($LASTEXITCODE -ne 0) { throw "CLI build failed" }
+$cli = (Resolve-Path ".\target\dev-fast\backlot-cli.exe").Path
+& $cli new pair hello --dir "./motion-demo"
+if ($LASTEXITCODE -ne 0) { throw "Could not create the pair" }
+& $cli audit "./motion-demo/hello" --expect "./motion-demo/hello/expectations.toml" --review "./motion-demo/review.html" --matrix full --fps 60 --format json
+```
+
+Open `motion-demo/review.html` locally. Then [edit the turn with `key-clip` and catch the change](docs/src/content/docs/animators/first-pair.md#edit-the-turn-and-catch-the-change).
+
+### Other development commands
+
 
 ```bash
 git clone https://github.com/fallenclocks/backlot.git
