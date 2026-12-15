@@ -1732,7 +1732,6 @@ pub struct StubNativeOps {
     next_outfit_id: u64,
     actors: BTreeMap<u32, ActorSnapshot>,
     player_handle: EntityHandle,
-    dicts: BTreeMap<AnimDictHash, (u32, AnimDictStatus)>,
     active_outfits: BTreeMap<u64, (EntityHandle, SceneInstanceId)>,
     reserved_anchors: BTreeMap<u64, SceneInstanceId>,
     active_cameras: BTreeMap<SceneInstanceId, CinematicCameraParams>,
@@ -2066,11 +2065,8 @@ impl Rage9NativeOps for StubNativeOps {
         for v in self.vehicles.values() {
             out.vehicles.push(v.clone());
         }
-        for (&dict, &(_refs, status)) in &self.dicts {
-            if status == AnimDictStatus::Loaded {
-                out.loaded_anim_dicts.push(dict);
-            }
-        }
+        out.loaded_anim_dicts
+            .extend(self.stream_ledger.iter_loaded_of_kind(StreamResourceKind::AnimDict));
         let mut last_prop_seq = 0u64;
         for _ in 0..self.attached_props.len() {
             let Some((&(actor, _, _), prop)) = self
@@ -2104,29 +2100,22 @@ impl Rage9NativeOps for StubNativeOps {
     }
 
     fn request_anim_dict(&mut self, dict: AnimDictHash) {
-        let entry = self
-            .dicts
-            .entry(dict)
-            .or_insert((0, AnimDictStatus::Loaded));
-        entry.0 = entry.0.saturating_add(1);
-        entry.1 = AnimDictStatus::Loaded;
+        let kind = StreamResourceKind::AnimDict;
+        if !self.stream_ledger.request(kind, dict, None, 0) {
+            return;
+        }
+        self.stream_ledger.set_status(kind, dict, AnimDictStatus::Loaded);
         self.recorded_calls
             .push(RecordedNativeCall::RequestAnimDict(dict));
     }
 
     fn anim_dict_status(&self, dict: AnimDictHash) -> AnimDictStatus {
-        self.dicts
-            .get(&dict)
-            .map(|(_, status)| *status)
-            .unwrap_or(AnimDictStatus::Unloaded)
+        self.stream_ledger.status(StreamResourceKind::AnimDict, dict)
     }
 
     fn release_anim_dict(&mut self, dict: AnimDictHash) {
-        if let Some((refs, _)) = self.dicts.get_mut(&dict) {
-            *refs = refs.saturating_sub(1);
-            if *refs == 0 {
-                self.dicts.remove(&dict);
-            }
+        if !self.stream_ledger.release(StreamResourceKind::AnimDict, dict) {
+            return;
         }
         self.recorded_calls
             .push(RecordedNativeCall::ReleaseAnimDict(dict));
@@ -2976,8 +2965,11 @@ impl Rage9NativeOps for StubNativeOps {
     fn request_stream_asset(&mut self, kind: StreamResourceKind, hash: u64, name: Option<&str>) {
         if kind == StreamResourceKind::AnimDict {
             self.request_anim_dict(hash);
+            return;
         }
-        let _ = self.stream_ledger.request(kind, hash, name, 0);
+        if !self.stream_ledger.request(kind, hash, name, 0) {
+            return;
+        }
         self.stream_ledger
             .set_status(kind, hash, StreamResourceStatus::Loaded);
         self.recorded_calls.push(RecordedNativeCall::RequestStreamAsset {
@@ -2990,8 +2982,11 @@ impl Rage9NativeOps for StubNativeOps {
     fn release_stream_asset(&mut self, kind: StreamResourceKind, hash: u64) {
         if kind == StreamResourceKind::AnimDict {
             self.release_anim_dict(hash);
+            return;
         }
-        let _ = self.stream_ledger.release(kind, hash);
+        if !self.stream_ledger.release(kind, hash) {
+            return;
+        }
         self.recorded_calls
             .push(RecordedNativeCall::ReleaseStreamAsset { kind, hash });
     }
@@ -4953,7 +4948,6 @@ pub struct Win32Rage9Ops {
     clip_names_by_hash: BTreeMap<AnimClipHash, String>,
     /// Backlot canonical prop hash (`hash_canonical_str(name)`) -> `(joaat(name), name)`.
     prop_models_by_hash: BTreeMap<InternedId, (u32, String)>,
-    anim_dict_refcounts: BTreeMap<AnimDictHash, u32>,
     active_ped_clips: BTreeMap<(EntityHandle, InternedId), (AnimDictHash, AnimClipHash)>,
     stream_ledger: ResourceStreamLedger,
     active_cam_handles: BTreeMap<SceneInstanceId, i32>,
@@ -5087,7 +5081,6 @@ impl Win32Rage9Ops {
             anim_dicts_by_hash: BTreeMap::new(),
             clip_names_by_hash: BTreeMap::new(),
             prop_models_by_hash: BTreeMap::new(),
-            anim_dict_refcounts: BTreeMap::new(),
             active_ped_clips: BTreeMap::new(),
             stream_ledger: ResourceStreamLedger::new(),
             active_cam_handles: BTreeMap::new(),
@@ -8857,42 +8850,31 @@ impl Rage9NativeOps for Win32Rage9Ops {
     }
 
     fn request_anim_dict(&mut self, dict: AnimDictHash) {
-        let prev = self.anim_dict_refcounts.get(&dict).copied().unwrap_or(0);
-        self.anim_dict_refcounts.insert(dict, prev.saturating_add(1));
-        let known_name = self.anim_dicts_by_hash.get(&dict).cloned();
-        let _ = self.stream_ledger.request(
-            StreamResourceKind::AnimDict,
-            dict,
-            known_name.as_deref(),
-            0,
-        );
-        if self.mode == LiveBackendMode::StubFallback {
-            self.inner.request_anim_dict(dict);
+        if !self.stream_ledger.request(StreamResourceKind::AnimDict, dict, None, 0) {
             return;
         }
-        if prev == 0 {
-            if let Some(name) = known_name {
-                if let Some(live_name) = Self::resolve_live_anim_dict(&name) {
-                    let live_owned = live_name.to_string();
-                    let ptr = self.push_cstr_ptr(&live_owned);
-                    let ok = self
-                        .call_native_readonly(crate::rdr2_natives::REQUEST_ANIM_DICT, &[ptr])
-                        .is_some();
-                    self.record_native_trace(
-                        "REQUEST_ANIM_DICT",
-                        format!("req=`{name}` live=`{live_owned}` ok={ok}"),
-                        ok,
-                    );
-                } else {
-                    self.record_native_trace(
-                        "REQUEST_ANIM_DICT",
-                        format!("virtual=`{name}` -> auto-loaded"),
-                        true,
-                    );
-                }
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner.request_anim_dict(dict);
+        } else if let Some(name) = self.anim_dicts_by_hash.get(&dict) {
+            if let Some(live_name) = Self::resolve_live_anim_dict(name) {
+                let ptr = self.string_arena.push_cstr(live_name) as usize as u64;
+                let ok = self
+                    .call_native_readonly(crate::rdr2_natives::REQUEST_ANIM_DICT, &[ptr])
+                    .is_some();
+                self.record_native_trace(
+                    "REQUEST_ANIM_DICT",
+                    format!("req=`{name}` live=`{live_name}` ok={ok}"),
+                    ok,
+                );
             } else {
-                self.inner.request_anim_dict(dict);
+                self.record_native_trace(
+                    "REQUEST_ANIM_DICT",
+                    format!("virtual=`{name}` -> auto-loaded"),
+                    true,
+                );
             }
+        } else {
+            self.inner.request_anim_dict(dict);
         }
     }
 
@@ -8924,33 +8906,18 @@ impl Rage9NativeOps for Win32Rage9Ops {
     }
 
     fn release_anim_dict(&mut self, dict: AnimDictHash) {
-        let should_unload = match self.anim_dict_refcounts.get_mut(&dict) {
-            Some(refs) => {
-                *refs = refs.saturating_sub(1);
-                if *refs == 0 {
-                    self.anim_dict_refcounts.remove(&dict);
-                    true
-                } else {
-                    false
-                }
-            }
-            None => true,
-        };
-        let _ = self.stream_ledger.release(StreamResourceKind::AnimDict, dict);
-        if self.mode == LiveBackendMode::StubFallback {
-            self.inner.release_anim_dict(dict);
+        if !self.stream_ledger.release(StreamResourceKind::AnimDict, dict) {
             return;
         }
-        if should_unload {
-            if let Some(name) = self.anim_dicts_by_hash.get(&dict).cloned() {
-                if let Some(live_name) = Self::resolve_live_anim_dict(&name) {
-                    let ptr = self.push_cstr_ptr(live_name);
-                    let _ =
-                        self.call_native_readonly(crate::rdr2_natives::REMOVE_ANIM_DICT, &[ptr]);
-                }
-            } else {
-                self.inner.release_anim_dict(dict);
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner.release_anim_dict(dict);
+        } else if let Some(name) = self.anim_dicts_by_hash.get(&dict) {
+            if let Some(live_name) = Self::resolve_live_anim_dict(name) {
+                let ptr = self.string_arena.push_cstr(live_name) as usize as u64;
+                let _ = self.call_native_readonly(crate::rdr2_natives::REMOVE_ANIM_DICT, &[ptr]);
             }
+        } else {
+            self.inner.release_anim_dict(dict);
         }
     }
 
@@ -12371,12 +12338,12 @@ impl Rage9NativeOps for Win32Rage9Ops {
             self.request_anim_dict(hash);
             return;
         }
-        let newly = self.stream_ledger.request(kind, hash, name, 0);
-        if self.mode == LiveBackendMode::StubFallback {
-            self.inner.request_stream_asset(kind, hash, name);
+        if !self.stream_ledger.request(kind, hash, name, 0) {
             return;
         }
-        if newly {
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner.request_stream_asset(kind, hash, name);
+        } else {
             match kind {
                 StreamResourceKind::Model => {
                     let _ = self.call_native_readonly(
@@ -12385,12 +12352,8 @@ impl Rage9NativeOps for Win32Rage9Ops {
                     );
                 }
                 StreamResourceKind::PtfxAsset => {
-                    if let Some(n) = name.map(str::to_string).or_else(|| {
-                        self.stream_ledger
-                            .name(StreamResourceKind::PtfxAsset, hash)
-                            .map(str::to_string)
-                    }) {
-                        let ptr = self.push_cstr_ptr(&n);
+                    if let Some(n) = self.stream_ledger.name(kind, hash) {
+                        let ptr = self.string_arena.push_cstr(n) as usize as u64;
                         let _ = self.call_native_readonly(
                             crate::rdr2_natives::REQUEST_NAMED_PTFX_ASSET,
                             &[ptr],
@@ -12407,12 +12370,12 @@ impl Rage9NativeOps for Win32Rage9Ops {
             self.release_anim_dict(hash);
             return;
         }
-        let unloaded = self.stream_ledger.release_taking_name(kind, hash);
-        if self.mode == LiveBackendMode::StubFallback {
-            self.inner.release_stream_asset(kind, hash);
+        if !self.stream_ledger.release(kind, hash) {
             return;
         }
-        if let Some(name_opt) = unloaded {
+        if self.mode == LiveBackendMode::StubFallback {
+            self.inner.release_stream_asset(kind, hash);
+        } else {
             match kind {
                 StreamResourceKind::Model => {
                     let _ = self.call_native_readonly(
@@ -12421,8 +12384,8 @@ impl Rage9NativeOps for Win32Rage9Ops {
                     );
                 }
                 StreamResourceKind::PtfxAsset => {
-                    if let Some(n) = name_opt {
-                        let ptr = self.push_cstr_ptr(&n);
+                    if let Some(n) = self.stream_ledger.name(kind, hash) {
+                        let ptr = self.string_arena.push_cstr(n) as usize as u64;
                         let _ = self.call_native_readonly(
                             crate::rdr2_natives::REMOVE_NAMED_PTFX_ASSET,
                             &[ptr],
@@ -15185,6 +15148,33 @@ mod tests {
     }
 
     #[test]
+    fn streaming_release_forwards_only_first_request_and_last_release() {
+        for kind in [
+            StreamResourceKind::AnimDict,
+            StreamResourceKind::Model,
+            StreamResourceKind::PtfxAsset,
+        ] {
+            let mut ops = Win32Rage9Ops::new_stub_fallback();
+            ops.release_stream_asset(kind, 1);
+            assert!(ops.inner.recorded_calls().is_empty());
+            ops.request_stream_asset(kind, 1, Some("test"));
+            ops.request_stream_asset(kind, 1, None);
+            assert_eq!(ops.stream_ledger.refs(kind, 1), 2);
+            ops.release_stream_asset(kind, 1);
+            assert_eq!(ops.stream_ledger.refs(kind, 1), 1);
+            assert_eq!(ops.inner.recorded_calls().len(), 1);
+            assert_eq!(ops.inner.stream_ledger.refs(kind, 1), 1);
+            ops.release_stream_asset(kind, 1);
+            ops.release_stream_asset(kind, 1);
+            assert_eq!(ops.inner.recorded_calls().len(), 2);
+            assert!(ops.inner.stream_ledger.is_empty());
+            assert!(ops.stream_ledger.is_empty());
+            assert_eq!(ops.stream_ledger.unmatched_releases(), 2);
+            assert_eq!(ops.inner.stream_ledger.unmatched_releases(), 0);
+        }
+    }
+
+    #[test]
     fn exhaustive_command_dispatch_including_cinematic_camera() {
         let mut bridge = Rage9Bridge::default();
         let a = bridge
@@ -16759,6 +16749,7 @@ mod tests {
             &[(clip, "idle_a".into())],
         );
 
+        Rage9NativeOps::release_anim_dict(&mut ops, dict);
         // 1. AnimDict refcounts: 2 requests -> 1 REQUEST_ANIM_DICT; 1st release -> 0 REMOVE_ANIM_DICT; 2nd release -> REMOVE_ANIM_DICT
         Rage9NativeOps::request_anim_dict(&mut ops, dict);
         Rage9NativeOps::request_anim_dict(&mut ops, dict);
@@ -16779,6 +16770,8 @@ mod tests {
             );
         }
         Rage9NativeOps::release_anim_dict(&mut ops, dict);
+        Rage9NativeOps::release_anim_dict(&mut ops, dict);
+        assert_eq!(ops.stream_ledger.unmatched_releases(), 2);
         assert_eq!(
             CALL_LOG
                 .lock()
@@ -16788,6 +16781,46 @@ mod tests {
                 .count(),
             1
         );
+
+        for (kind, request, unload) in [
+            (
+                StreamResourceKind::AnimDict,
+                crate::rdr2_natives::REQUEST_ANIM_DICT,
+                crate::rdr2_natives::REMOVE_ANIM_DICT,
+            ),
+            (
+                StreamResourceKind::Model,
+                crate::rdr2_natives::REQUEST_MODEL,
+                crate::rdr2_natives::SET_MODEL_AS_NO_LONGER_NEEDED,
+            ),
+            (
+                StreamResourceKind::PtfxAsset,
+                crate::rdr2_natives::REQUEST_NAMED_PTFX_ASSET,
+                crate::rdr2_natives::REMOVE_NAMED_PTFX_ASSET,
+            ),
+        ] {
+            let count = |native: u64| {
+                CALL_LOG.lock().unwrap().iter().filter(|(h, _)| *h == native).count()
+            };
+            let requests = count(request);
+            let unloads = count(unload);
+            ops.request_stream_asset(kind, dict, Some("amb@test_dict"));
+            ops.request_stream_asset(kind, dict, None);
+            assert_eq!(count(request), requests + 1);
+            ops.release_stream_asset(kind, dict);
+            assert_eq!(count(unload), unloads);
+            ops.release_stream_asset(kind, dict);
+            ops.release_stream_asset(kind, dict);
+            assert_eq!(count(unload), unloads + 1);
+
+            ops.request_stream_asset(kind, dict, None);
+            assert_eq!(count(request), requests + 2);
+            ops.stream_ledger.clear();
+            let unmatched = ops.stream_ledger.unmatched_releases();
+            ops.release_stream_asset(kind, dict);
+            assert_eq!(ops.stream_ledger.unmatched_releases(), unmatched + 1);
+            assert_eq!(count(unload), unloads + 1);
+        }
 
         // 2. Layered clip stop uses STOP_ANIM_TASK instead of CLEAR_PED_TASKS when tracked.
         let ped = EntityHandle::new(42, 1);
