@@ -169,6 +169,52 @@ impl ScriptHookRdr2Exports {
         }
     }
 
+    /// ScriptHook owns the return slot. Prime it with a non-BOOL frame count,
+    /// then require the same slot to survive nativeInit and change to zero.
+    /// A positive answer vetoes even if the storage contract was inconclusive.
+    ///
+    /// # Safety
+    /// Must run on the registered ScriptHook fiber, with no intervening calls.
+    pub(crate) unsafe fn probe_session_bool(
+        &self,
+        frame_hash: u64,
+        probe_hash: u64,
+        tripped: impl Fn() -> bool,
+    ) -> Result<Option<bool>, SehFault> {
+        try_seh(|| unsafe {
+            if tripped() {
+                return None;
+            }
+            (self.native_init)(frame_hash);
+            if tripped() {
+                return None;
+            }
+            let slot = (self.native_call)();
+            let frame = (!slot.is_null()).then(|| slot.cast::<u32>().read_unaligned());
+            if tripped() {
+                return None;
+            }
+            (self.native_init)(probe_hash);
+            // The C SEH reader guards a possibly invalidated foreign pointer.
+            let primed = frame.is_some_and(|value| {
+                value > 1 && crate::seh::seh_probe_read_u64(slot)
+                    .is_ok_and(|word| word as u32 == value)
+            });
+            if tripped() {
+                return None;
+            }
+            let answer = (self.native_call)();
+            if answer.is_null() {
+                return None;
+            }
+            match answer.cast::<u32>().read_unaligned() {
+                1 => Some(true),
+                0 if primed && answer == slot => Some(false),
+                _ => None,
+            }
+        })
+    }
+
     /// Invoke a native returning up to 3 `u64` result slots under MSVC SEH protection.
     ///
     /// # Safety
@@ -178,7 +224,7 @@ impl ScriptHookRdr2Exports {
         &self,
         hash: u64,
         args: &[u64],
-    ) -> Result<[u64; 3], SehFault> {
+    ) -> Result<Option<[u64; 3]>, SehFault> {
         let init = self.native_init;
         let push = self.native_push64;
         let call = self.native_call;
@@ -189,13 +235,13 @@ impl ScriptHookRdr2Exports {
             }
             let ret_ptr = call();
             if ret_ptr.is_null() {
-                [0, 0, 0]
+                None
             } else {
-                [
+                Some([
                     core::ptr::read_unaligned(ret_ptr),
                     core::ptr::read_unaligned(ret_ptr.add(1)),
                     core::ptr::read_unaligned(ret_ptr.add(2)),
-                ]
+                ])
             }
         })
     }
@@ -243,6 +289,8 @@ impl ScriptHookRdr2Exports {
         let text_ptr = arena.push_cstr(text) as usize as u64;
         // `VAR_STRING(10, "%s", text)` creates a temporary RAGE text string pointer usable by prompts.
         self.invoke_raw_slots(crate::rdr2_natives::VAR_STRING, &[10, fmt_ptr, text_ptr])
+            .ok()
+            .flatten()
             .map(|r| r[0])
             .unwrap_or(0)
     }
@@ -335,9 +383,16 @@ mod tests {
             mock_call,
         );
         let slots = unsafe { exports.invoke_raw_slots(0x1234, &[arg_f32(12.5)]) }
-            .expect("invoke_raw_slots succeeds");
+            .expect("invoke_raw_slots succeeds")
+            .expect("non-null result");
         assert_eq!(MOCK_HASH.load(Ordering::SeqCst), 0x1234);
         assert_eq!(MOCK_ARGS_COUNT.load(Ordering::SeqCst), 1);
         assert_eq!(decode_vec3(slots)[0], 12.5);
+        unsafe extern "C" fn null_call() -> *mut u64 {
+            core::ptr::null_mut()
+        }
+        let mut exports = exports;
+        exports.native_call = null_call;
+        assert_eq!(unsafe { exports.invoke_raw_slots(0x1234, &[]) }, Ok(None));
     }
 }

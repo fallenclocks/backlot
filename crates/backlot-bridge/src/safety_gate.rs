@@ -7,7 +7,7 @@
 //! probe keeps (or returns) the gate to `Unknown`, where hooks pass through and the runtime
 //! issues no native calls.
 
-use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 /// One backend answer to "what kind of session is this?".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -48,39 +48,38 @@ pub enum GateState {
     Tripped = 2,
 }
 
-impl GateState {
-    const fn from_u8(raw: u8) -> Self {
-        match raw {
-            1 => Self::Confirmed,
-            2 => Self::Tripped,
-            _ => Self::Unknown,
-        }
-    }
-}
-
-/// Lock-free, allocation-free gate that every hook entry and native call site can read.
+/// One atomic snapshot holds the clean streak in the low word and age in
+/// the high word. A heartbeat racing a clean answer must retry from that
+/// answer (or vice versa). A stale streak cannot be resurrected.
 #[derive(Debug)]
 pub struct SafetyGate {
-    state: AtomicU8,
-    clean_streak: AtomicU32,
+    proof: AtomicU64,
     confirm_after: u32,
 }
 
 impl SafetyGate {
-    /// Consecutive clean probes a live game process must see before the gate confirms.
     pub const LIVE_CONFIRM_PROBES: u32 = 30;
+    /// Tolerate 19 missed monitor beats. The 20th expires proof (about one
+    /// second at the 50 ms worker cadence). Only beats count, never wall time.
+    pub const MAX_PROBE_AGE: u32 = 19;
+    const TRIPPED: u64 = u64::MAX;
 
-    /// Creates a gate that confirms after `confirm_after` consecutive clean probes (minimum 1).
     pub const fn new(confirm_after: u32) -> Self {
         Self {
-            state: AtomicU8::new(GateState::Unknown as u8),
-            clean_streak: AtomicU32::new(0),
+            proof: AtomicU64::new(0),
             confirm_after: if confirm_after == 0 { 1 } else { confirm_after },
         }
     }
 
     pub fn state(&self) -> GateState {
-        GateState::from_u8(self.state.load(Ordering::Acquire))
+        let proof = self.proof.load(Ordering::Acquire);
+        if proof == Self::TRIPPED {
+            GateState::Tripped
+        } else if proof as u32 >= self.confirm_after {
+            GateState::Confirmed
+        } else {
+            GateState::Unknown
+        }
     }
 
     /// `true` only while single-player is proved. Hooks and native call sites act on this.
@@ -94,56 +93,66 @@ impl SafetyGate {
 
     /// Latches the gate. Never undone.
     pub fn trip(&self) {
-        self.clean_streak.store(0, Ordering::Release);
-        self.state.store(GateState::Tripped as u8, Ordering::Release);
+        self.proof.store(Self::TRIPPED, Ordering::Release);
     }
 
-    /// Feeds one probe into the gate and returns the resulting state.
-    ///
-    /// `blocked` carries any out-of-band veto (anti-cheat module loaded, Online launch flag).
+    /// Called by the monitor even when the script fiber stops entirely.
+    /// Only the heartbeat that revoked a confirmed proof returns true.
+    pub fn heartbeat(&self) -> bool {
+        let previous = self.proof.try_update(Ordering::AcqRel, Ordering::Acquire, |proof| {
+            if proof == Self::TRIPPED || proof == 0 {
+                None
+            } else if proof >> 32 >= u64::from(Self::MAX_PROBE_AGE) {
+                Some(0)
+            } else {
+                Some(proof + (1 << 32))
+            }
+        });
+        previous.is_ok_and(|proof| {
+            proof >> 32 >= u64::from(Self::MAX_PROBE_AGE)
+                && proof as u32 >= self.confirm_after
+        })
+    }
+
     pub fn observe(&self, probe: SessionProbe, blocked: bool) -> GateState {
-        if self.is_tripped() {
-            return GateState::Tripped;
-        }
         if blocked || probe == SessionProbe::Online {
             self.trip();
             return GateState::Tripped;
         }
-        match probe {
-            SessionProbe::SinglePlayer => {
-                let streak = self
-                    .clean_streak
-                    .load(Ordering::Acquire)
-                    .saturating_add(1);
-                self.clean_streak.store(streak, Ordering::Release);
-                if streak >= self.confirm_after {
-                    // Never overwrite a concurrent trip.
-                    let _ = self.state.compare_exchange(
-                        GateState::Unknown as u8,
-                        GateState::Confirmed as u8,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    );
-                }
+        let _ = self.proof.try_update(Ordering::AcqRel, Ordering::Acquire, |proof| {
+            if proof == Self::TRIPPED {
+                None
+            } else if probe == SessionProbe::SinglePlayer {
+                Some(u64::from((proof as u32).saturating_add(1)))
+            } else {
+                Some(0)
             }
-            SessionProbe::Unknown => {
-                self.clean_streak.store(0, Ordering::Release);
-                // Fail closed without latching: proof has to be re-established.
-                let _ = self.state.compare_exchange(
-                    GateState::Confirmed as u8,
-                    GateState::Unknown as u8,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                );
-            }
-            SessionProbe::Online => {}
-        }
+        });
         self.state()
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stale_confirmation_requires_a_new_clean_streak() {
+        let gate = SafetyGate::new(2);
+        gate.observe(SessionProbe::SinglePlayer, false);
+        gate.observe(SessionProbe::SinglePlayer, false);
+        for _ in 0..SafetyGate::MAX_PROBE_AGE {
+            assert!(!gate.heartbeat());
+            assert!(gate.is_confirmed());
+        }
+        assert!(gate.heartbeat());
+        assert!(!gate.heartbeat());
+        assert_eq!(gate.state(), GateState::Unknown);
+        assert_eq!(gate.observe(SessionProbe::SinglePlayer, false), GateState::Unknown);
+        assert_eq!(gate.observe(SessionProbe::SinglePlayer, false), GateState::Confirmed);
+        gate.trip();
+        gate.heartbeat();
+        assert!(gate.is_tripped());
+    }
+
     use super::*;
 
     #[test]

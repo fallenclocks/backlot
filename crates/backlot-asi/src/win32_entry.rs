@@ -80,6 +80,9 @@ static CORE_FIBER_TICK_FN: AtomicUsize = AtomicUsize::new(0);
 static CORE_PREPARE_UNLOAD_FN: AtomicUsize = AtomicUsize::new(0);
 static SHIM_PREPARE_UNLOAD_REQ: AtomicBool = AtomicBool::new(false);
 static SHIM_PREPARE_UNLOAD_DONE: AtomicBool = AtomicBool::new(false);
+// Unlike the fiber's one-shot prepare request, this stays set throughout
+// drain and after a timeout. Only a completed shutdown permits a new attach.
+static CORE_UNLOADING: AtomicBool = AtomicBool::new(false);
 
 struct ShimSupervisorCtx {
     state: Mutex<ShimStateMachine>,
@@ -179,6 +182,9 @@ unsafe extern "C" fn host_attach_detour(
     out_orig_va: *mut u64,
 ) -> i32 {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if CORE_UNLOADING.load(Ordering::Acquire) {
+            return CoreHostError::ReloadAlreadyPending as i32;
+        }
         if out_orig_va.is_null() {
             return CoreHostError::InvalidArg as i32;
         }
@@ -221,6 +227,9 @@ unsafe extern "C" fn host_attach_wndproc(
     out_orig_wndproc: *mut isize,
 ) -> i32 {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if CORE_UNLOADING.load(Ordering::Acquire) {
+            return CoreHostError::ReloadAlreadyPending as i32;
+        }
         if out_orig_wndproc.is_null() {
             return CoreHostError::InvalidArg as i32;
         }
@@ -233,9 +242,14 @@ unsafe extern "C" fn host_attach_wndproc(
 }
 
 unsafe extern "C" fn host_attach_veh(_ctx: *mut c_void, core_cb_va: u64) -> i32 {
-    std::panic::catch_unwind(|| match trampolines::attach_veh_slot(core_cb_va) {
-        Ok(()) => CoreHostError::Ok as i32,
-        Err(e) => e as i32,
+    std::panic::catch_unwind(|| {
+        if CORE_UNLOADING.load(Ordering::Acquire) {
+            return CoreHostError::ReloadAlreadyPending as i32;
+        }
+        match trampolines::attach_veh_slot(core_cb_va) {
+            Ok(()) => CoreHostError::Ok as i32,
+            Err(e) => e as i32,
+        }
     })
     .unwrap_or(CoreHostError::InternalPanic as i32)
 }
@@ -301,26 +315,9 @@ unsafe extern "C" fn host_request_reload(
     .unwrap_or(CoreHostError::InternalPanic as i32)
 }
 
-unsafe extern "C" fn host_trip_process_gate(ctx: *mut c_void) {
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        trampolines::trip_shim_gate();
-        if !ctx.is_null() {
-            let sup = unsafe { &*(ctx as *const ShimSupervisorCtx) };
-            let mut sm = sup.state.lock().unwrap_or_else(|p| p.into_inner());
-            let gen = sm.generation;
-            if !sm.gate_tripped {
-                sm.trip_gate();
-                append_shim_log(
-                    &sup.log_path,
-                    "ERROR",
-                    gen,
-                    "gate",
-                    "safety gate permanently latched by core; trampolines set to pass-through and hot-reload disabled",
-                    DEFAULT_SHIM_LOG_MAX_BYTES,
-                );
-            }
-        }
-    }));
+unsafe extern "C" fn host_trip_process_gate(_ctx: *mut c_void) {
+    // Called from fiber and hook fault paths. Only publish atomics here.
+    let _ = std::panic::catch_unwind(trampolines::trip_shim_gate);
 }
 
 unsafe extern "C" fn host_is_process_gate_tripped(_ctx: *mut c_void) -> u8 {
@@ -330,7 +327,7 @@ unsafe extern "C" fn host_is_process_gate_tripped(_ctx: *mut c_void) -> u8 {
 unsafe extern "C" fn host_is_shutdown_requested(_ctx: *mut c_void) -> u8 {
     std::panic::catch_unwind(|| {
         u8::from(
-            SHUTDOWN_REQUESTED.load(Ordering::Acquire) || SHIM_PREPARE_UNLOAD_REQ.load(Ordering::Acquire),
+            SHUTDOWN_REQUESTED.load(Ordering::Acquire) || CORE_UNLOADING.load(Ordering::Acquire),
         )
     })
     .unwrap_or(1)
@@ -537,6 +534,26 @@ fn load_and_init_core(
     result
 }
 
+// Keep ownership of the active DLL's host vtable until all its callers drain.
+fn take_after_drain<T, E>(
+    current: &mut Option<T>,
+    drain: impl FnOnce() -> Result<u64, E>,
+) -> Result<(T, u64), E> {
+    let elapsed = drain()?;
+    Ok((current.take().expect("active core during drain"), elapsed))
+}
+
+#[test]
+fn failed_drain_keeps_the_same_host_storage_until_retry() {
+    let mut current = Some(Box::new(7u32));
+    let original = current.as_deref().map(core::ptr::from_ref);
+    assert_eq!(take_after_drain(&mut current, || Err("busy")), Err("busy"));
+    assert_eq!(current.as_deref().map(core::ptr::from_ref), original);
+    let (owned, _) = take_after_drain(&mut current, || Ok::<_, &str>(1)).unwrap();
+    assert_eq!(Some(core::ptr::from_ref(&*owned)), original);
+    assert!(current.is_none());
+}
+
 fn preparation_result(
     callback: Result<bool, &'static str>,
     core_status: Option<u8>,
@@ -586,8 +603,12 @@ fn preparation_timeout_fails_unload() {
     }
 }
 
-fn unload_core(loaded: LoadedCore, sup: &ShimSupervisorCtx) -> Result<(), String> {
+fn unload_core(current: &mut Option<LoadedCore>, sup: &ShimSupervisorCtx) -> Result<(), String> {
+    let Some(loaded) = current.as_ref() else {
+        return Ok(());
+    };
     let gen = loaded.generation;
+    CORE_UNLOADING.store(true, Ordering::Release);
     CORE_FIBER_TICK_ACTIVE.store(false, Ordering::Release);
 
     let callback = if sup.scripthook_mode.load(Ordering::Acquire) {
@@ -638,8 +659,10 @@ fn unload_core(loaded: LoadedCore, sup: &ShimSupervisorCtx) -> Result<(), String
         );
     }
 
-    match trampolines::detach_all_and_drain(Duration::from_millis(500)) {
-        Ok(drain_ms) => {
+    let loaded = match take_after_drain(current, || {
+        trampolines::detach_all_and_drain(Duration::from_millis(500))
+    }) {
+        Ok((loaded, drain_ms)) => {
             append_shim_log(
                 &sup.log_path,
                 "INFO",
@@ -648,6 +671,7 @@ fn unload_core(loaded: LoadedCore, sup: &ShimSupervisorCtx) -> Result<(), String
                 &format!("all 13 forwarding trampoline slots drained cleanly in {drain_ms}ms"),
                 DEFAULT_SHIM_LOG_MAX_BYTES,
             );
+            loaded
         }
         Err(stalled) => {
             let msg = format!(
@@ -664,7 +688,7 @@ fn unload_core(loaded: LoadedCore, sup: &ShimSupervisorCtx) -> Result<(), String
             );
             return Err(msg);
         }
-    }
+    };
 
     CORE_INSTANCE_PTR.store(0, Ordering::Release);
     CORE_FIBER_TICK_FN.store(0, Ordering::Release);
@@ -684,6 +708,7 @@ fn unload_core(loaded: LoadedCore, sup: &ShimSupervisorCtx) -> Result<(), String
             DEFAULT_SHIM_LOG_MAX_BYTES,
         );
     }
+    CORE_UNLOADING.store(false, Ordering::Release);
 
     let freed = unsafe { FreeLibrary(loaded.hmod) } != 0;
     if !freed {
@@ -813,8 +838,8 @@ fn perform_reload(
         }
     };
 
-    if let Some(prev) = current.take() {
-        let unload = unload_core(prev, sup);
+    if current.is_some() {
+        let unload = unload_core(current, sup);
         let mut sm = sup.state.lock().unwrap_or_else(|p| p.into_inner());
         if !reload_after_unload(&mut sm, unload) {
             let _ = std::fs::remove_file(&staged_path);
@@ -921,10 +946,9 @@ unsafe extern "system" fn backlot_bootstrap_thread(hinst_dll: *mut c_void) -> u3
             .as_deref()
             .and_then(|p| p.file_name())
             .and_then(|n| n.to_str())
-            .unwrap_or("GTA6.exe")
+            .unwrap_or_default()
             .to_string();
-        let exe_lower = exe_name.to_ascii_lowercase();
-        if !matches!(exe_lower.as_str(), "rdr2.exe" | "gta5.exe" | "gta6.exe") {
+        if !backlot_native::GameTargetProfile::supports_host(&exe_name) {
             return;
         }
 
@@ -1078,13 +1102,25 @@ unsafe extern "system" fn backlot_bootstrap_thread(hinst_dll: *mut c_void) -> u3
                         &exe_name,
                     );
                 }
+            } else {
+                let mut sm = sup.state.lock().unwrap_or_else(|p| p.into_inner());
+                if !sm.gate_tripped {
+                    sm.trip_gate();
+                    append_shim_log(
+                        &log_path,
+                        "ERROR",
+                        sm.generation,
+                        "gate",
+                        "safety gate permanently latched by core; trampolines set to pass-through and hot-reload disabled",
+                        DEFAULT_SHIM_LOG_MAX_BYTES,
+                    );
+                }
             }
             std::thread::sleep(Duration::from_millis(50));
         }
 
-        if let Some(loaded) = active_core.take() {
-            let generation = loaded.generation;
-            if let Err(error) = unload_core(loaded, sup) {
+        if let Some(generation) = active_core.as_ref().map(|loaded| loaded.generation) {
+            if let Err(error) = unload_core(&mut active_core, sup) {
                 append_shim_log(
                     &sup.log_path,
                     "ERROR",
@@ -1093,6 +1129,10 @@ unsafe extern "system" fn backlot_bootstrap_thread(hinst_dll: *mut c_void) -> u3
                     &error,
                     DEFAULT_SHIM_LOG_MAX_BYTES,
                 );
+                // No supervisor retry at process exit. A timed-out core can still
+                // call the host, whose context lives in the permanent OnceLock.
+                std::mem::forget(active_core);
+                return;
             }
         }
         let pid = std::process::id();

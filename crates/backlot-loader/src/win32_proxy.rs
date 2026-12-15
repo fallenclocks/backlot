@@ -152,6 +152,10 @@ unsafe extern "system" fn loader_bootstrap_thread(hinst_dll: *mut c_void) -> u32
             return;
         };
 
+        // Host eligibility is independent of optional loader configuration.
+        if !std::env::current_exe().is_ok_and(|exe| crate::supports_asi_host(&exe)) {
+            return;
+        }
         let cfg_path = root_dir.join("BacklotLoader.toml");
         let (cfg, cfg_note) = match load_loader_config(&cfg_path) {
             Ok(c) => (

@@ -7,7 +7,7 @@ How to build and deploy Backlot into **RDR2 Story Mode (`RDR2.exe`)**, drive it 
 
 > **Archived `live cycle` pass:** An unattended `10/10` pass (`5/5` `live smoke` checks, `dx12_readback` screenshot, `boot selftest` 10/10) against retail Steam `RDR2.exe` Story Mode on `2026-12-06` is archived in [`docs-internal/evidence/2026-12-06-rdr2-live-cycle/`](https://github.com/fallenclocks/backlot/tree/main/docs-internal/evidence/2026-12-06-rdr2-live-cycle).
 >
-> Everything here is **single-player only**. Backlot issues no game call until its safety gate has confirmed Story Mode, and a session that looks online trips the gate permanently for that process.
+> Everything here is **single-player only**. Before confirmation, Backlot limits game access to the script-fiber foothold and safety checks. The proxy loads no ASIs outside `RDR2.exe`. The shim and core also check the executable name independently. Renamed executables, GTA V and GTA VI are unsupported.
 
 ---
 
@@ -57,6 +57,12 @@ cargo run --profile dev-fast -p backlot-cli -- live status
 ```
 
 The gate needs **30 consecutive clean probes**. Before that, only the script-fiber foothold is installed; the crash handler, graphics hooks, and skeleton hooks arm afterwards.
+
+The following changes are **wired-but-unverified**. The tests use offline hosts.
+
+- All three session probes must explicitly return zero. DirectRage seeds each result with an invalid value. ScriptHook uses `GET_FRAME_COUNT` before each query and accepts zero only if a frame count above one survived initialization in the same return slot. A ScriptHook build that clears or rotates that slot can stay in `Unknown`.
+- Null, unresolved, unwritten, invalid or faulting answers reset the streak. A positive answer wins even if another answer is missing. An independent worker tolerates 19 missed beats and expires confirmation on the 20th without a clean probe, about one second at 50 ms per beat. Preparing to unload pauses hook installation while monitoring continues, including after an aborted reload. The hooks forward to the originals after expiry until 30 clean probes restore confirmation.
+- Online evidence, a detected anti-cheat module, an unexpected module inspection error or unreadable launch arguments block startup or permanently trip the running process. Reloading `BacklotCore.dll` cannot reset the shim latch. Restart the game in a clean Story Mode session.
 
 If `live status` fails with connection refused, inspect **`<GAME_ROOT>\BacklotLoader.log`** first to verify `version.dll` loaded `Backlot.asi`, and confirm IPC port `7879` is free.
 

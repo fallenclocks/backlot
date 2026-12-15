@@ -75,6 +75,121 @@ impl ProcessHooksGate {
     }
 }
 
+// An unexpected monitor exit must never leave a permanent confirmation.
+struct GateMonitor;
+
+impl GateMonitor {
+    fn run(stop_arm: &AtomicBool, logs_dir: &Path, arm: impl FnMut()) {
+        Self::monitor(
+            stop_arm,
+            backlot_native::shim_host::shim_is_shutdown_requested,
+            arm,
+            || Self::warn_expired(logs_dir),
+            || std::thread::sleep(Duration::from_millis(50)),
+        );
+    }
+
+    fn monitor(
+        stop_arm: &AtomicBool,
+        preparing: impl Fn() -> bool,
+        mut arm: impl FnMut(),
+        mut expired: impl FnMut(),
+        mut wait: impl FnMut(),
+    ) {
+        let _monitor = GateMonitor;
+        let gate = backlot_native::global_safety_gate();
+        while !stop_arm.load(Ordering::Acquire) {
+            if backlot_native::safety_gate::monitor_heartbeat() {
+                expired();
+            }
+            if gate.is_tripped() {
+                backlot_native::shim_host::shim_trip_process_gate();
+                return;
+            }
+            // Prepare-unload can be cancelled without core shutdown. It
+            // suppresses installation but must never stop the heartbeat.
+            if !preparing() && !stop_arm.load(Ordering::Acquire) && gate.is_confirmed() {
+                arm();
+            }
+            wait();
+        }
+    }
+
+    fn warn_expired(logs_dir: &Path) {
+        if let Ok(log) = crate::StructuredFileLogger::new(logs_dir, crate::DEFAULT_MAX_LOG_BYTES) {
+            let _ = log.log(
+                "WARN",
+                "gate",
+                "Single-player confirmation expired after missed probes. Hooks paused pending fresh confirmation.",
+            );
+        }
+    }
+}
+
+fn fail_closed_without_monitor() {
+    backlot_native::global_safety_gate().trip();
+    backlot_native::shim_host::shim_trip_process_gate();
+}
+
+impl Drop for GateMonitor {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            fail_closed_without_monitor();
+        }
+    }
+}
+
+#[test]
+fn monitor_survives_cancelled_prepare_until_real_shutdown() {
+    // The real hook guard reads a process-wide gate. Run the exercise in
+    // its own test process so parallel tests never inherit confirmation.
+    const CHILD: &str = "BACKLOT_MONITOR_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "win32_core::monitor_survives_cancelled_prepare_until_real_shutdown"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    use std::cell::Cell;
+    let gate = backlot_native::global_safety_gate();
+    for _ in 0..backlot_bridge::SafetyGate::LIVE_CONFIRM_PROBES {
+        gate.observe(backlot_bridge::SessionProbe::SinglePlayer, false);
+    }
+    let stop_arm = AtomicBool::new(false);
+    let beat = Cell::new(0);
+    let mut install_beats = Vec::new();
+    let mut expiries = Vec::new();
+    GateMonitor::monitor(
+        &stop_arm,
+        // The transient request clears after beat 5. A second attempt times
+        // out draining and leaves the shim parked from beat 8 until shutdown.
+        || (1..5).contains(&beat.get()) || beat.get() >= 7,
+        || install_beats.push(beat.get() + 1),
+        || expiries.push(beat.get() + 1),
+        || {
+            beat.set(beat.get() + 1);
+            assert!(beat.get() <= 21, "monitor ignored stop_arm");
+            assert_eq!(backlot_native::hooks_permitted(), beat.get() < 20);
+            if beat.get() == 21 {
+                stop_arm.store(true, Ordering::Release);
+            }
+        },
+    );
+    assert_eq!(beat.get(), 21);
+    assert_eq!(expiries, [20]);
+    assert_eq!(install_beats, [1, 6, 7]);
+    assert_eq!(backlot_native::hook_entry_guard(|| "hook").unwrap_or("original"), "original");
+}
+
 struct DirectFiberSessionState {
     session: crate::LiveBootstrapSession<backlot_native::Rage9Bridge<backlot_native::Win32Rage9Ops>>,
     fiber_bound: bool,
@@ -513,6 +628,17 @@ fn try_start_direct_rage(meta: &CoreMeta) -> Result<CoreSessionKind, String> {
     let detour = backlot_native::DirectScriptFiberDetour::install(
         player_ped_va,
         Box::new(move |_player_ped| {
+            let gate = backlot_native::global_safety_gate();
+            if gate.is_tripped() {
+                backlot_native::shim_host::shim_trip_process_gate();
+                if cb_unload.load(Ordering::Acquire)
+                    || backlot_native::shim_host::shim_is_shutdown_requested()
+                    || crate::LIFECYCLE.is_shutdown_requested()
+                {
+                    cb_status.store(GATE_TRIPPED, Ordering::Release);
+                }
+                return;
+            }
             if cb_halted.load(Ordering::Acquire) || cb_status.load(Ordering::Acquire) != PENDING {
                 return;
             }
@@ -548,6 +674,9 @@ fn try_start_direct_rage(meta: &CoreMeta) -> Result<CoreSessionKind, String> {
                 return;
             }
 
+            if gate.is_tripped() {
+                return;
+            }
             if let Some(get_frame) = frame_count_fn {
                 let mut fctx = backlot_native::ScrNativeCallContext::new();
                 fctx.bind_storage_ptrs();
@@ -561,6 +690,9 @@ fn try_start_direct_rage(meta: &CoreMeta) -> Result<CoreSessionKind, String> {
                 }
             }
 
+            if gate.is_tripped() {
+                return;
+            }
             if !st.fiber_bound {
                 st.session.host.bridge.bind_current_thread_as_script_fiber();
                 st.fiber_bound = true;
@@ -635,7 +767,6 @@ fn try_start_direct_rage(meta: &CoreMeta) -> Result<CoreSessionKind, String> {
             last_frame: -1,
         });
     }
-    detour.activate();
 
     let stop_arm = Arc::new(AtomicBool::new(false));
     let hooks_gate = Arc::new(ProcessHooksGate::default());
@@ -650,16 +781,10 @@ fn try_start_direct_rage(meta: &CoreMeta) -> Result<CoreSessionKind, String> {
     let arm_thread = std::thread::Builder::new()
         .name("backlot-core-arm".into())
         .spawn(move || {
-            let gate = backlot_native::global_safety_gate();
-            while !arm_stop.load(Ordering::Acquire)
-                && !arm_halted.load(Ordering::Acquire)
-                && !backlot_native::shim_host::shim_is_shutdown_requested()
-            {
-                if gate.is_tripped() {
-                    backlot_native::shim_host::shim_trip_process_gate();
-                    return;
-                }
-                if gate.is_confirmed() {
+            let mut armed = false;
+            GateMonitor::run(&arm_stop, &arm_logs_dir, || {
+                if !armed && !arm_halted.load(Ordering::Acquire) {
+                    armed = true;
                     if arm_hooks_gate.arm_once(&arm_logs_dir) {
                         if let Some(plan) = deferred_skeleton.take() {
                             let (det, msg) = plan.install();
@@ -680,12 +805,14 @@ fn try_start_direct_rage(meta: &CoreMeta) -> Result<CoreSessionKind, String> {
                             }
                         }
                     }
-                    return;
                 }
-                std::thread::sleep(Duration::from_millis(50));
-            }
+            });
         })
+        .map_err(|_| fail_closed_without_monitor())
         .ok();
+    if arm_thread.is_some() {
+        detour.activate();
+    }
 
     Ok(CoreSessionKind::DirectRage {
         shared_state,
@@ -732,6 +859,7 @@ fn start_stub_fallback(meta: &CoreMeta) -> CoreSessionKind {
             session.host.bridge.bind_current_thread_as_script_fiber();
             while !stop_worker.load(Ordering::Acquire)
                 && !session.is_halted_by_safety_gate()
+                && !backlot_native::global_safety_gate().is_tripped()
                 && !backlot_native::shim_host::shim_is_shutdown_requested()
                 && !crate::LIFECYCLE.is_shutdown_requested()
             {
@@ -769,27 +897,19 @@ fn start_scripthook_core(meta: CoreMeta) -> CoreSessionKind {
     let arm_thread = std::thread::Builder::new()
         .name("backlot-core-sh-arm".into())
         .spawn(move || {
-            let gate = backlot_native::global_safety_gate();
             let mut process_armed = false;
-            while !arm_stop.load(Ordering::Acquire)
-                && !backlot_native::shim_host::shim_is_shutdown_requested()
-            {
-                if gate.is_tripped() {
-                    backlot_native::shim_host::shim_trip_process_gate();
-                    return;
+            let mut skeleton_armed = false;
+            GateMonitor::run(&arm_stop, &arm_logs, || {
+                if !process_armed {
+                    process_armed = true;
+                    let _ = arm_hooks_gate.arm_once(&arm_logs);
                 }
-                if gate.is_confirmed() {
-                    if !process_armed {
-                        process_armed = true;
-                        let _ = arm_hooks_gate.arm_once(&arm_logs);
-                    }
-                    if arm_scripthook_skeleton_hook(&arm_slot, &arm_logs) {
-                        return;
-                    }
+                if !skeleton_armed {
+                    skeleton_armed = arm_scripthook_skeleton_hook(&arm_slot, &arm_logs);
                 }
-                std::thread::sleep(Duration::from_millis(50));
-            }
+            });
         })
+        .map_err(|_| fail_closed_without_monitor())
         .ok();
 
     CoreSessionKind::ScriptHookFiber {
@@ -835,8 +955,11 @@ pub unsafe extern "C" fn backlot_core_init(host: *const BacklotCoreHostV1) -> *m
         let game_root = utf8_from_raw(h.game_root_utf8, h.game_root_len)
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
-        let exe_name =
-            utf8_from_raw(h.exe_name_utf8, h.exe_name_len).unwrap_or_else(|| "RDR2.exe".into());
+        let exe_name = utf8_from_raw(h.exe_name_utf8, h.exe_name_len).unwrap_or_default();
+        if !backlot_native::GameTargetProfile::supports_host(&exe_name) {
+            backlot_native::shim_host::clear_shim_host();
+            return core::ptr::null_mut();
+        }
         let core_dll_path = utf8_from_raw(h.core_dll_path_utf8, h.core_dll_path_len);
         let last_reload_error = utf8_from_raw(h.last_reload_error_utf8, h.last_reload_error_len);
         let paths = backlot_bridge::BacklotPaths::resolve(&game_root, None);
@@ -902,10 +1025,19 @@ pub unsafe extern "C" fn backlot_core_on_fiber_tick(instance: *mut c_void, _play
         else {
             return;
         };
-        let Ok(mut st) = state.lock() else {
-            backlot_native::global_safety_gate().trip();
+        let gate = backlot_native::global_safety_gate();
+        if gate.is_tripped() {
             backlot_native::shim_host::shim_trip_process_gate();
             return;
+        }
+        let mut st = match state.try_lock() {
+            Ok(st) => st,
+            Err(std::sync::TryLockError::WouldBlock) => return,
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                gate.trip();
+                backlot_native::shim_host::shim_trip_process_gate();
+                return;
+            }
         };
         if st.shut_down || st.restored {
             return;
@@ -942,7 +1074,7 @@ pub unsafe extern "C" fn backlot_core_on_fiber_tick(instance: *mut c_void, _play
         }
 
         if let Some(session) = st.session.as_mut() {
-            if session.is_halted_by_safety_gate() {
+            if session.is_halted_by_safety_gate() || gate.is_tripped() {
                 backlot_native::shim_host::shim_trip_process_gate();
                 return;
             }
@@ -1153,7 +1285,9 @@ pub unsafe extern "C" fn backlot_core_shutdown(instance: *mut c_void) {
                 }
             }
         }
-        backlot_native::shim_host::clear_shim_host();
+        // A hook may have tripped after the last fiber tick. Publish it before
+        // discarding this generation's gate and the permanent host callback.
+        backlot_native::shim_host::publish_trip_and_clear_shim_host();
         crate::LIFECYCLE.mark_stopped();
     }));
 }

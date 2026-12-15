@@ -20,6 +20,13 @@ pub const DEFAULT_LOADER_MAX_LOG_FILES: usize = 3;
 
 static LOADER_LOG_LOCK: Mutex<()> = Mutex::new(());
 
+#[cfg(any(target_os = "windows", test))]
+fn supports_asi_host(exe: &Path) -> bool {
+    exe.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("RDR2.exe"))
+}
+
 #[derive(Debug, Error)]
 pub enum LoaderError {
     #[error("I/O error: {0}")]
@@ -368,6 +375,14 @@ pub fn append_loader_log(log_path: Option<&Path>, level: &str, message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_rdr2_host_can_load_asi_modules() {
+        assert!(supports_asi_host(Path::new("games/rDr2.Exe")));
+        for name in ["", "RDR2", "RDR2.exe.old", "renamed.exe", "GTA6.exe", "GTA5.exe"] {
+            assert!(!supports_asi_host(Path::new(name)));
+        }
+    }
 
     #[test]
     fn single_player_gate_blocks_anticheat_and_online_flags() {
