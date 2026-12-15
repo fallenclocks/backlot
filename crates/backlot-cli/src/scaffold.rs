@@ -1,3 +1,5 @@
+mod pair;
+
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -13,6 +15,8 @@ pub enum ScaffoldTemplate {
     CppPlugin,
     RustPlugin,
     AnimPack,
+    Pair,
+    Reach,
     OverridePack,
 }
 
@@ -23,6 +27,8 @@ impl ScaffoldTemplate {
             "cpp-plugin" | "cpp" => Some(Self::CppPlugin),
             "rust-plugin" | "rust" => Some(Self::RustPlugin),
             "anim-pack" | "pack" => Some(Self::AnimPack),
+            "pair" => Some(Self::Pair),
+            "reach" => Some(Self::Reach),
             "override-pack" | "override" => Some(Self::OverridePack),
             _ => None,
         }
@@ -34,6 +40,8 @@ impl ScaffoldTemplate {
             Self::CppPlugin => "cpp-plugin",
             Self::RustPlugin => "rust-plugin",
             Self::AnimPack => "anim-pack",
+            Self::Pair => "pair",
+            Self::Reach => "reach",
             Self::OverridePack => "override-pack",
         }
     }
@@ -79,6 +87,15 @@ pub fn scaffold_project(
     force: bool,
 ) -> Result<Vec<PathBuf>, String> {
     let (slug, canonical_id, crate_ident) = validate_project_name(name)?;
+    // Stage's private is_valid_pack_id also rejects underscores. The common
+    // validator already guarantees lowercase, nonempty dotted ID segments.
+    if matches!(template, ScaffoldTemplate::Pair | ScaffoldTemplate::Reach)
+        && canonical_id.contains('_')
+    {
+        return Err(format!(
+            "Invalid pack ID `{canonical_id}`. Replace each underscore with a hyphen."
+        ));
+    }
     let target_dir = out_root.join(&slug);
     if target_dir.exists() && !force {
         let non_empty = fs::read_dir(&target_dir)
@@ -107,6 +124,13 @@ pub fn scaffold_project(
     };
 
     match template {
+        ScaffoldTemplate::Pair | ScaffoldTemplate::Reach => {
+            return pair::generate(
+                &target_dir,
+                &canonical_id,
+                template == ScaffoldTemplate::Reach,
+            );
+        }
         ScaffoldTemplate::LuaPlugin => {
             write_entry(
                 "plugin.toml",
@@ -471,7 +495,7 @@ pub fn cmd_new(
             field: Some("template".into()),
             message: format!("unknown template `{template_raw}`"),
             hint: Some(
-                "Choose one of: lua-plugin, cpp-plugin, rust-plugin, anim-pack, override-pack."
+                "Choose lua-plugin, cpp-plugin, rust-plugin, anim-pack, pair, reach or override-pack."
                     .into(),
             ),
         });
@@ -488,6 +512,8 @@ pub fn cmd_new(
                 field: Some(tpl.as_str().to_string()),
                 message: format!("scaffolded {} project ({} files)", tpl.as_str(), files.len()),
                 hint: Some(match tpl {
+                    ScaffoldTemplate::Reach => format!("From the project directory run `{}`.", pair::REACH_AUDIT),
+                    ScaffoldTemplate::Pair => format!("From the project directory run `{}`.", pair::AUDIT),
                     ScaffoldTemplate::LuaPlugin => "Run `backlot-cli sim-plugin <dir>` or `backlot-cli watch <dir>`.".into(),
                     ScaffoldTemplate::AnimPack | ScaffoldTemplate::OverridePack => {
                         "Run `backlot-cli lint <dir>/manifest.toml` or `backlot-cli studio <dir>/manifest.toml`.".into()
@@ -497,6 +523,20 @@ pub fn cmd_new(
                     }
                 }),
             });
+            if matches!(tpl, ScaffoldTemplate::Pair | ScaffoldTemplate::Reach)
+                && format == OutputFormat::Json
+            {
+                for file in files {
+                    report.push(Diagnostic {
+                        code: "I0911".into(),
+                        severity: Severity::Info,
+                        field: Some("file".into()),
+                        path: Some(file.display().to_string()),
+                        message: "Created project file".into(),
+                        hint: None,
+                    });
+                }
+            }
             println!("{}", report.render(format));
             ExitCode::SUCCESS
         }

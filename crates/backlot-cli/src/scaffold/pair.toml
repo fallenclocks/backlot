@@ -1,0 +1,71 @@
+schema_version = 2
+
+[pack]
+id = "$id"
+name = "Turn and nod"
+version = "1.0.0"
+content_rating = "sfw"
+
+[blender]
+fps = 30
+
+[bone_masks.shared_origin_full_body]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+preserve_cloth_hair = true
+
+[[scenes]]
+id = "turn_and_nod"
+display_name = "Turn and nod"
+entry_node = "take"
+content_rating = "sfw"
+tags = ["shared_origin"]
+allowed_anchors = ["open_ground"]
+intensity_rate_range = [1.0, 1.0]
+
+[scenes.approach]
+pair_align_facing = false
+
+[[scenes.roles]]
+slot = "initiator"
+required = true
+skeleton_tags = ["humanoid_biped"]
+archetype_tags = ["any"]
+allow_pelvis_compensation = false
+
+[[scenes.roles]]
+slot = "target"
+required = true
+skeleton_tags = ["humanoid_biped"]
+archetype_tags = ["any"]
+allow_pelvis_compensation = false
+
+[[scenes.nodes]]
+id = "take"
+duration_sec = 4.000
+looping = false
+
+[scenes.nodes.postures.initiator]
+posture = "standing"
+anchor_slot = "open_ground"
+
+[[scenes.nodes.clips]]
+role = "initiator"
+bclip_path = "clips/turn_and_nod_initiator.bclip"
+bone_mask = "shared_origin_full_body"
+blend_in_sec = 0.0
+blend_out_sec = 0.0
+rate = 1.0
+
+[scenes.nodes.postures.target]
+posture = "standing"
+anchor_slot = "open_ground"
+
+[[scenes.nodes.clips]]
+role = "target"
+bclip_path = "clips/turn_and_nod_target.bclip"
+bone_mask = "shared_origin_full_body"
+blend_in_sec = 0.0
+blend_out_sec = 0.0
+rate = 1.0

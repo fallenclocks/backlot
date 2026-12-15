@@ -606,6 +606,10 @@ impl<B: GameBridge> RuntimeHost<B> {
         })
     }
 
+    pub(super) fn preview_release_pending(&self) -> bool {
+        !self.preview.cleanup.commands.is_empty()
+    }
+
     pub(super) fn coat_restore_pending(&self) -> bool {
         self.preview.recovery.is_some()
     }

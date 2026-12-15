@@ -51,6 +51,7 @@ export default defineConfig({
         {
           label: 'Animators & Custom Bodies',
           items: [
+            { label: 'Review your first pair', slug: 'animators/first-pair' },
             { label: '1. Animator & Pack Guide', slug: 'animators/animator-guide' },
             { label: '2. Blender, Overrides & Layers', slug: 'animators/blender-and-overrides' },
             { label: '3. Lint, Audit & Studio', slug: 'animators/lint-and-audit-reference' },

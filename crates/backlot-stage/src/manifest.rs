@@ -38,6 +38,8 @@ pub enum ManifestParseError {
     UnsupportedSchemaVersion(u32),
     #[error("invalid shared_origin pair or reserved bone mask in scene `{0}`")]
     InvalidSharedOrigin(String),
+    #[error("invalid paired_hands in scene `{0}`: check schema 2 shared_origin roles, hand bones, offsets, clip-time window, correction limit and competing IK")]
+    InvalidPairedHands(String),
     #[error("invalid intensity_rate_range [{lo}, {hi}] at `{field}`: {reason}")]
     InvalidIntensityRateRange {
         field: String,
@@ -739,7 +741,63 @@ impl SemanticContactSpec {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct PairedHandsSpec {
+    pub role: String,
+    pub bone: String,
+    pub offset_m: [f32; 3],
+    pub other_role: String,
+    pub other_bone: String,
+    pub other_offset_m: [f32; 3],
+    pub from_sec: f32,
+    pub to_sec: f32,
+    pub blend_sec: f32,
+    pub max_correction_m: f32,
+}
+
+impl PairedHandsSpec {
+    pub(crate) fn marker(&self, role: &str) -> Option<(usize, [f32; 3])> {
+        let (bone, offset) = if role == self.role {
+            (&self.bone, self.offset_m)
+        } else if role == self.other_role {
+            (&self.other_bone, self.other_offset_m)
+        } else {
+            return None;
+        };
+        match bone.as_str() {
+            "SKEL_L_Hand" => Some((0, offset)),
+            "SKEL_R_Hand" => Some((1, offset)),
+            _ => None,
+        }
+    }
+
+    fn valid(&self, node: &NodeSpec) -> bool {
+        let duration = node.duration_sec * node.clips[0].rate;
+        self.role != self.other_role
+            && duration.is_finite()
+            && self.blend_sec > 0.0
+            && self.from_sec >= self.blend_sec
+            && self.from_sec < self.to_sec
+            && self.to_sec + self.blend_sec <= duration
+            && self.max_correction_m > 0.0
+            && self.max_correction_m <= 0.35
+            && node.clips.iter().all(|clip| {
+                let Some((side, offset)) = self.marker(&clip.role) else { return false };
+                let limb = [IkLimb::LeftHand, IkLimb::RightHand][side];
+                glam::Vec3::from_array(offset).length() <= 0.25
+                    && !node.ik_pins.iter().any(|p| p.source_role == clip.role && p.limb == limb)
+                    && !node.effectors.iter().any(|e| {
+                        e.source_role == clip.role
+                            && crate::shared_fit::may_drive_arm(side, &e.source_bone)
+                    })
+            })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NodeSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_hands: Option<PairedHandsSpec>,
     pub id: String,
     pub duration_sec: f32,
     #[serde(default)]
@@ -1173,6 +1231,7 @@ impl SceneSpec {
                     && node.clips[0].rate.is_finite()
                     && node.clips[0].rate > 0.0
                     && node.clips[0].rate == node.clips[1].rate
+                    && node.paired_hands.as_ref().is_none_or(|hands| hands.valid(node))
                     && self.roles.iter().all(|role| {
                         node.clips.iter().any(|c| {
                             c.role == role.slot
@@ -1221,6 +1280,11 @@ impl PackManifest {
                     c.bone_mask == SHARED_ORIGIN_MASK
                 })
             };
+            if scene.nodes.iter().any(|n| n.paired_hands.is_some())
+                && (!valid || self.schema_version != 2 || !scene.shared_origin())
+            {
+                return Err(ManifestParseError::InvalidPairedHands(scene.id.clone()));
+            }
             if !valid {
                 return Err(ManifestParseError::InvalidSharedOrigin(scene.id.clone()));
             }

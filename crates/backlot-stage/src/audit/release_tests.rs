@@ -66,6 +66,7 @@ fn simulate(
         Some(clips),
         &builds[giver],
         Some(&builds[receiver]),
+        false,
         &config,
     )
 }

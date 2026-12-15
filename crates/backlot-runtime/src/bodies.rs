@@ -106,6 +106,20 @@ pub(super) struct Bodies {
     clothing: Box<[fitting::Clothing; 2]>,
 }
 
+impl Bodies {
+    // The worker drains pending requests before exiting. Only teardown can grow its
+    // queue to include every event retained after a busy lock or a full queue.
+    pub(super) fn drain_logs_on_shutdown(
+        &mut self,
+        logger: &std::sync::Arc<StructuredFileLogger>,
+        requests: &mut std::collections::VecDeque<WorkerRequest>,
+    ) {
+        requests.extend(self.body_logs.drain(..).map(|event| {
+            WorkerRequest::SaveFit(Save::Event(logger.clone(), event))
+        }));
+    }
+}
+
 impl Default for Bodies {
     fn default() -> Self {
         Self {
@@ -1629,6 +1643,42 @@ mod tests {
     }
 
     #[test]
+    fn body_logs_drain_in_order_on_drop_after_full_worker_queue() {
+        let (mut host, _, _) = fixture();
+        let dir = std::env::temp_dir().join(format!("backlot-fit-drain-{}", std::process::id()));
+        let logger = std::sync::Arc::new(StructuredFileLogger::new(&dir, 16384).unwrap());
+        host.set_logger(logger.clone());
+        let worker = host.worker_shared.clone();
+        {
+            // Hold the worker off while saturating its regular queue and exercising
+            // the producer's nonblocking fallback. No further tick will run.
+            let mut ctrl = worker.control.lock().unwrap();
+            assert_eq!(ctrl.pending_requests.capacity(), 4);
+            for label in ["one", "two", "three", "four"] {
+                let event = Event::new("fitting_clothes", "Player", label, [EntityHandle::INVALID; 2], "");
+                ctrl.pending_requests.push_back(WorkerRequest::SaveFit(
+                    Save::Event(logger.clone(), event),
+                ));
+            }
+            host.log_clothing("Player", "five");
+            host.log_clothing("Player", "six");
+            assert_eq!(ctrl.pending_requests.len(), 4);
+            assert_eq!(host.bodies.body_logs.len(), 2);
+        }
+        drop(host);
+        let messages: Vec<_> = logger.recent_entries(0, None, 128).0.into_iter()
+            .filter(|entry| entry.target == "fitting_clothes")
+            .map(|entry| entry.msg)
+            .collect();
+        assert_eq!(messages, [
+            "Player: one", "Player: two", "Player: three", "Player: four",
+            "Player: five", "Player: six",
+        ]);
+        let _ = std::fs::remove_file(dir.join("backlot.log"));
+        let _ = std::fs::remove_dir(dir);
+    }
+
+    #[test]
     fn fitting_capture_failure_stays_visible_and_logs_without_check_outfits() {
         let (mut h, p, _) = fixture();
         let dir = std::env::temp_dir().join(format!("backlot-fit-log-{}", std::process::id()));
@@ -1659,13 +1709,6 @@ mod tests {
         )));
         h.bridge.set_exact_outfit(p, Some(mock_outfit(1)), 0);
         fitting_action(&mut h, 13);
-        for _ in 0..100 {
-            h.flush_body_logs();
-            if h.bodies.body_logs.is_empty() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
         drop(h); // Joining the worker also waits for its last in-flight write.
         let entries = logger.recent_entries(0, None, 128).0;
         for expected in [
@@ -1675,13 +1718,14 @@ mod tests {
         ] {
             assert!(entries
                 .iter()
-                .any(|e| e.target == "fitting_clothes" && e.msg == expected));
+                .any(|e| e.target == "fitting_clothes" && e.msg == expected),
+                "missing {expected:?} after worker join: {entries:?}");
         }
         for prefix in ["Player: Apply", "Player: Worker confirmed"] {
             assert_eq!(entries.iter().filter(|entry| {
                 entry.target == "body_fit" && entry.msg.starts_with(prefix)
                     && entry.msg.contains("Broad") && entry.msg.contains(&format!("actor=#{}:{}", p.raw, p.gen))
-            }).count(), 1);
+            }).count(), 1, "expected one {prefix:?} after worker join: {entries:?}");
         }
         let _ = std::fs::remove_file(dir.join("backlot.log"));
         let _ = std::fs::remove_dir(dir);
@@ -2138,6 +2182,122 @@ mod tests {
         assert_eq!(h.leases.active_count(), 0);
     }
 
+    mod paired_reach {
+        use super::*;
+        use backlot_bridge::bones::*;
+        use backlot_stage::bclip::{Bclip, BclipFlags, BclipHeader, BclipTrack, BCLIP_VERSION};
+
+        fn fixture(missing: Option<u16>) -> (RuntimeHost<MockBridge>, [EntityHandle; 2]) {
+            let template = include_str!("../../backlot-cli/src/scaffold/pair.toml");
+            let hands = include_str!("../../../tools/dev/paired-reach/paired-hands.toml");
+            let pack = backlot_stage::parse_manifest_toml(&format!(
+                "{}\n{hands}", template.replace("$id", "test.reach")
+            )).unwrap();
+            let (mut host, a, b) = fixture_with_packs(std::slice::from_ref(&pack));
+            for binding in &pack.scenes[0].nodes[0].clips {
+                let path = binding.bclip_path.as_deref().unwrap();
+                let first = binding.role == "initiator";
+                let arm = if first {
+                    [SKEL_R_CLAVICLE, SKEL_R_UPPER_ARM, SKEL_R_FOREARM, SKEL_R_HAND]
+                } else {
+                    [SKEL_L_CLAVICLE, SKEL_L_UPPER_ARM, SKEL_L_FOREARM, SKEL_L_HAND]
+                };
+                // Opposite headings, straight T-pose arms. Only the paired correction
+                // can rotate the authored identity upper arms during the hold.
+                let pelvis = if first { [0.0, 0.0, 1.0, 0.0] } else { TransformPod::IDENTITY.rotation };
+                let origin = [0.0, if first { -0.45 } else { 0.45 }, 0.0];
+                let tracks: Vec<_> = [SKEL_PELVIS, SKEL_SPINE0, SKEL_SPINE1, SKEL_SPINE2, SKEL_SPINE3]
+                    .into_iter().chain(arm).filter(|id| Some(*id) != missing)
+                    .map(|bone_id| BclipTrack {
+                        bone_id,
+                        translations: (bone_id == SKEL_PELVIS).then(|| vec![origin; 121]),
+                        rotations: Some(vec![if bone_id == SKEL_PELVIS { pelvis } else { TransformPod::IDENTITY.rotation }; 121]),
+                    }).collect();
+                let clip = Bclip {
+                    header: BclipHeader {
+                        version: BCLIP_VERSION, flags: BclipFlags::TPOSE_REFERENCE,
+                        fps: 30, frame_count: 121, duration_ms: 4000,
+                        bone_count: tracks.len() as u16, marker_count: 0, reserved: 0,
+                        clip_id_hash: hash_canonical_str(path),
+                    },
+                    tracks, root_motion: None, markers: Vec::new(),
+                };
+                host.bclip_library_mut().insert_for_pack(&pack.pack.id, path, std::sync::Arc::new(clip));
+            }
+            for i in [1, 0, 3, 4, 6] {
+                host.handle_builtin_system_action(hash_canonical_str(ACTIONS[i]));
+            }
+            assert!(host.guarded_tick(2));
+            assert!(host.body_pair().is_some());
+            (host, [a, b])
+        }
+
+        #[test]
+        fn incomplete_arm_refuses_preview_before_ownership() {
+            for missing in [SKEL_R_FOREARM, SKEL_L_HAND] {
+                let (mut host, _) = fixture(Some(missing));
+                let before = host.bridge.executed_command_total;
+                host.handle_builtin_system_action(hash_canonical_str("backlot.sys.preview.play"));
+                assert!(host.preview_instance().is_none());
+                assert_eq!(host.leases.active_count(), 0);
+                assert!(host.pending_init_cmds.is_empty());
+                assert_eq!(host.bridge.executed_command_total, before);
+            }
+        }
+
+        #[test]
+        fn cancel_hold_cancel_release_and_finish_reacquire_the_same_cast() {
+            let (mut host, pair) = fixture(None);
+            let extra = host.main_snapshot.actors.iter().find(|a| !pair.contains(&a.handle)).unwrap().handle;
+            let before = host.bridge.actor_root(extra);
+            let mask = hash_canonical_str("shared_origin_full_body");
+            let mut tick = 2;
+            for cancel_at in [Some(2.0), Some(2.9), None] {
+                host.handle_builtin_system_action(hash_canonical_str("backlot.sys.preview.play"));
+                let id = host.preview_instance().expect("pair must be reacquirable");
+                let mut held = false;
+                let mut released = false;
+                for _ in 0..540 {
+                    tick += 1;
+                    assert!(host.guarded_tick(tick));
+                    assert_eq!(host.bridge.actor_root(extra), before);
+                    assert!(host.bridge.actor_pose_override_layers(extra).unwrap().is_empty());
+                    if host.preview_instance().is_none() {
+                        break;
+                    }
+                    let elapsed = host.runner.node_elapsed_sec(id).unwrap();
+                    if (1.8..3.1).contains(&elapsed) {
+                        assert_eq!(host.bridge.ai_locked_count(), 2);
+                        for (actor, upper) in pair.into_iter().zip([SKEL_R_UPPER_ARM, SKEL_L_UPPER_ARM]) {
+                            let (_, weight, poses) = &host.bridge.actor_pose_override_layers(actor).unwrap()[&mask];
+                            assert_eq!(*weight, 1.0);
+                            let q = poses.iter().find(|p| p.bone_id == upper).unwrap().local_rotation.unwrap();
+                            assert!(q[3].abs() < 0.999999, "unchanged arm at {elapsed}");
+                        }
+                        held |= elapsed < 2.4;
+                        released |= elapsed >= 2.8;
+                    }
+                    if cancel_at.is_some_and(|at| elapsed >= at) {
+                        host.handle_builtin_system_action(hash_canonical_str("backlot.sys.preview.cancel"));
+                        break;
+                    }
+                }
+                assert!(held);
+                assert_eq!(released, cancel_at != Some(2.0));
+                tick += 1;
+                assert!(host.guarded_tick(tick));
+                assert!(host.preview_instance().is_none());
+                assert_eq!(host.runner.active_count(), 0);
+                assert_eq!(host.leases.active_count(), 0);
+                assert_eq!(host.bridge.ai_locked_count(), 0);
+                for actor in pair {
+                    assert!(!host.bridge.is_kinematic_shell_active(actor));
+                    assert!(!host.bridge.actor_pose_override_layers(actor).unwrap().contains_key(&mask));
+                }
+            }
+        }
+    }
+
     #[test]
     fn shared_origin_requires_selected_pair_and_live_pose_through_release() {
         let (mut host, player, npc) = preview_fixture_with_origin(true);
@@ -2376,8 +2536,10 @@ mod tests {
             assert!(host.preview_instance().is_none());
             assert!(host.bridge.is_kinematic_shell_active(npc));
             assert!(host.bodies.fits[1].is_some());
+            assert!(host.preview_release_pending());
             host.bridge.set_actor_native_binding(npc, owner, 2);
             assert!(host.guarded_tick(91));
+            assert!(!host.preview_release_pending());
             assert_eq!(host.bridge.is_kinematic_shell_active(npc), owner != 103);
             assert_eq!(host.bridge.unclosed_appearance_snapshots(), 0);
             assert_eq!(host.bodies.fits[1].is_some(), owner == 103);

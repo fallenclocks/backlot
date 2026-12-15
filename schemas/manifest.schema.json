@@ -25,6 +25,18 @@
     { "required": ["audio_overrides"] },
     { "required": ["radio_stations"] }
   ],
+  "if": { "properties": { "schema_version": { "const": 1 } } },
+  "then": {
+    "properties": {
+      "scenes": {
+        "items": {
+          "properties": {
+            "nodes": { "items": { "properties": { "paired_hands": false } } }
+          }
+        }
+      }
+    }
+  },
   "properties": {
     "schema_version": {
       "type": "integer",
@@ -755,6 +767,24 @@
         "max_depth_m": { "type": "number" }
       }
     },
+    "PairedHandsSpec": {
+      "description": "Schema v2 shared_origin pairs only. Use distinct scene roles and hand-local offsets of length at most 0.25 m. The ordered contact window and both blend intervals must fit within clip time.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["role", "bone", "offset_m", "other_role", "other_bone", "other_offset_m", "from_sec", "to_sec", "blend_sec", "max_correction_m"],
+      "properties": {
+        "role": { "type": "string", "pattern": "^[a-z0-9_]+$" },
+        "bone": { "enum": ["SKEL_R_Hand", "SKEL_L_Hand"] },
+        "offset_m": { "$ref": "#/$defs/Vec3", "items": { "minimum": -0.25, "maximum": 0.25 } },
+        "other_role": { "type": "string", "pattern": "^[a-z0-9_]+$" },
+        "other_bone": { "enum": ["SKEL_R_Hand", "SKEL_L_Hand"] },
+        "other_offset_m": { "$ref": "#/$defs/Vec3", "items": { "minimum": -0.25, "maximum": 0.25 } },
+        "from_sec": { "type": "number", "exclusiveMinimum": 0.0 },
+        "to_sec": { "type": "number", "exclusiveMinimum": 0.0 },
+        "blend_sec": { "type": "number", "exclusiveMinimum": 0.0 },
+        "max_correction_m": { "type": "number", "exclusiveMinimum": 0.0, "maximum": 0.35 }
+      }
+    },
     "NodeSpec": {
       "type": "object",
       "additionalProperties": false,
@@ -777,6 +807,7 @@
           "additionalProperties": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
           "default": {}
         },
+        "paired_hands": { "$ref": "#/$defs/PairedHandsSpec" },
         "contact_anchor": { "$ref": "#/$defs/ContactAnchorSpec" },
         "contact_anchors": {
           "type": "array",
