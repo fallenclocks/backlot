@@ -5,7 +5,7 @@ use crate::{
         bone_id_to_name, default_biped_bones, solve_fk_world_bones_layered, BIPED_V1_PARENTS,
         PH_L_HAND, PH_R_HAND, SKEL_L_CALF, SKEL_L_FOOT, SKEL_PELVIS, SKEL_R_CALF, SKEL_R_FOOT,
     },
-    bridge::{AnimDictStatus, BridgeCapabilities, ExactOutfit, GameBridge},
+    bridge::{AnimDictStatus, BridgeCapabilities, ExactOutfit, GameBridge, TestActorCommand, TestActorStatus},
     calibration::{
         CalibratedBone, CalibratedPropSocket, CalibratedSubSkeleton, PropGeometry, RigCalibration,
         SemanticLandmark, RIG_CALIBRATION_SCHEMA_VERSION,
@@ -217,6 +217,7 @@ pub struct MockBridge {
     vehicles: BTreeMap<u32, VehicleSnapshot>,
     anchors: BTreeMap<u64, AnchorSnapshot>,
     player_handle: EntityHandle,
+    test_actor: Option<(EntityHandle, u64, u64)>,
     game_clock_sec: f64,
     lethal_intercept_actors: BTreeMap<EntityHandle, f32>,
     pacified_pairs: BTreeSet<(EntityHandle, EntityHandle)>,
@@ -322,6 +323,7 @@ impl MockBridge {
             vehicles: BTreeMap::new(),
             anchors: BTreeMap::new(),
             player_handle: EntityHandle::INVALID,
+            test_actor: None,
             game_clock_sec: 10_000.0,
             lethal_intercept_actors: BTreeMap::new(),
             pacified_pairs: BTreeSet::new(),
@@ -2513,6 +2515,52 @@ fn solve_mock_fk_bones_filtered(
 }
 
 impl GameBridge for MockBridge {
+    fn test_actor(&mut self, command: TestActorCommand) -> Result<TestActorStatus, &'static str> {
+        use TestActorCommand::*;
+        if let Some((handle, owner, model)) = self.test_actor {
+            if !self.is_valid_actor(handle) || self.player_handle == handle
+                || self.resolve_actor_native_binding(handle) != Some((owner, model))
+                || self.actors[&handle.raw].snapshot.archetype_hash != model
+            {
+                self.test_actor = None;
+                return Ok(TestActorStatus::Empty);
+            }
+            return match command {
+                Poll => Ok(TestActorStatus::Ready(handle)),
+                Remove => {
+                    self.despawn_actor(handle);
+                    self.native_bindings.remove(&handle.raw);
+                    self.test_actor = None;
+                    Ok(TestActorStatus::Empty)
+                }
+                _ => Err("Remove current actor first"),
+            };
+        }
+        let model = match command {
+            SpawnFemale => joaat("A_F_M_ValTownfolk_01"),
+            SpawnMale => joaat("A_M_M_ValTownfolk_01"),
+            _ => return Ok(TestActorStatus::Empty),
+        } as u64;
+        let mut root = self.actors.get(&self.player_handle.raw).ok_or("No player")?.snapshot.root;
+        root.position[1] -= 1.8;
+        let handle = self.spawn_actor(model, root, SkeletonMetrics::preset_average(), false);
+        let owner = 0x10000 + u64::from(handle.raw);
+        self.set_actor_native_binding(handle, owner, model);
+        let a = self.actors.get_mut(&handle.raw).expect("just spawned");
+        a.snapshot.archetype_hash = model;
+        a.snapshot.flags.insert(ActorStateFlags::BONES_LIVE_WORLD_SPACE | ActorStateFlags::BONES_CANONICAL_ROTATIONS);
+        let mut outfit = ExactOutfit { model, count: 2, ..Default::default() };
+        for (i, entry) in outfit.components[..2].iter_mut().enumerate() {
+            entry.component_hash = 100 + i as u32;
+            entry.category_hash = 1 + i as u32;
+            entry.wearable_state_hash = 17;
+            entry.layer_order = i as u16;
+        }
+        a.exact_outfit = Some((owner, outfit));
+        self.test_actor = Some((handle, owner, model));
+        Ok(TestActorStatus::Ready(handle))
+    }
+
     fn capture_exact_outfit(&self, actor: EntityHandle) -> Option<(u64, ExactOutfit)> {
         self.actors.get(&actor.raw).filter(|a| a.snapshot.handle == actor)?.exact_outfit.clone()
     }
@@ -3641,6 +3689,24 @@ mod tests {
     use super::*;
     use crate::command_queue::CommandChannel;
     use crate::types::SkeletonMetrics;
+
+    #[test]
+    fn temporary_actor_has_a_fit_binding_and_never_deletes_a_reused_slot() {
+        use TestActorCommand::*;
+        let mut bridge = MockBridge::default();
+        let player = bridge.spawn_actor(1, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true);
+        let Ok(TestActorStatus::Ready(actor)) = bridge.test_actor(SpawnFemale) else { panic!() };
+        let (owner, _) = bridge.resolve_actor_native_binding(actor).unwrap();
+        assert_eq!(bridge.fitting_clothing_count(actor, owner), Some(1));
+        assert!(bridge.test_actor(SpawnMale).is_err());
+        bridge.set_actor_native_binding(actor, owner + 1, 2);
+        assert_eq!(bridge.test_actor(Remove), Ok(TestActorStatus::Empty));
+        assert!(bridge.is_valid_actor(actor));
+        let Ok(TestActorStatus::Ready(other)) = bridge.test_actor(SpawnMale) else { panic!() };
+        assert_eq!(bridge.test_actor(Remove), Ok(TestActorStatus::Empty));
+        assert!(!bridge.is_valid_actor(other));
+        assert!(bridge.is_valid_actor(player));
+    }
 
     #[test]
     fn shared_origin_keeps_pair_metres_and_actor_child_lengths_across_statures() {

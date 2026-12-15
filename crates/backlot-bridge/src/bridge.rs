@@ -49,6 +49,22 @@ pub enum ExactComponentKind {
     Retained,
 }
 
+/// One temporary Story Mode townsperson. Spawning never replaces an existing actor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TestActorCommand {
+    SpawnFemale,
+    SpawnMale,
+    Poll,
+    Remove,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TestActorStatus {
+    Empty,
+    Loading,
+    Ready(EntityHandle),
+}
+
 /// One lossless wardrobe record. An unknown wearable state is never restorable.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ExactComponent {
@@ -95,6 +111,10 @@ impl Default for ExactOutfit {
 /// Engine-agnostic contract implemented by `MockBridge` (headless CI/macOS)
 /// and `backlot-native` (Windows RAGE 8/9 script fiber).
 pub trait GameBridge: Send + 'static {
+    fn test_actor(&mut self, _command: TestActorCommand) -> Result<TestActorStatus, &'static str> {
+        Err("Unavailable")
+    }
+
     /// Only return complete snapshots when both writes and exact readback are supported.
     /// The nonzero owner token must change on replacement, including handle reuse.
     fn capture_exact_outfit(&self, _actor: EntityHandle) -> Option<(u64, ExactOutfit)> {
