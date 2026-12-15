@@ -52,27 +52,45 @@ Pass when the player and the NPC look unchanged, the two **Check outfits** resul
 
 A pass moves "off switch and fallback" to **live-verified**. It says nothing about loading a body.
 
-## Session B: one matched publication run
+## Session B: file opens and the gate on one clock
 
-**Do not run yet.** The plan asks for this session only if the private traces cannot decide publication feasibility offline. The thread will say so and fill in the capture command before asking for it.
+Ready to run. One launch, about 15 minutes. It is needed because the offline review on 2026-12-15 could not decide publication feasibility: the three recordings available carry neither Backlot's gate confirmation nor file opens (see [native-body-findings.md](../native-body-findings.md)).
 
-Purpose: decide, on one timeline, whether the game reads one extra original resource through a supported route and returns to baseline without it.
+Purpose: learn whether the game still opens or discovers archive and catalog files after Backlot's gate confirms Story Mode, or whether all of that ends during startup.
 
-Shape, three launches in one sitting with the same save and the same spot:
+Nothing is added to the game. The recording is made by Windows itself, outside the game process, with Windows Performance Recorder. No package is staged and native loading stays off.
 
-1. **Clean.** Story Mode with Backlot, native loading off. Capture from process start to two minutes after gate confirmation.
-2. **One resource.** The same, with one original single-entry checker texture dictionary staged on the host and native loading on. Press **Check mesh assets** once after confirmation.
-3. **Clean again.** The same as launch 1, with the staged package removed.
+1. Make sure `%LOCALAPPDATA%\Backlot\user\native-bodies.toml` does not exist.
+2. Open PowerShell as administrator. Run `wpr -profiles` and confirm the list has a file I/O profile (shown as `FileIO`, "File I/O activity").
+3. Start recording to a file:
 
-What must be captured in every launch, against one monotonic clock: process start, the DirectRage foothold, gate confirmation at probe 30, every file open by the game that names the staged resource, and the result of **Check mesh assets** for the new id, the stock control and the absent control.
+   ```powershell
+   wpr -start FileIO -filemode
+   ```
+
+4. Launch Story Mode the usual way, load the spare save and stand on open ground.
+5. Wait until `backlot-cli live status` shows the gate confirmed. Note the wall-clock time.
+6. Stand idle for two minutes. Then walk for one minute, open **F4** once and close it.
+7. Quit from the game menu.
+8. Stop recording into an existing private folder outside every repository (set `BACKLOT_PRIVATE_EVIDENCE` to its parent):
+
+   ```powershell
+   wpr -stop $env:BACKLOT_PRIVATE_EVIDENCE\session-b\b1.etl
+   ```
+
+9. Keep `%LOCALAPPDATA%\Backlot\logs\backlot.log` from this launch beside it.
+
+The recording lists file paths for every program on the PC, so it never leaves the machine and never enters Git. The review reads it in place and reports times and counts only.
+
+What the review extracts, all relative to the start of `RDR2.exe`: the first frame if visible, the DirectRage foothold and the probe-30 confirmation from `backlot.log` (its lines carry wall-clock milliseconds), and for `RDR2.exe` every new file open and every folder listing, grouped as game archives, catalog and manifest files, and everything else.
 
 What decides it:
 
-- **Route exists** if launch 2 shows a game-side open or lookup of the new resource after gate confirmation, both controls behave (stock known, absent missing), and launch 3 matches launch 1.
-- **No route** if the new resource is never opened or known in launch 2 while both controls behave. Record the last event seen before the path stops.
-- **Inconclusive** if a control misbehaves in any launch. An inconclusive run does not count either way.
+- **No route through the startup catalog** if the last new open or folder listing of an archive or catalog file comes before confirmation and none follows in the three minutes after. Reads from archives that were already open do not count, because that is ordinary streaming.
+- **A window exists** if the game newly opens or lists archive or catalog files after confirmation. Record which group, how many and when. That becomes the thing to test with one original resource in a follow-up launch.
+- **Inconclusive** if the gate did not confirm, the build differs, or the log and the recording do not overlap.
 
-Earlier traces put a candidate writer near 34 seconds and gate confirmation near 66 to 75 seconds, in different runs on different clocks. That ordering is the thing this session would settle, so do not assume it.
+This session cannot show a route by itself. It can close the startup route under the gate rule, or point at the window worth testing.
 
 ## Session C: texture, drawable, one actor, repeatability
 

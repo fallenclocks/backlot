@@ -108,4 +108,4 @@ Not measured: load time, frame-time spike and memory in the game. Those need a r
 
 - The lifecycle stays **offline-only** until a real adapter completes a bind in a game.
 - The RDR2 route stays **wired-but-unverified** until session A in the run sheet shows the off switch and the fallback behave in retail as they do in tests.
-- Registration in RDR2 stays closed until step 1 of the plan (publication feasibility) names a supported route. That verdict is due on 2026-12-29 and is recorded separately.
+- Registration in RDR2 stays closed until step 1 of the plan (publication feasibility) names a supported route. That verdict is due on 2026-12-29 and is tracked in [native-body-findings.md](native-body-findings.md).
