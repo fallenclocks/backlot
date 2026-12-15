@@ -804,12 +804,24 @@ impl<B: GameBridge> RuntimeHost<B> {
             ),
             (
                 if active.is_none() && self.preview.recovery.is_some() { "Retry outfits" } else { "Cancel" },
-                active.map_or_else(|| "Idle".into(), |id| format!("Preview #{id}")),
+                active.map_or_else(|| {
+                    if self.preview.recovery.is_some() {
+                        "Recovery needed"
+                    } else if self.preview.coats_requested {
+                        "Clear coat request"
+                    } else {
+                        "Idle"
+                    }.into()
+                }, |id| format!("Preview #{id}")),
             ),
             ("Swap roles", "Initiator / Target".into()),
             ("Temporary coats", match self.preview.playing.as_ref().and_then(|p| p.coats.as_ref()) {
                 Some(tx) if tx.status() == Status::Active => "Removed",
                 Some(tx) if tx.status() == Status::Pending => "Restoring",
+                Some(tx) if tx.status() == Status::Unchanged => "Kept - restore unavailable",
+                Some(tx) if tx.status() == Status::Restored => "Originals verified",
+                Some(tx) if tx.status() == Status::Failed => "Restore failed",
+                _ if self.preview.recovery.is_some() => "Retry outfits",
                 _ if !self.coats_available() => "Unavailable",
                 _ if self.preview.coats_requested => "Remove for next Play",
                 _ => "Keep",
@@ -844,6 +856,8 @@ impl<B: GameBridge> RuntimeHost<B> {
         self.reconcile_preview();
         match i {
             4 => {
+                // Cancel also revokes a one-use request before any scene exists.
+                self.preview.coats_requested = false;
                 if let Some(id) = self.preview_instance() {
                     if let Some(playing) = self.preview.playing.as_ref() {
                         self.log_body_event(playing.event.outcome("Cancel requested"));
@@ -860,6 +874,10 @@ impl<B: GameBridge> RuntimeHost<B> {
             5 => {
                 self.preview.coats_requested = false;
                 self.preview.cast.swap(0, 1);
+            }
+            6 if self.preview.recovery.is_some() => {
+                self.preview.coats_requested = false;
+                self.push_toast_warning("Preview", "Retry outfit restoration before playing");
             }
             6 if self.coats_available() => {
                 self.preview.coats_requested = !self.preview.coats_requested;

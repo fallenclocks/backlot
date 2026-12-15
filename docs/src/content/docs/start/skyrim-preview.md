@@ -59,7 +59,7 @@ For a verified textured import, choose **Inspect mesh** in **Bodies** to see a D
 
 **Apply** still adjusts the native chest, upper arms and thighs by at most ±6%. The inspector draws separately from the character. **Check outfits** reports the current upper and lower body tags on two consistent reads and records their hashes under `outfit_capture`. A plus means the tag is present. A minus indicates an absent tag. Neither confirms a mesh swap.
 
-The experimental **Apply player mesh** and **Apply NPC mesh** actions require **Remove clothing on Apply** to be off. Backlot checks for a matching startup catalog and visible texture dictionaries. With a matching catalog, a compatible actor can try the mesh without another actor wearing it first. Otherwise, the original path requires a third actor of the same model already wearing the matching pair. **Mesh not registered** or **Startup texture missing** leaves the actor unchanged.
+The experimental **Apply player mesh** and **Apply NPC mesh** actions require **Remove clothing on Apply** to be off. Backlot checks the startup catalog and both texture dictionaries. These checks cannot verify that RDR2 registered the geometry. If they pass, Backlot can attempt the change on a compatible actor without another actor wearing the mesh first. Otherwise, the original path requires a third actor of the same model already wearing the matching pair. **Mesh not registered** or **Startup texture missing** leaves the actor unchanged.
 
 Backlot cannot load new assets into RDR2 on its own yet. **Pending** means the game has time to update. **Applied** means Backlot read both expected body slots and confirmed the rest of the outfit stayed the same. Visual fit still needs a separate check. **Restore player mesh** and **Restore NPC mesh** act independently.
 
@@ -72,7 +72,9 @@ Imported `shared_origin` scenes require **Bodies → Use selected pair** and a c
 3. Choose **Play**. Both actors share an open-ground placement and a synchronized timeline. Check where their hands and feet land.
 4. Let the scene end or choose **Cancel**. Both actors keep their fits either way. In **Bodies**, use **Restore player** and **Restore NPC** to clear them.
 
-Marking a take mature keeps clothing on by default. Only for an explicitly adult take, choose **Allow temporary removal of both coats** last before export (`--adult --temporary-coats`). Changing the take, source, rating or bake setting clears this option. F4 requires a separate opt-in on each play and confirmed exact outfit recovery for both actors. Only coats are eligible for scene-driven changes. An unavailable or ambiguous outfit keeps both actors dressed.
+Marking a take mature keeps clothing on by default. For an explicitly adult take, choose **Allow temporary removal of both coats** last before export (`--adult --temporary-coats`). Changing the take, source, rating or bake setting clears this option.
+
+In F4, choose **Temporary coats** for one play. **Cancel** clears the request even before playback starts. Changing the cast, scene or role order also clears it. Only coats are currently eligible for scene-driven changes. If Backlot cannot confirm exact outfit recovery for both actors, both stay dressed. **Retry outfits** means recovery is unresolved and another scene cannot start yet.
 
 For more reliable hand contact, choose adults of similar heights because passing the collision audit cannot guarantee that hands will reach when heights differ greatly.
 

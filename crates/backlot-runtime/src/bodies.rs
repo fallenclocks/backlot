@@ -1955,6 +1955,7 @@ mod tests {
             (false, true, &["coats", "play"][..], false),
             (true, false, &["coats", "play"], false),
             (true, true, &["play"], false),
+            (true, true, &["coats", "cancel", "play"], false),
             (true, true, &["coats", "swap", "play"], false),
             (true, true, &["coats", "scene", "play"], false),
             (true, true, &["coats", "play"], true),
@@ -1972,6 +1973,20 @@ mod tests {
             assert!(h.preview_instance().is_some());
             assert_eq!(h.bridge.capture_exact_outfit(a), Some(mock_outfit(1)));
             assert_eq!(h.bridge.capture_exact_outfit(b), Some(second));
+        }
+    }
+
+    #[test]
+    fn temporary_coats_fresh_request_after_idle_cancel_is_honored() {
+        let (mut h, a, b) = configured_preview(true, true, true);
+        h.bridge.set_exact_outfit(a, Some(mock_outfit(1)), 0);
+        h.bridge.set_exact_outfit(b, Some(mock_outfit(2)), 0);
+        for action in ["coats", "cancel", "coats", "play"] {
+            preview_action(&mut h, action);
+        }
+        assert!(h.preview_instance().is_some());
+        for actor in [a, b] {
+            assert_eq!(h.bridge.capture_exact_outfit(actor).unwrap().1.count, 1);
         }
     }
 
