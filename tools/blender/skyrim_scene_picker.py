@@ -14,7 +14,7 @@ from tkinter import filedialog, messagebox, ttk
 from uuid import uuid4
 
 from import_hkx import hkx_hash, require
-from skyrim_scene import ROLES, import_scene, list_scenes
+from skyrim_scene import ROLES, import_scene, list_scenes, validate_clothing
 
 BASE = "Skeleton Rig/HDT/meshes/actors/character/character assets"
 MEMBERS = (BASE + "/skeleton.hkx", BASE + " female/skeleton_female.hkx")
@@ -89,7 +89,8 @@ def scan(path):
     return rows, fingerprint
 
 
-def export(paths, row, fingerprint, adult, bake):
+def export(paths, row, fingerprint, adult, bake, temporary_coats=False):
+    validate_clothing(adult, temporary_coats)
     archive = local(paths["ZIP"], ".zip")
     reader = local(paths["Reader"])
     local(reader / "anim_skyrim.py", ".py")
@@ -110,7 +111,7 @@ def export(paths, row, fingerprint, adult, bake):
                 dst.write(block)
         require(digest(snapshot) == fingerprint, "Archive changed. Select it again.")
         result = import_scene(snapshot, row["member"], row["speed"], male, female, reader,
-                              out, adult=adult, bake_affine=bake)
+                              out, adult=adult, bake_affine=bake, temporary_coats=temporary_coats)
     scene = result["scene"]
     require(re.fullmatch(r"pair_[0-9a-f]{16}", scene), "Unexpected scene ID.")
     names = ["manifest.toml", *(f"clips/{scene}_{role}.bclip" for role in ROLES)]
@@ -151,6 +152,7 @@ class Picker:
         self.selection = self.bundle = None
         self.busy = False
         self.adult = tk.BooleanVar(root)
+        self.temporary_coats = tk.BooleanVar(root)
         self.bake = tk.BooleanVar(root)
         self.query = tk.StringVar(root)
         self.status = tk.StringVar(root, "Choose an animation ZIP to list supported pairs.")
@@ -190,21 +192,33 @@ class Picker:
         self.tree.pack(fill="both", expand=True)
         self.tree.bind("<<TreeviewSelect>>", self.select)
         for i, (flag, label) in enumerate([
-            (self.adult, "Classify this take as mature (--adult). Clothing stays on."),
+            (self.adult, "Classify this take as mature (--adult). Clothing stays on by default."),
             (self.bake, "Bake affine centers (--bake-affine, for Billyy scale tracks)")
         ]):
-            check = ttk.Checkbutton(frame, text=label, variable=flag, command=self.invalidate)
+            check = ttk.Checkbutton(frame, text=label, variable=flag)
             check.grid(row=9+i, columnspan=2, sticky="w")
             self.controls.append(check)
+        self.coats_check = ttk.Checkbutton(
+            frame, variable=self.temporary_coats, command=self.invalidate,
+            text="Allow temporary removal of both coats. Opt in each play in F4. Both outfits must be exactly restorable.")
+        self.coats_check.grid(row=11, columnspan=2, sticky="w")
+        self.controls.append(self.coats_check)
+        self.adult.trace_add("write", self.reset_coats)
+        self.bake.trace_add("write", self.reset_coats)
         self.build = ttk.Button(frame, text="Export offline", command=self.build_pack)
         self.copy = ttk.Button(frame, text="Copy exported pack to Backlot/packs…", command=self.copy_pack)
-        self.build.grid(row=11, column=0, sticky="ew", pady=8)
-        self.copy.grid(row=11, column=1, sticky="w", padx=10)
-        ttk.Label(frame, textvariable=self.status, wraplength=760).grid(row=12, columnspan=2, sticky="w")
+        self.build.grid(row=12, column=0, sticky="ew", pady=8)
+        self.copy.grid(row=12, column=1, sticky="w", padx=10)
+        ttk.Label(frame, textvariable=self.status, wraplength=760).grid(row=13, columnspan=2, sticky="w")
         self.invalidate()
         root.protocol("WM_DELETE_WINDOW", lambda: None if self.busy else root.destroy())
 
+    def reset_coats(self, *_):
+        self.temporary_coats.set(False)
+        self.invalidate()
+
     def invalidate(self):
+        self.coats_check.configure(state="normal" if self.adult.get() and not self.busy else "disabled")
         self.bundle = None
         ready = self.selection is not None and {"Reader", "Output"} <= self.paths.keys() and (
             "XP32" in self.paths or {"Male", "Female"} <= self.paths.keys())
@@ -217,7 +231,6 @@ class Picker:
         if index != self.selection:
             self.selection = index
             self.adult.set(False)
-            self.invalidate()
             if index is not None:
                 self.status.set(self.rows[index]["member"])
 
@@ -246,7 +259,7 @@ class Picker:
             self.labels[old].configure(text="—")
         self.paths[key] = path = Path(value)
         self.labels[key].configure(text=str(path)[-85:])
-        self.invalidate()
+        self.reset_coats()
         if key == "ZIP":
             self.rows = []
             self.query.set("")
@@ -260,7 +273,8 @@ class Picker:
         reader = self.paths["Reader"]
         if messagebox.askokcancel("Run trusted reader?", f"Export runs Python from\n{reader}\n"
                                   "with your permissions. Continue only if you trust this code."):
-            args = self.paths.copy(), self.rows[self.selection], self.fingerprint, self.adult.get(), self.bake.get()
+            args = (self.paths.copy(), self.rows[self.selection], self.fingerprint,
+                    self.adult.get(), self.bake.get(), self.temporary_coats.get())
             self.run("Exporting both roles…", lambda: export(*args), self.built)
 
     def built(self, bundle):

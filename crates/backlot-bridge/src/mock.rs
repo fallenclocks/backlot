@@ -1301,9 +1301,19 @@ impl MockBridge {
                 }
                 if (*clip_hash, *bone_mask) == (crate::BODY_PROPORTION_CLIP_HASH, crate::BODY_PROPORTION_MASK) {
                     if let Some(a) = self.actors.get_mut(&actor.raw) {
+                        let active = *weight > 0.0 && weight.is_finite() && !overrides.is_empty();
+                        a.snapshot
+                            .flags
+                            .set(ActorStateFlags::BODY_FIT_ACTIVE, active);
+                        // Mock FK runs synchronously. A partial scale request cannot confirm.
                         a.snapshot.flags.set(
-                            ActorStateFlags::BODY_FIT_ACTIVE,
-                            *weight > 0.0 && weight.is_finite() && !overrides.is_empty(),
+                            ActorStateFlags::BODY_FIT_CONFIRMED,
+                            !*additive
+                                && *weight == 1.0
+                                && overrides.len() == 5
+                                && overrides
+                                    .iter()
+                                    .all(|o| o.weight == 1.0 && o.local_scale.is_some()),
                         );
                     }
                 }
@@ -2730,7 +2740,9 @@ impl GameBridge for MockBridge {
         if let Some(a) = self.actors.get_mut(&actor.raw).filter(|a| a.snapshot.handle == actor) {
             a.pose_override_layers.clear();
             a.pose_override_layer_clips.clear();
-            a.snapshot.flags.remove(ActorStateFlags::BODY_FIT_ACTIVE);
+            a.snapshot
+                .flags
+                .remove(ActorStateFlags::BODY_FIT_ACTIVE | ActorStateFlags::BODY_FIT_CONFIRMED);
         }
     }
 

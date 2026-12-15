@@ -1,5 +1,6 @@
 """Synthetic ZIP and decoder fixtures only."""
 
+import hashlib
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -57,7 +58,7 @@ class SceneTests(unittest.TestCase):
 
     def test_manifest_and_order(self):
         self.files[PREFIX.replace("BillyysHuman", "Other") + "0.hkx"] = b"wrong"
-        self.source["tags"] = ["adult", "source_tag"]
+        self.source["tags"] = ["adult", "temporary_coats", "source_tag"]
         self.source["name"] = "../source_tag"
         result = self.build()
         self.assertEqual([(b"\0", "F"), (b"\1", "M")], [a[:2] for a in self.calls])
@@ -88,7 +89,7 @@ class SceneTests(unittest.TestCase):
             self.assertEqual(clip["bclip_path"], f"clips/{result['scene']}_{scene.ROLES[i]}.bclip")
             self.assertEqual((pack / clip["bclip_path"]).read_bytes(), bytes([i]))
         self.assertEqual([p.name for p in pack.iterdir() if p.is_file()], ["manifest.toml"])
-        self.assertTrue(Path(result["report"]).is_file())
+        self.assertIs(json.loads(Path(result["report"]).read_text())["temporary_coats"], False)
         with self.assertRaisesRegex(ValueError, "already exists"):
             self.build()
 
@@ -101,6 +102,30 @@ class SceneTests(unittest.TestCase):
         self.assertEqual(parsed["scenes"][0]["tags"], ["shared_origin", "adult"])
         self.assertTrue(all(call[2]["bake_affine"] for call in self.calls))
         self.assertNotIn("garment", manifest)
+
+    def test_coats_are_explicit_and_preserve_existing_ids(self):
+        for adult in (False, True):
+            self.calls.clear()
+            self.out = self.root / str(adult)
+            result = self.build(adult=adult, temporary_coats=False)
+            legacy = json.dumps(["Take_1", adult, "1", "2"]).encode()
+            self.assertEqual(result["scene"], "pair_" + hashlib.sha256(legacy).hexdigest()[:16])
+        self.calls.clear()
+        self.out = self.root / "coats"
+        opted = self.build(adult=True, temporary_coats=True)
+        self.assertNotEqual(opted["scene"], result["scene"])
+        self.assertIs(json.loads(Path(opted["report"]).read_text())["temporary_coats"], True)
+        manifest = tomllib.loads((self.out / "pack/manifest.toml").read_text())
+        self.assertEqual(manifest["pack"]["content_rating"], "mature")
+        self.assertEqual(manifest["scenes"][0]["content_rating"], "mature")
+        self.assertEqual(manifest["scenes"][0]["tags"], ["shared_origin", "adult", "temporary_coats"])
+
+    def test_invalid_coat_request_fails_before_decode(self):
+        for adult, coats in [(False, True), (1, True), (True, 1), (True, "false"), (True, None)]:
+            with self.subTest(adult=adult, coats=coats), self.assertRaises(ValueError):
+                self.build(adult=adult, temporary_coats=coats)
+        self.assertFalse(self.calls)
+        self.assertFalse(self.out.exists())
 
     def test_unsafe_or_duplicate_member(self):
         for name in ("../file", "a//b", "C:/file", MEMBER.upper()):

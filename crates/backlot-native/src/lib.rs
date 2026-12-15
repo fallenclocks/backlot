@@ -3517,6 +3517,7 @@ impl CachedLiveSkeleton {
 
 #[derive(Debug, Clone)]
 struct ActiveSkeletonLayerEntry {
+    fit: Option<Arc<cr_skeleton::FitReceipt>>,
     bone_mask: InternedId,
     weight: f32,
     owns_full_body_root: bool,
@@ -6171,7 +6172,7 @@ impl Win32Rage9Ops {
     fn publish_active_skeleton_actors(&mut self, tick: u64) {
         self.skeleton_tick = tick;
         let actors_map = &self.active_skeleton_actors;
-        let published = self.skeleton_queue.publish_tick(tick, |dst| {
+        let fill = |dst: &mut Vec<CrActorSkeletonOverride>| {
             let mut next_pre_ik_slot = 0usize;
             for state in actors_map.values() {
                 if !state.has_any_active_work() {
@@ -6281,6 +6282,9 @@ impl Win32Rage9Ops {
                     pelvis_parent_idx: state.pelvis_parent_idx,
                 });
             }
+        };
+        let published = self.skeleton_queue.publish_tick_with_fits(tick, fill, |actor| {
+            actors_map.get(&actor)?.layers.get(&BODY_LAYER)?.fit.clone()
         });
         self.skeleton_state_dirty = !published;
         if published {
@@ -8280,10 +8284,21 @@ impl Rage9NativeOps for Win32Rage9Ops {
             } else {
                 None
             };
-            if !self.skeleton_state_dirty && self.active_skeleton_actors.get(&handle)
-                .is_some_and(|s| s.layers.contains_key(&BODY_LAYER))
-            {
-                flags.insert(ActorStateFlags::BODY_FIT_ACTIVE);
+            if !self.skeleton_state_dirty {
+                if let Some(receipt) = self
+                    .active_skeleton_actors
+                    .get(&handle)
+                    .and_then(|s| s.layers.get(&BODY_LAYER))
+                    .and_then(|layer| layer.fit.as_deref())
+                {
+                    flags.insert(ActorStateFlags::BODY_FIT_ACTIVE);
+                    if receipt.confirmed(
+                        cached_skel.as_ref().map(CachedLiveSkeleton::identity),
+                        &self.skeleton_queue,
+                    ) {
+                        flags.insert(ActorStateFlags::BODY_FIT_CONFIRMED);
+                    }
+                }
             }
             let height_above_ground = self
                 .call_native_readonly(rdr2_natives::GET_ENTITY_HEIGHT_ABOVE_GROUND, &[ped_arg])
@@ -10484,9 +10499,19 @@ impl Rage9NativeOps for Win32Rage9Ops {
             state.pelvis_bone_idx = pelvis_bone_idx;
             state.pelvis_parent_idx = pelvis_parent_idx;
         }
+        if body_fit {
+            // Revoke this generation even in pinned frames, without disturbing other actors.
+            if let Some(previous) = state.layers.get(&BODY_LAYER).and_then(|layer| layer.fit.as_ref()) {
+                previous.retire();
+            }
+        }
         state.layers.insert(
             layer_key,
             ActiveSkeletonLayerEntry {
+                fit: cached_skel
+                    .as_ref()
+                    .filter(|_| body_fit)
+                    .map(|skel| Arc::new(cr_skeleton::FitReceipt::new(skel.identity(), layer_id))),
                 bone_mask,
                 weight: clamped_w,
                 owns_full_body_root,
@@ -21064,22 +21089,112 @@ mod tests {
     }
 
     #[test]
+    fn body_fit_receipt_requires_current_binding_generation_and_all_five_scales() {
+        let mut ops = Win32Rage9Ops::new_stub_fallback();
+        let actor = EntityHandle::new(77, 1);
+        let mut cached = cached_test_skeleton(&ops, 77, 1);
+        let mut locals = vec![RageTransformV::IDENTITY; cached.total_bones as usize];
+        cached.transforms_ptr = locals.as_ptr() as usize;
+        let id = cached.identity();
+        ops.live_skeleton_cache.insert(77, cached);
+        let queue = Arc::clone(&ops.skeleton_queue);
+        let apply = |ops: &mut Win32Rage9Ops, scale: f32| {
+            let mut fit = test_body_fit();
+            for bone in &mut fit {
+                bone.local_scale = Some([scale; 3]);
+            }
+            let _ = ops.apply_bone_pose_overrides(
+                actor,
+                BODY_LAYER.0,
+                BODY_LAYER.1,
+                false,
+                1.0,
+                &fit,
+            );
+            ops.active_skeleton_actors[&actor].layers[&BODY_LAYER]
+                .fit
+                .clone()
+                .unwrap()
+        };
+        let run = |buf: &mut [RageTransformV]| {
+            queue.try_apply_stage2_for_transform_v_skeleton(id.skeleton, id.count, true, buf)
+        };
+        // A sibling scene can write the same number of bones without satisfying the fit.
+        let _ = ops.apply_bone_pose_overrides(actor, 3, 4, false, 1.0, &test_body_fit());
+        let first = apply(&mut ops, 1.03);
+        assert!(!first.confirmed(Some(id), &queue));
+        let stale = queue.acquire_snapshot();
+        assert!(run(&mut locals).matched);
+        assert!(first.confirmed(Some(id), &queue));
+        assert!(!first.confirmed(None, &queue));
+        let mut rebound = id;
+        rebound.signature ^= 1;
+        assert!(!first.confirmed(Some(rebound), &queue));
+
+        let next = apply(&mut ops, 1.05);
+        assert!(!first.confirmed(Some(id), &queue));
+        assert!(!next.confirmed(Some(id), &queue));
+        assert!(run(&mut locals).matched);
+        assert!(next.confirmed(Some(id), &queue));
+        let applied = locals.clone();
+        assert_eq!(applied.iter().filter(|tf| tf.scale[..3] == [1.05; 3]).count(), 5);
+        let old = stale.apply_stage2_pre_skin_for_transform_v_skeleton(
+            id.skeleton, id.count, true, &mut locals,
+        );
+        assert!(!old.matched);
+        assert_eq!(locals, applied);
+        assert!(next.confirmed(Some(id), &queue));
+        drop(stale);
+        assert!(
+            !queue
+                .try_apply_stage2_for_transform_v_skeleton(
+                    id.skeleton,
+                    id.count - 1,
+                    true,
+                    &mut locals,
+                )
+                .matched
+        );
+        assert!(!next.confirmed(Some(id), &queue));
+        let mut other = vec![RageTransformV::IDENTITY; locals.len()];
+        assert!(!run(&mut other).matched);
+        assert!(other.iter().all(|tf| *tf == RageTransformV::IDENTITY));
+        assert!(!next.confirmed(Some(id), &queue));
+        locals.fill(RageTransformV::IDENTITY);
+        // A later scene layer overwrites just one of the five intended scales.
+        let mut conflict = test_body_fit();
+        conflict[0].local_scale = Some([0.97; 3]);
+        let _ = ops.apply_bone_pose_overrides(actor, 5, 6, true, 1.0, &conflict[..1]);
+        assert!(run(&mut locals).matched);
+        assert!(!next.confirmed(Some(id), &queue));
+        let _ = ops.apply_bone_pose_overrides(actor, 5, 6, true, 0.0, &[]);
+        assert!(run(&mut locals).matched);
+        assert!(next.confirmed(Some(id), &queue));
+        let _ = ops.apply_bone_pose_overrides(actor, BODY_LAYER.0, BODY_LAYER.1, false, 0.0, &[]);
+        assert!(!next.confirmed(Some(id), &queue));
+        assert!(ops.active_skeleton_actors[&actor]
+            .layers
+            .contains_key(&(3, 4)));
+    }
+
+    #[test]
     fn body_fit_stage2_rejects_pinned_stale_writes_and_retries_after_release() {
         let mut ops = Win32Rage9Ops::new_stub_fallback();
         let actor = EntityHandle::new(77, 1);
-        let cached = cached_test_skeleton(&ops, 77, 1);
+        let mut cached = cached_test_skeleton(&ops, 77, 1);
+        let native = RageTransformV {
+            translation: [0.3, -0.5, 1.2, 0.0],
+            rotation: [0.0, 0.6, 0.0, 0.8],
+            ..RageTransformV::IDENTITY
+        };
+        let mut locals = vec![native; cached.total_bones as usize];
+        cached.transforms_ptr = locals.as_ptr() as usize;
         let id = cached.identity();
         ops.live_skeleton_cache.insert(77, cached);
         let _ = ops.apply_bone_pose_overrides(
             actor, BODY_LAYER.0, BODY_LAYER.1, false, 1.0, &test_body_fit(),
         );
         let queue = Arc::clone(&ops.skeleton_queue);
-        let native = RageTransformV {
-            translation: [0.3, -0.5, 1.2, 0.0],
-            rotation: [0.0, 0.6, 0.0, 0.8],
-            ..RageTransformV::IDENTITY
-        };
-        let mut locals = vec![native; id.count as usize];
         let applied = queue.try_apply_stage2_for_transform_v_skeleton(
             id.skeleton, id.count, true, &mut locals,
         );

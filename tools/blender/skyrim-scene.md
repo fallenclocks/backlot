@@ -25,6 +25,12 @@ Choose the rating yourself. By default both pack and scene declare `sfw`.
 Pass `--adult` for mature content to set both ratings to `mature` and add the
 scene tag `adult`. Source tags never set ratings or request outfit changes.
 
+Only `--adult --temporary-coats` also adds the scene tag `temporary_coats`
+and generates a separate scene ID. The private report records that choice.
+This allows a separate F4 opt-in on each play for both actors' coats only.
+Clothing stays on unless exact outfit recovery is confirmed for both actors.
+The unverified retail path keeps clothing on.
+
 The output directory must be new. Keep `report.json` private. Only `pack/`
 contains the manifest and two clips. Run `backlot-cli lint` and
 `backlot-cli audit` on its manifest before testing. For a local Story Mode

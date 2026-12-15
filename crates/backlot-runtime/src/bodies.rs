@@ -9,7 +9,7 @@ mod package;
 use catalog::Preset;
 pub(crate) use favorite::Save;
 
-const ACTIONS: [&str; 9] = [
+const ACTIONS: [&str; 10] = [
     "backlot.sys.bodies.next",
     "backlot.sys.bodies.player.apply",
     "backlot.sys.bodies.player.restore",
@@ -19,6 +19,7 @@ const ACTIONS: [&str; 9] = [
     "backlot.sys.bodies.pair",
     "backlot.sys.bodies.save",
     "backlot.sys.bodies.recall",
+    "backlot.sys.bodies.outfits.check",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +43,7 @@ impl std::fmt::Debug for Binding {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FitState {
     Sent(TickId),
+    Queued,
     Active,
     Waiting,
     RecoverySent(TickId),
@@ -472,7 +474,11 @@ impl<B: GameBridge> RuntimeHost<B> {
                 continue;
             }
             fit.state = if a.flags.contains(ActorStateFlags::BODY_FIT_ACTIVE) {
-                FitState::Active
+                if a.flags.contains(ActorStateFlags::BODY_FIT_CONFIRMED) {
+                    FitState::Active
+                } else {
+                    FitState::Queued
+                }
             } else if target.binding.is_none()
                 || matches!(
                     fit.state,
@@ -524,7 +530,8 @@ impl<B: GameBridge> RuntimeHost<B> {
                         FitState::Sent(_) => "Requested",
                         FitState::Waiting => "Waiting",
                         FitState::RecoverySent(_) => "Recovering",
-                        FitState::Active => "Applied",
+                        FitState::Queued => "Queued",
+                        FitState::Active => "Scales written",
                         FitState::RecoveryFailed => "Failed - retry",
                         FitState::RestorePending => "Restore pending",
                         FitState::RestoreFailed => "Failed - restore",
@@ -561,6 +568,7 @@ impl<B: GameBridge> RuntimeHost<B> {
             ("Use selected pair", "Preview / Swap".into()),
             ("Save player fit", self.bodies.favorite.status().into()),
             ("Recall player fit", self.bodies.favorite.label()),
+            ("Check outfits", "Read only".into()),
         ];
         for (i, (label, value)) in rows.into_iter().enumerate() {
             let id_hash = hash_canonical_str(ACTIONS[i]);
@@ -572,22 +580,31 @@ impl<B: GameBridge> RuntimeHost<B> {
                     tab_id_hash,
                     label: label.into(),
                     value: MenuValue::Action,
-                    priority: 100 - i as i32,
+                    priority: 100 - 3 * i as i32,
                 })
                 .is_ok()
             {
                 self.menu_host.set_item_value_label(id_hash, value);
             }
         }
+        let selected = &self.bodies.presets[self.bodies.choice];
+        let [chest, arms, thighs] = selected.scales.map(|s| (s.clamp(0.94, 1.06) - 1.) * 100.);
         let _ = self.menu_host.register_item(MenuItem {
             id_hash: hash_canonical_str("backlot.sys.bodies.mode"),
             owner_id,
             tab_id_hash,
             label: "Proportions only".into(),
             value: MenuValue::ReadOnly("No mesh swap".into()),
-            priority: 90,
+            priority: 99,
         });
-        let selected = &self.bodies.presets[self.bodies.choice];
+        let _ = self.menu_host.register_item(MenuItem {
+            id_hash: hash_canonical_str("backlot.sys.bodies.scales"),
+            owner_id,
+            tab_id_hash,
+            label: "Chest / arms / thighs".into(),
+            value: MenuValue::ReadOnly(format!("{chest:+.1}% / {arms:+.1}% / {thighs:+.1}%")),
+            priority: 98,
+        });
         let detail = if let Some(pkg) = &selected.package {
             Some((format!("Set #{}", &pkg.identity[..12]), pkg.summary.clone()))
         } else {
@@ -603,9 +620,45 @@ impl<B: GameBridge> RuntimeHost<B> {
                 tab_id_hash,
                 label,
                 value: MenuValue::ReadOnly(value),
-                priority: 89,
+                priority: 75,
             });
         }
+    }
+
+    fn check_outfits(&mut self, gate: &backlot_bridge::SafetyGate) -> Option<String> {
+        if self.safe_mode_active || !gate.is_confirmed() {
+            return None;
+        }
+        let player = self.main_snapshot.player_handle;
+        let player = self
+            .main_snapshot
+            .actors
+            .iter()
+            .find(|a| a.handle == player)
+            .map(|a| a.handle);
+        let npc = self.bodies.npc.and_then(|target| {
+            self.retained_actor(1, target)
+                .filter(|a| self.fit_target(a) == target)
+                .map(|a| a.handle)
+        });
+        let mut probe = |actor: Option<EntityHandle>| {
+            actor
+                .and_then(|handle| {
+                    let safe = gate.is_confirmed();
+                    if !safe {
+                        return None;
+                    }
+                    self.bridge.probe_outfit_capture(handle, safe)
+                })
+                .map_or_else(|| "unavailable".to_owned(), |count| count.to_string())
+        };
+        let player = probe(player);
+        let npc = if self.bodies.npc.is_some() {
+            probe(npc)
+        } else {
+            "not selected".into()
+        };
+        Some(format!("Player {player}, NPC {npc}. No changes."))
     }
 
     pub(super) fn handle_bodies_action(&mut self, item: u64) -> bool {
@@ -615,6 +668,18 @@ impl<B: GameBridge> RuntimeHost<B> {
         else {
             return false;
         };
+        // Bypass reconciliation: even a pending fit restore must not run on a read-only check.
+        if i == 9 {
+            if let Some(message) =
+                self.check_outfits(backlot_native::safety_gate::global_safety_gate())
+            {
+                self.log_msg("INFO", "outfit_capture", &message);
+                self.push_toast_info("Outfit components", message);
+            } else {
+                self.push_toast_warning("Outfits", "Unavailable. No changes.");
+            }
+            return true;
+        }
         self.reconcile_bodies();
         let result = match i {
             0 => {
@@ -825,6 +890,8 @@ mod tests {
         let list = host.build_overlay_draw_list(1, None, 1920, 1080);
         for label in [
             "Next fit: [RUN | Lean]",
+            "Proportions only: No mesh swap",
+            "Chest / arms / thighs: -3.0% / -4.0% / -3.0%",
             "Apply to player: [RUN | Requested: Broad]",
             "Restore player: [RUN | Clear fit]",
             &format!("Next NPC: [RUN | #{} / 1.0 m]", npc.raw),
@@ -832,7 +899,6 @@ mod tests {
             "Restore NPC: [RUN | Clear fit]",
             "Use selected pair: [RUN | Preview / Swap]",
             "Save player fit: [RUN | All saves]",
-            "Recall player fit: [RUN | None]",
         ] {
             assert!(
                 list.commands.iter().any(|command| matches!(command,
@@ -841,6 +907,16 @@ mod tests {
                 "missing {label}"
             );
         }
+        host.ui_ctrl.drawer.scroll_offset = 2;
+        let list = host.build_overlay_draw_list(1, None, 1920, 1080);
+        assert!(list.commands.iter().any(|command| matches!(command,
+            backlot_native::OverlayCommand::Text { text, .. }
+                if text.contains("Recall player fit: [RUN | None]")
+        )));
+        assert!(list.commands.iter().any(|command| matches!(command,
+            backlot_native::OverlayCommand::Text { text, .. }
+                if text.contains("Check outfits: [RUN | Read only]")
+        )));
     }
 
     #[test]
@@ -915,6 +991,45 @@ mod tests {
         host.bridge.2 = OpOutcome::Applied;
         host.restore_fit(0).unwrap();
         assert!(host.bodies.fits[0].is_none());
+    }
+
+    #[test]
+    fn outfit_check_does_nothing_before_single_player_confirmation() {
+        let (mut host, _, _) = fixture();
+        host.next_fit_npc().unwrap();
+        host.apply_fit(0).unwrap();
+        let fits = host.bodies.fits;
+        let gate = backlot_bridge::SafetyGate::new(1);
+        assert!(!gate.is_confirmed());
+        assert_eq!(host.check_outfits(&gate), None);
+        assert_eq!(host.bodies.fits, fits);
+    }
+
+    #[test]
+    fn queued_fit_waits_for_worker_without_resending_and_clears_on_restore() {
+        let (mut host, player, _) = fixture();
+        host.apply_fit(0).unwrap();
+        let queued = ActorStateFlags::IS_PLAYER
+            | ActorStateFlags::BONES_LIVE_WORLD_SPACE
+            | ActorStateFlags::BODY_FIT_ACTIVE;
+        assert!(host.bridge.set_actor_flags(player, queued));
+        for tick in 2..=4 {
+            assert!(host.guarded_tick(tick));
+            assert_eq!(host.bodies.fits[0].unwrap().state, FitState::Queued);
+        }
+        assert!(host
+            .bridge
+            .set_actor_flags(player, queued | ActorStateFlags::BODY_FIT_CONFIRMED));
+        assert!(host.guarded_tick(5));
+        assert_eq!(host.bodies.fits[0].unwrap().state, FitState::Active);
+        host.restore_fit(0).unwrap();
+        assert!(host.guarded_tick(6));
+        assert!(host.bodies.fits[0].is_none());
+        assert!(!host
+            .fit_actor(0)
+            .unwrap()
+            .flags
+            .intersects(ActorStateFlags::BODY_FIT_ACTIVE | ActorStateFlags::BODY_FIT_CONFIRMED));
     }
 
     #[test]

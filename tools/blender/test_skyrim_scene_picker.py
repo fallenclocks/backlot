@@ -1,5 +1,6 @@
 """Synthetic, offline scene picker checks. No external reader or retail paths."""
 
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -32,6 +33,15 @@ class PickerTests(unittest.TestCase):
             bundle = picker.export(paths, rows[0], fingerprint, True, True)
             self.assertEqual([call[1] for call in case.calls], ["F", "M"])
             self.assertTrue(all(call[2]["bake_affine"] for call in case.calls))
+            self.assertIs(json.loads((bundle[0] / "report.json").read_text())["temporary_coats"], False)
+            for adult, coats in [(False, True), (True, 1)]:
+                with self.assertRaises(ValueError):
+                    picker.export(paths, rows[0], fingerprint, adult, True, temporary_coats=coats)
+            case.calls.clear()
+            enabled = picker.export(paths, rows[0], fingerprint, True, True, temporary_coats=True)
+            self.assertNotEqual(bundle[1], enabled[1])
+            self.assertIn('"temporary_coats"', (enabled[0] / "pack/manifest.toml").read_text())
+            self.assertIs(json.loads((enabled[0] / "report.json").read_text())["temporary_coats"], True)
             case.archive.write_bytes(b"changed")
             with self.assertRaisesRegex(ValueError, "Archive changed"):
                 picker.export(paths, rows[0], fingerprint, False, False)
@@ -76,7 +86,23 @@ class PickerTests(unittest.TestCase):
         ui.tree.selection_set("0")
         root.update()
         self.assertEqual(ui.selection, 0)
+        self.assertFalse(ui.temporary_coats.get())
+        self.assertTrue(ui.coats_check.instate(["disabled"]))
         ui.adult.set(True)
+        ui.coats_check.invoke()
+        self.assertTrue(ui.temporary_coats.get())
+        ui.bake.set(True)
+        self.assertFalse(ui.temporary_coats.get())
+        ui.coats_check.invoke()
+        with patch.object(picker.filedialog, "askdirectory", return_value=str(self.root)):
+            ui.choose("Reader", None)
+        self.assertFalse(ui.temporary_coats.get())
+        ui.coats_check.invoke()
+        ui.adult.set(False)
+        self.assertFalse(ui.temporary_coats.get())
+        self.assertTrue(ui.coats_check.instate(["disabled"]))
+        ui.adult.set(True)
+        ui.coats_check.invoke()
         with patch.object(picker.messagebox, "showwarning") as warn:
             ui.built((self.root, "pair", {}, ["target needs scale 0.9"]))
             warn.assert_called_once()
@@ -85,6 +111,7 @@ class PickerTests(unittest.TestCase):
         root.update()
         self.assertFalse(ui.adult.get())
         self.assertIsNone(ui.bundle)
+        self.assertFalse(ui.temporary_coats.get())
         ui.adult.set(True)
         ui.query.set("OnE")
         self.assertEqual(ui.tree.get_children(), ("0",))

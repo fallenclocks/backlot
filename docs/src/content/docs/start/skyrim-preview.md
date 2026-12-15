@@ -38,7 +38,7 @@ TNG 4.2.7 lacks matching hands. Separate attachments can require unsupported joi
 ## Fit the player and NPC
 
 1. Start Story Mode and find a flat, clear area with an idle adult NPC within 8 m. Open **F4 → Bodies**.
-2. Cycle **Next fit** to **Broad**, **Lean**, **Athletic** or a saved set. Choose **Apply to player**. **Sent** means the request went out. Look for **Active**.
+2. Cycle **Next fit** to **Broad**, **Lean**, **Athletic** or a saved set. Choose **Apply to player**. The signed percentages show the selected fit. **Requested** means the command went out. **Queued** means the native layer is published. **Scales written** means the animation worker checked all five bone scales on the current skeleton. This does not confirm a visible change or a mesh swap.
 3. Cycle **Next NPC** and check the displayed number and distance. Choose **Next fit** again for a different build, then **Apply to NPC**.
 
 At startup Backlot reads `body.bmesh` for three session-only adjustments to the native chest, upper arms and thighs, each limited to ±6%. The original meshes and textures stay in place.
@@ -52,7 +52,9 @@ Imported `shared_origin` scenes require **Bodies → Use selected pair** and a c
 3. Choose **Play**. Both actors share an open-ground placement and a synchronized timeline. Check where their hands and feet land.
 4. Let the scene end or choose **Cancel**. Both actors keep their fits either way. In **Bodies**, use **Restore player** and **Restore NPC** to clear them.
 
-Both actors keep their clothes on in every F4 preview, even when a scene is marked mature and tagged `adult`. For more reliable hand contact, choose adults of similar heights because passing the collision audit cannot guarantee that hands will reach when heights differ greatly.
+Marking a take mature keeps clothing on by default. Only for an explicitly adult take, choose **Allow temporary removal of both coats** last before export (`--adult --temporary-coats`). Changing the take, source, rating or bake setting clears this option. F4 requires a separate opt-in on each play and confirmed exact outfit recovery for both actors. The unverified retail path keeps clothing on. Only coats are eligible.
+
+For more reliable hand contact, choose adults of similar heights because passing the collision audit cannot guarantee that hands will reach when heights differ greatly.
 
 ## If something goes wrong
 
