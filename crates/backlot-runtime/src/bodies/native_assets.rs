@@ -1,5 +1,6 @@
-//! Cold host-side resource transport. Report and envelope checks do not prove
-//! a native binding, a decoded payload, or registration with the game.
+//! Cold host-side checks cover dictionary identities and source texture bytes.
+//! The native binding and game registration require independent proof.
+mod payload;
 pub(crate) mod startup;
 use super::*;
 use backlot_bridge::bridge::StreamedTextureStatus;
@@ -70,7 +71,14 @@ fn resources<'de, D: serde::Deserializer<'de>>(
     d.deserialize_map(Entries)
 }
 
-fn checked_file(data: &[u8], r: &Resource, index: usize, key: &str, id: u32) -> bool {
+fn checked_file(
+    data: &[u8],
+    r: &Resource,
+    index: usize,
+    key: &str,
+    id: u32,
+    source: Option<&package::Texture>,
+) -> bool {
     let flags = match index {
         0 => [162u32, 0x7000a, 2],
         2 => [162, 0x4000a, 2],
@@ -87,7 +95,7 @@ fn checked_file(data: &[u8], r: &Resource, index: usize, key: &str, id: u32) -> 
         return false;
     }
     let d = &r.details;
-    if index.is_multiple_of(2) {
+    let reported = if index.is_multiple_of(2) {
         let diffuse = format!("{key}_ab");
         d["name"] == format!("{key}.#dd")
             && d["key"] == id
@@ -121,7 +129,8 @@ fn checked_file(data: &[u8], r: &Resource, index: usize, key: &str, id: u32) -> 
                         v["width"] == n && v["height"] == n && v["bytes"] == n * n
                     })
             })
-    }
+    };
+    reported && payload::check(&data[16..], index, key, id, d, source).is_some()
 }
 
 fn read_set(
@@ -162,7 +171,8 @@ fn read_set(
         let name = format!("{stem}{s}");
         let record = r.resources.get(&name)?;
         let data = package::read(&dir.join(&name), 512 << 10, budget).ok()?;
-        if !checked_file(&data, record, i, &name[..name.len() - 4], ids[i]) {
+        let diffuse = pkg.payload.first()?.maps[0].as_ref();
+        if !checked_file(&data, record, i, &name[..name.len() - 4], ids[i], diffuse) {
             return None;
         }
         files.push(VfsMountEntry {
@@ -306,11 +316,12 @@ mod tests {
             details: serde_json::json!({"name":format!("{key}.#dd"),"key":id,
                 "shaders":[diffuse,diffuse],"lods":[lod,lod,lod]}),
         };
-        assert!(checked_file(data, &record, 0, key, id));
-        assert!(!checked_file(&data[..19], &record, 0, key, id));
-        assert!(!checked_file(data, &record, 2, key, id));
+        // A rehashed envelope with a fabricated payload used to pass.
+        assert!(!checked_file(data, &record, 0, key, id, None));
+        assert!(!checked_file(&data[..19], &record, 0, key, id, None));
+        assert!(!checked_file(data, &record, 2, key, id, None));
         record.sha256 = "0".repeat(64);
-        assert!(!checked_file(data, &record, 0, key, id));
+        assert!(!checked_file(data, &record, 0, key, id, None));
     }
 
     #[test]
