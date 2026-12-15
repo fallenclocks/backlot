@@ -1772,7 +1772,12 @@ enum Commands {
 --glb take.glb --glb-pair 5 saves every solved sample for one ordered matrix pair.
 Choose one non-looping shared_origin scene, a new .glb path and a one-based pair number.
 Use --out-report <report.json> for measurements, or --render-sheet <dir> for static views.
-Add --metrics-only to omit keyframes from the JSON report. Incompatible with --contact-trace.")]
+Add --metrics-only to omit keyframes from the JSON report. Incompatible with --contact-trace.
+Use --contact-trace with --out-report to include contact_trace.entry_stages for shared_origin
+scenes, with signed forearm and hand gaps to partner pelvis, belly and chest in millimetres.
+--entry-ablation off|advance|uniform disables entry blending, advances the clip during alignment,
+or removes the upper-body half-life override. These diagnostic runs always exit unsuccessfully.
+Scenes without shared_origin ignore the switch and emit a warning.")]
     Audit {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,

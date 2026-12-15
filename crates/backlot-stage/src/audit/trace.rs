@@ -5,6 +5,29 @@ use crate::contact_diagnostics::{
 use backlot_bridge::{limb_chain_bone_ids, SceneInstanceId};
 
 impl Trace {
+    pub(super) fn record_entry(
+        &mut self,
+        tick: TickId,
+        stage: &str,
+        a: &ActorBodyVolume,
+        b: &ActorBodyVolume,
+    ) {
+        for (own, partner) in [(a, b), (b, a)] {
+            let arms = [own.l_forearm, own.l_hand, own.r_forearm, own.r_hand];
+            let torso = partner.ellipsoids();
+            self.entry_stages.push(crate::contact_diagnostics::EntryStage {
+                tick,
+                stage: stage.into(),
+                role: own.role.clone(),
+                radii_mm: arms.map(|c| c.radius * 1000.0),
+                torso_radii_mm: torso.map(|(_, e)| e.radii.map(|r| r * 1000.0)),
+                gaps_mm: arms.map(|c| torso.map(|(_, e)| {
+                    crate::body_proxy::capsule_vs_ellipsoid(&c, e).signed_distance_m * 1000.0
+                })),
+            });
+        }
+    }
+
     /// Capture against the final FK result, including additive corrections.
     /// The mock pre-command skeleton is kept separate from the reconstructed feet.
     #[allow(clippy::too_many_arguments)]

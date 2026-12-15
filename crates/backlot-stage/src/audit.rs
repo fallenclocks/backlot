@@ -361,6 +361,9 @@ pub struct AuditPairResult {
 /// Aggregated audit summary across all tested `(initiator, target)` build pairs for one scene.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AuditSceneResult {
+    /// Absent when the scene does not use shared-origin playback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_ablation: Option<crate::contact_diagnostics::EntryAblation>,
     pub pack_id: String,
     pub scene_id: String,
     pub profile: AuditSceneProfile,
@@ -396,6 +399,9 @@ pub struct AuditSceneResult {
 /// Top-level biomechanical & collision audit report across a pack set.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AuditReport {
+    /// Requested diagnostic variant, including when all scenes ignored it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_ablation: Option<crate::contact_diagnostics::EntryAblation>,
     pub mode: AuditMatrixMode,
     pub budgets: AuditBudgets,
     pub passed: bool,
@@ -423,6 +429,7 @@ pub struct AuditConfig {
     #[serde(skip)]
     pub motion: Option<MotionExpectations>,
     pub contact_trace: bool,
+    pub entry_ablation: Option<crate::contact_diagnostics::EntryAblation>,
     pub mode: AuditMatrixMode,
     pub profile: AuditSceneProfile,
     pub budgets: AuditBudgets,
@@ -463,6 +470,7 @@ impl Default for AuditConfig {
         Self {
             motion: None,
             contact_trace: false,
+            entry_ablation: None,
             mode: AuditMatrixMode::Fast,
             profile: AuditSceneProfile::Auto,
             budgets: AuditBudgets::default(),
@@ -1221,6 +1229,13 @@ fn audit_single_pair(
     let mut manager = ManifestManager::new(packs, &mut init_cmds);
     let snapshot = manager.current();
     let mut runner = SceneRunner::default();
+    if scene.shared_origin() && (config.contact_trace || config.entry_ablation.is_some()) {
+        runner.entry_probe = Some(Box::new(crate::contact_diagnostics::EntryProbe {
+            ablation: config.entry_ablation,
+            capture: config.contact_trace,
+            ..Default::default()
+        }));
+    }
     runner.set_canonical_pelvis(config.stage1_ik_layer && config.canonical_pelvis);
     let ctx = AuditActorContext;
 
@@ -1367,6 +1382,10 @@ fn audit_single_pair(
         bridge.capture_snapshot(tick, &mut snap);
 
         let mut tick_cmds = Vec::new();
+        if let Some(probe) = &mut runner.entry_probe {
+            probe.layers.clear();
+            probe.clip_hashes.clear();
+        }
         runner.tick_with_clips(&snap, &mut manager, &ctx, None, clips, &mut tick_cmds);
 
         if let (Some(summary), Some(hands), Some(sample)) =
@@ -1623,6 +1642,7 @@ fn audit_single_pair(
             Vec::new()
         };
 
+        let mut entry_frames = Vec::new();
         let mut poses = Vec::with_capacity(role_order.len());
         let mut volumes = Vec::with_capacity(role_order.len());
         let mut tick_max_vel = 0.0f32;
@@ -1761,6 +1781,32 @@ fn audit_single_pair(
             }
             if let Some(trace) = contact_trace.as_mut().filter(|_| is_playing) {
                 trace.record(scene_id, &node_id, tick, &runner, &pose, &input, &snap, config.stage1_ik_layer);
+                if let Some((stages, index)) = runner.entry_probe.as_ref().and_then(|p| {
+                    let hash = p.clip_hashes.get(&actor_h)?;
+                    let index = active_layers.get(&actor_h)?.iter()
+                        .filter(|(_, layer)| !config.stage1_ik_layer || !layer.additive)
+                        .position(|(key, _)| key == hash)?;
+                    Some((p.layers.get(&actor_h)?, index))
+                }) {
+                    if let Some(base) = input.base_layers.get(index) {
+                        // Preserve all other active layers in the audit's clip-hash order.
+                        let mut layers = input.base_layers.to_vec();
+                        let frames = stages.iter().chain(std::iter::once(&base.overrides)).map(|layer| {
+                            layers[index].overrides.clone_from(layer);
+                            let intermediate = evaluate(&mut pose_scratch, &PoseLayerStackInput {
+                                base_layers: &layers,
+                                pre_expr_ik_layer: None,
+                                additive_layers: &[],
+                                ik_pins: &[],
+                                effectors: &[],
+                                facial_state: input.facial_state.clone(),
+                                ..input
+                            });
+                            ActorBodyVolume::from_rig_pose(&intermediate, skel)
+                        }).collect::<Vec<_>>();
+                        entry_frames.push(frames);
+                    }
+                }
             }
             // Pole flips on limbs the island solver drove: the elbow / knee bend plane reversing
             // between consecutive poses (same node and posture, both clearly bent).
@@ -1951,6 +1997,16 @@ fn audit_single_pair(
             prev_poses.insert(actor_h, (node_id.clone(), posture, node_elapsed, pose.clone()));
             poses.push(pose);
             volumes.push(vol);
+        }
+        if let (Some(trace), [va, vb]) =
+            (contact_trace.as_mut().filter(|_| is_playing && shared_take.is_some()), volumes.as_slice())
+        {
+            if let [a, b] = entry_frames.as_slice() {
+                for (i, stage) in ["sampled", "inertialized", "guard", "floor", "blend", "torso_guard", "paired"].iter().enumerate() {
+                    trace.record_entry(tick, stage, &a[i], &b[i]);
+                }
+            }
+            trace.record_entry(tick, "final", va, vb);
         }
         prev_root_warped = root_warped_this_tick;
 
@@ -2366,7 +2422,7 @@ pub fn audit_scene(
 ) -> AuditSceneResult {
     let profile = resolve_scene_profile(scene, config.profile);
     let builds = canonical_audit_builds();
-    let pairs = if scene.roles.len() <= 1 {
+    let mut pairs = if scene.roles.len() <= 1 {
         let mut solo = Vec::new();
         for (i, b) in builds.iter().enumerate() {
             let _ = b;
@@ -2403,6 +2459,12 @@ pub fn audit_scene(
             .collect()
     };
 
+    if config.entry_ablation.is_some() {
+        // Preserve measured issues separately from diagnostic eligibility.
+        for pair in &mut pairs {
+            pair.passed = false;
+        }
+    }
     let total_pairs = pairs.len();
     let passed_pairs = pairs.iter().filter(|p| p.passed).count();
     let worst = |f: fn(&AuditPairResult) -> f32| -> f32 {
@@ -2410,10 +2472,11 @@ pub fn audit_scene(
     };
 
     AuditSceneResult {
+        entry_ablation: config.entry_ablation.filter(|_| scene.shared_origin()),
         pack_id: pack_id.to_string(),
         scene_id: scene.id.clone(),
         profile,
-        passed: passed_pairs == total_pairs,
+        passed: config.entry_ablation.is_none() && passed_pairs == total_pairs,
         total_pairs,
         passed_pairs,
         worst_unexpected_penetration_mm: worst(|p| p.max_unexpected_penetration_mm),
@@ -2791,9 +2854,10 @@ pub fn audit_pack_set(
     let prop_issues = audit_prop_contracts(packs);
 
     AuditReport {
+        entry_ablation: config.entry_ablation,
         mode: config.mode,
         budgets: config.budgets.clone(),
-        passed: failed_pairs == 0 && prop_issues.is_empty(),
+        passed: config.entry_ablation.is_none() && failed_pairs == 0 && prop_issues.is_empty(),
         total_scenes,
         total_pairs,
         passed_pairs,
@@ -2983,6 +3047,18 @@ max_drift_mm = 1000.0
             assert_eq!(frame.poses, sparse.poses);
         }
         assert_eq!(report, baseline);
+        let variant = crate::contact_diagnostics::EntryAblation::Off;
+        let diagnostic = audit_pack_set(&packs, Some(&clips), &AuditConfig {
+            entry_ablation: Some(variant),
+            ..cfg.clone()
+        });
+        assert_eq!(serde_json::to_value(&diagnostic).unwrap()["entry_ablation"], "off");
+        assert!(!diagnostic.passed);
+        assert_eq!(diagnostic.passed_pairs, 0);
+        assert_eq!(diagnostic.failed_pairs, diagnostic.total_pairs);
+        assert_eq!(diagnostic.scenes[0].entry_ablation, Some(variant));
+        assert!(!diagnostic.scenes[0].passed);
+        assert!(diagnostic.scenes[0].pairs.iter().all(|pair| !pair.passed));
         let truncated = audit_pack_set(&packs, None, &cfg);
         assert!(truncated.scenes[0].pairs[4].solved_take.is_empty());
     }

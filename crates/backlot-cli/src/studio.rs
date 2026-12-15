@@ -3367,6 +3367,7 @@ pub fn handle_audit_api(pack_path: &Path, req: AuditRequest) -> Result<AuditRepo
         let passed_pairs = scene_res.passed_pairs;
         let failed_pairs = total_pairs.saturating_sub(passed_pairs);
         return Ok(AuditReport {
+            entry_ablation: config.entry_ablation,
             mode: config.mode,
             budgets: config.budgets,
             passed: failed_pairs == 0,

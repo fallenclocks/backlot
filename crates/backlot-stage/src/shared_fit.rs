@@ -2,11 +2,12 @@
 //! Both pelvis headings and their initial XY offsets are still present here.
 use crate::{
     bclip::{smootherstep01, Bclip},
-    body_proxy::{capsule_vs_capsule, OrientedCapsule},
+    body_proxy::{build_actor_torso_ellipsoids, capsule_vs_capsule, capsule_vs_ellipsoid,
+        effective_contact_rule_for_pair, OrientedCapsule, OrientedEllipsoid},
     ik::solve_two_bone_ik,
     pose_eval::normalize_pelvis_translation,
 };
-use backlot_bridge::{bones::*, BonePoseOverride, SkeletonMetrics};
+use backlot_bridge::{bones::*, BonePoseOverride, SkeletonMetrics, TransformPod};
 use glam::{Quat, Vec3};
 
 #[derive(Clone, Copy)]
@@ -404,14 +405,159 @@ pub(crate) struct EntryGuard {
 }
 
 impl EntryGuard {
+    /// Use the partner's interpolated spine, including the current alignment
+    /// command. Both arm corrections leave the spine unchanged.
+    pub(crate) fn torso(
+        poses: &[BonePoseOverride],
+        metrics: SkeletonMetrics,
+        root: TransformPod,
+    ) -> Option<[OrientedEllipsoid; 3]> {
+        let rig = Rig::new(metrics, Vec3::ZERO, 0, poses)?;
+        let bones = std::array::from_fn::<_, 5, _>(|i| {
+            let joint = rig.spine.get(i).copied().unwrap_or(rig.chest);
+            let q = root.rotation_quat();
+            (SPINE[i], TransformPod::from_glam(
+                root.position_vec3() + q * joint.native,
+                (q * joint.rotation).normalize(),
+            ))
+        });
+        Some(build_actor_torso_ellipsoids(root, metrics, &bones))
+    }
+
+    pub(crate) fn clear_torso(
+        poses: &mut [BonePoseOverride],
+        metrics: SkeletonMetrics,
+        root: TransformPod,
+        torso: &[OrientedEllipsoid; 3],
+        rules: &[crate::manifest::ContactRuleSpec],
+        strengths: [f32; 2],
+    ) {
+        if strengths == [0.0; 2] { return }
+        let Some(rig) = Rig::new(metrics, Vec3::ZERO, 0, poses) else { return };
+        let Some(own) = Self::torso(poses, metrics, root) else { return };
+        let q = root.rotation_quat();
+        let radius = (metrics.effective_arm_radius_mm() as f32 * 0.001).max(0.020);
+        for (side, ids) in ARMS.into_iter().enumerate() {
+            let strength = strengths[side];
+            if strength <= 0.0 { continue }
+            let Some(base) = rig.child(poses, rig.chest, ids[0]) else { continue };
+            let Some(shoulder) = rig.child(poses, base, ids[1]) else { continue };
+            let Some(elbow) = rig.child(poses, shoulder, ids[2]) else { continue };
+            let Some(wrist) = rig.child(poses, elbow, ids[3]) else { continue };
+            let pivot = root.position_vec3() + q * shoulder.native;
+            let e = q * (elbow.native - shoulder.native);
+            let w = q * (wrist.native - shoulder.native);
+            let parts = [["l_forearm", "l_hand"], ["r_forearm", "r_hand"]][side];
+            let blocked = parts.map(|part| ["pelvis", "belly", "chest"].map(|other| {
+                effective_contact_rule_for_pair(rules, part, other)
+                    .is_none_or(|r| r.mode == crate::manifest::ContactRuleMode::Forbid)
+            }));
+            // A fixed outward direction avoids flipping the escape normal
+            // when a deeply embedded hand crosses the ellipsoid's centre.
+            let outward = (pivot - Vec3::from_array(torso[2].center)).with_z(0.0).normalize_or_zero();
+            let gap = |elbow: Vec3, hand: Vec3| {
+                let tip = hand + (hand - elbow).normalize_or_zero() * 0.035;
+                let caps = [
+                    capsule(elbow, hand, (radius * 0.84).max(0.018)),
+                    capsule(hand, tip, (radius * 0.72).max(0.016)),
+                ];
+                let mut distance = f32::INFINITY;
+                for (cap, mask) in caps.iter().zip(blocked) {
+                    for (body, check) in torso.iter().zip(mask) {
+                        let center = Vec3::from_array(body.center);
+                        let start = Vec3::from_array(cap.start);
+                        let d = Vec3::from_array(cap.end) - start;
+                        let t = ((center - start).dot(d) / d.length_squared().max(1e-12)).clamp(0., 1.);
+                        let bound = Vec3::from_array(body.radii).max_element() + cap.radius + 0.005;
+                        if check && center.distance_squared(start + t * d) <= bound * bound {
+                            distance = distance.min(capsule_vs_ellipsoid(cap, body).signed_distance_m);
+                        }
+                    }
+                }
+                distance
+            };
+            let initial = gap(pivot + e, pivot + w);
+            if initial >= 0.005 { continue }
+            // Round the crossing over 5 mm. Fade the actual rotations too,
+            // since a nearly straight arm can bend even on a tiny IK request.
+            let mut retract = if initial < -0.005 {
+                -initial
+            } else {
+                (0.005 - initial).powi(2) / 0.020
+            };
+            let own_gap = |elbow, hand| {
+                let forearm = capsule(elbow, hand, (radius * 0.84).max(0.018));
+                own.map(|t| capsule_vs_ellipsoid(&forearm, &t).signed_distance_m)
+            };
+            let limits = own_gap(pivot + e, pivot + w).map(|d| d.min(0.0));
+            let safe = |m, h| own_gap(m, h).into_iter().zip(limits).all(|(d, limit)| d >= limit);
+            let original = ids.map(|id| poses.iter().find(|p| p.bone_id == id).and_then(|p| p.local_rotation));
+            let lateral = rig.chest.rotation * if side == 0 { Vec3::X } else { Vec3::NEG_X };
+            let mut attempt = |retract: f32, weight: f32, sideways: f32| {
+                let offset = q.conjugate() * outward * retract + lateral * sideways;
+                let target = wrist.native + offset.clamp_length_max(0.24);
+                solve_arm(poses, ids, [base, shoulder, elbow, wrist], target, weight, None)?;
+                let s = rig.child(poses, base, ids[1])?;
+                let m = rig.child(poses, s, ids[2])?;
+                let h = rig.child(poses, m, ids[3])?;
+                Some((pivot + q * (m.native - s.native), pivot + q * (h.native - s.native)))
+            };
+            let weight = strength * smootherstep01((0.005 - initial) / 0.010);
+            for _ in 0..4 {
+                let Some((m, h)) = attempt(retract, 1.0, 0.0) else { break };
+                let distance = gap(m, h);
+                if distance >= -0.005 || retract >= 0.24 { break }
+                retract += -distance;
+            }
+            let Some((m, h)) = attempt(retract, weight, 0.0) else { continue };
+            if !safe(m, h) {
+                // Follow a single path: increase the lateral offset continuously,
+                // then reduce the bend on that same route if it is still blocked.
+                // Both intervals share the same pose at their boundary.
+                let sideways = retract.min(0.08);
+                if attempt(retract, weight, sideways).is_some_and(|(m, h)| safe(m, h)) {
+                    let (mut lo, mut hi) = (0.0, sideways);
+                    for _ in 0..10 {
+                        let mid = (lo + hi) * 0.5;
+                        if attempt(retract, weight, mid).is_some_and(|(m, h)| safe(m, h)) {
+                            hi = mid;
+                        } else {
+                            lo = mid;
+                        }
+                    }
+                    attempt(retract, weight, hi);
+                    continue;
+                }
+                let (mut lo, mut hi) = (0.0, weight);
+                for _ in 0..10 {
+                    let mid = (lo + hi) * 0.5;
+                    if attempt(retract, mid, sideways).is_some_and(|(m, h)| safe(m, h)) {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                if lo > 0.0 {
+                    attempt(retract, lo, sideways);
+                } else {
+                    for (id, rotation) in ids.into_iter().zip(original) {
+                        if let Some(p) = poses.iter_mut().find(|p| p.bone_id == id) {
+                            p.local_rotation = rotation;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Rotation interpolation can sweep past the contact plane even when
     // both endpoints are clear. Keep the approaching wrist on the near side.
-    pub(crate) fn constrain(self, poses: &mut [BonePoseOverride], heading: Quat) {
+    pub(crate) fn constrain(self, poses: &mut [BonePoseOverride], heading: Quat, strengths: [f32; 2]) {
         let Some(rig) = Rig::new(self.metrics, Vec3::ZERO, 0, poses) else {
             return;
         };
         let toward = heading.conjugate() * self.toward;
-        for (ids, goal) in ARMS.into_iter().zip(self.goals) {
+        for ((ids, goal), remaining) in ARMS.into_iter().zip(self.goals).zip(strengths) {
             let Some((goal, weight)) = goal else { continue };
             let goal = heading.conjugate() * (goal - self.origin);
             let Some(base) = rig.child(poses, rig.chest, ids[0]) else {
@@ -437,7 +583,7 @@ impl EntryGuard {
             } else {
                 (d + width).max(0.0).powi(2) / (4.0 * width)
             };
-            let strength = weight * smootherstep01(wrist.native.distance(goal) / 0.015);
+            let strength = remaining * weight * smootherstep01(wrist.native.distance(goal) / 0.015);
             if excess > 0.0 && strength > 0.0 {
                 let target = wrist.native - toward * excess.min(0.22);
                 solve_arm(
@@ -458,6 +604,19 @@ pub(crate) fn may_drive_arm(side: usize, name: &str) -> bool {
     // ownership cannot be proved at manifest validation, so fail closed.
     let Some(id) = bone_name_to_id(name) else { return true };
     drives_arm(side, id)
+}
+
+/// Inspect borrowed anchor fields directly. Expanding semantic sockets to
+/// owned anchors here would allocate on the playback path.
+pub(crate) fn anchored_arm(node: &crate::manifest::NodeSpec, role: &str, side: usize) -> bool {
+    let drives = |name: &String| may_drive_arm(side, name);
+    node.contact_anchor.iter().chain(&node.contact_anchors).any(|a| {
+        (a.source_role == role && a.source_bone.as_ref().is_some_and(drives))
+            || (a.target_role == role && a.target_bone.iter().chain(&a.candidate_target_bones).any(drives))
+    }) || node.contacts.iter().any(|a| {
+        (a.source_role == role && drives(&a.source_socket))
+            || (a.target_role == role && (drives(&a.target_socket) || a.candidate_targets.iter().any(drives)))
+    })
 }
 
 pub(crate) fn drives_arm(side: usize, mut id: u16) -> bool {
@@ -532,6 +691,15 @@ pub(crate) struct FitSample {
     pub status: FitStatus,
 }
 
+/// The entry guards yield each marked arm on the same curve that acquires it.
+pub(crate) fn paired_weight(hands: &crate::manifest::PairedHandsSpec, time: f32) -> f32 {
+    let outside = (hands.from_sec - time).max(time - hands.to_sec);
+    if !time.is_finite() || time <= 0.0 || outside >= hands.blend_sec {
+        return 0.0;
+    }
+    smootherstep01(1.0 - outside.max(0.0) / hands.blend_sec)
+}
+
 /// Both localized poses share one rigid placement transform. Work in the original
 /// pair frame so placement cancels, and freeze both markers before solving either arm.
 pub(crate) fn fit_hands(
@@ -542,11 +710,10 @@ pub(crate) fn fit_hands(
     right: &mut [BonePoseOverride],
     status: &mut FitStatus,
 ) -> Option<f32> {
-    let outside = (hands.from_sec - time).max(time - hands.to_sec);
-    if !time.is_finite() || time <= 0.0 || outside >= hands.blend_sec {
+    let weight = paired_weight(hands, time);
+    if weight <= 0.0 {
         return None;
     }
-    let weight = smootherstep01(1.0 - outside.max(0.0) / hands.blend_sec);
     *status = FitStatus::InvalidPose;
     let ca = a.chain(left)?;
     let cb = b.chain(right)?;
@@ -1076,10 +1243,332 @@ mod tests {
         }
         let before = native_hand(entering.clone());
         assert!((before.position_vec3() - goal).dot(toward) > 0.1);
-        guard.constrain(&mut entering, Quat::IDENTITY);
+        guard.constrain(&mut entering, Quat::IDENTITY, [1.0; 2]);
         let after = native_hand(entering);
         assert!((after.position_vec3() - goal).dot(toward).abs() < 0.001);
         assert!(after.rotation_quat().dot(before.rotation_quat()).abs() > 0.99999);
+    }
+
+    #[test]
+    fn shared_entry_fades_before_convergence() {
+        let metrics = SkeletonMetrics::preset_average();
+        let mut end = clip(Vec3::ZERO).sample(0.0).bone_poses;
+        let frame = HandFrame {
+            metrics, origin: Vec3::ZERO, heading: Quat::IDENTITY, side: 0, offset: Vec3::ZERO,
+        };
+        for p in &mut end {
+            if p.bone_id != SKEL_PELVIS { p.local_translation = None; }
+        }
+        let wrist = frame.chain(&end).unwrap()[3].native;
+        let root = TransformPod::IDENTITY;
+        let chest = EntryGuard::torso(&end, metrics, root).unwrap()[2];
+        let offset = wrist + Vec3::Y * chest.radii[1] - Vec3::from_array(chest.center);
+        let torso = EntryGuard::torso(&end, metrics, TransformPod::from_glam(offset, Quat::IDENTITY)).unwrap();
+        let mut start = end.clone();
+        start.iter_mut().find(|p| p.bone_id == SKEL_L_UPPER_ARM).unwrap()
+            .local_rotation = Some(Quat::from_rotation_x(0.5).to_array());
+        let mut blend = crate::inertialize::ActorInertializer::default();
+        blend.capture_shared_transition(&start, &end, &end, 1.0 / 60.0, 0.19);
+        let mut previous = frame.chain(&start).unwrap()[3].native;
+        let mut changed = false;
+        for _ in 0..600 {
+            let mut poses = blend.apply_with_upper_body_half_life(&end, 1.0 / 60.0, Some(0.36));
+            let raw = frame.chain(&poses).unwrap()[3].native;
+            EntryGuard::clear_torso(&mut poses, metrics, root, &torso, &[], [blend.entry_weight(); 2]);
+            let current = frame.chain(&poses).unwrap()[3].native;
+            changed |= current.distance(raw) > 0.005;
+            if !blend.is_active() {
+                assert!(changed);
+                assert_eq!(blend.entry_weight(), 0.0);
+                assert_eq!(current, raw);
+                assert!(current.distance(previous) < 0.001);
+                return;
+            }
+            previous = current;
+        }
+        panic!("entry did not converge");
+    }
+
+    fn crossing_arm() -> (Vec<BonePoseOverride>, HandFrame, [OrientedEllipsoid; 3]) {
+        let mut poses = clip(Vec3::ZERO).sample(0.0).bone_poses;
+        let metrics = SkeletonMetrics::preset_average();
+        let frame = HandFrame {
+            metrics, origin: Vec3::ZERO, heading: Quat::IDENTITY, side: 0, offset: Vec3::ZERO,
+        };
+        for p in &mut poses {
+            if p.bone_id != SKEL_PELVIS { p.local_translation = None; }
+            if p.bone_id == SKEL_L_UPPER_ARM || p.bone_id == SKEL_L_FOREARM {
+                let angle = if p.bone_id == SKEL_L_UPPER_ARM { 45.0_f32 } else { 135.0 };
+                p.local_rotation = Some(Quat::from_rotation_z(angle.to_radians()).to_array());
+            }
+        }
+        let hand = frame.chain(&poses).unwrap()[3].native;
+        let chest = EntryGuard::torso(&poses, metrics, TransformPod::IDENTITY).unwrap()[2];
+        let offset = hand + Vec3::Y * 0.045 - Vec3::from_array(chest.center);
+        let torso = EntryGuard::torso(&poses, metrics, TransformPod::from_glam(offset, Quat::IDENTITY)).unwrap();
+        (poses, frame, torso)
+    }
+
+    #[test]
+    fn shared_entry_leaves_near_clear_arm_untouched() {
+        let (mut poses, frame, mut torso) = crossing_arm();
+        let original = poses.clone();
+        let [_, _, elbow, wrist] = frame.chain(&poses).unwrap();
+        let radius = frame.metrics.effective_arm_radius_mm() as f32 * 0.00084;
+        let arm = capsule(elbow.native, wrist.native, radius);
+        let depth = capsule_vs_ellipsoid(&arm, &torso[2]).signed_distance_m;
+        for body in &mut torso {
+            body.center[1] += 0.020 - depth;
+        }
+        let gap = capsule_vs_ellipsoid(&arm, &torso[2]).signed_distance_m;
+        assert!((0.005..0.080).contains(&gap), "gap {gap}");
+        EntryGuard::clear_torso(&mut poses, frame.metrics, TransformPod::IDENTITY, &torso, &[], [1.0; 2]);
+        assert_eq!(poses, original);
+    }
+
+    #[test]
+    fn shared_entry_respects_allowed_overlap() {
+        let (mut poses, frame, torso) = crossing_arm();
+        let original = poses.clone();
+        let rules = [crate::manifest::ContactRuleSpec {
+            part_a: "*".into(), part_b: "*".into(),
+            mode: crate::manifest::ContactRuleMode::AllowOverlap, max_depth_mm: None,
+        }];
+        EntryGuard::clear_torso(&mut poses, frame.metrics, TransformPod::IDENTITY, &torso, &rules, [1.0; 2]);
+        assert_eq!(poses, original);
+    }
+
+    #[test]
+    fn shared_entry_respects_arm_contact_anchor() {
+        let node: crate::manifest::NodeSpec = toml::from_str(r#"
+id = "reach"
+duration_sec = 1.0
+clips = []
+contact_anchor = { source_role = "a", target_role = "b", kind = "bone_to_bone", source_bone = "SKEL_L_Hand", target_bone = "SKEL_Spine3" }
+"#).unwrap();
+        let (mut poses, frame, torso) = crossing_arm();
+        let original = poses.clone();
+        let free = [0, 1].map(|s| !anchored_arm(&node, "a", s));
+        assert_eq!(free, [false, true]);
+        EntryGuard::clear_torso(&mut poses, frame.metrics, TransformPod::IDENTITY, &torso, &[], free.map(|f| if f { 1.0 } else { 0.0 }));
+        assert_eq!(poses, original);
+    }
+
+    fn tight_squeeze() -> (Vec<BonePoseOverride>, HandFrame, [OrientedEllipsoid; 3]) {
+        let (mut poses, frame, mut torso) = crossing_arm();
+        for p in &mut poses {
+            let rot = match p.bone_id {
+                SKEL_L_CLAVICLE => Quat::from_rotation_y(0.60),
+                SKEL_L_UPPER_ARM => Quat::from_rotation_y(-0.60) * Quat::from_rotation_z(-1.10),
+                SKEL_L_FOREARM => Quat::from_rotation_z(1.10 - std::f32::consts::PI),
+                _ => continue,
+            };
+            p.local_rotation = Some(rot.to_array());
+        }
+        let chain = frame.chain(&poses).unwrap();
+        let hand = chain[3].native;
+        // A tight squeeze puts the full straight-line request inside the
+        // actor's own chest. Derive that request from the same proxy gaps.
+        torso[2].center = (hand - Vec3::Y * 0.045).to_array();
+        torso[2].radii = [0.20; 3];
+        (poses, frame, torso)
+    }
+
+    #[test]
+    fn shared_entry_limits_retraction_at_own_torso() {
+        let (mut poses, frame, torso) = tight_squeeze();
+        let root = TransformPod::IDENTITY;
+        let chain = frame.chain(&poses).unwrap();
+        let hand = chain[3].native;
+        let r = frame.metrics.effective_arm_radius_mm() as f32 * 0.001;
+        let forearm = capsule(chain[2].native, hand, r * 0.84);
+        let palm = capsule(hand, hand + (hand - chain[2].native).normalize() * 0.035, r * 0.72);
+        let request = [forearm, palm].iter().flat_map(|cap| {
+            torso.iter().map(move |body| -capsule_vs_ellipsoid(cap, body).signed_distance_m)
+        }).fold(0.0_f32, f32::max);
+        assert!((0.18..0.20).contains(&request));
+        let own = EntryGuard::torso(&poses, frame.metrics, root).unwrap();
+        let gap = |poses: &[BonePoseOverride]| {
+            let [_, _, elbow, wrist] = frame.chain(poses).unwrap();
+            let radius = frame.metrics.effective_arm_radius_mm() as f32 * 0.00084;
+            let cap = capsule(elbow.native, wrist.native, radius);
+            own.iter().map(|t| capsule_vs_ellipsoid(&cap, t).signed_distance_m)
+                .fold(f32::INFINITY, f32::min)
+        };
+        let direction = (chain[1].native - Vec3::from_array(torso[2].center)).with_z(0.0).normalize();
+        let mut unchecked = poses.clone();
+        solve_arm(&mut unchecked, ARMS[0], chain, hand + direction * request, 1.0, None);
+        assert!(gap(&poses) > 0.0);
+        assert!(gap(&unchecked) < 0.0);
+        EntryGuard::clear_torso(&mut poses, frame.metrics, root, &torso, &[], [1.0; 2]);
+        assert!(gap(&poses) >= -1e-6);
+        assert!(frame.chain(&poses).unwrap()[3].native.distance(chain[3].native) > 0.001);
+    }
+
+    #[test]
+    fn shared_entry_lateral_route_meets_limited_bend_continuously() {
+        let (poses, mut frame, torso) = tight_squeeze();
+        let root = TransformPod::IDENTITY;
+        // Sweep the obstructing surface out by half a millimetre per tick.
+        // Holding the two input skeleton poses fixed isolates the route change.
+        let mut previous: Option<[Joint; 4]> = None;
+        let mut straight = None;
+        let (mut routed, mut limited) = (false, false);
+        for width in 120..=700 {
+            frame.metrics.chest_width_mm = width;
+            let mut current = poses.clone();
+            EntryGuard::clear_torso(&mut current, frame.metrics, root, &torso, &[], [1.0; 2]);
+            let chain = frame.chain(&current).unwrap();
+            let wrist = chain[3].native;
+            let initial = *straight.get_or_insert(wrist);
+            routed |= wrist.x > initial.x + 0.02 && (wrist.y - initial.y).abs() < 0.002;
+            limited |= routed && wrist.y < initial.y - 0.005;
+            if let Some(prev) = previous {
+                for i in [2, 3] {
+                    let delta = chain[i].native.distance(prev[i].native);
+                    assert!(delta < 0.005, "width {width}, joint {i} jumped {delta} m");
+                }
+            }
+            previous = Some(chain);
+        }
+        assert!(routed && limited, "routed={routed}, limited={limited}");
+    }
+
+    #[test]
+    fn shared_entry_yields_smoothly_to_paired_hands() {
+        let (poses, frame, torso) = crossing_arm();
+        let hands = crate::manifest::PairedHandsSpec {
+            role: "a".into(), bone: "SKEL_L_Hand".into(), offset_m: [0.0; 3],
+            other_role: "b".into(), other_bone: "SKEL_R_Hand".into(),
+            other_offset_m: [0.0; 3], from_sec: 1.0, to_sec: 2.0,
+            blend_sec: 0.5, max_correction_m: 0.08,
+        };
+        let original = frame.chain(&poses).unwrap()[3].native;
+        let mut previous: Option<Vec3> = None;
+        for tick in 29..=151 {
+            let time = tick as f32 / 60.0;
+            let mut current = poses.clone();
+            let remaining = 1.0 - paired_weight(&hands, time);
+            EntryGuard::clear_torso(&mut current, frame.metrics, TransformPod::IDENTITY,
+                &torso, &[], [remaining, 1.0]);
+            let wrist = frame.chain(&current).unwrap()[3].native;
+            if let Some(last) = previous {
+                assert!(last.distance(wrist) < 0.012, "tick {tick}");
+            }
+            if (60..=120).contains(&tick) {
+                assert_eq!(wrist, original);
+            } else if tick == 30 || tick == 150 {
+                assert!(wrist.distance(original) > 0.01);
+            }
+            previous = Some(wrist);
+        }
+    }
+
+    #[test]
+    fn shared_entry_dead_blend_does_not_rearm_guards() {
+        let (end, frame, torso) = crossing_arm();
+        let mut start = end.clone();
+        start.iter_mut().find(|p| p.bone_id == SKEL_L_UPPER_ARM).unwrap()
+            .local_rotation = Some(Quat::IDENTITY.to_array());
+        let dt = 1.0 / 60.0;
+        let mut blend = crate::inertialize::ActorInertializer::default();
+        blend.capture_shared_transition(&start, &end, &end, dt, 0.19);
+        assert!(blend.entry_weight() > 0.0);
+        for _ in 0..600 {
+            blend.apply_with_upper_body_half_life(&end, dt, Some(0.36));
+            if !blend.is_active() { break }
+        }
+        assert!(!blend.is_active());
+        let mut jumped = end.clone();
+        jumped.iter_mut().find(|p| p.bone_id == SKEL_L_HAND).unwrap()
+            .local_rotation = Some(Quat::from_rotation_z(2.8).to_array());
+        let mut pose = blend.apply_with_upper_body_half_life(&jumped, dt, Some(0.36));
+        assert!(blend.is_active());
+        assert!(!blend.is_shared_entry());
+        assert_eq!(blend.entry_weight(), 0.0);
+        let raw = pose.clone();
+        EntryGuard::clear_torso(&mut pose, frame.metrics, TransformPod::IDENTITY,
+            &torso, &[], [blend.entry_weight(); 2]);
+        assert_eq!(pose, raw);
+        EntryGuard::clear_torso(&mut pose, frame.metrics, TransformPod::IDENTITY,
+            &torso, &[], [1.0; 2]);
+        assert_ne!(pose, raw, "the crossing must actually exercise the guard");
+        blend.capture_shared_transition(&start, &end, &end, dt, 0.19);
+        blend.capture_transition(&start, &end, 0.19);
+        assert_eq!(blend.entry_weight(), 0.0);
+    }
+
+    #[test]
+    fn shared_entry_clears_partner_torso_without_head_goal() {
+        use crate::inertialize::ActorInertializer;
+        let a = SkeletonMetrics::preset_average();
+        let b = SkeletonMetrics::preset_muscular();
+        let root = TransformPod::IDENTITY;
+        for (metrics, partner) in [(a, b), (b, a)] {
+            let frame = HandFrame {
+                metrics, origin: Vec3::ZERO, heading: Quat::IDENTITY,
+                side: 0, offset: Vec3::ZERO,
+            };
+            // Rotate a straight arm up through the near side of the chest.
+            // There are no pins, paired markers or head targets in this sweep.
+            let pose_at = |angle| {
+                let mut poses = clip(Vec3::ZERO).sample(0.0).bone_poses;
+                for p in &mut poses {
+                    if p.bone_id != SKEL_PELVIS { p.local_translation = None; }
+                    if p.bone_id == SKEL_L_UPPER_ARM {
+                        let rot = Quat::from_rotation_x(angle)
+                            * Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+                        p.local_rotation = Some(rot.to_array());
+                    } else if p.bone_id == SKEL_L_FOREARM {
+                        p.local_rotation = Some(Quat::IDENTITY.to_array());
+                    }
+                }
+                poses
+            };
+            let mid = pose_at(0.0);
+            let wrist = frame.chain(&mid).unwrap()[3].native;
+            let chest = EntryGuard::torso(&mid, partner, root).unwrap()[2];
+            let offset = wrist + Vec3::new(-0.14, 0.06, 0.0) - Vec3::from_array(chest.center);
+            let torso = EntryGuard::torso(
+                &mid, partner, TransformPod::from_glam(offset, Quat::IDENTITY),
+            ).unwrap();
+            let gap = |chain: [Joint; 4]| {
+                let e = chain[2].native;
+                let h = chain[3].native;
+                let r = metrics.effective_arm_radius_mm() as f32 * 0.001;
+                let caps = [
+                    capsule(e, h, r * 0.84),
+                    capsule(h, h + (h - e).normalize() * 0.035, r * 0.72),
+                ];
+                caps.iter().flat_map(|c| torso.iter().map(move |t| {
+                    capsule_vs_ellipsoid(c, t).signed_distance_m
+                })).fold(f32::INFINITY, f32::min)
+            };
+            let (start, end) = (pose_at(-0.95), pose_at(0.95));
+            assert!(gap(frame.chain(&start).unwrap()) > 0.0);
+            assert!(gap(frame.chain(&end).unwrap()) > 0.0);
+            for fps in [30, 60, 120] {
+                let mut blend = ActorInertializer::default();
+                blend.capture_shared_transition(&start, &end, &end, 1.0 / fps as f32, 0.19);
+                let mut failed_without = false;
+                for tick in 0..3 * fps {
+                    let mut poses = blend.apply_with_upper_body_half_life(
+                        &end, 1.0 / fps as f32, Some(0.36),
+                    );
+                    let before = frame.chain(&poses).unwrap();
+                    failed_without |= gap(before) < -0.015;
+                    EntryGuard::clear_torso(&mut poses, metrics, root, &torso, &[], [blend.entry_weight(); 2]);
+                    let after = frame.chain(&poses).unwrap();
+                    assert!(gap(after) >= -0.015, "{fps} Hz tick {tick}: {}", gap(after));
+                    for i in 1..=2 {
+                        let length = |j: [Joint; 4]| j[i].native.distance(j[i + 1].native);
+                        assert!((length(before) - length(after)).abs() < 1e-5);
+                    }
+                    assert!(before[3].rotation.dot(after[3].rotation).abs() > 0.99999);
+                }
+                assert!(failed_without, "control did not cross at {fps} Hz");
+            }
+        }
     }
 
     #[test]
