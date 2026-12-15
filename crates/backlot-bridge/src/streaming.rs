@@ -37,6 +37,7 @@ pub struct StreamResourceEntry {
 pub struct ResourceStreamLedger {
     entries: BTreeMap<StreamResourceKey, StreamResourceEntry>,
     names: BTreeMap<StreamResourceKey, String>,
+    unmatched_releases: u64,
 }
 
 impl ResourceStreamLedger {
@@ -94,23 +95,29 @@ impl ResourceStreamLedger {
         kind: StreamResourceKind,
         hash: u64,
     ) -> Option<Option<String>> {
-        let key = StreamResourceKey { kind, hash };
-        let should_remove = {
-            let entry = self.entries.get_mut(&key)?;
-            entry.refs = entry.refs.saturating_sub(1);
-            entry.refs == 0
-        };
-        if should_remove {
-            self.entries.remove(&key);
-            Some(self.names.get(&key).cloned())
-        } else {
-            None
-        }
+        self.release(kind, hash)
+            .then(|| self.names.get(&StreamResourceKey { kind, hash }).cloned())
     }
 
     /// Decrement refcount for `(kind, hash)`. Returns `true` iff refcount dropped `1 -> 0`.
     pub fn release(&mut self, kind: StreamResourceKind, hash: u64) -> bool {
-        self.release_taking_name(kind, hash).is_some()
+        let key = StreamResourceKey { kind, hash };
+        let Some(entry) = self.entries.get_mut(&key).filter(|entry| entry.refs > 0) else {
+            // Status observations can exist without any request.
+            self.unmatched_releases = self.unmatched_releases.saturating_add(1);
+            return false;
+        };
+        entry.refs -= 1;
+        if entry.refs != 0 {
+            return false;
+        }
+        self.entries.remove(&key);
+        true
+    }
+
+    /// Cumulative releases without an owner, retained across clears.
+    pub fn unmatched_releases(&self) -> u64 {
+        self.unmatched_releases
     }
 
     /// Update the backend-observed readiness status for an active entry.
@@ -156,12 +163,15 @@ impl ResourceStreamLedger {
     }
 
     pub fn loaded_of_kind(&self, kind: StreamResourceKind) -> Vec<u64> {
+        self.iter_loaded_of_kind(kind).collect()
+    }
+
+    pub fn iter_loaded_of_kind(&self, kind: StreamResourceKind) -> impl Iterator<Item = u64> + '_ {
         self.entries
             .iter()
-            .filter_map(|(k, e)| {
+            .filter_map(move |(k, e)| {
                 (k.kind == kind && e.status == StreamResourceStatus::Loaded).then_some(k.hash)
             })
-            .collect()
     }
 
     pub fn keys_of_kind(&self, kind: StreamResourceKind) -> Vec<u64> {
@@ -187,6 +197,25 @@ impl ResourceStreamLedger {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_release_ignores_unowned_status_and_cleared_requests() {
+        let mut ledger = ResourceStreamLedger::new();
+        for kind in [
+            StreamResourceKind::AnimDict,
+            StreamResourceKind::Model,
+            StreamResourceKind::PtfxAsset,
+        ] {
+            ledger.set_status(kind, 1, StreamResourceStatus::Loaded);
+            assert_eq!(ledger.release_taking_name(kind, 1), None);
+            assert_eq!(ledger.status(kind, 1), StreamResourceStatus::Loaded);
+            assert!(ledger.request(kind, 1, None, 0));
+            ledger.clear();
+            assert!(!ledger.release(kind, 1));
+            assert!(ledger.is_empty());
+        }
+        assert_eq!(ledger.unmatched_releases(), 6);
+    }
 
     #[test]
     fn refcounting_unloads_only_when_last_holder_releases() {
