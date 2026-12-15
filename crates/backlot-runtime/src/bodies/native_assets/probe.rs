@@ -2,12 +2,12 @@
 //! A control failure makes the TXD result inconclusive. Neither result grants
 //! permission to change a body or proves the MetaPed registry contains it.
 use super::*;
-use backlot_bridge::{joaat, SafetyGate};
+use backlot_bridge::{body_loading::Fact, joaat, SafetyGate};
 
 const STOCK: u32 = joaat("generic_textures");
 const ABSENT: u32 = joaat("bl_control_missing_7f34f026");
 
-fn observe(
+pub(super) fn observe(
     gate: &SafetyGate,
     ids: [u32; 4],
     mut lookup: impl FnMut(u32) -> Option<StreamedTextureStatus>,
@@ -27,6 +27,23 @@ fn observe(
         .ok_or("Story Mode required")
 }
 
+/// Whether the two controls behaved, and whether both imported texture
+/// dictionaries were found. Neither fact says anything about a drawable.
+pub(super) fn facts(results: [Option<StreamedTextureStatus>; 4]) -> [Fact; 2] {
+    use StreamedTextureStatus::*;
+    let controls = match (results[0], results[1]) {
+        (Some(Registered | Loaded), Some(Missing)) => Fact::Yes,
+        (None, _) | (_, None) => Fact::Unknown,
+        _ => Fact::No,
+    };
+    let textures = match (results[2], results[3]) {
+        (Some(Registered | Loaded), Some(Registered | Loaded)) => Fact::Yes,
+        (None, _) | (_, None) => Fact::Unknown,
+        _ => Fact::No,
+    };
+    [controls, textures]
+}
+
 fn conclusion(results: [Option<StreamedTextureStatus>; 4]) -> &'static str {
     use StreamedTextureStatus::*;
     match results {
@@ -43,6 +60,9 @@ fn conclusion(results: [Option<StreamedTextureStatus>; 4]) -> &'static str {
 
 impl<B: GameBridge> RuntimeHost<B> {
     pub(in crate::bodies) fn check_mesh_registration(&mut self, gate: &SafetyGate) -> &'static str {
+        if let Err(off) = self.native_bodies_on() {
+            return off;
+        }
         if !gate.is_confirmed() || self.safe_mode_active || self.bodies.test_actor.disabled {
             return "Story Mode required";
         }
@@ -54,10 +74,13 @@ impl<B: GameBridge> RuntimeHost<B> {
 
     // Exactly one private package per confirmed tick. The queue is built at
     // cold load. No polling loop, deferred writes or dependence on menu state.
+    //
+    // This is also the one per-tick entry the runtime gives native bodies, so
+    // the lifecycle is driven from here. It has to run on a tripped gate too.
     pub(crate) fn probe_next_startup_body(&mut self, gate: &SafetyGate) -> Option<&'static str> {
+        self.drive_body_lifecycle(gate);
         if self.bodies.assets.pending_checks.is_empty()
-            || self.safe_mode_active
-            || self.bodies.test_actor.disabled
+            || self.native_bodies_on().is_err()
             || !gate.is_confirmed()
         {
             return None;
