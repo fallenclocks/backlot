@@ -1805,7 +1805,7 @@ Add --metrics-only to omit keyframes from the JSON report. Incompatible with --c
     /// Bake local XYZ rotation keys into an existing non-looping T-pose clip.
     KeyClip {
         input: PathBuf,
-        /// Schema v1 TOML with [[rotation]] keys spanning the whole clip.
+        /// Schema v1 TOML with `[[rotation]]` keys spanning the whole clip.
         #[arg(long)]
         keys: PathBuf,
         /// Destination clip. In-place edits keep a .bak sibling.
