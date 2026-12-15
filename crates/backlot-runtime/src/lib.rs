@@ -22,7 +22,7 @@ mod preview;
 #[cfg(feature = "menu")]
 mod bodies;
 #[cfg(feature = "menu")]
-pub use bodies::native_assets::startup::prepare_body_startup;
+pub use bodies::native_assets::startup::{prepare_body_startup, stage_body_startup};
 #[cfg(feature = "menu")]
 mod contact_inspector;
 pub mod safe_mode;
@@ -10136,6 +10136,7 @@ impl<B: GameBridge> RuntimeHost<B> {
             #[cfg(feature = "menu")]
             {
                 self.reconcile_bodies();
+                self.probe_next_startup_body(backlot_native::safety_gate::global_safety_gate());
                 self.poll_test_actor();
             }
             timing.bridge_us = timing

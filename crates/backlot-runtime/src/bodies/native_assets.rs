@@ -21,6 +21,7 @@ fn hash_hex(key: u32) -> [u8; 8] {
 pub(super) struct Assets {
     sets: BTreeMap<Arc<str>, Vec<VfsMountEntry>>,
     metadata: Option<[VfsMountEntry; 2]>,
+    pending_checks: Vec<usize>,
 }
 
 impl std::fmt::Debug for Assets {
@@ -216,6 +217,18 @@ pub(super) fn load(user: &Path, root: &Path, presets: &[Preset]) -> Assets {
         }
     }
     out.metadata = startup::host_metadata(root, presets, &out);
+    if out.metadata.is_some() {
+        out.pending_checks = presets
+            .iter()
+            .enumerate()
+            .rev()
+            .filter_map(|(i, preset)| {
+                out.sets
+                    .contains_key(&preset.package.as_ref()?.identity)
+                    .then_some(i)
+            })
+            .collect();
+    }
     out
 }
 
@@ -401,6 +414,7 @@ mod tests {
         let mut snap = VfsMountSnapshot::default();
         assets.append(&mut snap).unwrap();
         assert_eq!(snap.len(), 14);
+        assert_eq!(assets.pending_checks.len(), 3);
         assert!(assets.metadata_mounted(&snap));
         let device = BacklotFiDevice::new();
         let published = device.publish(snap, BTreeMap::new()).unwrap();

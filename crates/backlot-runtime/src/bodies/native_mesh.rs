@@ -619,6 +619,14 @@ mod tests {
         h.bridge.textures = Some((ua, la));
         // No wearer or target is needed to check dictionary visibility. The
         // test bridge lacks the stock control, so even two hits are inconclusive.
+        let cold_gate = backlot_bridge::SafetyGate::new(1);
+        assert_eq!(h.probe_next_startup_body(&cold_gate), None);
+        cold_gate.observe(backlot_bridge::SessionProbe::SinglePlayer, false);
+        h.bodies.choice = 1;
+        assert_eq!(h.probe_next_startup_body(&cold_gate), Some("Texture controls inconclusive"));
+        assert_eq!(h.bodies.choice, 1);
+        assert_eq!(h.probe_next_startup_body(&cold_gate), None);
+        h.bodies.choice = 0;
         assert_eq!(h.check_mesh_registration(&gate), "Texture controls inconclusive");
         assert_eq!(h.bridge.commands.len(), sent);
         for i in 0..2 {

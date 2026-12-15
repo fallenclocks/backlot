@@ -86,3 +86,17 @@ The December 13 trace matched the harvest executable digest. The first two timel
 **wired-but-unverified** for F4 **Check mesh assets**. A selected textured package is sufficient. The probe logs host staging separately from four read-only TXD observations. The proposed positive control is `generic_textures`, the negative control is a deliberately unused name, and the remaining two IDs come from the upper and lower albedos. An unavailable or unexpected control returns an inconclusive result. Even two positive imported TXDs do not establish inner entry resolution, provenance, a registered drawable, a typed MetaPed entry or rendered output. The probe neither requests assets nor touches an actor.
 
 The blocking experiment is still a supported, additive, revocable publication after Story Mode confirmation. Require an observed game-side read of a fresh resource and independent typed registry confirmation. A useful next recording would pair known successful publication with an otherwise identical ordinary request on the same build and time base. Sampling more ordinary requests alone cannot establish that distinction. Keep the existing-wearer check for changes until independent proof exists.
+
+## Restart staging on 2026-12-14
+
+**offline-only** for staging. The user accepts a restart for library changes. The goal remains switching available bodies per actor in F4 during a single session. Use a private Backlot profile containing the source packages and a separate directory of converted resource sets.
+
+```powershell
+cargo run --offline --profile dev-fast -p backlot-runtime --example prepare_body_startup -- --user $env:BACKLOT_TEST_USER --native $env:BACKLOT_RSC8_BODIES --stage
+```
+
+The command validates the source catalog, writes a temporary sibling, reloads it and publishes the complete directory as `<user>/native-bodies`. An existing target is checked in place. A conflict leaves it untouched. The private UBE and two HIMBO sets produced 12 RSC8 files and 3 reports. All 15 matched their sources byte for byte. The previous Backlot Prep receipt still verified 55 files. Its rollback does not cover this separate user folder. No game files, loader or install metadata were deployed.
+
+**wired-but-unverified** for startup observation. After Story Mode confirmation the new build checks one staged package per tick using the same read-only controls as **Check mesh assets**. Look for `native_mesh` and `Startup check` with the upper drawable hash. No F4 selection, asset request or actor change is required. Registration remains **offline-only**.
+
+On December 14, the elapsed times from the DirectRage foothold to tick 30 in three installed-build logs were 69.704, 74.534 and 66.365 seconds. The Sledgehammer candidate writer samples around 34 seconds belong to other launches and have different time origins. Relative ordering remains unknown. See the [focused implementation handoff](restart-registration-handoff.md) for the next experiment and its controls.

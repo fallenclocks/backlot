@@ -209,6 +209,91 @@ fn write_new(out: &Path, files: &Files) -> Result<(), String> {
     verify(out, files)
 }
 
+/// Prepare Backlot's private startup input. The game directory is never a
+/// destination. A second run checks the existing set without replacing it.
+pub fn stage_body_startup(user: &Path, native: &Path) -> Result<usize, String> {
+    stage_sets(user, native, &catalog::load(user))
+}
+
+fn stage_sets(user: &Path, native: &Path, presets: &[Preset]) -> Result<usize, String> {
+    let assets = load(user, native, presets);
+    let expected = assemble(native, presets, &assets)?;
+    let target = user.join("native-bodies");
+    let verify_copy = |dir: &Path| {
+        let actual = load(user, dir, presets);
+        if assemble(dir, presets, &actual)? != expected {
+            return Err("Native body files differ from the verified source".to_owned());
+        }
+        Ok(())
+    };
+    match fs::symlink_metadata(&target) {
+        Ok(_) => {
+            verify_copy(&target)
+                .map_err(|e| format!("Existing native-bodies left unchanged: {e}"))?;
+            return Ok(assets.sets.len());
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
+    }
+    // A sibling directory cannot become visible to the startup reader until
+    // the complete batch, including its reports, passes a second cold load.
+    let temp = user.join(format!(
+        ".native-bodies-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_nanos()
+    ));
+    fs::create_dir(&temp).map_err(|e| e.to_string())?;
+    let mut created = Vec::new();
+    let mut folders = Vec::new();
+    let write = |dir: &Path, name: &str, data: &[u8], created: &mut Vec<std::path::PathBuf>| {
+        let path = dir.join(name);
+        let mut file = fs::File::create_new(&path).map_err(|e| e.to_string())?;
+        created.push(path);
+        file.write_all(data)
+            .and_then(|()| file.sync_all())
+            .map_err(|e| e.to_string())
+    };
+    let result = (|| {
+        let mut budget = 64 << 20;
+        for identity in assets.sets.keys() {
+            let stem = format!("bl_{}", &identity[..10]);
+            let dir = temp.join(&stem);
+            fs::create_dir(&dir).map_err(|e| e.to_string())?;
+            folders.push(dir.clone());
+            let source = native.join(&stem);
+            if !directory(native) || !directory(&source) {
+                return Err("Native source directory changed".to_owned());
+            }
+            let report = package::read(&source.join("report.json"), 64 << 10, &mut budget)?;
+            write(&dir, "report.json", &report, &mut created)?;
+            for suffix in SUFFIXES {
+                let name = format!("{stem}{suffix}");
+                write(&dir, &name, &expected[&name], &mut created)?;
+            }
+        }
+        verify_copy(&temp)?;
+        if !matches!(fs::symlink_metadata(&target), Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+        {
+            return Err("Destination changed while staging".to_owned());
+        }
+        fs::rename(&temp, &target).map_err(|e| e.to_string())?;
+        Ok(assets.sets.len())
+    })();
+    if result.is_err() {
+        for file in created {
+            let _ = fs::remove_file(file);
+        }
+        for dir in folders {
+            let _ = fs::remove_dir(dir);
+        }
+        let _ = fs::remove_dir(temp);
+    }
+    result
+}
+
 /// Build a private startup experiment in a new directory or verify an existing
 /// one exactly. No loader, original model or game archive is modified.
 pub fn prepare_body_startup(
@@ -277,6 +362,7 @@ pub(in crate::bodies) fn mount_fixture<B: GameBridge>(h: &mut RuntimeHost<B>, ch
         .assets
         .sets
         .insert(pkg.identity.clone(), fixture_files(&pkg.identity));
+    h.bodies.assets.pending_checks.push(choice);
     let mut snapshot = VfsMountSnapshot::default();
     h.bodies.assets.append(&mut snapshot).unwrap();
     h.vfs_snapshot = Arc::new(snapshot);
@@ -286,6 +372,41 @@ pub(in crate::bodies) fn mount_fixture<B: GameBridge>(h: &mut RuntimeHost<B>, ch
 mod tests {
     use super::*;
     use std::time::SystemTime;
+
+    #[test]
+    #[ignore = "requires BACKLOT_RSC8_BODIES and BACKLOT_PRIVATE_SETS"]
+    fn private_stage_checks_all_sets_and_leaves_existing_files_untouched() {
+        use std::path::PathBuf;
+        let root = PathBuf::from(std::env::var_os("BACKLOT_RSC8_BODIES").unwrap());
+        let sets = PathBuf::from(std::env::var_os("BACKLOT_PRIVATE_SETS").unwrap());
+        let presets = catalog::load(sets.parent().unwrap());
+        let dest = std::env::temp_dir().join(format!(
+            "backlot-restart-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dest).unwrap();
+        let staged = dest.join("native-bodies");
+        assert_eq!(stage_sets(&dest, &root, &presets), Ok(3));
+        assert_eq!(stage_sets(&dest, &root, &presets), Ok(3));
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 1);
+        let dir = fs::read_dir(&staged)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let report = dir.join("report.json");
+        fs::write(&report, b"preserve this").unwrap();
+        assert!(stage_sets(&dest, &root, &presets).is_err());
+        assert_eq!(fs::read(report).unwrap(), b"preserve this");
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 1);
+        fs::remove_dir_all(&dest).unwrap();
+    }
+
     #[test]
     fn catalog_is_additive_exact_and_bound_to_the_whole_install() {
         let temp = std::env::temp_dir().join(format!(

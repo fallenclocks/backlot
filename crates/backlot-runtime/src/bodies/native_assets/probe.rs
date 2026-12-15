@@ -49,8 +49,33 @@ impl<B: GameBridge> RuntimeHost<B> {
         if !self.native_package_available() {
             return "Select a textured mesh";
         }
+        self.probe_package(self.bodies.choice, gate, "Registration check")
+    }
+
+    // Exactly one private package per confirmed tick. The queue is built at
+    // cold load. No polling loop, deferred writes or dependence on menu state.
+    pub(crate) fn probe_next_startup_body(&mut self, gate: &SafetyGate) -> Option<&'static str> {
+        if self.bodies.assets.pending_checks.is_empty()
+            || self.safe_mode_active
+            || self.bodies.test_actor.disabled
+            || !gate.is_confirmed()
+        {
+            return None;
+        }
+        let choice = self.bodies.assets.pending_checks.pop()?;
+        Some(self.probe_package(choice, gate, "Startup check"))
+    }
+
+    fn probe_package(
+        &mut self,
+        choice: usize,
+        gate: &SafetyGate,
+        label: &'static str,
+    ) -> &'static str {
         let b = &self.bodies;
-        let pkg = b.presets[b.choice].package.as_ref().unwrap();
+        let Some(pkg) = b.presets.get(choice).and_then(|p| p.package.as_ref()) else {
+            return "Package unavailable";
+        };
         let ids = match native_mesh::unique_ids(&pkg.identity, &b.presets) {
             Ok(ids) => ids,
             Err(reason) => return reason,
@@ -99,12 +124,13 @@ impl<B: GameBridge> RuntimeHost<B> {
             ));
         }
         let result = conclusion(results);
+        let upper = hash_hex(ids[0]);
         self.log_body_event(Event::new(
             "native_mesh",
-            "Registration check",
+            label,
             result,
             no_actor,
-            "",
+            std::str::from_utf8(&upper).unwrap(),
         ));
         result
     }
