@@ -3193,7 +3193,7 @@ pub fn lint_pack_set(packs: &[PackManifest]) -> Vec<LintIssue> {
 /// profile are skipped (their geometry is not in the manifest).
 pub fn lint_held_probe_hand_clearance(manifest: &PackManifest) -> Vec<LintIssue> {
     use crate::{
-        grasp::{build_prop_geometry_for_socket, plan_grasp_for_insertion, GraspRequest},
+        grasp::{build_prop_geometry_for_socket, plan_grasp_for_tangent, GraspRequest},
         grip_clearance::{insertion_demand_for_contact, CorridorDepthContext},
         subtle_contact::HandSide,
     };
@@ -3255,7 +3255,8 @@ pub fn lint_held_probe_hand_clearance(manifest: &PackManifest) -> Vec<LintIssue>
                     probe_length_m: dims[2].max(dims[1]).clamp(0.05, 0.60),
                 };
                 let (demand, _) = insertion_demand_for_contact(&ctx, None);
-                let plan = plan_grasp_for_insertion(
+                let cosine = crate::runner::grip_tangent_cos(Some(probe), Some(opening), target_name);
+                let plan = plan_grasp_for_tangent(
                     &req,
                     None,
                     &probe.segment_radii_m,
@@ -3263,6 +3264,7 @@ pub fn lint_held_probe_hand_clearance(manifest: &PackManifest) -> Vec<LintIssue>
                     probe.grip_station_fraction,
                     probe.tip_station_m,
                     demand,
+                    cosine,
                 );
                 if plan.depth_clamped {
                     issues.push(LintIssue {
@@ -3271,7 +3273,7 @@ pub fn lint_held_probe_hand_clearance(manifest: &PackManifest) -> Vec<LintIssue>
                         field: format!("scenes[{s_idx}].nodes[{n_idx}].contact_anchor"),
                         message: format!(
                             "held prop `{probe_name}` leaves {:.0} mm in front of the hand; contact depth capped from {:.0} mm to {:.0} mm to keep the hand {:.0} mm clear of `{target_name}`",
-                            plan.grasp.hand_extent.free_tip_length_m * 1000.0,
+                            crate::grasp::projected_free_tip_m(&plan.grasp, cosine) * 1000.0,
                             plan.requested_max_depth_m * 1000.0,
                             plan.effective_max_depth_m * 1000.0,
                             plan.standoff_m * 1000.0,

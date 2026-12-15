@@ -1864,6 +1864,41 @@ pub fn plan_grasp_for_insertion(
     tip_station_m: Option<f32>,
     demand: InsertionClearanceDemand,
 ) -> InsertionGripPlan {
+    plan_grasp_for_tangent(
+        req, explicit_prop_pose_in_hand, segment_radii_base_to_tip_m,
+        calibrated_hand, grip_station_fraction, tip_station_m, demand, 1.0,
+    )
+}
+
+/// Nearest hand surface to the entry plane over all rolls about the prop.
+/// Keep the raw axial extent intact for attachment and diagnostics.
+pub(crate) fn projected_free_tip_m(grasp: &SynthesizedGrasp, cosine: f32) -> f32 {
+    let axial = grasp.hand_extent.free_tip_length_m;
+    if cosine >= 1.0 {
+        return axial;
+    }
+    let sine = (1.0 - cosine * cosine).max(0.0).sqrt();
+    let tip = Vec3::from_array(grasp.prop_tip_offset_in_hand_m);
+    let axis = (grasp.prop_tip_rot_in_hand * Vec3::Y).normalize_or(Vec3::Y);
+    grasp.hand_extent.samples().map(|(p, radius, _)| {
+        let v = tip - p;
+        let a = v.dot(axis);
+        let b = (v - a * axis).length();
+        a * cosine - b * sine - radius
+    }).fold(axial, f32::min)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_grasp_for_tangent(
+    req: &GraspRequest,
+    explicit_prop_pose_in_hand: Option<([f32; 3], Quat)>,
+    segment_radii_base_to_tip_m: &[f32],
+    calibrated_hand: Option<&CalibratedHandGeometry>,
+    grip_station_fraction: Option<f32>,
+    tip_station_m: Option<f32>,
+    demand: InsertionClearanceDemand,
+    tangent_cos: f32,
+) -> InsertionGripPlan {
     const EPS_M: f32 = 1e-4;
     let params = sanitize_grasp_params(req);
     let len = params.length_m;
@@ -1923,12 +1958,12 @@ pub fn plan_grasp_for_insertion(
         // step by the deficit (bounded by the hand's room to the base) and re-solve the fingers.
         for _ in 0..8 {
             let ext = grasp.hand_extent;
-            let deficit = need_free_m - ext.free_tip_length_m;
+            let deficit = need_free_m - projected_free_tip_m(&grasp, tangent_cos);
             let room = ext.baseward_reach_from_base_m;
-            if deficit <= EPS_M || room <= EPS_M {
+            if deficit <= EPS_M || room <= EPS_M || tangent_cos <= 0.0 {
                 break;
             }
-            let mut step = deficit.min(room);
+            let mut step = (deficit / tangent_cos).min(room);
             let mut accepted = None;
             for _ in 0..5 {
                 let candidate_m = station_m - step;
@@ -1955,7 +1990,7 @@ pub fn plan_grasp_for_insertion(
         }
     }
 
-    let free_m = grasp.hand_extent.free_tip_length_m;
+    let free_m = projected_free_tip_m(&grasp, tangent_cos);
     let mut effective_max_depth_m = requested_max_depth_m;
     let mut depth_clamped = false;
     if free_m - standoff_m < requested_max_depth_m - EPS_M {
@@ -2671,6 +2706,42 @@ mod tests {
         assert_eq!(plan.grasp.prop_centroid_in_hand_m, seated.prop_centroid_in_hand_m);
         assert!(plan.depth_clamped);
         assert_hand_clears_entry(&plan, &req, "explicit pose");
+    }
+
+    #[test]
+    fn curved_grip_slides_or_limits_depth_without_changing_explicit_poses() {
+        for side in [HandSide::Left, HandSide::Right] {
+            let (prop, radii) = bottle_prop(0.218);
+            let req = GraspRequest {
+                side,
+                archetype: GraspArchetype::CylinderWrap,
+                prop,
+                hand_scale: 1.0,
+                grip_pressure: 0.78,
+                has_four_phalanx_fingers: true,
+            };
+            let demand = InsertionClearanceDemand {
+                min_depth_m: 0.0,
+                max_depth_m: 0.04,
+                standoff_m: 0.015,
+            };
+            let plan = |pose, cosine| {
+                plan_grasp_for_tangent(&req, pose, &radii, None, Some(0.42), None, demand, cosine)
+            };
+            let straight = plan_grasp_for_insertion(&req, None, &radii, None, Some(0.42), None, demand);
+            assert_eq!(straight, plan(None, 1.0));
+            let cosine = 20_f32.to_radians().cos();
+            let bent = plan(None, cosine);
+            assert!(bent.station_fraction < straight.station_fraction);
+            assert!(projected_free_tip_m(&bent.grasp, cosine)
+                >= bent.effective_max_depth_m + demand.standoff_m - 1e-4);
+            let pose = (straight.grasp.prop_centroid_in_hand_m, straight.grasp.prop_rot_in_hand);
+            let fixed = plan(Some(pose), cosine);
+            let original = plan(Some(pose), 1.0);
+            assert_eq!(fixed.grasp, original.grasp);
+            assert!(!fixed.station_moved && fixed.depth_clamped);
+            assert!(fixed.effective_max_depth_m < original.effective_max_depth_m);
+        }
     }
 
     #[test]

@@ -77,7 +77,7 @@ use crate::{
     },
     grasp::{
         build_prop_geometry_for_socket, clamp_authored_fingers_to_prop_sdf, finger_bone_hand_side,
-        has_authored_finger_tracks, plan_grasp_for_insertion, synthesize_grasp_with_station,
+        has_authored_finger_tracks, plan_grasp_for_tangent, synthesize_grasp_with_station,
         synthesize_relaxed_hand_overrides, GraspRequest, InsertionGripPlan,
     },
     grip_clearance::{
@@ -9915,7 +9915,7 @@ impl SceneRunner {
 
     /// Plan the grasp of a held probe for corridor contact `anchor` feeding `target_name`, so the
     /// hand's leading edge stays clear of the opening at the contact's deepest allowed insertion
-    /// ([`plan_grasp_for_insertion`]). Returns the plan, whether its standoff was measured on the
+    /// ([`plan_grasp_for_tangent`]). Returns the plan, whether its standoff was measured on the
     /// target, and the static-input fingerprint the plan stays valid for.
     #[allow(clippy::too_many_arguments)]
     fn plan_probe_grip_for_contact(
@@ -9948,7 +9948,7 @@ impl SceneRunner {
             .and_then(|s| s.anchor_landmark.as_deref())
             .and_then(|lm| measured_entry_surface_relief_m(world, dst_actor, dst_profile, lm));
         let (demand, standoff_measured) = insertion_demand_for_contact(&ctx, relief);
-        let plan = plan_grasp_for_insertion(
+        let plan = plan_grasp_for_tangent(
             grasp_req,
             explicit_prop_pose_in_hand,
             grasp_radii,
@@ -9956,6 +9956,7 @@ impl SceneRunner {
             probe_socket.and_then(|s| s.grip_station_fraction),
             probe_socket.and_then(|s| s.tip_station_m),
             demand,
+            grip_tangent_cos(probe_socket, corridor_socket, target_name),
         );
         let fingerprint = probe_grip_fingerprint(
             grasp_req.prop.length_m,
@@ -12310,29 +12311,7 @@ impl SceneRunner {
             hyst_state.smoothed_target_tip_world = None;
             hyst_state.smoothed_target_rot_world = None;
 
-            let align_mode = probe_socket.and_then(|s| s.align_mode).unwrap_or_else(|| {
-                let is_radial_grasp = matches!(
-                    probe_socket.and_then(|s| s.grasp_archetype),
-                    Some(GraspArchetype::CylinderWrap | GraspArchetype::PinchNeck)
-                );
-                let is_chain = probe_socket.is_some_and(|s| s.kind == SocketKind::Chain);
-                let lower_dst = dst_name.to_ascii_lowercase();
-                let is_symmetric_corridor = matches!(
-                    region,
-                    CorridorBodyRegion::HeadFace
-                        | CorridorBodyRegion::PelvisLower
-                        | CorridorBodyRegion::Limb
-                ) || lower_dst.contains("tongue")
-                    || lower_dst.contains("mouth")
-                    || lower_dst.contains("oral")
-                    || lower_dst.contains("vagin")
-                    || lower_dst.contains("anal");
-                if is_radial_grasp || is_chain || is_symmetric_corridor {
-                    EffectorAlignMode::AlignNormal
-                } else {
-                    EffectorAlignMode::Full6DoF
-                }
-            });
+            let align_mode = probe_alignment(probe_socket, dst_name, region);
 
             if let Some(plan) = probe_grip_plans.get_mut(&grip_key) {
                 plan.last_hand_entry_clearance_m = f32::NAN;
@@ -13920,6 +13899,74 @@ impl SceneRunner {
     }
 }
 
+fn probe_alignment(
+    probe_socket: Option<&SocketSpec>,
+    dst_name: &str,
+    region: CorridorBodyRegion,
+) -> EffectorAlignMode {
+    probe_socket.and_then(|s| s.align_mode).unwrap_or_else(|| {
+        let is_radial_grasp = matches!(
+            probe_socket.and_then(|s| s.grasp_archetype),
+            Some(GraspArchetype::CylinderWrap | GraspArchetype::PinchNeck)
+        );
+        let is_chain = probe_socket.is_some_and(|s| s.kind == SocketKind::Chain);
+        let lower_dst = dst_name.to_ascii_lowercase();
+        let is_symmetric_corridor = matches!(
+            region,
+            CorridorBodyRegion::HeadFace
+                | CorridorBodyRegion::PelvisLower
+                | CorridorBodyRegion::Limb
+        ) || lower_dst.contains("tongue")
+            || lower_dst.contains("mouth")
+            || lower_dst.contains("oral")
+            || lower_dst.contains("vagin")
+            || lower_dst.contains("anal");
+        if is_radial_grasp || is_chain || is_symmetric_corridor {
+            EffectorAlignMode::AlignNormal
+        } else {
+            EffectorAlignMode::Full6DoF
+        }
+    })
+}
+
+/// Estimate the widest turn from entry +Y without constructing spline knots.
+/// Bone-relative points cannot be resolved in a static grip plan.
+pub(crate) fn grip_tangent_cos(
+    probe: Option<&SocketSpec>,
+    opening: Option<&SocketSpec>,
+    name: &str,
+) -> f32 {
+    let Some(socket) = opening else { return 1.0 };
+    let region = classify_corridor_body_region(socket.proxy_part.as_deref(), &socket.parent_bone);
+    if probe_alignment(probe, name, region) != EffectorAlignMode::AlignNormal {
+        return 1.0;
+    }
+    if socket.depth_waypoints.is_empty() {
+        let [x, z] = socket.curve_bend_deg.unwrap_or_default();
+        return x.hypot(z).min(180.0).to_radians().cos();
+    }
+    let mut cosine = 1.0_f32;
+    let mut previous = Some(Vec3::ZERO);
+    for wp in &socket.depth_waypoints {
+        if wp.bone.is_some() && !wp.pre_resolved_corridor_local {
+            previous = None;
+            continue;
+        }
+        let mut point = Vec3::from_array(wp.offset_local);
+        if !wp.pre_resolved_corridor_local {
+            point.y += wp.depth_m;
+        }
+        if let Some(start) = previous {
+            cosine = cosine.min((point - start).normalize_or(Vec3::Y).y);
+        }
+        if let Some(tangent) = wp.tangent_local {
+            cosine = cosine.min(Vec3::from_array(tangent).normalize_or(Vec3::Y).y);
+        }
+        previous = Some(point);
+    }
+    cosine
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -13928,6 +13975,33 @@ mod tests {
 
     use super::*;
     use crate::{bclip::Bclip, manifest::parse_manifest_toml};
+
+    #[test]
+    fn curved_grip_tracks_local_tangents_only_for_free_roll() {
+        let mut probe = SocketSpec {
+            align_mode: Some(EffectorAlignMode::AlignNormal),
+            ..Default::default()
+        };
+        let mut opening = SocketSpec {
+            curve_bend_deg: Some([0.0, 30.0]),
+            ..Default::default()
+        };
+        let cosine = |p: &SocketSpec, s: &SocketSpec| grip_tangent_cos(Some(p), Some(s), "entry");
+        assert!((cosine(&probe, &opening) - 30_f32.to_radians().cos()).abs() < 1e-6);
+        opening.depth_waypoints.push(crate::corridor::DepthWaypoint {
+            depth_m: 0.04,
+            offset_local: [0.03, 0.0, 0.0],
+            ..Default::default()
+        });
+        assert!((cosine(&probe, &opening) - 0.8).abs() < 1e-6);
+        opening.depth_waypoints[0].tangent_local = Some([0.0, 3.0, 4.0]);
+        assert!((cosine(&probe, &opening) - 0.6).abs() < 1e-6);
+        probe.align_mode = Some(EffectorAlignMode::Full6DoF);
+        assert_eq!(cosine(&probe, &opening), 1.0);
+        probe.align_mode = Some(EffectorAlignMode::AlignNormal);
+        opening.depth_waypoints[0].bone = Some("anchor".into());
+        assert_eq!(cosine(&probe, &opening), 1.0);
+    }
 
     fn make_world_with_foot_spread(
         actor_h: EntityHandle,
