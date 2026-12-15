@@ -38,4 +38,4 @@ Compare `backlot-cli audit --stage1-ik` against main on identical inputs first. 
 
 ## Open decisions for the project owner
 
-Approve the refusal policy and each locally measured candidate digest. Choose the retained baseline and retail QA windows.
+The project owner approved the refusal policy on 15 December 2026, with retail 1.0.1491.50 as the baseline build. Approve each later locally measured candidate digest. Choose the retained baseline and retail QA windows.
