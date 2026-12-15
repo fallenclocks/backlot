@@ -453,6 +453,123 @@ impl EntryGuard {
     }
 }
 
+pub(crate) fn may_drive_arm(side: usize, name: &str) -> bool {
+    // A semantic socket can be rebound by an actor profile at playback. Its
+    // ownership cannot be proved at manifest validation, so fail closed.
+    let Some(mut id) = bone_name_to_id(name) else { return true };
+    loop {
+        if ARMS[side].contains(&id) {
+            return true;
+        }
+        let Some(parent) = extended_bone_parent_id(id) else { return false };
+        id = parent;
+    }
+}
+
+pub(crate) fn has_arm(clip: &Bclip, side: usize) -> bool {
+    SPINE.into_iter().chain(ARMS[side]).all(|id| {
+        let mut tracks = clip.tracks.iter().filter(|t| t.bone_id == id);
+        tracks.next().and_then(|t| t.rotations.as_ref()).is_some_and(|qs| {
+            qs.len() == clip.header.frame_count as usize && tracks.next().is_none()
+        })
+    })
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct HandFrame {
+    pub metrics: SkeletonMetrics,
+    pub origin: Vec3,
+    pub heading: Quat,
+    pub side: usize,
+    pub offset: Vec3,
+}
+
+impl HandFrame {
+    fn chain(self, poses: &[BonePoseOverride]) -> Option<[Joint; 4]> {
+        let ids = ARMS[self.side];
+        for id in SPINE.into_iter().chain(ids) {
+            let mut matches = poses.iter().filter(|p| p.bone_id == id);
+            if !Quat::from_array(matches.next()?.local_rotation?).is_normalized()
+                || matches.next().is_some()
+            {
+                return None;
+            }
+        }
+        let rig = Rig::new(self.metrics, Vec3::ZERO, 0, poses)?;
+        let base = rig.child(poses, rig.chest, ids[0])?;
+        let shoulder = rig.child(poses, base, ids[1])?;
+        let elbow = rig.child(poses, shoulder, ids[2])?;
+        let wrist = rig.child(poses, elbow, ids[3])?;
+        Some([base, shoulder, elbow, wrist])
+    }
+
+    fn marker(self, wrist: Joint) -> Vec3 {
+        self.origin + self.heading * (wrist.native + wrist.rotation * self.offset)
+    }
+}
+
+/// Both localized poses share one rigid placement transform. Work in the original
+/// pair frame so placement cancels, and freeze both markers before solving either arm.
+pub(crate) fn fit_hands(
+    hands: &crate::manifest::PairedHandsSpec,
+    time: f32,
+    [a, b]: [HandFrame; 2],
+    left: &mut [BonePoseOverride],
+    right: &mut [BonePoseOverride],
+) -> Option<()> {
+    let outside = (hands.from_sec - time).max(time - hands.to_sec);
+    if !time.is_finite() || outside >= hands.blend_sec {
+        return None;
+    }
+    let weight = smootherstep01(1.0 - outside.max(0.0) / hands.blend_sec);
+    let ca = a.chain(left)?;
+    let cb = b.chain(right)?;
+    let delta = (b.marker(cb[3]) - a.marker(ca[3])) * 0.5;
+    let distance = delta.length();
+    if !distance.is_finite() || distance < 1e-7 {
+        return None;
+    }
+    // Round the final tenth of the travel limit with a C1 quadratic shoulder.
+    let cap = hands.max_correction_m;
+    let w = cap * 0.1;
+    let travel = if distance < cap - w {
+        distance
+    } else {
+        cap - (cap + w - distance).max(0.0).powi(2) / (4.0 * w)
+    };
+    let step = delta * (travel / distance);
+    let solve = |frame: HandFrame, chain: [Joint; 4], shift: Vec3, poses: &[BonePoseOverride]| {
+        let ids = ARMS[frame.side];
+        let mut indices = [0; 4];
+        for (index, id) in indices.iter_mut().zip(ids) {
+            *index = poses.iter().position(|p| p.bone_id == id)?;
+        }
+        let mut scratch = indices.map(|i| poses[i]);
+        // The wrist orientation stays fixed, so marker and wrist displacements coincide.
+        let target = chain[3].native + frame.heading.conjugate() * shift;
+        // Soft reach can retract an already straight arm even for a tiny goal.
+        // Ease the rotations themselves and bound the actual FK displacement.
+        let limit = cap.min(distance) * weight;
+        let mut strength = weight;
+        for _ in 0..12 {
+            let end = solve_arm(&mut scratch, ids, chain, target, strength, None)?;
+            let moved = end.distance(chain[3].native);
+            if moved <= limit + 1e-6 {
+                return Some((indices, scratch));
+            }
+            strength *= (limit / moved).min(0.98);
+        }
+        None
+    };
+    let (ia, pa) = solve(a, ca, step, left)?;
+    let (ib, pb) = solve(b, cb, -step, right)?;
+    for i in 1..4 {
+        left[ia[i]] = pa[i];
+        right[ib[i]] = pb[i];
+    }
+    Some(())
+}
+
 fn solve_arm(
     poses: &mut [BonePoseOverride],
     ids: [u16; 4],
@@ -460,7 +577,7 @@ fn solve_arm(
     mut target: Vec3,
     weight: f32,
     clearance: Option<(&OrientedCapsule, f32)>,
-) -> Option<()> {
+) -> Option<Vec3> {
     let [_, upper, lower, hand] = ids;
     let root = shoulder.native;
     let a = elbow.native - root;
@@ -510,7 +627,7 @@ fn solve_arm(
     for (id, q) in [upper, lower, hand].into_iter().zip(local) {
         poses.iter_mut().find(|p| p.bone_id == id)?.local_rotation = Some(q.normalize().to_array());
     }
-    Some(())
+    Some(root + u * (shoulder.rotation.conjugate() * a) + f * (elbow.rotation.conjugate() * b))
 }
 
 #[cfg(test)]
@@ -560,6 +677,67 @@ mod tests {
             root_motion: None,
             markers: Vec::new(),
         }
+    }
+
+    #[test]
+    fn paired_hands_fit_rotated_mirrored_markers_atomically() {
+        let hands = crate::manifest::PairedHandsSpec {
+            role: "a".into(), bone: "SKEL_L_Hand".into(), offset_m: [0.1, 0.0, 0.0],
+            other_role: "b".into(), other_bone: "SKEL_R_Hand".into(),
+            other_offset_m: [-0.1, 0.0, 0.0],
+            from_sec: 1.0, to_sec: 2.0, blend_sec: 0.5, max_correction_m: 0.08,
+        };
+        let clip = clip(Vec3::Z * 0.95);
+        assert!(has_arm(&clip, 0));
+        assert!(!has_arm(&clip, 1));
+        let mut p = clip.sample(0.0).bone_poses;
+        let mut q = p.clone();
+        for pose in &mut q {
+            if let Some(i) = ARMS[0].iter().position(|id| *id == pose.bone_id) {
+                pose.bone_id = ARMS[1][i];
+            }
+        }
+        let a = HandFrame {
+            metrics: SkeletonMetrics::preset_average(), origin: Vec3::ZERO,
+            heading: Quat::from_rotation_z(0.6), side: 0, offset: Vec3::X * 0.1,
+        };
+        let mut b = HandFrame {
+            heading: Quat::from_rotation_z(-0.4), side: 1, offset: -a.offset, ..a
+        };
+        let wa = a.chain(&p).unwrap()[3];
+        let wb = b.chain(&q).unwrap()[3];
+        b.origin = a.marker(wa) - b.marker(wb) + Vec3::Z * 0.06;
+        let original = (p.clone(), q.clone());
+        for time in [0.4, 2.6] {
+            assert!(fit_hands(&hands, time, [a, b], &mut p, &mut q).is_none());
+            assert_eq!((&p, &q), (&original.0, &original.1));
+        }
+        fit_hands(&hands, 1.5, [a, b], &mut p, &mut q).unwrap();
+        let fa = a.chain(&p).unwrap()[3];
+        let fb = b.chain(&q).unwrap()[3];
+        assert!(a.marker(fa).distance(b.marker(fb)) < 1e-5);
+        assert!(fa.rotation.dot(wa.rotation).abs() > 0.99999);
+        assert!(fb.rotation.dot(wb.rotation).abs() > 0.99999);
+        b.origin += Vec3::Z * 4.0;
+        fit_hands(&hands, 1.5, [a, b], &mut p, &mut q).unwrap();
+        assert!((a.chain(&p).unwrap()[3].native.distance(fa.native) - 0.08).abs() < 1e-5);
+        for pose in &mut p {
+            if pose.bone_id == SKEL_L_FOREARM {
+                pose.local_rotation = Some(Quat::IDENTITY.to_array());
+            }
+        }
+        let straight = a.chain(&p).unwrap()[3];
+        let tiny = crate::manifest::PairedHandsSpec { max_correction_m: 0.0001, ..hands.clone() };
+        for time in [0.501, 1.5] {
+            let mut trial = p.clone();
+            fit_hands(&tiny, time, [a, b], &mut trial, &mut q.clone()).unwrap();
+            let moved = a.chain(&trial).unwrap()[3].native.distance(straight.native);
+            assert!(moved <= if time < 1.0 { 0.000002 } else { 0.000102 });
+        }
+        let before = p.clone();
+        q.retain(|pose| pose.bone_id != SKEL_R_HAND);
+        assert!(fit_hands(&hands, 1.5, [a, b], &mut p, &mut q).is_none());
+        assert_eq!(p, before);
     }
 
     fn actor(clip: &Bclip) -> Actor<'_> {

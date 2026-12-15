@@ -273,6 +273,8 @@ pub struct MockBridge {
     pub session_probe_override: Option<crate::SessionProbe>,
     /// Total commands ever handed to `execute_commands` (lets tests prove nothing was sent).
     pub executed_command_total: u64,
+    /// Simulate a backend retaining scene releases until ownership is confirmed.
+    pub pending_scene_releases: bool,
     stream_ledger: ResourceStreamLedger,
     stream_countdowns: BTreeMap<StreamResourceKey, u8>,
     interception_pipeline: EventInterceptionPipeline,
@@ -362,6 +364,7 @@ impl MockBridge {
             online_session_active: false,
             session_probe_override: None,
             executed_command_total: 0,
+            pending_scene_releases: false,
             stream_ledger: ResourceStreamLedger::new(),
             stream_countdowns: BTreeMap::new(),
             interception_pipeline: EventInterceptionPipeline::default(),
@@ -2515,6 +2518,10 @@ fn solve_mock_fk_bones_filtered(
 }
 
 impl GameBridge for MockBridge {
+    fn has_pending_scene_releases(&self) -> bool {
+        self.pending_scene_releases
+    }
+
     fn test_actor(&mut self, command: TestActorCommand) -> Result<TestActorStatus, &'static str> {
         use TestActorCommand::*;
         if let Some((handle, owner, model)) = self.test_actor {

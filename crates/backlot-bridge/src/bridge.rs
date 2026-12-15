@@ -438,6 +438,16 @@ pub trait GameBridge: Send + 'static {
         }
     }
 
+    /// Side-effect-free admission check before the runtime relinquishes scene ownership.
+    fn can_restore_game_state(&self) -> bool {
+        true
+    }
+
+    /// Whether the backend still owns release commands awaiting actor verification.
+    fn has_pending_scene_releases(&self) -> bool {
+        false
+    }
+
     /// How many calls this backend has refused because they came from off its script fiber
     /// (it then rejects the whole command batch). A backend without thread affinity returns 0.
     fn fiber_violations(&self) -> u64 {

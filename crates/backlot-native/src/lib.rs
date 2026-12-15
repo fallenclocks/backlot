@@ -804,6 +804,11 @@ pub trait Rage9NativeOps: Send + std::fmt::Debug + 'static {
         false
     }
 
+    /// Inspect deferred ownership without probing actors or replaying commands.
+    fn has_pending_scene_releases(&self) -> bool {
+        false
+    }
+
     /// Accept a release for later only while the original actor cannot be verified.
     /// On success the backend takes ownership of any appearance snapshot.
     fn defer_scene_release(&mut self, _actor: EntityHandle, _release: SceneRelease) -> bool {
@@ -9475,6 +9480,10 @@ impl Rage9NativeOps for Win32Rage9Ops {
         core::mem::take(&mut self.deferred_outfit_failure)
     }
 
+    fn has_pending_scene_releases(&self) -> bool {
+        !self.pending_releases.is_empty()
+    }
+
     fn defer_scene_release(&mut self, actor: EntityHandle, release: SceneRelease) -> bool {
         let ped = Self::resolve_entity_id(actor);
         if self.retired_peds.contains(&ped)
@@ -14687,6 +14696,14 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
             self.op_report.record(BridgeOp::OutfitRestore, OpOutcome::Failed);
         }
         self.op_report.take()
+    }
+
+    fn can_restore_game_state(&self) -> bool {
+        self.check_fiber_affinity()
+    }
+
+    fn has_pending_scene_releases(&self) -> bool {
+        self.ops.has_pending_scene_releases()
     }
 
     fn fiber_violations(&self) -> u64 {
@@ -22561,6 +22578,7 @@ mod tests {
             assert_eq!(bridge.ops().inner.active_outfits().len(), 1);
             assert!(bridge.ops().is_scene_ped(3100));
             assert_eq!(bridge.ops().pending_releases.len(), 3);
+            assert!(bridge.has_pending_scene_releases());
             MODEL.store(recovered_model, Ordering::SeqCst);
             bridge.ops_mut().test_owner = Some((3100, recovered_owner));
             bridge.capture_snapshot(4, &mut snap);
@@ -22578,6 +22596,7 @@ mod tests {
                 matches!(call, RecordedNativeCall::RestoreOutfitSnapshot(_))));
             assert!(bridge.ops().inner.active_outfits().is_empty());
             assert!(bridge.ops().pending_releases.is_empty());
+            assert!(!bridge.has_pending_scene_releases());
             assert!(!bridge.ops().is_scene_ped(3100));
         }
     }
