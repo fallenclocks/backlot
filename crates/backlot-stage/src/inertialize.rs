@@ -178,6 +178,7 @@ pub struct ActorInertializer {
     half_life_sec: f32,
     max_angular_vel_rad_per_sec: f32,
     active: bool,
+    shared_entry: bool,
 }
 
 impl Default for ActorInertializer {
@@ -187,6 +188,7 @@ impl Default for ActorInertializer {
             half_life_sec: DEFAULT_HALF_LIFE_SEC,
             max_angular_vel_rad_per_sec: DEFAULT_MAX_ANGULAR_VEL_RAD_PER_SEC,
             active: false,
+            shared_entry: false,
         }
     }
 }
@@ -199,12 +201,28 @@ impl ActorInertializer {
             half_life_sec: sanitize_half_life(config.half_life_sec),
             max_angular_vel_rad_per_sec: sanitize_max_ang_vel(config.max_angular_vel_rad_per_sec),
             active: false,
+            shared_entry: false,
         }
     }
 
     /// Returns `true` while any bone offset or velocity remains above convergence threshold.
     pub fn is_active(&self) -> bool {
         self.active
+    }
+
+    pub(crate) fn is_shared_entry(&self) -> bool {
+        self.shared_entry
+    }
+
+    /// Release entry corrections as the last pose offsets settle. A residual
+    /// velocity alone must never keep a contact correction latched.
+    pub(crate) fn entry_weight(&self) -> f32 {
+        if !self.shared_entry { return 0.0 }
+        let residual = self.states.values().fold(0.0_f32, |peak, state| {
+            peak.max((state.pos_offset.length() - CONVERGENCE_EPS) / 0.04)
+                .max((state.rot_offset.length() - CONVERGENCE_EPS) / 0.16)
+        });
+        crate::bclip::smootherstep01(residual)
     }
 
     /// Configured spring half-life in seconds.
@@ -288,6 +306,7 @@ impl ActorInertializer {
         new_velocities: &[(u16, [f32; 3], [f32; 3])],
         half_life_sec: f32,
     ) {
+        self.shared_entry = false;
         self.half_life_sec = sanitize_half_life(half_life_sec);
 
         let mut prev_map = BTreeMap::new();
@@ -434,6 +453,20 @@ impl ActorInertializer {
         self.capture_transition(&prev, new_pose, half_life_sec);
     }
 
+    /// Prior local layers and live skeletons are the two shared-entry sources.
+    /// Later dead blends can restart the spring but cannot acquire entry authority.
+    pub(crate) fn capture_shared_transition(
+        &mut self,
+        prev: &[BonePoseOverride],
+        target: &[BonePoseOverride],
+        next: &[BonePoseOverride],
+        dt: f32,
+        half_life: f32,
+    ) {
+        self.capture_transition_with_next_sample(prev, target, next, dt, half_life);
+        self.shared_entry = true;
+    }
+
     /// Only hanging-arm FK snapshots need conversion to the shared take's T-pose basis.
     /// Native sampling already used the prealigned retarget rotations.
     pub(crate) fn capture_shared_entry(
@@ -447,7 +480,9 @@ impl ActorInertializer {
     ) {
         use backlot_bridge::bones::*;
         if flags.contains(ActorStateFlags::BONES_CANONICAL_ROTATIONS) {
-            return self.capture_from_world_bones(live, root, skel, target, half_life_sec);
+            self.capture_from_world_bones(live, root, skel, target, half_life_sec);
+            self.shared_entry = true;
+            return;
         }
         let profile = RigProfile::biped_v1(skel);
         let mut prev = Self::world_pose(live, root, &profile, target);
@@ -467,6 +502,7 @@ impl ActorInertializer {
             }
         }
         self.capture_transition(&prev, target, half_life_sec);
+        self.shared_entry = true;
     }
 
     fn world_pose(
@@ -880,6 +916,7 @@ impl ActorInertializer {
             let any_active = self.states.values().any(|s| !is_state_converged(s));
             if !any_active {
                 self.active = false;
+                self.shared_entry = false;
                 for state in self.states.values_mut() {
                     state.pos_offset = Vec3::ZERO;
                     state.pos_vel = Vec3::ZERO;
@@ -1215,6 +1252,7 @@ mod tests {
             ActorStateFlags::BONES_LIVE_WORLD_SPACE | ActorStateFlags::BONES_CANONICAL_ROTATIONS,
             &target, 0.19,
         );
+        assert!(init.shared_entry);
         for id in arms {
             let offset = init.states[&id].rot_offset;
             assert!(offset.length() < 1e-5, "bone {id} offset {offset:?}");

@@ -147,6 +147,40 @@ pub struct Trace {
     pub fps: u32,
     pub contacts: Vec<ContactRow>,
     pub supports: Vec<SupportRow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entry_stages: Vec<EntryStage>,
+}
+
+/// Controlled variants for offline shared-origin audits only.
+#[cfg(any(test, feature = "mock"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryAblation {
+    Off,
+    Advance,
+    Uniform,
+}
+
+/// Signed proxy gaps at the same world roots and layer weights as the audit.
+/// Rows are left forearm, left hand, right forearm, right hand. Columns
+/// are partner pelvis, belly, chest. Negative distances indicate overlap.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EntryStage {
+    pub tick: TickId,
+    pub stage: String,
+    pub role: String,
+    pub radii_mm: [f32; 4],
+    pub torso_radii_mm: [[f32; 3]; 3],
+    pub gaps_mm: [[f32; 3]; 4],
+}
+
+#[cfg(any(test, feature = "mock"))]
+#[derive(Debug, Default)]
+pub(crate) struct EntryProbe {
+    pub ablation: Option<EntryAblation>,
+    pub capture: bool,
+    pub clip_hashes: std::collections::BTreeMap<EntityHandle, u64>,
+    pub layers: std::collections::BTreeMap<EntityHandle, [Vec<backlot_bridge::BonePoseOverride>; 6]>,
 }
 impl Trace {
     pub fn worst(&self) -> Option<&ContactRow> {

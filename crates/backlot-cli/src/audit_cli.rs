@@ -38,6 +38,7 @@ pub struct AuditCliOptions {
     /// Preview hand clearance on the blended Stage-1 pose offline.
     pub blend_clearance: bool,
     pub contact_trace: bool,
+    pub entry_ablation: Option<backlot_stage::contact_diagnostics::EntryAblation>,
     pub metrics_only: bool,
     pub fps: u32,
 }
@@ -51,7 +52,7 @@ pub struct AuditExecution {
     pub exported_sheets: Vec<PathBuf>,
 }
 
-const AUDIT_USAGE: &str = "usage: backlot-cli audit <pack_or_dir> [--scene <id>] [--expect <path.toml>] [--matrix fast|full] [--profile auto|standoff|strike|grapple|hug|seated|prone] [--out-report <file.json> [--contact-trace | --metrics-only]] [--fps 30|60|120] [--render-sheet <dir>] [--review <file.html>] [--glb <take.glb> --glb-pair <1-based index>] [--stage1-ik [--canonical-pelvis] [--blend-clearance]] [--format human|json]";
+const AUDIT_USAGE: &str = "usage: backlot-cli audit <pack_or_dir> [--scene <id>] [--expect <path.toml>] [--matrix fast|full] [--profile auto|standoff|strike|grapple|hug|seated|prone] [--out-report <file.json> [--contact-trace | --metrics-only]] [--entry-ablation off|advance|uniform] [--fps 30|60|120] [--render-sheet <dir>] [--review <file.html>] [--glb <take.glb> --glb-pair <1-based index>] [--stage1-ik [--canonical-pelvis] [--blend-clearance]] [--format human|json]";
 
 fn parse_matrix_mode(raw: &str) -> Option<AuditMatrixMode> {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -88,6 +89,7 @@ fn parse_audit_args(args: &[String]) -> Result<AuditCliOptions, Box<Diagnostic>>
     let mut canonical_pelvis = false;
     let mut blend_clearance = false;
     let mut contact_trace = false;
+    let mut entry_ablation = None;
     let mut metrics_only = false;
     let mut expect = None;
     let mut fps = None;
@@ -142,6 +144,19 @@ fn parse_audit_args(args: &[String]) -> Result<AuditCliOptions, Box<Diagnostic>>
                 }
                 metrics_only = true;
                 i += 1;
+            }
+            "--entry-ablation" => {
+                use backlot_stage::contact_diagnostics::EntryAblation;
+                if entry_ablation.is_some() {
+                    return Err(flag_error(arg, "duplicate --entry-ablation"));
+                }
+                entry_ablation = Some(match args.get(i + 1).map(String::as_str) {
+                    Some("off") => EntryAblation::Off,
+                    Some("advance") => EntryAblation::Advance,
+                    Some("uniform") => EntryAblation::Uniform,
+                    _ => return Err(flag_error(arg, "expected off, advance or uniform")),
+                });
+                i += 2;
             }
             "--contact-trace" => {
                 if contact_trace {
@@ -337,6 +352,7 @@ fn parse_audit_args(args: &[String]) -> Result<AuditCliOptions, Box<Diagnostic>>
         review: review_path,
         expect,
         contact_trace,
+        entry_ablation,
         metrics_only,
         fps: fps.unwrap_or(60),
         target,
@@ -875,6 +891,7 @@ pub fn execute_audit(options: &AuditCliOptions) -> AuditExecution {
     let mut exported_sheets = Vec::new();
 
     let empty_report = || AuditReport {
+        entry_ablation: options.entry_ablation,
         mode: options.matrix,
         budgets: AuditBudgets::default(),
         passed: false,
@@ -949,6 +966,7 @@ pub fn execute_audit(options: &AuditCliOptions) -> AuditExecution {
     let mut config = AuditConfig {
         mode: options.matrix,
         contact_trace: options.contact_trace,
+        entry_ablation: options.entry_ablation,
         fps: options.fps,
         max_ticks: options.fps as u64 * 10,
         profile: options.profile,
@@ -1094,6 +1112,16 @@ pub fn execute_audit(options: &AuditCliOptions) -> AuditExecution {
     }
 
     let mut audit_report = audit_pack_set(&audit_packs, Some(&clips), &config);
+    if let Some(mode) = options.entry_ablation {
+        report.push(Diagnostic {
+            code: "E1000".into(),
+            severity: Severity::Error,
+            path: None,
+            field: Some("--entry-ablation".into()),
+            message: format!("Entry ablation {mode:?} is diagnostic only and cannot pass audit."),
+            hint: Some("Run again without --entry-ablation for an audit verdict.".into()),
+        });
+    }
 
     for issue in audit_prop_contracts(&audit_packs) {
         report.push(Diagnostic {
@@ -1107,7 +1135,20 @@ pub fn execute_audit(options: &AuditCliOptions) -> AuditExecution {
     }
 
     for scene in &audit_report.scenes {
+        if options.entry_ablation.is_some() && scene.entry_ablation.is_none() {
+            report.push(Diagnostic {
+                code: "W1000".into(),
+                severity: Severity::Warning,
+                path: None,
+                field: Some(format!("{}:{}", scene.pack_id, scene.scene_id)),
+                message: "Ignored --entry-ablation because the scene lacks the shared_origin tag.".into(),
+                hint: None,
+            });
+        }
         for pair in &scene.pairs {
+            if options.entry_ablation.is_some() && pair.issues.is_empty() {
+                continue;
+            }
             emit_pair_diagnostics(scene, pair, &audit_report.budgets, &mut report);
         }
     }
@@ -2559,6 +2600,44 @@ mod tests {
     }
 
     #[test]
+    fn entry_ablation_warns_when_ignored_and_cannot_pass() {
+        let args = [
+            workspace_root().join("templates/sample-anim-pack").display().to_string(),
+            "--scene".into(), "cqc_wall_pin".into(), "--entry-ablation".into(), "uniform".into(),
+        ];
+        let exec = execute_audit(&parse_audit_args(&args).unwrap());
+        assert!(!exec.diagnostics.ok);
+        assert!(!exec.audit_report.passed);
+        assert_eq!(exec.audit_report.passed_pairs, 0);
+        assert_eq!(exec.audit_report.scenes[0].entry_ablation, None);
+        assert!(exec.diagnostics.diagnostics.iter().any(|d| {
+            d.severity == Severity::Warning && d.message.contains("Ignored --entry-ablation")
+        }));
+        assert_eq!(serde_json::to_value(exec.audit_report).unwrap()["entry_ablation"], "uniform");
+    }
+
+    #[test]
+    fn entry_ablation_is_explicit_and_exclusive() {
+        use backlot_stage::contact_diagnostics::EntryAblation;
+        let parse = |flags: &[&str]| {
+            let mut args = vec!["pack".to_owned()];
+            args.extend(flags.iter().map(|s| s.to_string()));
+            parse_audit_args(&args)
+        };
+        assert_eq!(parse(&[]).unwrap().entry_ablation, None);
+        for (name, mode) in [
+            ("off", EntryAblation::Off),
+            ("advance", EntryAblation::Advance),
+            ("uniform", EntryAblation::Uniform),
+        ] {
+            assert_eq!(parse(&["--entry-ablation", name]).unwrap().entry_ablation, Some(mode));
+        }
+        assert!(parse(&["--entry-ablation"]).is_err());
+        assert!(parse(&["--entry-ablation", "unknown"]).is_err());
+        assert!(parse(&["--entry-ablation", "off", "--entry-ablation", "advance"]).is_err());
+    }
+
+    #[test]
     fn metrics_only_requires_a_report_and_excludes_traces() {
         let parse = |flags: &[&str]| {
             let mut args = vec!["pack".to_owned()];
@@ -2766,6 +2845,7 @@ mod tests {
             review: None,
             glb: None,
             contact_trace: false,
+            entry_ablation: None,
             metrics_only: false,
             target: pack_dir,
             scene: None,
@@ -2923,6 +3003,7 @@ duration_sec = 0.6
             review: None,
             glb: None,
             contact_trace: false,
+            entry_ablation: None,
             metrics_only: false,
             target: clean_dir,
             scene: None,
@@ -3015,6 +3096,7 @@ contact_anchor = { source_role = "initiator", target_role = "target", kind = "pe
             review: None,
             glb: None,
             contact_trace: false,
+            entry_ablation: None,
             metrics_only: false,
             target: bad_dir,
             scene: None,
@@ -3052,6 +3134,7 @@ contact_anchor = { source_role = "initiator", target_role = "target", kind = "pe
     #[test]
     fn audit_diagnostics_cover_e1002_through_e1007_and_empty_svg_fallback() {
         let scene = AuditSceneResult {
+            entry_ablation: None,
             pack_id: "acme.test".into(),
             scene_id: "diag_check".into(),
             profile: AuditSceneProfile::Grapple,
@@ -3185,6 +3268,7 @@ duration_sec = 0.5
             review: None,
             glb: None,
             contact_trace: false,
+            entry_ablation: None,
             metrics_only: false,
             target: tmp.clone(),
             scene: None,
