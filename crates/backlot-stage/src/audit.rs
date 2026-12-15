@@ -1125,6 +1125,7 @@ fn build_missing_scene_pair_result(
 
 #[derive(Default)]
 struct SharedPlayback {
+    half_open: bool,
     previous: f32,
     completed: bool,
     first_gap: Option<TickId>,
@@ -1248,7 +1249,7 @@ fn audit_single_pair(
         .collect();
     bridge.execute_commands(0, &init_stamped);
 
-    let total_ticks = compute_dynamic_tick_cap(scene, fps, init_sep, config.max_ticks);
+    let mut total_ticks = compute_dynamic_tick_cap(scene, fps, init_sep, config.max_ticks);
     let mut snap = WorldSnapshot::with_capacity(role_handles.len() + 2, 128, 4, 4);
 
     let mut active_pelvis: BTreeMap<EntityHandle, [f32; 3]> = BTreeMap::new();
@@ -1339,14 +1340,26 @@ fn audit_single_pair(
     let mut motion = config.motion.as_ref().map(|m| m.start(pack_id, &scene.id));
     let mut review_started = false;
     let mut check_frames = BTreeMap::new();
-    let mut shared_playback = SharedPlayback::default();
+    let ordinary_take = (motion.is_some() && !scene.shared_origin()).then(|| scene.nodes.first()).flatten();
+    let checked_take = shared_take.or(ordinary_take);
+    let mut shared_playback = SharedPlayback {
+        half_open: ordinary_take.is_some(),
+        ..Default::default()
+    };
     let mut solved_take: Vec<AuditKeyFrame> = Vec::new();
     let mut capture_valid = capture_take && shared_take.is_some_and(|take| !take.looping);
-    let shared_step = shared_take.map_or(dt, |take| {
+    let shared_step = checked_take.map_or(dt, |take| {
         let range = take.intensity_rate_range.or(scene.intensity_rate_range)
             .unwrap_or(crate::manifest::DEFAULT_INTENSITY_RATE_RANGE);
         dt * crate::runner::intensity_rate_scale_for_range(0.5, range)
     });
+    // The ordinary collision preview caps long loops at 2.5 s. Allow a complete
+    // pass plus approach time for motion checks, respecting the audit tick cap.
+    if let Some(take) = ordinary_take {
+        let preview = if take.looping { take.duration_sec.clamp(0.5, 2.5) } else { take.duration_sec };
+        let extra = (take.duration_sec / shared_step - preview * fps as f32).ceil() as u64;
+        total_ticks = total_ticks.saturating_add(extra).min(config.max_ticks.max(60));
+    }
     let mut releases = release::Releases::default();
 
     for tick in 1..=total_ticks {
@@ -1531,6 +1544,11 @@ fn audit_single_pair(
             entered_playing = true;
         }
         if phase.is_none() && (entered_playing || scene.shared_origin()) {
+            // Unlike shared_origin, the ordinary runner releases the scene on the
+            // endpoint tick. The last observable pose is strictly before it.
+            if let Some(take) = ordinary_take.filter(|t| !t.looping) {
+                shared_playback.completed = shared_playback.previous + shared_step >= take.duration_sec;
+            }
             break;
         }
 
@@ -1545,32 +1563,38 @@ fn audit_single_pair(
         let elapsed = runner.node_elapsed_sec(scene_id);
         let node_elapsed = elapsed.unwrap_or(0.0);
         let mut sample_time = None;
-        if let Some(take) = shared_take.filter(|_| is_playing) {
-            let mask = backlot_bridge::hash_canonical_str(crate::manifest::SHARED_ORIGIN_MASK);
+        if let Some(take) = checked_take.filter(|_| is_playing && (shared_take.is_some() || !shared_playback.completed)) {
+            let clip_key = |role: &str| {
+                let clip = take.clips.iter().find(|c| c.role == role)?;
+                let hash = if clip.anim_clip.is_empty() {
+                    backlot_bridge::hash_canonical_str(clip.bclip_path.as_deref()?)
+                } else {
+                    backlot_bridge::joaat(&clip.anim_clip) as u64
+                };
+                Some((hash, backlot_bridge::hash_canonical_str(&clip.bone_mask)))
+            };
+            let wrapping = take.looping && shared_playback.previous + shared_step >= take.duration_sec;
             let fresh_pair = role_handles.len() == 2 && role_handles.iter().all(|(role, handle)| {
-                let Some(path) = take.clips.iter().find(|c| c.role == *role)
-                    .and_then(|c| c.bclip_path.as_deref()) else { return false };
-                let hash = backlot_bridge::hash_canonical_str(path);
+                let Some((hash, mask)) = clip_key(role) else { return false };
                 let layer = stamped.iter().find_map(|cmd| match &cmd.command {
                     SceneCommand::ApplyBonePoseOverrides {
                         actor, bone_mask, clip_hash, weight, overrides, additive: false,
                     } if actor == handle && *clip_hash == hash && *bone_mask == mask
-                        && weight.is_finite() && *weight > 1e-4 && !overrides.is_empty()
+                        && weight.is_finite() && *weight > 0.0 && (ordinary_take.is_some() || *weight > 1e-4) && !overrides.is_empty()
                         => Some(overrides),
                     _ => None,
                 });
-                if let (Some(checks), Some(overrides)) = (&mut motion, layer) {
+                if let (Some(checks), Some(overrides)) = (&mut motion, layer.filter(|_| !wrapping)) {
                     checks.verify_layer(tick, role, overrides);
                 }
                 layer.is_some()
             });
             // A zero blend-in emits a weighted pose at frame zero through alignment.
             // It is not a new clip sample. SharedPlayback still checks any clock reset.
-            if fresh_pair && node_elapsed > 0.0 && (config.review_frames || motion.is_some() || capture_take) {
+            if fresh_pair && !wrapping && node_elapsed > 0.0 && (config.review_frames || motion.is_some() || capture_take) {
                 for (role, &actor) in &role_handles {
-                    let time = take.clips.iter().find(|c| c.role == *role)
-                        .and_then(|c| c.bclip_path.as_deref())
-                        .and_then(|p| runner.sampled_clip_time(scene_id, actor, backlot_bridge::hash_canonical_str(p)))
+                    let time = clip_key(role)
+                        .and_then(|(hash, _)| runner.sampled_clip_time(scene_id, actor, hash))
                         .filter(|v| v.is_finite() && *v > 0.0);
                     if time.is_none() || (sample_time.is_some() && sample_time != time) {
                         sample_time = None;
@@ -1931,7 +1955,7 @@ fn audit_single_pair(
         prev_root_warped = root_warped_this_tick;
 
         if let (Some(checks), Some(time)) = (&mut motion, sample_time) {
-            let rate = shared_take.and_then(|n| n.clips.first()).map_or(1.0, |c| c.rate);
+            let rate = checked_take.and_then(|n| n.clips.first()).map_or(1.0, |c| c.rate);
             checks.observe(tick, time, shared_step * rate, &poses);
         }
 
@@ -2189,7 +2213,8 @@ fn audit_single_pair(
     let b = &config.budgets;
     let mut issues = Vec::new();
     if let Some(tick) = shared_playback.first_gap {
-        issues.push(format!("shared_origin missing fresh paired poses or clock gap at tick {tick}"));
+        let alignment = if scene.shared_origin() { "shared_origin" } else { "paired playback" };
+        issues.push(format!("{alignment} missing fresh paired poses or clock gap at tick {tick}"));
     }
     if scene.shared_origin() && !shared_playback.completed {
         if let Some(reason) = clips.and_then(|lib| crate::runner::check_shared_clips(lib, pack_id, scene).err()) {
@@ -2792,8 +2817,7 @@ mod tests {
     };
     use backlot_bridge::bones::SKEL_SPINE3 as BONE_SPINE3;
 
-    #[test]
-    fn solved_take_selects_one_dense_pair_without_changing_sparse_review() {
+    fn paired_take_fixture() -> (PackManifest, BclipLibrary) {
         let pack = parse_manifest_toml(r#"
 schema_version = 2
 [pack]
@@ -2864,6 +2888,79 @@ bone_mask = "shared_origin_full_body"
             };
             clips.insert_for_pack("test.origin", path, Arc::new(clip));
         }
+        (pack, clips)
+    }
+
+    #[test]
+    fn motion_expect_one_pass_of_facing_and_looping_pairs() {
+        let text = r#"
+schema_version = 1
+pack_id = "test.origin"
+scene_id = "pair"
+[[rotation]]
+id = "neutral"
+role = "b"
+bone = "SKEL_Head"
+at_sec = 0.4
+degrees_xyz = [0, 0, 0]
+tolerance_deg = 0.1
+[[plant]]
+id = "foot"
+role = "a"
+bone = "SKEL_L_Foot"
+from_sec = 0.2
+to_sec = 0.5
+max_drift_mm = 1000.0
+"#;
+        for (facing, looping) in [(true, false), (false, true), (true, true)] {
+            let (mut pack, mut clips) = paired_take_fixture();
+            let mask = pack.bone_masks.remove("shared_origin_full_body").unwrap();
+            pack.bone_masks.insert("full".into(), mask);
+            let scene = &mut pack.scenes[0];
+            scene.tags.clear();
+            scene.approach.pair_align_facing = facing;
+            let node = &mut scene.nodes[0];
+            node.looping = looping;
+            for binding in &mut node.clips {
+                binding.bone_mask = "full".into();
+                binding.anim_clip = format!("turn_{}", binding.role);
+                binding.blend_out_sec = 0.;
+                let path = binding.bclip_path.as_deref().unwrap();
+                let mut clip = (**clips.get_for_pack(Some("test.origin"), path).unwrap()).clone();
+                if looping {
+                    clip.header.flags |= BclipFlags::LOOPING;
+                }
+                clip.tracks[0].bone_id = backlot_bridge::bones::SKEL_HEAD;
+                clip.tracks[0].translations = None;
+                clips.insert_for_pack("test.origin", path, Arc::new(clip));
+            }
+            let packs = [pack];
+            let parse = |s: &str| MotionExpectations::parse(s, &packs, &clips);
+            if !facing {
+                assert!(parse(text).unwrap_err().contains("pair_align_facing = true"));
+                continue;
+            }
+            for invalid in [
+                text.replace("at_sec = 0.4", "at_sec = 0.6"),
+                text.replace("to_sec = 0.5", "to_sec = 0.61"),
+                text.replace("from_sec = 0.2", "from_sec = -0.1"),
+            ] {
+                assert!(parse(&invalid).unwrap_err().contains("[0, 0.6)"));
+            }
+            let cfg = AuditConfig { motion: Some(parse(text).unwrap()), fps: 60, ..Default::default() };
+            let report = audit_pack_set(&packs, Some(&clips), &cfg);
+            for pair in &report.scenes[0].pairs {
+                let checks = &pair.motion_checks;
+                assert_eq!(checks.len(), 2);
+                assert!(checks.iter().all(|c| c.passed), "{facing} {looping}: {checks:?} {:?}", pair.issues);
+                assert_eq!(checks[1].sample_count, 10);
+            }
+        }
+    }
+
+    #[test]
+    fn solved_take_selects_one_dense_pair_without_changing_sparse_review() {
+        let (pack, clips) = paired_take_fixture();
         let packs = [pack];
         let mut cfg = AuditConfig {
             review_frames: true,

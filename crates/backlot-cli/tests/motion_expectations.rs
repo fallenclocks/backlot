@@ -124,6 +124,113 @@ fn starter() -> Scratch {
 }
 
 #[test]
+fn tonic_care_rejects_swapped_clips_and_sliding_feet() {
+    let scene = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../showcase/phase1-pocs/tonic-care");
+    let source = scene.join("packs/backlot.poc.tonic-care");
+    let root = Scratch(std::env::temp_dir().join(format!(
+        "backlot-tonic-{}-{}",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+    )));
+    let pack = root.0.join("backlot.poc.tonic-care");
+    fs::create_dir_all(pack.join("clips")).unwrap();
+    let manifest = fs::read_to_string(source.join("manifest.toml")).unwrap();
+    let [a, b] = ["initiator", "target"].map(|role| {
+        let path = format!("clips/backlot_tonic_{role}.bclip");
+        fs::copy(source.join(&path), pack.join(&path)).unwrap();
+        pack.join(path)
+    });
+    let unaligned = manifest.replace("pair_align_facing = true", "pair_align_facing = false");
+    fs::write(pack.join("manifest.toml"), unaligned).unwrap();
+    run(
+        cli()
+            .arg("audit")
+            .arg(&pack)
+            .arg("--expect")
+            .arg(scene.join("expectations.toml")),
+        Some("E1010"),
+    );
+    fs::write(pack.join("manifest.toml"), manifest).unwrap();
+    let audit = |name: &str, failure: Option<&str>| {
+        let path = root.0.join(format!("{name}.json"));
+        let out = cli()
+            .arg("audit")
+            .arg(&pack)
+            .arg("--expect")
+            .arg(scene.join("expectations.toml"))
+            .args([
+                "--matrix",
+                "full",
+                "--fps",
+                "60",
+                "--metrics-only",
+                "--out-report",
+            ])
+            .arg(&path)
+            .args(["--format", "json"])
+            .output()
+            .unwrap();
+        let status: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(out.status.success(), failure.is_none(), "{status}");
+        assert_eq!(status["ok"], failure.is_none(), "{status}");
+        let motion_error = status["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "E1009");
+        assert_eq!(motion_error, failure.is_some(), "{status}");
+        let report: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let pairs = report["scenes"][0]["pairs"].as_array().unwrap();
+        assert_eq!(pairs.len(), 25);
+        assert_eq!(
+            report["passed_pairs"],
+            if failure.is_none() { 25 } else { 0 }
+        );
+        for pair in pairs {
+            let checks = pair["motion_checks"].as_array().unwrap();
+            assert_eq!(checks.len(), 8);
+            let exceeds = |c: &Value| {
+                c["passed"] == false
+                    && c["measured"].as_f64().unwrap() > c["threshold"].as_f64().unwrap()
+            };
+            if let Some(kind) = failure {
+                assert_eq!(pair["passed"], false);
+                let mut failures = checks.iter().filter(|c| c["kind"] == kind && exceeds(c));
+                if kind == "rotation" {
+                    let roles: BTreeSet<_> =
+                        failures.map(|c| c["role"].as_str().unwrap()).collect();
+                    assert_eq!(roles, BTreeSet::from(["initiator", "target"]), "{checks:?}");
+                } else {
+                    // Foot planting compensates for most of the injected root motion.
+                    // The residual must still exceed the unchanged clean plant limit.
+                    assert!(failures.any(|c| c["role"] == "initiator"), "{checks:?}");
+                }
+            } else {
+                assert_eq!(pair["passed"], true, "{pair}");
+                assert!(checks.iter().all(|c| c["passed"] == true), "{checks:?}");
+            }
+        }
+    };
+    audit("clean", None);
+
+    let original_b = fs::read(&b).unwrap();
+    let mut giver = Bclip::load_from_file(&a).unwrap();
+    fs::copy(&a, &b).unwrap();
+    fs::write(&a, &original_b).unwrap();
+    audit("swapped", Some("rotation"));
+
+    fs::write(&b, original_b).unwrap();
+    // Root motion stores per-frame deltas. Move 50 x 2 mm, then return.
+    let motion = giver.root_motion.as_mut().unwrap();
+    for i in 0..50 {
+        motion[65 + i].delta_m[0] += 0.002;
+        motion[125 + i].delta_m[0] -= 0.002;
+    }
+    fs::write(a, giver.try_to_bytes().unwrap()).unwrap();
+    audit("slide", Some("plant"));
+}
+
+#[test]
 fn paired_motion_checks_and_review_follow_the_authored_tracks() {
     let root = starter();
     for fps in [30, 60, 120] {

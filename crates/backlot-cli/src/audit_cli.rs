@@ -1071,7 +1071,7 @@ pub fn execute_audit(options: &AuditCliOptions) -> AuditExecution {
                     path: Some(path.display().to_string()),
                     field: Some("--expect".into()),
                     message,
-                    hint: Some("Select one matching non-looping shared_origin scene with --scene.".into()),
+                    hint: Some("Use --scene to select one single-node pair with non-looping shared_origin or pair_align_facing = true.".into()),
                 });
                 return AuditExecution { audit_report: empty_report(), diagnostics: report, exported_sheets };
             }

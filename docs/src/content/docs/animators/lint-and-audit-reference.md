@@ -5,6 +5,8 @@ description: "Local backlot-cli verification loop (lint, audit, ik-probe, smooth
 
 [Review your first pair](/animators/first-pair/) walks through `new pair`, the `--expect` TOML format and a local `--review` HTML report. Use it to test a pose change without Blender or a game.
 
+`--expect` also checks single-node facing-aligned pairs, including loops, with matching clip durations and playback rates. For these pairs, keep checks within the first pass `[0, duration)` and use a positive time for rotations because alignment has no weighted sample at zero.
+
 Related guides: [Animator & Pack Creator Guide](/animators/animator-guide/) (`manifest.toml` schema), [Blender Pipeline, Overrides & Layers](/animators/blender-and-overrides/), and [Player Troubleshooting](/start/troubleshooting/).
 
 ---
