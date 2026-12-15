@@ -4,7 +4,7 @@
 
 An animator authors a performance once. Backlot adapts it to the cast and setting, preserves intent, explains infeasible choices and plays it in a single-player game. The release criterion is **an interaction a player can finish and interrupt safely in RDR2 Story Mode**. Blender previews and headless tests must exercise the same solver.
 
-This document sets implementation order. The [stage tracker](docs/src/content/docs/contributing/roadmap.md) records implementation and evidence. Older epics remain useful inventories. Their numbering does not imply release order.
+This document sets implementation order. The [December 14 review decisions](docs-internal/review-decisions-2026-12-14.md) connect release checks with the current runtime and audit work. The [stage tracker](docs/src/content/docs/contributing/roadmap.md) records implementation and evidence. Older epics remain useful inventories. Their numbering does not imply release order.
 
 ## Product decisions
 
@@ -12,8 +12,8 @@ This document sets implementation order. The [stage tracker](docs/src/content/do
 - Preserve authored timing, style, weight transfer, gaze and expressions. Let artists set authority per chain and contact. Support clip-driven, procedural and hybrid scenes. Infer contact windows from distance, normals, velocity and persistence, then let the author edit them.
 - Give the integrating developer a policy for infeasibility. They can choose among approved repositioning, a compatible variation, relaxing an optional goal or declining. Default to decline when a required constraint cannot be satisfied. Never relax eligibility, skeletal integrity or forbidden intersections. Return the failing contact, limiting constraint, measured residual and smallest feasible adjustment where known.
 - Support vanilla characters at the fidelity their rigs can demonstrate. Report standard vanilla, calibrated enhanced vanilla and custom-body capabilities separately, per region and outfit. Let a pack require a minimum tier.
-- Keep adult content optional, consensual and restricted to positively verified adult humans. Unknown identities fail closed for those scenes. Enforce at every admission path and recheck after replacement. Creatures participate exclusively in SFW scenes. Ship original or licensed assets only.
-- Use original reference performances, scripted Blender generation and visual review during development. Seek voluntary feedback through a small SFW Nexus preview once install, upgrade, teardown and distribution checks pass. Cross-game conversion of authorized content comes later.
+- Support [opt-in adult scenes from day one](docs-internal/day-one-cast-and-recovery.md), including private import, paired playback, temporary wardrobe choices and verified restoration on completion, failure or cancellation. Keep adult content optional, consensual and restricted to positively verified adult humans. Unknown identities fail closed for those scenes. Enforce at every admission path and recheck after replacement. Creatures participate exclusively in SFW scenes. Ship original or licensed assets only.
+- Use original reference performances, scripted Blender generation and visual review during development. Seek voluntary feedback through a small SFW Nexus preview once install, upgrade, teardown and distribution checks pass. The public sample can stay SFW while the first release supports authorized private imports.
 - Fable is an optional portability experiment through FableExt and Sledgehammer. Establish its actual pose access, timing, available tooling and distribution permissions before committing to a release. Keep RDR2 as the first target. GTA VI requires independent evidence for every capability.
 
 ## What the baseline proves

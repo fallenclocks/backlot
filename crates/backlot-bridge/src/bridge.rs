@@ -39,9 +39,251 @@ pub enum AnimDictStatus {
     Missing,
 }
 
+/// Only a verified zero-variant item may omit its state during reapplication.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ExactComponentKind {
+    #[default]
+    Stateful,
+    Stateless,
+    /// Rendered tag fingerprint only. Never apply or remove it.
+    Retained,
+}
+
+/// One temporary Story Mode townsperson. Spawning never replaces an existing actor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TestActorCommand {
+    SpawnFemale,
+    SpawnMale,
+    Poll,
+    Remove,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TestActorStatus {
+    Empty,
+    Loading,
+    Ready(EntityHandle),
+}
+
+/// One lossless wardrobe record. An unknown wearable state is never restorable.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExactComponent {
+    pub kind: ExactComponentKind,
+    pub component_hash: u32,
+    pub category_hash: u32,
+    pub wearable_state_hash: u32,
+    pub drawable_hash: u32,
+    pub albedo_hash: u32,
+    pub normal_hash: u32,
+    pub material_hash: u32,
+    pub palette_hash: u32,
+    pub tint0: i32,
+    pub tint1: i32,
+    pub tint2: i32,
+    pub layer_order: u16,
+}
+
+impl ExactComponent {
+    pub fn is_captured(&self) -> bool {
+        let valid = |hash| !matches!(hash, 0 | u32::MAX);
+        valid(self.category_hash) && match self.kind {
+            ExactComponentKind::Stateful => valid(self.component_hash) && valid(self.wearable_state_hash),
+            ExactComponentKind::Stateless => valid(self.component_hash) && self.wearable_state_hash == 0,
+            ExactComponentKind::Retained => self.component_hash == 0 && self.wearable_state_hash == 0,
+        }
+    }
+}
+
+/// Canonical layer order and zeroed unused entries permit exact readback comparisons.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExactOutfit {
+    pub model: u64,
+    pub count: usize,
+    pub components: [ExactComponent; 64],
+}
+
+impl Default for ExactOutfit {
+    fn default() -> Self {
+        Self { model: 0, count: 0, components: [ExactComponent::default(); 64] }
+    }
+}
+
+/// Rendered MetaPed evidence only. Never use these hashes as an outfit restore recipe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenderedBodySlot {
+    pub category: u32,
+    pub drawable: u32,
+    pub albedo: u32,
+    pub normal: u32,
+    pub material: u32,
+}
+
+/// A missing slot means its category was absent in both complete rendered tag scans.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RenderedBodySlots {
+    pub model: u32,
+    pub upper: Option<RenderedBodySlot>,
+    pub lower: Option<RenderedBodySlot>,
+}
+
+/// Native texture dictionary evidence only. This does not prove drawable registration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamedTextureStatus {
+    Missing,
+    Registered,
+    Loaded,
+}
+
+/// A specific live actor, not a persistent save identity.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct BodyBinding {
+    pub actor: EntityHandle,
+    pub owner: u64,
+    pub model: u32,
+}
+
+impl core::fmt::Debug for BodyBinding {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("BodyBinding")
+            .field("actor", &self.actor)
+            .field("model", &self.model)
+            .finish_non_exhaustive()
+    }
+}
+
+/// IDs select an already-rendered pair. They are never passed directly to setters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BodySlotSource {
+    pub witness: BodyBinding,
+    pub upper_drawable: u32,
+    pub upper_albedo: u32,
+    pub lower_drawable: u32,
+    pub lower_albedo: u32,
+}
+
+/// Identity of a verified startup package. Only the first ten lowercase
+/// hex digits of the manifest digest become resource names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreparedBody {
+    pub stem: [u8; 10],
+    pub female: bool,
+}
+
+impl PreparedBody {
+    /// Upper drawable and albedo followed by lower drawable and albedo.
+    pub fn ids(self) -> Option<[u32; 4]> {
+        if !self.stem.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return None;
+        }
+        let mut name = *b"bl_0000000000_u_ab";
+        name[3..13].copy_from_slice(&self.stem);
+        let ids = [(b'u', 15), (b'u', 18), (b'l', 15), (b'l', 18)].map(|(side, n)| {
+            name[14] = side;
+            crate::joaat(std::str::from_utf8(&name[..n]).expect("ASCII resource name"))
+        });
+        if ids.iter().enumerate().any(|(i, id)| {
+            matches!(*id, 0 | u32::MAX) || ids[..i].contains(id)
+        }) {
+            return None;
+        }
+        Some(ids)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodySlotCommand {
+    Begin(BodySlotSource),
+    Change(BodySlotSource),
+    /// A prepared catalog cannot authorize first use. A distinct same-model
+    /// actor must already render both pairs. Preserve the target's secondary maps.
+    BeginPrepared(PreparedBody, BodyBinding),
+    ChangePrepared(PreparedBody, BodyBinding),
+    Poll,
+    Restore,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodySlotStatus {
+    Applied,
+    /// Poll on a later snapshot. No repeated application is needed.
+    Pending,
+    /// The original is still held. Poll for readback or explicitly retry Restore.
+    RecoveryPending,
+    Restored,
+    /// Begin was undone, or Change was undone to the last verified pair.
+    RolledBack,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodySlotError {
+    GateClosed,
+    StaleActor,
+    OwnerChanged,
+    Unsupported,
+    Unavailable,
+    Busy,
+    Conflict,
+}
+
 /// Engine-agnostic contract implemented by `MockBridge` (headless CI/macOS)
 /// and `backlot-native` (Windows RAGE 8/9 script fiber).
 pub trait GameBridge: Send + 'static {
+    /// Read-only. Unknown includes unavailable handlers and inconsistent observations.
+    fn streamed_texture_status(&self, _id: u32) -> Option<StreamedTextureStatus> {
+        None
+    }
+
+    /// Actor-local transaction. Never treats a package hash as proof.
+    fn body_slot_transaction(&mut self, _target: BodyBinding, _command: BodySlotCommand)
+        -> Result<BodySlotStatus, BodySlotError>
+    {
+        Err(BodySlotError::Unsupported)
+    }
+
+    fn test_actor(&mut self, _command: TestActorCommand) -> Result<TestActorStatus, &'static str> {
+        Err("Unavailable")
+    }
+
+    fn rendered_body_slots(&self, _actor: EntityHandle) -> Result<RenderedBodySlots, &'static str> {
+        Err("unsupported")
+    }
+
+    /// Only return complete snapshots when both writes and exact readback are supported.
+    /// The nonzero owner token must change on replacement, including handle reuse.
+    fn capture_exact_outfit(&self, _actor: EntityHandle) -> Option<(u64, ExactOutfit)> {
+        None
+    }
+
+    /// Number of supported garments with a verified, reversible fitting path.
+    fn fitting_clothing_count(&self, _actor: EntityHandle, _owner: u64) -> Option<usize> {
+        None
+    }
+
+    /// Recheck original and owner before writing. Verify the result and roll back on failure.
+    fn remove_fitting_clothing(
+        &mut self,
+        _actor: EntityHandle,
+        _owner: u64,
+        _original: &ExactOutfit,
+    ) -> bool {
+        false
+    }
+
+    /// Read-only preflight. Require one removable coat and a verifiable remaining outfit.
+    fn exact_coat_ready(&self, _actor: EntityHandle, _owner: u64) -> bool {
+        false
+    }
+
+    /// Revalidate identity and generation on every write. Never touch body selections.
+    fn remove_exact_coat(&mut self, _actor: EntityHandle, _owner: u64) -> bool {
+        false
+    }
+
+    /// Restore and verify the previously captured components on the same owner.
+    fn restore_exact_outfit(&mut self, _actor: EntityHandle, _owner: u64, _outfit: &ExactOutfit) -> bool {
+        false
+    }
+
     /// The backend's design tier and what it can do right now. Cheap: called every tick.
     fn capabilities(&self) -> BridgeCapabilities;
 
@@ -63,8 +305,8 @@ pub trait GameBridge: Send + 'static {
     /// Query streaming readiness for a requested animation dictionary.
     fn anim_dict_status(&self, dict: AnimDictHash) -> AnimDictStatus;
 
-    /// Resolve native RAGE `(actor_entity_ptr, vertex_buffer_hash)` for an actor handle (`CPed*`
-    /// and archetype mesh identity) when available, or `None` when unbound/headless.
+    /// Resolve `(actor_entity_ptr, skeleton_signature)` when available. The signature
+    /// is shared across actors and cannot establish vertex-buffer ownership.
     fn resolve_actor_native_binding(&self, _actor: EntityHandle) -> Option<(u64, u64)> {
         None
     }
@@ -74,6 +316,15 @@ pub trait GameBridge: Send + 'static {
 
     /// Forget stale per-actor scene writes without sending cleanup to the game.
     fn discard_actor_scene_state(&mut self, _actor: EntityHandle) {}
+
+    /// Explicit, read-only wardrobe diagnostic. A matching count grants no write authority.
+    fn probe_outfit_capture(
+        &self,
+        _actor: EntityHandle,
+        _single_player_safe: bool,
+    ) -> Result<usize, &'static str> {
+        Err("unavailable")
+    }
 
     /// Test an earlier CPed binding independently of drawable readiness and snapshot
     /// visibility. False proves disappearance or reuse. None defers all cleanup.
@@ -185,6 +436,16 @@ pub trait GameBridge: Send + 'static {
         } else {
             crate::SessionProbe::Unknown
         }
+    }
+
+    /// Side-effect-free admission check before the runtime relinquishes scene ownership.
+    fn can_restore_game_state(&self) -> bool {
+        true
+    }
+
+    /// Whether the backend still owns release commands awaiting actor verification.
+    fn has_pending_scene_releases(&self) -> bool {
+        false
     }
 
     /// How many calls this backend has refused because they came from off its script fiber

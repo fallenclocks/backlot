@@ -46,9 +46,114 @@ impl OverlayColor {
     }
 }
 
+/// Debug inspection geometry in local space. Never submitted to the world renderer.
+#[repr(C)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct InspectVertex {
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct InspectPart {
+    pub vertices: Vec<InspectVertex>,
+    pub indices: Vec<u32>,
+    pub diffuse: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub dxgi: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct InspectMesh {
+    /// Unique nonzero generation. Never reuse for changed data.
+    pub id: u64,
+    pub parts: Vec<InspectPart>,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PartView {
+    vertices: *const InspectVertex,
+    indices: *const u32,
+    diffuse: *const u8,
+    vertex_count: u32,
+    index_count: u32,
+    width: u32,
+    height: u32,
+    dxgi: u32,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct InspectView {
+    id: u64,
+    rect: [f32; 4],
+    yaw: f32,
+    count: u32,
+    parts: [PartView; 2],
+}
+
+#[cfg(target_os = "windows")]
+const _: () = {
+    assert!(core::mem::size_of::<InspectVertex>() == 32);
+    assert!(core::mem::size_of::<PartView>() == 48);
+    assert!(core::mem::size_of::<InspectView>() == 128);
+};
+
+#[cfg(target_os = "windows")]
+impl InspectMesh {
+    fn view(&self, rect: [f32; 4], yaw: f32) -> Option<InspectView> {
+        if self.id == 0 || !(1..=2).contains(&self.parts.len()) || !yaw.is_finite()
+            || rect.iter().any(|v| !v.is_finite() || !(0.0..=16384.0).contains(v))
+            || rect[2] < 1.0 || rect[3] < 1.0 { return None; }
+        let view = |p: &InspectPart| {
+            let block = match p.dxgi {
+                71 | 72 => 8,
+                74 | 75 | 77 | 78 | 98 | 99 => 16,
+                _ => return None,
+            };
+            if !(1..=2048).contains(&p.width) || !(1..=2048).contains(&p.height)
+                || !p.width.is_multiple_of(4) || !p.height.is_multiple_of(4)
+                || p.diffuse.len() != ((p.width / 4) * (p.height / 4) * block) as usize
+                || !(3..=1_000_000).contains(&p.vertices.len())
+                || !(3..=3_000_000).contains(&p.indices.len()) || !p.indices.len().is_multiple_of(3) {
+                return None;
+            }
+            Some(PartView { vertices: p.vertices.as_ptr(), indices: p.indices.as_ptr(),
+                diffuse: p.diffuse.as_ptr(), vertex_count: p.vertices.len() as u32,
+                index_count: p.indices.len() as u32, width: p.width, height: p.height, dxgi: p.dxgi })
+        };
+        let mut parts = [view(&self.parts[0])?; 2];
+        if let Some(second) = self.parts.get(1) { parts[1] = view(second)?; }
+        Some(InspectView { id: self.id, rect, yaw, count: self.parts.len() as u32, parts })
+    }
+}
+
+/// Offline RGBA8 readback of the same viewport pipeline used by Present.
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+pub fn inspect_readback(mesh: &InspectMesh, yaw: f32, size: u32) -> Option<Vec<u8>> {
+    extern "C" {
+        fn backlot_inspect_readback(view: *const InspectView, size: u32, out: *mut u8) -> i32;
+    }
+    if !(4..=2048).contains(&size) { return None; }
+    let view = mesh.view([0.0, 0.0, size as f32, size as f32], yaw)?;
+    let mut out = vec![0; size as usize * size as usize * 4];
+    // SAFETY: view borrows the immutable mesh for the synchronous call, output is size squared RGBA8.
+    let ok = unsafe { backlot_inspect_readback(&view, size, out.as_mut_ptr()) };
+    (ok != 0).then_some(out)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn inspect_readback(_: &InspectMesh, _: f32, _: u32) -> Option<Vec<u8>> { None }
+
 /// Draw primitive produced on the simulation thread and consumed tear-free in `Present`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum OverlayCommand {
+    Inspect { mesh: std::sync::Arc<InspectMesh>, rect: [f32; 4], yaw: f32 },
     FilledRect {
         x: f32,
         y: f32,
@@ -934,6 +1039,7 @@ pub fn rasterize_draw_list_rgba(draw: &OverlayDrawList, width: u32, height: u32)
 
     for cmd in &draw.commands {
         match cmd {
+            OverlayCommand::Inspect { .. } => {}
             OverlayCommand::FilledRect {
                 x,
                 y,
@@ -1446,6 +1552,7 @@ pub mod win32_dx12 {
             atlas_h: u32,
             viewport_w: u32,
             viewport_h: u32,
+            inspect: *const super::InspectView,
         ) -> i32;
     }
 
@@ -1957,6 +2064,10 @@ pub mod win32_dx12 {
                     let vp_w = tess.viewport_w;
                     let vp_h = tess.viewport_h;
 
+                    let inspection = guard.commands.iter().find_map(|cmd| match cmd {
+                        super::OverlayCommand::Inspect { mesh, rect, yaw } => mesh.view(*rect, *yaw),
+                        _ => None,
+                    });
                     let render_res = try_seh(|| unsafe {
                         backlot_dx12_render_overlay(
                             swap_chain,
@@ -1971,6 +2082,7 @@ pub mod win32_dx12 {
                             a_h,
                             vp_w,
                             vp_h,
+                            inspection.as_ref().map_or(core::ptr::null(), core::ptr::from_ref),
                         )
                     });
                     if let Ok(ok) = render_res {
@@ -2825,4 +2937,29 @@ mod tests {
         assert_eq!(tick, Some(12));
         assert_eq!(queue.active_readers_total(), 0);
     }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+#[test]
+fn inspect_gpu_readback_samples_bc1_and_keeps_nearest_part() {
+    let triangle = |depth: f32, color: u16| {
+        let [lo, hi] = color.to_le_bytes();
+        InspectPart {
+            vertices: [[-0.8, depth, -0.8], [0.8, depth, -0.8], [0.0, depth, 0.8]]
+                .map(|pos| InspectVertex { pos, normal: [0.0, -1.0, 0.0], uv: [0.5; 2] })
+                .to_vec(),
+            indices: vec![0, 1, 2],
+            diffuse: vec![lo, hi, 0, 0, 0, 0, 0, 0],
+            width: 4,
+            height: 4,
+            dxgi: 71,
+        }
+    };
+    let mesh = InspectMesh { id: 1, parts: vec![triangle(-0.2, 0xf800), triangle(0.2, 0x07e0)] };
+    let pixels = inspect_readback(&mesh, 0.0, 65).expect("DX12 inspection readback");
+    let mid = (32 * 65 + 32) * 4;
+    assert!(pixels[mid] > 120 && pixels[mid + 1] == 0 && pixels[mid + 3] == 255);
+    assert_eq!(&pixels[..4], &[0; 4]);
+    let back = inspect_readback(&mesh, std::f32::consts::PI, 65).unwrap();
+    assert!(back[mid + 1] > 80 && back[mid] == 0);
 }

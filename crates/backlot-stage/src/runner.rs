@@ -882,11 +882,25 @@ struct PairReference {
 }
 
 #[derive(Debug, Clone)]
-struct SharedPair {
+pub(crate) struct SharedPair {
+    // Retain sub-frame precision across long takes, even when sampling in f32.
+    clock_sec: f64,
     // Placement follows scene role order. Sampling follows node clip order,
     // which may be reversed relative to the roles.
     references: [PairReference; 2],
     clips: [(String, Arc<crate::bclip::Bclip>); 2],
+}
+
+impl SharedPair {
+    fn advance(&mut self, previous: f32, step: f32, duration: f32) -> f32 {
+        if self.clock_sec as f32 != previous {
+            self.clock_sec = f64::from(previous);
+        }
+        self.clock_sec += f64::from(step);
+        let elapsed = self.clock_sec as f32;
+        // Uneven steps can sum to one ULP below the duration (31 + 69 ms).
+        if duration - elapsed <= duration * f32::EPSILON { duration } else { elapsed }
+    }
 }
 
 impl ActiveScene {
@@ -952,13 +966,23 @@ impl PairReference {
             return None;
         }
         let refs = [Self::read(&first.1)?, Self::read(&second.1)?];
+        if let Some(hands) = &node.paired_hands {
+            for (role, clip) in spec.roles.iter().zip([&first.1, &second.1]) {
+                let (side, _) = hands.marker(&role.slot)?;
+                if crate::shared_fit::invalid_track(clip, side).is_some()
+                    || hands.to_sec + hands.blend_sec > a.duration_ms as f32 * 0.001
+                {
+                    return None;
+                }
+            }
+        }
         let distance = refs[0].xy.distance(refs[1].xy);
         let clips = if node.clips.first()?.role == spec.roles[0].slot {
             [first, second]
         } else {
             [second, first]
         };
-        (0.05..=2.0).contains(&distance).then_some(SharedPair { references: refs, clips })
+        (0.05..=2.0).contains(&distance).then_some(SharedPair { clock_sec: 0.0, references: refs, clips })
     }
 
     fn localize(self, poses: &mut [BonePoseOverride]) {
@@ -1012,17 +1036,85 @@ struct SharedOriginExit {
     poses: [(EntityHandle, TransformPod); 2],
 }
 
+/// Check the same cast corridor before preview leases and again before any approach.
+fn shared_approach_clear(world: &WorldSnapshot, actors: [EntityHandle; 2]) -> bool {
+    let [Some(a), Some(b)] = actors.map(|h| world.actors.iter().find(|a| a.handle == h)) else {
+        return false;
+    };
+    let path = SharedOriginExit { poses: [(a.handle, a.root), (b.handle, b.root)] };
+    path.clear_segment(world, 0.10, 8.0)
+}
+
+/// Reject obsolete or mismatched imports before taking control of the cast.
+pub(crate) fn check_shared_clips(
+    lib: &BclipLibrary,
+    pack: &str,
+    spec: &SceneSpec,
+) -> Result<SharedPair, &'static str> {
+    let node = spec.nodes.first().ok_or("Missing paired take")?;
+    if let Some(pair) = PairReference::pair(lib, pack, spec, node) {
+        return Ok(pair);
+    }
+    for binding in &node.clips {
+        let (_, clip) = binding.bclip_path.as_deref().and_then(|path| lib.pin_scoped(pack, path))
+            .ok_or("Missing paired clip. Reimport both tracks")?;
+        if !clip.header.flags.contains(BclipFlags::TPOSE_REFERENCE) {
+            return Err("Missing TPOSE_REFERENCE. Reimport both tracks with the current importer");
+        }
+        if let Some((side, _)) = node.paired_hands.as_ref().and_then(|h| h.marker(&binding.role)) {
+            if crate::shared_fit::invalid_track(&clip, side).is_some() {
+                return Err("Missing or invalid paired spine or arm rotation track. Reimport both tracks");
+            }
+        }
+    }
+    Err("Incompatible paired tracks. Reimport both together")
+}
+
+/// Carry both scoped clip identities across lease acquisition and the first tick.
+#[derive(Debug)]
+pub struct SharedPreview {
+    snapshot: Arc<ManifestSnapshot>,
+    scene: InternedId,
+    pair: SharedPair,
+    actors: [EntityHandle; 2],
+}
+
+impl SharedPreview {
+    pub fn prepare(
+        snapshot: &Arc<ManifestSnapshot>,
+        scene: InternedId,
+        lib: &BclipLibrary,
+        world: &WorldSnapshot,
+        actors: [EntityHandle; 2],
+    ) -> Result<Self, &'static str> {
+        let pack = snapshot.scene_packs.get(&scene).ok_or("Missing source pack")?;
+        let spec = snapshot.scenes.get(&scene).ok_or("Missing paired scene")?;
+        if !spec.shared_origin() || !spec.valid_shared_origin_pair() {
+            return Err("Invalid shared scene");
+        }
+        let pair = check_shared_clips(lib, pack, spec)?;
+        if !shared_approach_clear(world, actors) {
+            return Err("Move the pair closer on clear ground");
+        }
+        Ok(Self { snapshot: Arc::clone(snapshot), scene, pair, actors })
+    }
+}
+
 impl SharedOriginExit {
     fn clear(&self, world: &WorldSnapshot, margin: f32) -> bool {
+        self.clear_segment(world, margin, 2.0)
+    }
+
+    fn clear_segment(&self, world: &WorldSnapshot, margin: f32, max_distance: f32) -> bool {
         let [(a, start), (b, end)] = self.poses;
         let from = start.position_vec3();
         let to = end.position_vec3();
         // Sample at <= 10 cm, padding by half a step so thin walls cannot slip through.
         let distance = from.distance(to);
-        if !distance.is_finite() || distance > 2.0 {
+        if !distance.is_finite() || distance > max_distance {
             return false;
         }
-        let steps = (distance / 0.10).ceil().clamp(1.0, 20.0) as usize;
+        let steps = (distance / 0.10).ceil().max(1.0) as usize;
         let radius = STAGED_PAIR_ACTOR_RADIUS_M + margin + 0.05;
         (0..=steps).all(|i| {
             let point = from.lerp(to, i as f32 / steps as f32);
@@ -1234,6 +1326,7 @@ pub struct ActiveScene {
     pub warp_duration_sec: f32,
     pub warp_initial_delta: BTreeMap<EntityHandle, ([f32; 3], f32)>,
     pair_align_blend: Option<PairAlignBlend>,
+    pub(crate) paired_fit: Option<crate::shared_fit::FitSample>,
     shared_pair: Option<SharedPair>,
     shared_origin_exit: Option<SharedOriginExit>,
     pub corridor_telemetry: BTreeMap<String, CorridorContactTelemetry>,
@@ -1398,25 +1491,21 @@ const fn posture_state_to_u8(p: PostureState) -> u8 {
     }
 }
 
+pub mod outerwear;
+
 impl ActiveScene {
     /// Only call for an explicitly approved preview pair in manifest role order.
     /// A tag alone grants no permission to modify either actor.
-    pub fn outerwear_status(&self, approved_pair: [EntityHandle; 2]) -> Option<&'static str> {
-        let spec = self.snapshot.scenes.get(&self.scene_hash)?;
-        if !spec.shared_origin()
-            || spec.content_rating != crate::manifest::ContentRating::Mature
-            || !spec.tags.iter().any(|tag| tag == "adult")
-            || spec.roles.len() != 2
-            || self.role_bindings.len() != 2
-            || approved_pair[0].raw == approved_pair[1].raw
-            || !spec.roles.iter().zip(approved_pair).all(|(role, actor)| {
+    pub fn permits_outerwear(&self, approved_pair: [EntityHandle; 2]) -> bool {
+        let Some(spec) = self.snapshot.scenes.get(&self.scene_hash) else { return false };
+        outerwear::configured(&self.snapshot, self.scene_hash)
+            && spec.roles.len() == 2
+            && self.role_bindings.len() == 2
+            && approved_pair.iter().all(|actor| actor.raw != 0)
+            && approved_pair[0].raw != approved_pair[1].raw
+            && spec.roles.iter().zip(approved_pair).all(|(role, actor)| {
                 self.role_bindings.get(&role.slot) == Some(&actor)
             })
-        {
-            return None;
-        }
-        // The live shop snapshot lacks wearable state and cannot guarantee an exact restore.
-        Some("Outerwear change unsupported. Clothing kept because exact restoration is unavailable.")
     }
 }
 
@@ -2697,6 +2786,11 @@ impl SceneRunner {
         self.active.get(&id).map(|s| s.current_node_id.as_str())
     }
 
+    #[cfg(any(test, feature = "mock"))]
+    pub(crate) fn sampled_clip_time(&self, id: SceneInstanceId, actor: EntityHandle, hash: InternedId) -> Option<f32> {
+        self.active.get(&id)?.prev_bclip_times.get(&(actor, hash)).copied()
+    }
+
     pub fn node_elapsed_sec(&self, id: SceneInstanceId) -> Option<f32> {
         self.active.get(&id).map(|s| s.node_elapsed_sec)
     }
@@ -2777,6 +2871,13 @@ impl SceneRunner {
                 out.push(id);
             }
         }
+    }
+
+    /// Includes preview and shared-origin scenes, which intentionally skip native snapshots.
+    pub fn preserves_appearance(&self, actor: EntityHandle) -> bool {
+        self.active.values().any(|scene| {
+            scene.preserve_appearance && scene.role_bindings.values().any(|&h| h == actor)
+        })
     }
 
     pub fn is_actor_in_scene(&self, actor: EntityHandle) -> bool {
@@ -3039,6 +3140,7 @@ impl SceneRunner {
                 world,
                 clip_lib,
                 scene.shared_pair.as_ref(),
+                &mut scene.paired_fit,
                 &mut scene.active_bclips,
                 &mut scene.attached_props,
                 &mut scene.prev_bclip_times,
@@ -3447,6 +3549,26 @@ impl SceneRunner {
         self.start_scene_internal(manager, scene_hash, role_bindings, None, true, out_cmds)
     }
 
+    /// Start only the generation checked before the preview acquired its leases.
+    pub fn start_shared_preview(
+        &mut self,
+        manager: &mut ManifestManager,
+        prepared: SharedPreview,
+        role_bindings: BTreeMap<String, EntityHandle>,
+        out_cmds: &mut Vec<SceneCommand>,
+    ) -> Option<SceneInstanceId> {
+        if !Arc::ptr_eq(&manager.current(), &prepared.snapshot) {
+            return None;
+        }
+        // The sweep is symmetric, and role declarations can be in either order.
+        if role_bindings.values().any(|h| !prepared.actors.contains(h)) {
+            return None;
+        }
+        let id = self.start_preview(manager, prepared.scene, role_bindings, out_cmds)?;
+        self.active.get_mut(&id)?.shared_pair = Some(prepared.pair);
+        Some(id)
+    }
+
     fn start_scene_internal(
         &mut self,
         manager: &mut ManifestManager,
@@ -3595,6 +3717,7 @@ impl SceneRunner {
                 warp_duration_sec: 0.0,
                 warp_initial_delta: BTreeMap::new(),
                 pair_align_blend: None,
+                paired_fit: None,
                 shared_pair: None,
                 shared_origin_exit: None,
                 corridor_telemetry: BTreeMap::new(),
@@ -3952,15 +4075,15 @@ impl SceneRunner {
             }
         }
         let obstructed = plan.is_some_and(|plan| plan.obstructed);
+        if obstructed && spec.shared_origin() {
+            return StageEntry::Rejected;
+        }
         if obstructed && scene.stage_replans < MAX_STAGE_REPLANS {
             if let Some(phase) = Self::plan_stage_replan(scene, spec, world, out_cmds) {
                 scene.stage_replans += 1;
                 scene.phase = phase;
                 return StageEntry::Replanned;
             }
-        }
-        if obstructed && spec.shared_origin() {
-            return StageEntry::Rejected;
         }
         Self::on_scene_enter_playing(scene, spec, entry_node, world, ctx, clips, out_cmds);
         StageEntry::Entered
@@ -4130,6 +4253,7 @@ impl SceneRunner {
         let local_sdfs = self.local_sdfs.as_deref();
 
         for (&id, scene) in active.iter_mut() {
+            scene.paired_fit = None;
             scene.player_arm_solve = None;
             scene.arm_diagnostics.clear();
             if manager.is_generation_expired(scene.snapshot.generation) {
@@ -4281,6 +4405,15 @@ impl SceneRunner {
                             .iter()
                             .find(|a| a.anchor_id == aid)
                             .and_then(|a| a.parent_entity);
+                    } else if spec.shared_origin() {
+                        // An imported pair owns a single, unobstructed approach segment.
+                        // Never relocate either actor to an alternate staging island.
+                        if approach.as_ref().is_none_or(|(pair, _, _)|
+                            !shared_approach_clear(world, [pair.mover, pair.target]))
+                        {
+                            finished.push((id, true));
+                            continue;
+                        }
                     } else if !world.actors.is_empty() {
                         let bound_actors: Vec<EntityHandle> =
                             scene.role_bindings.values().copied().collect();
@@ -4888,14 +5021,41 @@ impl SceneRunner {
                 .or(spec.intensity_rate_range)
                 .unwrap_or(DEFAULT_INTENSITY_RATE_RANGE);
             let rate_scale = intensity_rate_scale_for_range(scene.intensity, rate_range);
+            // The endpoint was dispatched last tick. Clear it only after one full
+            // presentation interval, and only after the normal interruption checks.
+            if spec.shared_origin() && scene.node_elapsed_sec >= node.duration_sec {
+                finished.push((id, false));
+                continue;
+            }
+            // Root commands are asynchronous. Wait for both measured transforms,
+            // retrying the destination for up to half a second before releasing.
+            if let Some(blend) = scene.pair_align_blend.as_ref().filter(|blend| {
+                spec.shared_origin() && blend.elapsed_sec >= blend.duration_sec
+            }) {
+                if blend.entries.iter().all(|&(h, _, _, pos, rot)| {
+                    world.actors.iter().find(|a| a.handle == h).is_some_and(|a|
+                        a.root.position_vec3().distance(pos) <= 0.02
+                            && a.root.rotation_quat().angle_between(rot) <= 0.035)
+                }) {
+                    scene.pair_align_blend = None;
+                } else if blend.elapsed_sec - blend.duration_sec >= 0.5 {
+                    finished.push((id, true));
+                    continue;
+                }
+            }
             // Both tracks start at frame zero once the common frame has settled.
             let dt_scaled = if scene.pair_align_blend.is_some() && spec.shared_origin() {
                 0.0
             } else {
                 effective_delta_sec * rate_scale
             };
-            scene.node_elapsed_sec += dt_scaled;
-            scene.node_total_elapsed_sec += dt_scaled;
+            if let Some(pair) = &mut scene.shared_pair {
+                scene.node_elapsed_sec = pair.advance(scene.node_elapsed_sec, dt_scaled, node.duration_sec);
+                scene.node_total_elapsed_sec = scene.node_elapsed_sec;
+            } else {
+                scene.node_elapsed_sec += dt_scaled;
+                scene.node_total_elapsed_sec += dt_scaled;
+            }
 
             // Smooth `C^2` Stage-2 face-to-face pair alignment blend (avoids single-tick snap/skate).
             if let Some(ref mut blend) = scene.pair_align_blend {
@@ -4919,7 +5079,7 @@ impl SceneRunner {
                         });
                     }
                 }
-                if u >= 1.0 - 1e-4 {
+                if !spec.shared_origin() && u >= 1.0 - 1e-4 {
                     scene.pair_align_blend = None;
                 }
             }
@@ -5028,9 +5188,10 @@ impl SceneRunner {
                 out_cmds,
             );
             let clip_start = out_cmds.len();
+            let mut paired_contact = 0.0;
             if let Some(clip_lib) = clips {
                 let has_outgoing_edge = spec.edges.iter().any(|e| e.from == node.id);
-                Self::emit_node_bclip_overrides(
+                paired_contact = Self::emit_node_bclip_overrides(
                     id,
                     node,
                     active_ov,
@@ -5045,6 +5206,7 @@ impl SceneRunner {
                     world,
                     clip_lib,
                     scene.shared_pair.as_ref(),
+                    &mut scene.paired_fit,
                     &mut scene.active_bclips,
                     &mut scene.attached_props,
                     &mut scene.prev_bclip_times,
@@ -5613,6 +5775,7 @@ impl SceneRunner {
             Self::emit_reactive_and_spring_overrides(
                 spec,
                 node,
+                paired_contact,
                 &contact_rules,
                 &scene.snapshot,
                 pack_id,
@@ -5703,7 +5866,7 @@ impl SceneRunner {
                 if !Self::transition_to_edge(scene, spec, edge, world, ctx, clips, out_cmds) {
                     finished.push((id, true));
                 }
-            } else if scene.node_elapsed_sec >= node.duration_sec {
+            } else if !spec.shared_origin() && scene.node_elapsed_sec >= node.duration_sec {
                 if let Some(edge) =
                     Self::find_next_node(spec, &scene.current_node_id, &scene.role_bindings, ctx)
                 {
@@ -7049,6 +7212,7 @@ impl SceneRunner {
         world: &WorldSnapshot,
         clips: &BclipLibrary,
         pinned: Option<&SharedPair>,
+        paired_fit: &mut Option<crate::shared_fit::FitSample>,
         active_bclips: &mut Vec<(EntityHandle, InternedId, InternedId)>,
         attached_props: &mut Vec<(EntityHandle, InternedId)>,
         prev_bclip_times: &mut BTreeMap<(EntityHandle, InternedId), f32>,
@@ -7060,7 +7224,7 @@ impl SceneRunner {
         phase_warp_profile: PhaseWarpProfile,
         intensity: f32,
         out_cmds: &mut Vec<SceneCommand>,
-    ) {
+    ) -> f32 {
         if let Some(cf) = outgoing_bclip_crossfade.as_mut() {
             if delta_sec.is_finite() && delta_sec > 0.0 {
                 cf.elapsed_sec += delta_sec;
@@ -7071,10 +7235,15 @@ impl SceneRunner {
             .as_ref()
             .map_or(0.0f32, |cf| cf.duration_sec);
 
+        *paired_fit = node.paired_hands.as_ref().map(|_| crate::shared_fit::FitSample {
+            time: elapsed_sec * node.clips.first().map_or(1.0, |c| c.rate),
+            status: crate::shared_fit::FitStatus::LayerUnavailable,
+        });
         let pair = shared_samples(node, pinned, roles, world, Some(actor_profiles));
         if pinned.is_some() && pair.is_none() {
-            return;
+            return 0.0;
         }
+        let mut emitted = [None; 2];
         let mut emit_clip = |clip: &ClipSpec| {
             let Some(bclip_path) = &clip.bclip_path else {
                 return;
@@ -7097,7 +7266,10 @@ impl SceneRunner {
             };
             let clip_looping = node.looping && bclip.header.flags.contains(BclipFlags::LOOPING);
             let raw_time = elapsed_sec * clip.rate;
-            let sample_time = if phase_warp_profile != PhaseWarpProfile::Linear && dur > 0.0 {
+            let sample_time = if pinned.is_some() && elapsed_sec >= node.duration_sec {
+                // Header milliseconds may round up relative to the manifest duration.
+                dur
+            } else if phase_warp_profile != PhaseWarpProfile::Linear && dur > 0.0 {
                 let raw_phase = raw_time / dur;
                 let u = if !raw_phase.is_finite() {
                     0.0
@@ -7161,6 +7333,9 @@ impl SceneRunner {
                 fired_bclip_markers,
                 out_cmds,
             );
+            if let Some(sample) = paired_fit.as_mut() {
+                sample.time = sampled.time_sec;
+            }
             prev_bclip_times.insert((actor, clip_hash), sampled.time_sec);
 
             // Integrate root motion over clip time `[prev_t, sampled.time_sec]` so root speed
@@ -7198,9 +7373,17 @@ impl SceneRunner {
                 }
             }
 
+            if let Some([own, _]) = pair.filter(|_| {
+                node.posture_for_role(&clip.role) == Some(PostureState::Standing)
+            }) {
+                crate::shared_fit::clear_floor(&mut inertialized_overrides, own.metrics);
+            }
+
             // Hold full weight at the end of a non-looping node that transitions into a successor
             // stage so the pose never dips toward the game's base pose before the edge fires.
-            let effective_blend_out_sec = if !node.looping && has_outgoing_edge {
+            // A shared take has no successor. Its final frame must remain visible
+            // until the next dispatch releases both layers together.
+            let effective_blend_out_sec = if pair.is_some() || (!node.looping && has_outgoing_edge) {
                 0.0
             } else {
                 clip.blend_out_sec
@@ -7262,6 +7445,24 @@ impl SceneRunner {
                 (inertialized_overrides, w)
             };
 
+            let weight = if pair.is_some() && elapsed_sec >= node.duration_sec {
+                1.0
+            } else {
+                weight
+            };
+            // A partially weighted layer mixes with an unknown native pose.
+            // Wait until both actors have full authority over their chains.
+            if let (Some(hands), Some([own, _])) = (&node.paired_hands, pair.filter(|_| weight == 1.0)) {
+                let index = usize::from(clip.role != hands.role);
+                if let (Some((side, offset)), Some(reference)) =
+                    (hands.marker(&clip.role), PairReference::read(own.clip))
+                {
+                    emitted[index] = Some((out_cmds.len(), sampled.time_sec, crate::shared_fit::HandFrame {
+                        metrics: own.metrics, origin: reference.xy, heading: reference.heading,
+                        side, offset: Vec3::from_array(offset),
+                    }));
+                }
+            }
             prev_bclip_poses.insert((actor, layer_key), blended_overrides.clone());
             if !active_bclips.contains(&(actor, clip_hash, bone_mask)) {
                 active_bclips.push((actor, clip_hash, bone_mask));
@@ -7290,6 +7491,33 @@ impl SceneRunner {
 
         for clip in Self::resolve_effective_clips(node, ov) {
             emit_clip(clip);
+        }
+
+        let mut paired_contact = 0.0;
+        // Marker events can separate these commands. Fit only this frame's pair,
+        // then mirror the accepted rotations into both existing history buffers.
+        if let (Some(hands), Some(sample), [Some((i, time, a)), Some((j, other_time, b))]) =
+            (&node.paired_hands, paired_fit, emitted)
+        {
+            if let Ok([SceneCommand::ApplyBonePoseOverrides { actor: ha, bone_mask: ma, overrides: pa, .. },
+                       SceneCommand::ApplyBonePoseOverrides { actor: hb, bone_mask: mb, overrides: pb, .. }])
+                = out_cmds.get_disjoint_mut([i, j])
+            {
+                let fitted = (ha != hb && time == other_time)
+                    .then(|| crate::shared_fit::fit_hands(hands, time, [a, b], pa, pb, &mut sample.status))
+                    .flatten();
+                if let Some(weight) = fitted {
+                    paired_contact = weight;
+                    for (actor, mask, poses) in [(*ha, *ma, pa), (*hb, *mb, pb)] {
+                        if let Some(layer) = last_emitted_bclips.get_mut(&(actor, mask)) {
+                            layer.overrides.copy_from_slice(poses);
+                        }
+                        if let Some(prev) = prev_bclip_poses.get_mut(&(actor, bclip_layer_key(mask, false))) {
+                            prev.copy_from_slice(poses);
+                        }
+                    }
+                }
+            }
         }
 
         // Fade out any outgoing layers from the previous stage not replaced by an incoming clip.
@@ -7334,6 +7562,7 @@ impl SceneRunner {
         if clear_crossfade {
             *outgoing_bclip_crossfade = None;
         }
+        paired_contact
     }
 
     /// Emit natural resting finger curls (`__backlot_relaxed_hands`) for any actor hand driven by a
@@ -8277,6 +8506,7 @@ impl SceneRunner {
     fn emit_reactive_and_spring_overrides(
         spec: &SceneSpec,
         node: &NodeSpec,
+        paired_contact: f32,
         contact_rules: &[ContactRuleSpec],
         snapshot: &ManifestSnapshot,
         pack_id: Option<&str>,
@@ -8927,10 +9157,16 @@ impl SceneRunner {
                 .entry(actor)
                 .or_default()
                 .step(safe_dt, stamina, stress, engagement);
-            let breathing = breathing_states
+            // Only this tick's admitted, fully weighted pair can claim the arm.
+            // Advance every generator normally and attenuate before custom springs merge.
+            let side = node.paired_hands.as_ref()
+                .and_then(|hands| hands.marker(role_name))
+                .map(|(side, _)| side);
+            let mut breathing = breathing_states
                 .entry(actor)
                 .or_default()
                 .step(0.0, stamina, stress, engagement);
+            crate::shared_fit::yield_automatic_motion(side, paired_contact, &mut breathing);
             combined_overrides.extend(breathing);
             let dedup_overrides = merge_additive_overrides_dedup(combined_overrides);
 
@@ -9060,6 +9296,7 @@ impl SceneRunner {
                     && (!actor_owns_head_corridor || o.bone_id != SKEL_NECK_1)
             });
 
+            crate::shared_fit::yield_automatic_motion(side, paired_contact, &mut breath_buf);
             let mut micro_overrides = breath_buf;
             let actor_in_corridor = corridor_owners
                 .values()
@@ -9081,6 +9318,7 @@ impl SceneRunner {
                 safe_dt,
                 &mut anti_loop_buf,
             );
+            crate::shared_fit::yield_automatic_motion(side, paired_contact, &mut anti_loop_buf);
             micro_overrides.extend(anti_loop_buf);
             let has_authored_facial = actor_owns_head_corridor
                 || last_emitted_bclips.iter().any(|((a_h, _), layer)| {
@@ -10235,7 +10473,14 @@ impl SceneRunner {
                                 |s| resolve_bone_id(&s.parent_bone),
                             );
 
-                        let final_target = if !explicit_targets.contains(&(dst_actor.handle, dst_bone_id))
+                        // As with source ownership in manifest validation, reserve
+                        // the paired arm for the entire node, including blend ramps.
+                        // Check the resolved socket parent, not its semantic alias.
+                        let paired_target = ctx.node.paired_hands.as_ref()
+                            .and_then(|hands| hands.marker(eff.target_role.as_deref()?))
+                            .is_some_and(|(side, _)| crate::shared_fit::drives_arm(side, dst_bone_id));
+                        let final_target = if !paired_target
+                            && !explicit_targets.contains(&(dst_actor.handle, dst_bone_id))
                             && dst_yield > 1e-4
                             && src_yield + dst_yield > 1e-6
                         {
@@ -14010,7 +14255,7 @@ impl SceneRunner {
         }
 
         let mut entries = Vec::with_capacity(scene.role_bindings.len().max(2));
-        if init_needs || targ_needs {
+        if spec.shared_origin() || init_needs || targ_needs {
             entries.push((init_h, init_start_pos, init_start_rot, init_dest, init_rot));
             entries.push((targ_h, targ_start_pos, targ_start_rot, targ_dest, targ_rot));
         }
@@ -15823,15 +16068,18 @@ posture_out = "standing"
     fn shared_origin_wardrobe_status_requires_exact_scene_and_cast() {
         use crate::manifest::ContentRating::{Mature, Sfw};
 
-        for (rating, tag, unsupported) in [
-            (Sfw, "adult", false),
-            (Mature, "adultish", false),
-            (Mature, "adult", true),
+        for (pack_rating, rating, tag, allowed) in [
+            (Sfw, Mature, "adult", false),
+            (Mature, Sfw, "adult", false),
+            (Mature, Mature, "adultish", false),
+            (Mature, Mature, "", false),
+            (Mature, Mature, "adult", true),
         ] {
             let mut pack = parse_manifest_toml(SHARED_PAIR).unwrap();
-            pack.pack.content_rating = Mature;
+            pack.pack.content_rating = pack_rating;
             pack.pack.tags.push("adult".into());
             pack.scenes[0].tags.push(tag.into());
+            pack.scenes[0].tags.push("temporary_coats".into());
             pack.scenes[0].content_rating = rating;
             let mut cmds = Vec::new();
             let mut manager = ManifestManager::new(&[pack], &mut cmds);
@@ -15848,9 +16096,9 @@ posture_out = "standing"
                 )
                 .unwrap();
             let scene = runner.active_scene(sid).unwrap();
-            assert_eq!(scene.outerwear_status([a, b]).is_some(), unsupported);
-            assert_eq!(scene.outerwear_status([b, a]), None);
-            assert_eq!(scene.outerwear_status([a, EntityHandle::new(b.raw, b.gen + 1)]), None);
+            assert_eq!(scene.permits_outerwear([a, b]), allowed);
+            assert!(!scene.permits_outerwear([b, a]));
+            assert!(!scene.permits_outerwear([a, EntityHandle::new(b.raw, b.gen + 1)]));
             assert!(runner.abort_scene(&mut manager, sid, &mut cmds));
             assert!(!cmds.iter().any(|cmd| matches!(
                 cmd,
@@ -19995,7 +20243,7 @@ looping = true
         assert!(!step_raw(24, 0.035, Vec3::ZERO, &mut live_tip).1);
     }
 
-    const SHARED_PAIR: &str = r#"
+    pub(super) const SHARED_PAIR: &str = r#"
 schema_version = 2
 [pack]
 id = "test.origin"
@@ -20038,6 +20286,156 @@ bclip_path = "b.bclip"
 bone_mask = "shared_origin_full_body"
 "#;
 
+    fn paired_hands_manifest() -> String {
+        format!("{SHARED_PAIR}
+[scenes.nodes.paired_hands]
+role='b'
+bone='SKEL_R_Hand'
+other_role='a'
+other_bone='SKEL_L_Hand'
+offset_m=[0.1,0.0,0.0]
+other_offset_m=[0.0,0.0,0.0]
+from_sec=0.03
+to_sec=0.07
+blend_sec=0.02
+max_correction_m=0.20")
+    }
+
+    #[test]
+    fn paired_hands_keep_yielding_bone_and_socket_targets_fixed() {
+        use backlot_bridge::{GameBridge, MockBridge};
+        let mut bridge = MockBridge::new(1.0 / 60.0);
+        let skel = SkeletonMetrics::preset_average();
+        let a = bridge.spawn_actor(1, TransformPod::IDENTITY, skel, true);
+        let b = bridge.spawn_actor(2, TransformPod::from_glam(Vec3::X, Quat::IDENTITY), skel, false);
+        let roles = BTreeMap::from([("a".to_string(), a), ("b".to_string(), b)]);
+        let mut world = WorldSnapshot::with_capacity(2, 64, 1, 1);
+        bridge.capture_snapshot(1, &mut world);
+        for (target, weight, yields) in [
+            ("SKEL_R_Hand", 0.5, false),
+            ("palm_socket", 0.5, false),
+            ("SKEL_L_Hand", 0.5, true),
+            ("SKEL_L_Hand", 0.0, false),
+        ] {
+            let input = format!("{}\n[[scenes.nodes.effectors]]
+source_role='a'
+source_bone='SKEL_R_Hand'
+target_kind='role_bone'
+target_role='b'
+target_bone='{target}'
+[sockets.palm_socket]
+parent_bone='SKEL_R_Hand'
+offset_local=[0.0,0.02,0.0]", paired_hands_manifest());
+            let mut pack = parse_manifest_toml(&input).unwrap();
+            pack.scenes[0].roles[1].yield_weight = weight;
+            let mut cmds = Vec::new();
+            let snapshot = ManifestManager::new(&[pack], &mut cmds).current();
+            let spec = &snapshot.scenes[&hash_canonical_str("test.origin:pair")];
+            let ctx = EffectorEmitCtx {
+                spec,
+                node: &spec.nodes[0],
+                pack_id: "test.origin",
+                snapshot: &snapshot,
+                anchor_id: None,
+                elapsed_sec: 0.05,
+                roles: &roles,
+                actor_profiles: &BTreeMap::new(),
+                actor_garments: &BTreeMap::new(),
+                world: &world,
+            };
+            let mut active = BTreeSet::new();
+            SceneRunner::emit_node_effectors(&ctx, &mut active, &mut cmds);
+            assert!(active.contains(&(a, SKEL_R_HAND)));
+            assert_eq!(active.contains(&(b, SKEL_L_HAND)), yields, "{target}");
+            assert!(!active.contains(&(b, SKEL_R_HAND)), "{target}");
+        }
+    }
+
+    #[test]
+    fn paired_hands_audit_uses_sampled_clock_and_counts_partial_layers() {
+        use backlot_bridge::bones::{SKEL_L_CLAVICLE, SKEL_R_CLAVICLE, SKEL_SPINE3};
+        let mut lib = BclipLibrary::new();
+        for (name, y, yaw) in [("a.bclip", -0.5, std::f32::consts::PI), ("b.bclip", 0.5, 0.0)] {
+            let mut clip = make_static_spine_bclip(name, yaw);
+            clip.header.flags = BclipFlags::TPOSE_REFERENCE;
+            clip.tracks[0].bone_id = SKEL_PELVIS;
+            let keys = clip.header.frame_count as usize;
+            clip.tracks[0].translations = Some(vec![[0.0, y, 0.0]; keys]);
+            for bone_id in [
+                SKEL_SPINE0, SKEL_SPINE1, SKEL_SPINE2, SKEL_SPINE3,
+                SKEL_L_CLAVICLE, SKEL_L_UPPER_ARM, SKEL_L_FOREARM, SKEL_L_HAND,
+                SKEL_R_CLAVICLE, SKEL_R_UPPER_ARM, SKEL_R_FOREARM, SKEL_R_HAND,
+            ] {
+                clip.tracks.push(crate::bclip::BclipTrack {
+                    bone_id, rotations: Some(vec![Quat::IDENTITY.to_array(); keys]), translations: None,
+                });
+            }
+            clip.header.bone_count = clip.tracks.len() as u16;
+            lib.insert_for_pack("test.origin", name, Arc::new(clip));
+        }
+        for blend in [0.0, 0.3] {
+            let manifest = paired_hands_manifest()
+                .replace("duration_sec = 0.10", "duration_sec = 0.30")
+                .replace("from_sec=0.03", "from_sec=0.35")
+                .replace("to_sec=0.07", "to_sec=0.49")
+                .replace("max_correction_m=0.20", "max_correction_m=0.001")
+                .replace("[[scenes.nodes.clips]]",
+                    &format!("[[scenes.nodes.clips]]\nrate=2.0\nblend_in_sec={blend}"));
+            let pack = parse_manifest_toml(&manifest).unwrap();
+            let report = crate::audit_pack_set(&[pack], Some(&lib), &crate::AuditConfig::default());
+            for pair in &report.scenes[0].pairs {
+                let summary = pair.paired_fit.as_ref().unwrap();
+                assert!(summary.hold_samples > 0, "{summary:?} {:?}", pair.issues);
+                assert_eq!(summary.limit_mm, 1.0);
+                assert_eq!(summary.role, "b");
+                if blend > 0.0 {
+                    assert_eq!(summary.hold_samples, summary.skipped_layer);
+                    assert!(summary.worst.is_none());
+                } else {
+                    assert_eq!(summary.hold_samples, summary.cap_samples, "{summary:?}");
+                    let worst = summary.worst.as_ref().unwrap();
+                    assert!((0.35..=0.49).contains(&worst.clip_time_sec));
+                    assert!(worst.actual_mm.iter().all(|&mm| mm <= 1.002));
+                    assert!(worst.residual_mm > 100.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn paired_hands_validate_roles_timing_and_ownership() {
+        let input = paired_hands_manifest();
+        let manifest = parse_manifest_toml(&input).unwrap();
+        let hands = manifest.scenes[0].nodes[0].paired_hands.as_ref().unwrap();
+        assert_eq!(hands.marker("a"), Some((0, [0.0; 3])));
+        assert_eq!(hands.marker("b"), Some((1, [0.1, 0.0, 0.0])));
+        for (from, to) in [
+            ("schema_version = 2", "schema_version = 1"),
+            ("other_role='a'", "other_role='b'"),
+            ("other_role='a'", "other_role='c'"),
+            ("SKEL_L_Hand", "PH_L_Hand"),
+            ("[0.1,", "[nan,"),
+            ("[0.1,0.0,", "[0.2,0.2,"),
+            ("0.03", "0.01"),
+            ("0.07", "0.09"),
+            ("0.02", "0.0"),
+            ("0.20", "0.36"),
+            ("0.20", "0.20\nextra=true"),
+        ] {
+            assert!(parse_manifest_toml(&input.replace(from, to)).is_err(), "{to}");
+        }
+        let alias = format!("{input}\n[[scenes.nodes.effectors]]\nsource_role='a'\nsource_bone='palm_socket'\ntarget_kind='world_ground'");
+        assert!(parse_manifest_toml(&alias).is_err());
+        for block in [
+            "[[scenes.nodes.ik_pins]]\nsource_role='b'\nlimb='right_hand'",
+            "[[scenes.nodes.effectors]]\nsource_role='b'\nsource_bone='SKEL_R_Forearm'",
+        ] {
+            let conflict = format!("{input}\n{block}\ntarget_kind='world_ground'");
+            assert!(parse_manifest_toml(&conflict).is_err());
+            assert!(parse_manifest_toml(&conflict.replace("source_role='b'", "source_role='a'")).is_ok());
+        }
+    }
+
     #[test]
     fn shared_origin_rejects_conflicting_manifest_and_bindings() {
         for (from, to) in [
@@ -20071,6 +20469,120 @@ bone_mask = "shared_origin_full_body"
         assert!(runner.start_scene(&mut manager, hash, roles.clone(), None, &mut cmds).is_none());
         roles.insert("b".into(), b);
         assert!(runner.start_scene(&mut manager, hash, roles, Some(1), &mut cmds).is_none());
+    }
+
+    #[test]
+    fn motion_expect_endpoint_and_review_capture_use_the_weighted_clip_clock() {
+        use crate::audit::{audit_pack_set, AuditConfig, MotionExpectations};
+        let manifest = SHARED_PAIR
+            .replace("duration_sec = 0.10", "duration_sec = 0.60")
+            .replace("[[scenes.nodes.clips]]", "[[scenes.nodes.clips]]\nblend_in_sec = 0.0");
+        let packs = [parse_manifest_toml(&manifest).unwrap()];
+        let mut lib = BclipLibrary::new();
+        for (name, y, yaw) in [("a.bclip", -0.5, std::f32::consts::PI), ("b.bclip", 0.5, 0.0)] {
+            let mut clip = make_static_spine_bclip(name, yaw);
+            clip.header.flags = BclipFlags::TPOSE_REFERENCE;
+            clip.header.bone_count = 2;
+            clip.tracks[0].bone_id = SKEL_PELVIS;
+            let keys = clip.header.frame_count as usize;
+            let mut positions = vec![[0.0, y, 0.0]; keys];
+            if y < 0.0 {
+                positions[keys / 2][0] = 0.10;
+            }
+            clip.tracks[0].translations = Some(positions);
+            clip.tracks.push(crate::bclip::BclipTrack {
+                bone_id: SKEL_HEAD,
+                rotations: Some(vec![Quat::from_rotation_z(if y < 0.0 { 0.2 } else { 0.0 }).to_array(); keys]),
+                translations: None,
+            });
+            lib.insert_for_pack("test.origin", name, Arc::new(clip));
+        }
+        let text = r#"
+schema_version = 1
+pack_id = "test.origin"
+scene_id = "pair"
+[[rotation]]
+id = "turn"
+role = "a"
+bone = "SKEL_Head"
+at_sec = 0.6
+degrees_xyz = [0, 0, 11.459]
+tolerance_deg = 0.1
+"#;
+        let parse = |text: &str| MotionExpectations::parse(text, &packs, &lib);
+        for invalid in [
+            text.replace("SKEL_Head", "SKEL_Spine2"),
+            text.replace("SKEL_Head", "unknown"),
+            text.replace("at_sec = 0.6", "at_sec = nan"),
+            text.replace("at_sec = 0.6", "at_sec = 0.61"),
+            text.replace("pair", "wrong"),
+            format!("{text}extra = 0"),
+            format!("{text}[[rotation]]{}", text.split_once("[[rotation]]").unwrap().1),
+        ] {
+            assert!(parse(&invalid).is_err(), "{invalid}");
+        }
+        let mut cfg = AuditConfig {
+            motion: Some(parse(text).unwrap()),
+            review_frames: true,
+            sample_stride_ticks: 1000,
+            ..AuditConfig::default()
+        };
+        let run = |cfg: &AuditConfig| audit_pack_set(&packs, Some(&lib), cfg);
+        let report = run(&cfg);
+        for pair in &report.scenes[0].pairs {
+            let check = &pair.motion_checks[0];
+            assert!(check.passed, "{check:?} {:?}", pair.issues);
+            let times: Vec<_> = pair.keyframes.iter().filter_map(|k| k.clip_time_sec).collect();
+            assert!(times[0] > 0.0 && times[0] < 0.1);
+            assert_eq!(times.last(), Some(&0.6));
+            assert_eq!(check.at_sec, Some(0.6));
+            assert_eq!(check.degrees_xyz, Some([0.0, 0.0, 11.459]));
+            assert!(check.witness_m.is_none());
+        }
+        let plant = r#"
+[[plant]]
+id = "slide"
+role = "a"
+bone = "SKEL_Pelvis"
+from_sec = 0.0
+to_sec = 0.6
+max_drift_mm = 10.0
+"#;
+        cfg.motion = Some(parse(&format!("{text}{plant}{}", plant.replace("slide", "duplicate"))).unwrap());
+        let review = run(&cfg);
+        for pair in &review.scenes[0].pairs {
+            let peak = &pair.motion_checks[1];
+            assert_eq!(peak.tick, pair.motion_checks[2].tick);
+            assert!(peak.at_sec.is_some_and(|t| t > 0.1 && t < 0.5), "{peak:?}");
+            let [a, b] = peak.witness_m.unwrap().map(Vec3::from_array);
+            assert_eq!(Some(a.distance(b) * 1000.0), peak.measured);
+            assert_eq!(pair.keyframes.iter().filter(|f| Some(f.tick) == peak.tick).count(), 1);
+            let first = peak.first_excess.as_ref().unwrap();
+            assert_eq!(peak.first_excess, pair.motion_checks[2].first_excess);
+            assert!(first.tick < peak.tick.unwrap());
+            assert_eq!(pair.keyframes.iter().filter(|f| f.tick == first.tick).count(), 1);
+            assert_eq!(pair.keyframes.iter().filter(|f| f.reason == "motion_check").count(), 2);
+        }
+        cfg.review_frames = false;
+        let sparse = run(&cfg);
+        assert!(sparse.scenes[0].pairs.iter().flat_map(|p| &p.keyframes)
+            .all(|f| f.clip_time_sec.is_none() && f.reason != "motion_check"));
+        cfg.review_frames = true;
+        cfg.motion = Some(parse(&text.replace("role = \"a\"", "role = \"b\"")).unwrap());
+        let swapped = run(&cfg);
+        assert!(!swapped.passed);
+        assert!(swapped.scenes[0].pairs.iter().all(|p| !p.motion_checks[0].passed));
+        // The audit allows at least 60 ticks. At 120 Hz this ends before 0.60 s
+        // even without alignment. Restore the valid role so only the cut can fail.
+        cfg.motion = Some(parse(text).unwrap());
+        cfg.fps = 120;
+        cfg.max_ticks = 60;
+        let truncated = run(&cfg);
+        assert!(!truncated.passed);
+        assert!(truncated.scenes[0].pairs.iter().all(|p| {
+            let c = &p.motion_checks[0];
+            !c.passed && c.sample_count == 0 && c.issue.as_deref().is_some_and(|e| e.contains("incomplete"))
+        }));
     }
 
     #[test]
@@ -20138,6 +20650,16 @@ bone_mask = "shared_origin_full_body"
             )));
         }
         lib.insert_for_pack("test.origin", "b.bclip", pelvis("b", 0.1, 0.0));
+        let mut clock = check_shared_clips(&lib, "test.origin", &spec).unwrap();
+        let mut elapsed = 0.0;
+        for _ in 0..599 {
+            elapsed = clock.advance(elapsed, 1.0 / 60.0, 10.0);
+            assert!(elapsed < 10.0);
+        }
+        assert_eq!(clock.advance(elapsed, 1.0 / 60.0, 10.0), 10.0);
+        let mut old = lib.clone();
+        old.insert_for_pack("test.origin", "a.bclip", Arc::new(raw));
+        assert!(check_shared_clips(&old, "test.origin", &spec).unwrap_err().contains("TPOSE_REFERENCE"));
         let mut take = spec.nodes[0].clone();
         let valid = |node: &NodeSpec| PairReference::pair(&lib, "test.origin", &spec, node).is_some();
         assert!(valid(&take));
@@ -20162,7 +20684,7 @@ bone_mask = "shared_origin_full_body"
         )]);
         bridge.capture_snapshot(1, &mut world);
         let scene = runner.active.get_mut(&id).unwrap();
-        scene.stage_replans = MAX_STAGE_REPLANS;
+        assert_eq!(scene.stage_replans, 0);
         cmds.clear();
         let rejected = |scene: &mut ActiveScene, world: &WorldSnapshot, cmds: &mut Vec<SceneCommand>| {
             assert!(matches!(SceneRunner::try_enter_playing(
@@ -20205,7 +20727,7 @@ bone_mask = "shared_origin_full_body"
                 let rotation = Quat::from_array(pelvis.local_rotation.unwrap());
                 assert!(rotation.angle_between(Quat::IDENTITY) < 1e-3);
             }
-            if scene.pair_align_blend.is_none() {
+            if scene.pair_align_blend.as_ref().is_some_and(|b| b.elapsed_sec >= b.duration_sec) {
                 assert!(tick > 6);
                 for (h, pos, facing) in [(a, dest - Vec3::X * 0.3, Vec3::X), (b, dest, -Vec3::X)] {
                     assert!(cmds.iter().any(|c| matches!(c,
@@ -20217,7 +20739,8 @@ bone_mask = "shared_origin_full_body"
                 break;
             }
         }
-        assert!(runner.active[&id].pair_align_blend.is_none());
+        let blend = runner.active[&id].pair_align_blend.as_ref().unwrap();
+        assert!(blend.elapsed_sec >= blend.duration_sec);
         cmds.clear();
         world.actors.iter_mut().find(|s| s.handle == a).unwrap().root.position =
             (dest - Vec3::X * 0.3).to_array();
@@ -20278,6 +20801,60 @@ bone_mask = "shared_origin_full_body"
             }
         }
 
+        // Vanilla actors, both role orders. The partner update arrives one
+        // dispatch late. An uneven final step must never skip or clear the endpoint.
+        for (init, target, dt) in [(a, b, 0.25), (b, a, 0.069)] {
+            bridge.set_mock_obstacles(vec![]);
+            bridge.capture_snapshot(world.tick + 1, &mut world);
+            let roles = BTreeMap::from([("a".to_string(), init), ("b".to_string(), target)]);
+            let sid = runner.start_scene(
+                &mut manager, hash_canonical_str("test.origin:pair"), roles, None, &mut cmds,
+            ).unwrap();
+            world.delta_sec = 0.05;
+            for _ in 0..60 {
+                world.tick += 1;
+                cmds.clear();
+                runner.tick_with_clips(&world, &mut manager, &Stage2DummyCtx, None, Some(&lib), &mut cmds);
+                if runner.active[&sid].pair_align_blend.as_ref().is_some_and(|b| b.elapsed_sec >= b.duration_sec) {
+                    break;
+                }
+            }
+            let entries = runner.active[&sid].pair_align_blend.as_ref().unwrap().entries.clone();
+            for (h, _, _, pos, rot) in entries {
+                world.actors.iter_mut().find(|s| s.handle == h).unwrap().root = TransformPod::from_glam(pos, rot);
+                world.tick += 1;
+                cmds.clear();
+                world.delta_sec = 0.031;
+                runner.tick_with_clips(&world, &mut manager, &Stage2DummyCtx, None, Some(&lib), &mut cmds);
+                assert_eq!(runner.active[&sid].node_elapsed_sec, if h == init { 0.0 } else { 0.031 });
+            }
+            world.tick += 1;
+            world.delta_sec = dt;
+            cmds.clear();
+            runner.tick_with_clips(&world, &mut manager, &Stage2DummyCtx, None, Some(&lib), &mut cmds);
+            let end = &runner.active[&sid];
+            assert_eq!(end.node_elapsed_sec, 0.1);
+            for (h, path) in [(init, "a.bclip"), (target, "b.bclip")] {
+                let hash = hash_canonical_str(path);
+                assert_eq!(end.prev_bclip_times[&(h, hash)], 0.1);
+                assert_eq!(cmds.iter().filter(|c| matches!(c,
+                    SceneCommand::ApplyBonePoseOverrides { actor, clip_hash, weight, overrides, .. }
+                    if *actor == h && *clip_hash == hash && *weight == 1.0 && !overrides.is_empty()
+                )).count(), 1);
+            }
+            assert!(!cmds.iter().any(|c| matches!(c, SceneCommand::SetAmbientAiLock { locked: false, .. })));
+            world.tick += 1;
+            cmds.clear();
+            runner.tick_with_clips(&world, &mut manager, &Stage2DummyCtx, None, Some(&lib), &mut cmds);
+            assert!(!runner.active.contains_key(&sid));
+            assert_eq!(runner.active_fading_release_count(), 0);
+            assert!(!cmds.iter().any(|c| matches!(c,
+                SceneCommand::ApplyBonePoseOverrides { overrides, .. } if !overrides.is_empty()
+            )));
+            assert_eq!(cmds.iter().filter(|c| matches!(c, SceneCommand::SetAmbientAiLock { locked: false, .. })).count(), 2);
+        }
+        bridge.capture_snapshot(world.tick + 1, &mut world);
+
         // Reload while both layers are live. A global fallback and a compatible
         // replacement must both abort before either actor samples a new pose.
         let mut missing = BclipLibrary::new();
@@ -20286,6 +20863,17 @@ bone_mask = "shared_origin_full_body"
         let mut replaced = missing.clone();
         replaced.insert_for_pack("test.origin", "b.bclip", pelvis("changed", 0.365, 0.0));
         world.actors.iter_mut().find(|s| s.handle == a).unwrap().root.position = [0.0; 3];
+        let hash = hash_canonical_str("test.origin:pair");
+        let prepared = SharedPreview::prepare(&manager.current(), hash, &lib, &world, [a, b]).unwrap();
+        let roles = BTreeMap::from([("a".to_string(), a), ("b".to_string(), b)]);
+        let sid = runner.start_shared_preview(&mut manager, prepared, roles, &mut cmds).unwrap();
+        cmds.clear();
+        world.tick += 1;
+        runner.tick_with_clips(&world, &mut manager, &Stage2DummyCtx, None, Some(&replaced), &mut cmds);
+        assert!(!runner.active.contains_key(&sid));
+        assert!(!cmds.iter().any(|c| matches!(c,
+            SceneCommand::SetActorRootTransform { .. } | SceneCommand::NavigateToAnchor { .. }
+        )));
         for reloaded in [Some(&missing), Some(&replaced), None] {
             let roles = BTreeMap::from([("a".to_string(), a), ("b".to_string(), b)]);
             let id = runner.start_scene(

@@ -8,10 +8,16 @@ use crate::{
     mount::{normalize_virtual_path, VfsError, VfsMountSnapshot, VfsOrigin, MAX_VFS_FILE_BYTES},
 };
 
-/// RAGE 7/8/9 resource stream container magic (`"RSC7"` little-endian `u32`).
+// Private, synthetic byte transport probe. Only the identifier and candidate
+// version reference RSC8. Everything after them is a Backlot marker, never
+// interpreted as flags, page sizes or a loadable drawable.
+const CONTROL_PATH: &str = "backlot:/controls/asset-consumption-v1.bin";
+const CONTROL_PREFIX: &[u8] = b"RSC8\xa2BACKLOT-PROBE\x01";
+
+/// Legacy RSC7 fixture magic (`"RSC7"` little-endian `u32`).
 pub const RSC7_MAGIC: u32 = 0x3743_5352;
 
-/// Decoded RSC7 virtual and physical page requirements for `CStreaming::strStreamingInfo`.
+/// Legacy RSC7 page estimates. Never use these for RDR2 registration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rsc7PageInfo {
     pub version: u32,
@@ -74,6 +80,7 @@ struct FiDeviceOpenHandle {
 
 #[derive(Debug, Default)]
 struct FiDeviceState {
+    generation: u64,
     preloaded_files: BTreeMap<String, Arc<[u8]>>,
     lazy_patches: BTreeMap<String, Vec<PendingMetaPatchRule>>,
     lazy_cache: BTreeMap<String, Arc<[u8]>>,
@@ -81,7 +88,7 @@ struct FiDeviceState {
     next_handle_id: u64,
 }
 
-/// Zero-alloc runtime `fiDevice` bridge serving immutable preloaded pack overrides and lazy
+/// Host-side `fiDevice` bridge serving immutable preloaded pack overrides and lazy
 /// open-time XML/JSON delta patches for RAGE `pgStreamer` worker threads without `fs::File::open`
 /// stalls on streaming threads.
 #[derive(Debug, Default)]
@@ -102,35 +109,70 @@ impl BacklotFiDevice {
         snapshot: &VfsMountSnapshot,
         lazy_patches: BTreeMap<String, Vec<PendingMetaPatchRule>>,
     ) -> Result<usize, VfsError> {
+        self.publish(snapshot.clone(), lazy_patches)
+            .map(|snapshot| snapshot.len())
+    }
+
+    /// Freeze loose files before swapping. The returned snapshot and device share
+    /// the exact same bytes even if the next pack edit overwrites a loose file.
+    pub fn publish(
+        &self,
+        mut snapshot: VfsMountSnapshot,
+        lazy_patches: BTreeMap<String, Vec<PendingMetaPatchRule>>,
+    ) -> Result<VfsMountSnapshot, VfsError> {
+        for conflict in &snapshot.conflicts {
+            if conflict.winner_pack == conflict.overridden_pack
+                || conflict.normalized_path == CONTROL_PATH
+            {
+                return Err(VfsError::InvalidPreload(conflict.normalized_path.clone()));
+            }
+        }
         let mut preloaded = BTreeMap::new();
-        for (norm_path, entry) in &snapshot.entries {
+        for (path, entry) in &snapshot.entries {
+            if normalize_virtual_path(path)? != *path || entry.normalized_path != *path {
+                return Err(VfsError::InvalidPreload(path.clone()));
+            }
             let bytes: Arc<[u8]> = match &entry.origin {
-                VfsOrigin::VirtualBytes(raw) => {
-                    if raw.len() > MAX_VFS_FILE_BYTES {
-                        return Err(VfsError::FileTooLarge {
-                            path: norm_path.clone(),
-                            max_bytes: MAX_VFS_FILE_BYTES,
-                        });
-                    }
-                    Arc::from(raw.as_slice())
+                VfsOrigin::Preloaded(raw) => Arc::clone(raw),
+                VfsOrigin::VirtualBytes(raw) if raw.len() > MAX_VFS_FILE_BYTES => {
+                    return Err(VfsError::FileTooLarge {
+                        path: path.clone(),
+                        max_bytes: MAX_VFS_FILE_BYTES,
+                    });
                 }
-                VfsOrigin::FilePath(_) => {
-                    let Some(raw) = snapshot.read_virtual(norm_path)? else {
-                        continue;
-                    };
-                    Arc::from(raw.into_boxed_slice())
-                }
+                VfsOrigin::VirtualBytes(raw) => Arc::from(raw.as_slice()),
+                VfsOrigin::FilePath(_) => snapshot
+                    .read_virtual(path)?
+                    .ok_or_else(|| VfsError::InvalidPreload(path.clone()))?
+                    .into(),
             };
-            preloaded.insert(norm_path.clone(), bytes);
+            if bytes.len() > MAX_VFS_FILE_BYTES {
+                return Err(VfsError::FileTooLarge {
+                    path: path.clone(),
+                    max_bytes: MAX_VFS_FILE_BYTES,
+                });
+            }
+            if path == CONTROL_PATH
+                && (bytes.len() != CONTROL_PREFIX.len() + 1 || !bytes.starts_with(CONTROL_PREFIX))
+            {
+                return Err(VfsError::InvalidPreload(path.clone()));
+            }
+            preloaded.insert(path.clone(), bytes);
+        }
+        for (path, entry) in &mut snapshot.entries {
+            entry.origin = VfsOrigin::Preloaded(Arc::clone(&preloaded[path]));
         }
 
         let mut normalized_lazy: BTreeMap<String, Vec<PendingMetaPatchRule>> = BTreeMap::new();
         for (raw_path, rules) in lazy_patches {
             let norm = normalize_virtual_path(&raw_path)?;
-            normalized_lazy.insert(norm, rules);
+            if preloaded.contains_key(&norm)
+                || normalized_lazy.insert(norm.clone(), rules).is_some()
+            {
+                return Err(VfsError::InvalidPreload(norm));
+            }
         }
 
-        let loaded_count = preloaded.len();
         let mut guard = self
             .inner
             .write()
@@ -138,7 +180,8 @@ impl BacklotFiDevice {
         guard.preloaded_files = preloaded;
         guard.lazy_patches = normalized_lazy;
         guard.lazy_cache.clear();
-        Ok(loaded_count)
+        guard.generation = guard.generation.wrapping_add(1);
+        Ok(snapshot)
     }
 
     /// Returns `true` if `virtual_path` has either a preloaded VFS override or lazy meta patches.
@@ -195,7 +238,7 @@ impl BacklotFiDevice {
         let norm = normalize_virtual_path(virtual_path)?;
 
         // Fast read-only hit for already-preloaded or already-cached blobs.
-        let (has_lazy, cached_hit) = {
+        let (generation, rules, cached_hit) = {
             let guard = self
                 .inner
                 .read()
@@ -205,21 +248,19 @@ impl BacklotFiDevice {
                 .get(&norm)
                 .or_else(|| guard.lazy_cache.get(&norm))
                 .cloned();
-            (guard.lazy_patches.contains_key(&norm), blob)
+            let rules = if blob.is_none() {
+                guard.lazy_patches.get(&norm).cloned()
+            } else {
+                None
+            };
+            (guard.generation, rules, blob)
         };
 
         let resolved: Arc<[u8]> = if let Some(hit) = cached_hit {
             hit
-        } else if has_lazy {
+        } else if let Some(rules) = rules {
             let Some(base_bytes) = read_base_bytes() else {
                 return Ok(None);
-            };
-            let rules = {
-                let guard = self
-                    .inner
-                    .read()
-                    .unwrap_or_else(|poison| poison.into_inner());
-                guard.lazy_patches.get(&norm).cloned().unwrap_or_default()
             };
             let patched = apply_rules_to_base_bytes(&base_bytes, &rules);
             let arc_bytes: Arc<[u8]> = Arc::from(patched.into_boxed_slice());
@@ -227,7 +268,12 @@ impl BacklotFiDevice {
                 .inner
                 .write()
                 .unwrap_or_else(|poison| poison.into_inner());
-            guard.lazy_cache.insert(norm.clone(), Arc::clone(&arc_bytes));
+            if guard.generation != generation {
+                return Ok(None);
+            }
+            guard
+                .lazy_cache
+                .insert(norm.clone(), Arc::clone(&arc_bytes));
             arc_bytes
         } else {
             return Ok(None);
@@ -238,6 +284,9 @@ impl BacklotFiDevice {
             .inner
             .write()
             .unwrap_or_else(|poison| poison.into_inner());
+        if guard.generation != generation {
+            return Ok(None);
+        }
         guard.next_handle_id = guard.next_handle_id.wrapping_add(1).max(1);
         let hid = guard.next_handle_id;
         guard.open_handles.insert(
@@ -257,6 +306,16 @@ impl BacklotFiDevice {
 
     /// Zero-allocation chunk read matching `rage::fiDevice::ReadBulk(handle, offset, dst, len)`.
     pub fn read_bulk(&self, handle_id: u64, offset: u64, dst: &mut [u8]) -> usize {
+        self.read_chunk(handle_id, offset, dst, false)
+    }
+
+    /// Read a nonempty control block without touching the destination on truncation.
+    /// This verifies host-side transport only.
+    pub fn read_exact_bulk(&self, handle_id: u64, offset: u64, dst: &mut [u8]) -> bool {
+        !dst.is_empty() && self.read_chunk(handle_id, offset, dst, true) == dst.len()
+    }
+
+    fn read_chunk(&self, handle_id: u64, offset: u64, dst: &mut [u8], exact: bool) -> usize {
         if dst.is_empty() {
             return 0;
         }
@@ -268,13 +327,15 @@ impl BacklotFiDevice {
             return 0;
         };
         let off = usize::try_from(offset).unwrap_or(usize::MAX);
-        if off >= handle.bytes.len() {
+        let Some(src) = handle.bytes.get(off..) else {
+            return 0;
+        };
+        if exact && src.len() < dst.len() {
             return 0;
         }
-        let avail = handle.bytes.len() - off;
-        let copy_len = avail.min(dst.len());
-        dst[..copy_len].copy_from_slice(&handle.bytes[off..off + copy_len]);
-        copy_len
+        let count = src.len().min(dst.len());
+        dst[..count].copy_from_slice(&src[..count]);
+        count
     }
 
     /// Total byte length reported by `rage::fiDevice::Size`.
@@ -287,7 +348,7 @@ impl BacklotFiDevice {
             .map(|h| h.bytes.len())
     }
 
-    /// Decoded RSC7 virtual + physical page sizes for `CStreaming::strStreamingInfo` registration.
+    /// Legacy RSC7 page estimates for offline inspection only.
     pub fn rsc7_info(&self, handle_id: u64) -> Option<Rsc7PageInfo> {
         self.inner
             .read()
@@ -336,4 +397,90 @@ fn apply_rules_to_base_bytes(base_bytes: &[u8], rules: &[PendingMetaPatchRule]) 
         }
     }
     base_bytes.to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::VfsMountBuilder;
+
+    fn control(markers: &[u8]) -> VfsMountSnapshot {
+        let mut builder = VfsMountBuilder::new();
+        for marker in markers {
+            let mut raw = CONTROL_PREFIX.to_vec();
+            raw.push(*marker);
+            builder
+                .mount_virtual_bytes("probe", CONTROL_PATH, 0, None, raw)
+                .unwrap();
+        }
+        builder.build()
+    }
+
+    #[test]
+    fn control_preload_rejects_duplicates_versions_and_short_reads() {
+        let device = BacklotFiDevice::new();
+        device.publish(control(&[1]), BTreeMap::new()).unwrap();
+        assert!(device.publish(control(&[1, 2]), BTreeMap::new()).is_err());
+        for i in [3, 4, CONTROL_PREFIX.len()] {
+            let mut invalid = control(&[2]);
+            let VfsOrigin::VirtualBytes(raw) =
+                &mut invalid.entries.get_mut(CONTROL_PATH).unwrap().origin
+            else {
+                unreachable!()
+            };
+            if i == CONTROL_PREFIX.len() {
+                raw.pop();
+            } else {
+                raw[i] = 0;
+            }
+            assert!(device.publish(invalid, BTreeMap::new()).is_err());
+        }
+        let old = device.open_preloaded(CONTROL_PATH).unwrap().unwrap();
+        assert!(device.rsc7_info(old).is_none());
+        let offset = CONTROL_PREFIX.len() as u64;
+        let mut buf = [9; 2];
+        assert!(!device.read_exact_bulk(old, offset, &mut buf));
+        assert!(!device.read_exact_bulk(old, u64::MAX, &mut buf));
+        assert_eq!(device.read_bulk(old, u64::MAX, &mut buf), 0);
+        assert_eq!(buf, [9; 2]);
+        assert_eq!(device.read_bulk(old, offset, &mut buf), 1);
+        assert_eq!(buf, [1, 9]);
+        device.publish(control(&[2]), BTreeMap::new()).unwrap();
+        let new = device.open_preloaded(CONTROL_PATH).unwrap().unwrap();
+        device
+            .publish(VfsMountSnapshot::default(), BTreeMap::new())
+            .unwrap();
+        assert_eq!(device.open_preloaded(CONTROL_PATH).unwrap(), None);
+        assert_eq!(
+            device
+                .open_with_base("common:/unrelated", || panic!("miss"))
+                .unwrap(),
+            None
+        );
+        for (handle, marker) in [(old, 1), (new, 2)] {
+            assert!(device.read_exact_bulk(handle, offset, &mut buf[..1]));
+            assert_eq!(buf, [marker, 9]);
+            assert!(device.close(handle));
+            assert_eq!(device.read_bulk(handle, 0, &mut buf), 0);
+            assert!(!device.close(handle));
+        }
+        assert_eq!(device.open_handle_count(), 0);
+    }
+
+    #[test]
+    fn stale_lazy_callback_cannot_repopulate_cache_after_unmount() {
+        let device = BacklotFiDevice::new();
+        let path = "common:/test.meta";
+        let lazy = BTreeMap::from([(path.to_string(), vec![])]);
+        device.publish(VfsMountSnapshot::default(), lazy).unwrap();
+        let pending = device.open_with_base(path, || {
+            device
+                .publish(VfsMountSnapshot::default(), BTreeMap::new())
+                .unwrap();
+            Some(b"{}".to_vec())
+        });
+        assert_eq!(pending.unwrap(), None);
+        assert_eq!(device.open_preloaded(path).unwrap(), None);
+        assert_eq!(device.open_handle_count(), 0);
+    }
 }

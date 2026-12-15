@@ -5,6 +5,8 @@ description: "Status label definitions, Vertical Slice epics (VS1-VS4), Next-Gen
 
 > **Implementation order** · Follow the [animation roadmap](https://github.com/fallenclocks/backlot/blob/main/ANIMATION_ROADMAP.md) and [first in-game milestone](https://github.com/fallenclocks/backlot/issues/38). RDR2 playback comes first. Vanilla fidelity varies by demonstrated capability. This page records the existing workspace and earlier epics.
 
+Paired animation · **offline-only** tools generate and edit motion with `new pair` and `key-clip`, then check poses, drift and contact gaps with `audit --expect --review`. Runtime `paired_hands` correction is **wired-but-unverified**.
+
 [Skyrim preview in Story Mode](/start/skyrim-preview/) covers **offline-only** body and motion conversion and **wired-but-unverified** F4 proportion fitting and paired playback. Imported geometry stays offline.
 
 > **Master Spec:** See [Universal Architecture](/contributing/architecture/) for the current 4-layer Universal Game Bridge architecture, adversarial guardrails, 18-archetype mod coverage, and Phase 0–4 execution checklist.

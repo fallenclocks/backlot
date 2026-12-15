@@ -32,6 +32,9 @@ jobs:
       - name: Run workspace unit tests
         run: cargo test --workspace
 
+      - name: Test offline motion review controls
+        run: node --test crates/backlot-cli/src/audit_cli/review.test.cjs
+
       - name: Run backlot-bridge tests with all features
         run: cargo test -p backlot-bridge --all-features
 

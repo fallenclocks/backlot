@@ -17,6 +17,9 @@ use backlot_bridge::{
     resolve_bone_id, BodyBuild, EntityHandle, GameBridge, LimbSlot, MockBridge, SceneCommand,
     SkeletonMetrics, StampedCommand, TickId, TransformPod, WorldSnapshot,
 };
+mod motion;
+pub use motion::{MotionCheck, MotionExcess, MotionExpectations};
+
 use glam::{EulerRot, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
@@ -202,6 +205,7 @@ pub struct RomViolation {
 #[serde(rename_all = "snake_case")]
 pub enum AuditFlagKind {
     WorstPenetration,
+    FirstUnexpectedPenetrationOverBudget,
     WorstIkError,
     PeakContactOrHit,
     WorstVelocitySpike,
@@ -224,6 +228,8 @@ pub struct FlaggedTick {
 /// Full 3D snapshot captured at a flagged or sampled simulation tick for Studio / `--render-sheet`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AuditKeyFrame {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_time_sec: Option<f32>,
     #[cfg(test)]
     #[serde(skip)]
     effector_weights: BTreeMap<(EntityHandle, u16), f32>,
@@ -239,9 +245,83 @@ pub struct AuditKeyFrame {
     pub penetrations: Vec<PenetrationSample>,
 }
 
+/// Immediate paired solve measurements, independent of final pose checks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PairedFitWorst {
+    pub clip_time_sec: f32,
+    pub initial_gap_mm: f32,
+    pub residual_mm: f32,
+    /// Each arm requests half of the uncorrected marker separation.
+    pub requested_mm: f32,
+    /// Arrays follow the manifest's role, other_role order.
+    pub actual_mm: [f32; 2],
+    pub reach_limited: [bool; 2],
+    pub capped: bool,
+    pub reason: String,
+}
+
+/// Counts refer only to the inclusive hold interval, excluding blend ramps.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PairedFitSummary {
+    pub role: String,
+    pub other_role: String,
+    pub limit_mm: f32,
+    pub hold_samples: u32,
+    pub cap_samples: u32,
+    pub reach_samples: u32,
+    pub skipped_layer: u32,
+    pub skipped_pose: u32,
+    pub skipped_solve: u32,
+    pub worst: Option<PairedFitWorst>,
+}
+
+impl PairedFitSummary {
+    fn observe(&mut self, sample: crate::shared_fit::FitSample) {
+        use crate::shared_fit::FitStatus;
+        self.hold_samples += 1;
+        match sample.status {
+            FitStatus::LayerUnavailable => self.skipped_layer += 1,
+            FitStatus::InvalidPose => self.skipped_pose += 1,
+            FitStatus::SolveFailed => self.skipped_solve += 1,
+            FitStatus::Applied { initial_gap_mm, residual_mm, actual_mm, reach_limited, capped } => {
+                let reach = reach_limited.contains(&true);
+                self.cap_samples += u32::from(capped);
+                self.reach_samples += u32::from(reach);
+                if self.worst.as_ref().is_none_or(|w| residual_mm > w.residual_mm) {
+                    let reason = match (capped, reach) {
+                        (true, true) => "cap_and_reach",
+                        (true, false) => "cap",
+                        (false, true) => "reach",
+                        _ if residual_mm <= 0.001 => "matched",
+                        _ => "residual",
+                    };
+                    self.worst = Some(PairedFitWorst {
+                        clip_time_sec: sample.time,
+                        initial_gap_mm,
+                        residual_mm,
+                        requested_mm: initial_gap_mm * 0.5,
+                        actual_mm,
+                        reach_limited,
+                        capped,
+                        reason: reason.into(),
+                    });
+                }
+            }
+        }
+    }
+}
+
 /// Audit metrics and flagged keyframes for a single `(scene, initiator_build, target_build)` run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AuditPairResult {
+    /// Complete unrounded poses for an explicitly selected pair, never serialized.
+    /// Empty if capture was disabled or the take was incomplete.
+    #[serde(skip)]
+    pub solved_take: Vec<AuditKeyFrame>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_fit: Option<PairedFitSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub motion_checks: Vec<MotionCheck>,
     /// Opt-in per-command measurements. Kept out of legacy audit reports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contact_trace: Option<crate::contact_diagnostics::Trace>,
@@ -340,6 +420,8 @@ pub struct AuditReport {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AuditConfig {
+    #[serde(skip)]
+    pub motion: Option<MotionExpectations>,
     pub contact_trace: bool,
     pub mode: AuditMatrixMode,
     pub profile: AuditSceneProfile,
@@ -348,6 +430,11 @@ pub struct AuditConfig {
     pub initial_separation_m: f32,
     pub max_ticks: u64,
     pub capture_keyframes: bool,
+    #[serde(skip)]
+    pub review_frames: bool,
+    /// One-based ordered matrix pair to capture for external motion export.
+    #[serde(skip)]
+    pub solved_pair: Option<usize>,
     pub sample_stride_ticks: u64,
     pub pack_base_dirs: BTreeMap<String, PathBuf>,
     /// Opt-in Stage-1 mode: evaluate the `PRE_EXPR_IK` island-solver layer the way the live game
@@ -374,6 +461,7 @@ pub struct AuditConfig {
 impl Default for AuditConfig {
     fn default() -> Self {
         Self {
+            motion: None,
             contact_trace: false,
             mode: AuditMatrixMode::Fast,
             profile: AuditSceneProfile::Auto,
@@ -382,6 +470,8 @@ impl Default for AuditConfig {
             initial_separation_m: 1.15,
             max_ticks: 600,
             capture_keyframes: true,
+            review_frames: false,
+            solved_pair: None,
             sample_stride_ticks: 20,
             pack_base_dirs: BTreeMap::new(),
             stage1_ik_layer: false,
@@ -1004,6 +1094,9 @@ fn build_missing_scene_pair_result(
     msg: String,
 ) -> AuditPairResult {
     AuditPairResult {
+        solved_take: Vec::new(),
+        paired_fit: None,
+        motion_checks: Vec::new(),
         contact_trace: None,
         initiator_build: init_label.to_string(),
         target_build: targ_label.to_string(),
@@ -1044,17 +1137,17 @@ impl SharedPlayback {
             self.first_gap.get_or_insert(tick);
             return;
         };
-        // Pair alignment deliberately holds time and blend weight at zero.
+        // Alignment holds the clock at zero. A zero blend-in can still emit full weight.
         if self.previous == 0.0 && now == 0.0 && !self.completed {
             return;
         }
         let expected = self.previous + step;
         let wrapped = looping && expected >= duration;
-        let next = if wrapped { expected % duration } else { expected };
+        let next = if wrapped { expected % duration } else { expected.min(duration) };
         if !fresh_pair || (now - next).abs() > 1e-5 {
             self.first_gap.get_or_insert(tick);
         }
-        self.completed |= wrapped;
+        self.completed |= wrapped || (!looping && now == duration && fresh_pair);
         self.previous = now;
     }
 }
@@ -1068,6 +1161,7 @@ fn audit_single_pair(
     clips: Option<&BclipLibrary>,
     init_build: &BuildPreset,
     targ_build: Option<&BuildPreset>,
+    capture_take: bool,
     config: &AuditConfig,
 ) -> AuditPairResult {
     let fps = config.fps.max(1);
@@ -1186,6 +1280,8 @@ fn audit_single_pair(
     let mut min_hand_entry_clearance_mm: Option<f32> = None;
     let mut hand_clearance_depth_clamped = false;
 
+    let mut first_over_budget = None;
+    let mut worst_was_expected = true;
     let mut worst_pen_frame: Option<(FlaggedTick, AuditKeyFrame)> = None;
     let mut worst_ik_frame: Option<(FlaggedTick, AuditKeyFrame)> = None;
     let mut peak_contact_frame: Option<(FlaggedTick, AuditKeyFrame)> = None;
@@ -1233,7 +1329,19 @@ fn audit_single_pair(
     let shared_take = scene.shared_origin().then(|| {
         scene.nodes.iter().find(|node| node.id == scene.entry_node)
     }).flatten();
+    let hands = shared_take.and_then(|take| take.paired_hands.as_ref());
+    let mut paired_fit = hands.map(|h| PairedFitSummary {
+        role: h.role.clone(),
+        other_role: h.other_role.clone(),
+        limit_mm: h.max_correction_m * 1000.0,
+        ..Default::default()
+    });
+    let mut motion = config.motion.as_ref().map(|m| m.start(pack_id, &scene.id));
+    let mut review_started = false;
+    let mut check_frames = BTreeMap::new();
     let mut shared_playback = SharedPlayback::default();
+    let mut solved_take: Vec<AuditKeyFrame> = Vec::new();
+    let mut capture_valid = capture_take && shared_take.is_some_and(|take| !take.looping);
     let shared_step = shared_take.map_or(dt, |take| {
         let range = take.intensity_rate_range.or(scene.intensity_rate_range)
             .unwrap_or(crate::manifest::DEFAULT_INTENSITY_RATE_RANGE);
@@ -1247,6 +1355,14 @@ fn audit_single_pair(
 
         let mut tick_cmds = Vec::new();
         runner.tick_with_clips(&snap, &mut manager, &ctx, None, clips, &mut tick_cmds);
+
+        if let (Some(summary), Some(hands), Some(sample)) =
+            (&mut paired_fit, hands, runner.active_scene(scene_id).and_then(|s| s.paired_fit))
+        {
+            if (hands.from_sec - 1e-5..=hands.to_sec + 1e-5).contains(&sample.time) {
+                summary.observe(sample);
+            }
+        }
 
         // Update tracked procedural state from commands emitted for this tick.
         let mut root_warped_this_tick: BTreeSet<EntityHandle> = BTreeSet::new();
@@ -1415,11 +1531,6 @@ fn audit_single_pair(
             entered_playing = true;
         }
         if phase.is_none() && (entered_playing || scene.shared_origin()) {
-            // The runner removes a terminal scene on the tick crossing its duration.
-            if let Some(take) = shared_take {
-                shared_playback.completed |= !take.looping && shared_playback.previous > 0.0
-                    && shared_playback.previous + shared_step >= take.duration_sec;
-            }
             break;
         }
 
@@ -1433,20 +1544,47 @@ fn audit_single_pair(
         };
         let elapsed = runner.node_elapsed_sec(scene_id);
         let node_elapsed = elapsed.unwrap_or(0.0);
+        let mut sample_time = None;
         if let Some(take) = shared_take.filter(|_| is_playing) {
             let mask = backlot_bridge::hash_canonical_str(crate::manifest::SHARED_ORIGIN_MASK);
             let fresh_pair = role_handles.len() == 2 && role_handles.iter().all(|(role, handle)| {
                 let Some(path) = take.clips.iter().find(|c| c.role == *role)
                     .and_then(|c| c.bclip_path.as_deref()) else { return false };
                 let hash = backlot_bridge::hash_canonical_str(path);
-                stamped.iter().any(|cmd| matches!(
-                    &cmd.command,
+                let layer = stamped.iter().find_map(|cmd| match &cmd.command {
                     SceneCommand::ApplyBonePoseOverrides {
                         actor, bone_mask, clip_hash, weight, overrides, additive: false,
                     } if actor == handle && *clip_hash == hash && *bone_mask == mask
                         && weight.is_finite() && *weight > 1e-4 && !overrides.is_empty()
-                ))
+                        => Some(overrides),
+                    _ => None,
+                });
+                if let (Some(checks), Some(overrides)) = (&mut motion, layer) {
+                    checks.verify_layer(tick, role, overrides);
+                }
+                layer.is_some()
             });
+            // A zero blend-in emits a weighted pose at frame zero through alignment.
+            // It is not a new clip sample. SharedPlayback still checks any clock reset.
+            if fresh_pair && node_elapsed > 0.0 && (config.review_frames || motion.is_some() || capture_take) {
+                for (role, &actor) in &role_handles {
+                    let time = take.clips.iter().find(|c| c.role == *role)
+                        .and_then(|c| c.bclip_path.as_deref())
+                        .and_then(|p| runner.sampled_clip_time(scene_id, actor, backlot_bridge::hash_canonical_str(p)))
+                        .filter(|v| v.is_finite() && *v > 0.0);
+                    if time.is_none() || (sample_time.is_some() && sample_time != time) {
+                        sample_time = None;
+                        break;
+                    }
+                    sample_time = time;
+                }
+                if sample_time.is_none() {
+                    capture_valid = false;
+                    if let Some(checks) = &mut motion {
+                        checks.invalid = true;
+                    }
+                }
+            }
             shared_playback.observe(tick, elapsed, take.duration_sec, shared_step, take.looping, fresh_pair);
         }
         let node_spec = if is_playing {
@@ -1792,6 +1930,36 @@ fn audit_single_pair(
         }
         prev_root_warped = root_warped_this_tick;
 
+        if let (Some(checks), Some(time)) = (&mut motion, sample_time) {
+            let rate = shared_take.and_then(|n| n.clips.first()).map_or(1.0, |c| c.rate);
+            checks.observe(tick, time, shared_step * rate, &poses);
+        }
+
+        // Export the exact poses observed above, independent of review stride,
+        // collision geometry, sparse keyframes, or the audit verdict.
+        if let Some(time) = sample_time.filter(|_| capture_valid) {
+            if poses.len() != 2 || solved_take.last().is_some_and(|last| {
+                last.tick + 1 != tick || last.clip_time_sec.is_none_or(|previous| time <= previous)
+            }) {
+                capture_valid = false;
+            } else {
+                solved_take.push(AuditKeyFrame {
+                    #[cfg(test)]
+                    effector_weights: BTreeMap::new(),
+                    #[cfg(test)]
+                    judged_gaps_mm: BTreeMap::new(),
+                    tick,
+                    clip_time_sec: Some(time),
+                    time_sec: snap.sim_time_sec as f32,
+                    node_id: node_id.clone(),
+                    reason: String::new(),
+                    poses: poses.clone(),
+                    volumes: Vec::new(),
+                    penetrations: Vec::new(),
+                });
+            }
+        }
+
         // Pairwise body-volume penetrations and hovering pinned hands.
         let mut tick_penetrations: Vec<PenetrationSample> = Vec::new();
         for i in 0..volumes.len() {
@@ -1805,7 +1973,6 @@ fn audit_single_pair(
         }
         tick_penetrations.sort_by(|a, b| b.depth_mm.total_cmp(&a.depth_mm));
 
-        let mut tick_max_unexp_pen = 0.0f32;
         for pen in &tick_penetrations {
             if pen.expected {
                 if pen.allowed_squish_mm.is_finite() {
@@ -1829,7 +1996,6 @@ fn audit_single_pair(
                 tick_peak_contact = tick_peak_contact.max(1.0 + pen.depth_mm * 0.01);
             } else {
                 max_unexpected_pen_mm = max_unexpected_pen_mm.max(pen.depth_mm);
-                tick_max_unexp_pen = tick_max_unexp_pen.max(pen.depth_mm);
             }
         }
 
@@ -1882,6 +2048,7 @@ fn audit_single_pair(
                 #[cfg(test)]
                 judged_gaps_mm: judged_gaps_mm.clone(),
                 tick,
+                clip_time_sec: sample_time.filter(|_| config.review_frames),
                 time_sec: snap.sim_time_sec as f32,
                 node_id: node_id.clone(),
                 reason: reason.to_string(),
@@ -1890,31 +2057,42 @@ fn audit_single_pair(
                 penetrations: tick_penetrations.clone(),
             };
 
-            let pen_score = if tick_max_unexp_pen > 0.0 {
-                tick_max_unexp_pen
-            } else {
-                tick_penetrations.first().map_or(0.0, |p| p.depth_mm)
-            };
-            if pen_score > 0.0
-                && worst_pen_frame
-                    .as_ref()
-                    .is_none_or(|(f, _)| pen_score > f.value)
-            {
-                let part_desc = tick_penetrations
-                    .first()
-                    .map(|p| format!("{}.{} <-> {}.{}", p.role_a, p.part_a, p.role_b, p.part_b))
-                    .unwrap_or_default();
-                worst_pen_frame = Some((
-                    FlaggedTick {
-                        kind: AuditFlagKind::WorstPenetration,
-                        tick,
-                        time_sec: snap.sim_time_sec as f32,
-                        node_id: node_id.clone(),
-                        value: pen_score,
-                        detail: part_desc,
-                    },
-                    make_kf("worst_penetration"),
-                ));
+            // Samples are depth-sorted. Score and label the same contact, and
+            // only use a permitted one until an unexpected contact exists.
+            let unexpected = tick_penetrations.iter().find(|p| !p.expected);
+            if let Some(pen) = unexpected.or_else(|| tick_penetrations.first()) {
+                let flag = |kind| FlaggedTick {
+                    kind,
+                    tick,
+                    time_sec: snap.sim_time_sec as f32,
+                    node_id: node_id.clone(),
+                    value: pen.depth_mm,
+                    detail: format!(
+                        "{}.{} <-> {}.{}",
+                        pen.role_a, pen.part_a, pen.role_b, pen.part_b
+                    ),
+                };
+                if !pen.expected
+                    && pen.depth_mm > config.budgets.max_unexpected_penetration_mm
+                    && first_over_budget.is_none()
+                {
+                    first_over_budget = Some((
+                        flag(AuditFlagKind::FirstUnexpectedPenetrationOverBudget),
+                        make_kf("first_unexpected_penetration_over_budget"),
+                    ));
+                }
+                let wins = match (worst_was_expected, pen.expected) {
+                    (true, false) => true,
+                    (false, true) => false,
+                    _ => worst_pen_frame.as_ref().is_none_or(|(f, _)| pen.depth_mm > f.value),
+                };
+                if pen.depth_mm > 0.0 && wins {
+                    worst_was_expected = pen.expected;
+                    worst_pen_frame = Some((
+                        flag(AuditFlagKind::WorstPenetration),
+                        make_kf("worst_penetration"),
+                    ));
+                }
             }
 
             if tick_max_ik_err > 0.0
@@ -1990,8 +2168,20 @@ fn audit_single_pair(
             }
 
             let stride = config.sample_stride_ticks.max(1);
-            if tick == 1 || tick % stride == 0 {
+            let review_sample = config.review_frames && sample_time.is_some();
+            let boundary = review_sample && (!review_started || shared_playback.completed);
+            review_started |= review_sample;
+            let sampled = tick == 1 || tick % stride == 0 || boundary;
+            if sampled {
                 sampled_frames.push(make_kf("sampled"));
+            }
+            // Preserve the first excess and the latest peak for each check. Share
+            // frames between checks, and drop superseded peaks.
+            if let Some(checks) = motion.as_ref().filter(|m| review_sample && m.references_tick(tick)) {
+                check_frames.retain(|&t, _| checks.references_tick(t));
+                if !sampled {
+                    check_frames.insert(tick, make_kf("motion_check"));
+                }
             }
         }
     }
@@ -2002,6 +2192,20 @@ fn audit_single_pair(
         issues.push(format!("shared_origin missing fresh paired poses or clock gap at tick {tick}"));
     }
     if scene.shared_origin() && !shared_playback.completed {
+        if let Some(reason) = clips.and_then(|lib| crate::runner::check_shared_clips(lib, pack_id, scene).err()) {
+            issues.push(reason.to_owned());
+            if let (Some(lib), Some(take), Some(hands)) = (clips, shared_take, hands) {
+                for binding in &take.clips {
+                    let Some(path) = binding.bclip_path.as_deref() else { continue };
+                    let Some((_, clip)) = lib.pin_scoped(pack_id, path) else { continue };
+                    let Some((side, _)) = hands.marker(&binding.role) else { continue };
+                    if let Some(id) = crate::shared_fit::invalid_track(&clip, side) {
+                        let name = backlot_bridge::bones::bone_id_to_name(id).unwrap_or("unknown bone");
+                        issues.push(format!("{} ({path}) missing or invalid rotation track for {name}", binding.role));
+                    }
+                }
+            }
+        }
         issues.push("shared_origin pair did not play both motion tracks through the take".to_string());
     }
     if max_unexpected_pen_mm > b.max_unexpected_penetration_mm {
@@ -2071,6 +2275,7 @@ fn audit_single_pair(
 
     let mut flagged_ticks = Vec::new();
     let mut keyframes = sampled_frames;
+    keyframes.extend(check_frames.into_values());
     let mut seen_ticks: BTreeSet<TickId> = keyframes.iter().map(|k| k.tick).collect();
 
     for opt in [
@@ -2079,6 +2284,7 @@ fn audit_single_pair(
         peak_contact_frame,
         worst_vel_frame,
         worst_ground_frame,
+        first_over_budget,
     ]
     .into_iter()
     .flatten()
@@ -2090,7 +2296,15 @@ fn audit_single_pair(
     }
     keyframes.sort_by_key(|k| k.tick);
 
+    if !capture_valid || !shared_playback.completed || shared_playback.first_gap.is_some() {
+        solved_take.clear();
+    }
+    let motion_checks = motion.map(|m| m.finish(&shared_playback)).unwrap_or_default();
+    issues.extend(motion_checks.iter().filter_map(|c| c.issue.clone()));
     AuditPairResult {
+        solved_take,
+        paired_fit,
+        motion_checks,
         contact_trace,
         initiator_build: init_build.label.clone(),
         target_build: targ_label.to_string(),
@@ -2139,6 +2353,7 @@ pub fn audit_scene(
                 clips,
                 &builds[i],
                 None,
+                false,
                 config,
             ));
         }
@@ -2146,7 +2361,8 @@ pub fn audit_scene(
     } else {
         build_matrix_pairs(config.mode)
             .into_iter()
-            .map(|(i, j)| {
+            .enumerate()
+            .map(|(index, (i, j))| {
                 audit_single_pair(
                     packs,
                     pack_id,
@@ -2155,6 +2371,7 @@ pub fn audit_scene(
                     clips,
                     &builds[i],
                     Some(&builds[j]),
+                    config.solved_pair == Some(index + 1),
                     config,
                 )
             })
@@ -2576,6 +2793,104 @@ mod tests {
     use backlot_bridge::bones::SKEL_SPINE3 as BONE_SPINE3;
 
     #[test]
+    fn solved_take_selects_one_dense_pair_without_changing_sparse_review() {
+        let pack = parse_manifest_toml(r#"
+schema_version = 2
+[pack]
+id = "test.origin"
+name = "Origin"
+version = "1.0.0"
+[bone_masks.shared_origin_full_body]
+mode = "override"
+bones = ["SKEL_ROOT"]
+include_children = true
+[[scenes]]
+id = "pair"
+display_name = "Pair"
+entry_node = "take"
+tags = ["shared_origin"]
+allowed_anchors = ["open_ground"]
+[scenes.approach]
+capture_radius_m = 1.25
+pair_align_facing = false
+[[scenes.roles]]
+slot = "a"
+[[scenes.roles]]
+slot = "b"
+[[scenes.nodes]]
+id = "take"
+duration_sec = 0.30
+looping = false
+[scenes.nodes.postures.a]
+posture = "standing"
+anchor_slot = "open_ground"
+[scenes.nodes.postures.b]
+posture = "kneeling"
+anchor_slot = "open_ground"
+[[scenes.nodes.clips]]
+rate = 2.0
+blend_in_sec = 0.0
+role = "a"
+bclip_path = "a.bclip"
+bone_mask = "shared_origin_full_body"
+[[scenes.nodes.clips]]
+rate = 2.0
+blend_in_sec = 0.0
+role = "b"
+bclip_path = "b.bclip"
+bone_mask = "shared_origin_full_body"
+"#).unwrap();
+        let mut clips = BclipLibrary::new();
+        for (path, y, yaw) in [("a.bclip", -0.5, std::f32::consts::PI), ("b.bclip", 0.5, 0.0)] {
+            let clip = Bclip {
+                header: BclipHeader {
+                    version: BCLIP_VERSION,
+                    flags: BclipFlags::TPOSE_REFERENCE,
+                    fps: 30,
+                    bone_count: 1,
+                    frame_count: 19,
+                    marker_count: 0,
+                    reserved: 0,
+                    duration_ms: 600,
+                    clip_id_hash: fnv1a_64(path.as_bytes()),
+                },
+                tracks: vec![BclipTrack {
+                    bone_id: backlot_bridge::bones::SKEL_PELVIS,
+                    translations: Some(vec![[0.0, y, 0.0]; 19]),
+                    rotations: Some(vec![Quat::from_rotation_z(yaw).to_array(); 19]),
+                }],
+                root_motion: None,
+                markers: Vec::new(),
+            };
+            clips.insert_for_pack("test.origin", path, Arc::new(clip));
+        }
+        let packs = [pack];
+        let mut cfg = AuditConfig {
+            review_frames: true,
+            sample_stride_ticks: 1000,
+            ..AuditConfig::default()
+        };
+        let baseline = audit_pack_set(&packs, Some(&clips), &cfg);
+        cfg.solved_pair = Some(5);
+        let mut report = audit_pack_set(&packs, Some(&clips), &cfg);
+        let pairs = &mut report.scenes[0].pairs;
+        let frames = std::mem::take(&mut pairs[4].solved_take);
+        assert_eq!(frames.len(), 18);
+        assert!(frames[0].tick > 1);
+        assert!((frames[0].clip_time_sec.unwrap() - 2.0 / 60.0).abs() < 1e-5);
+        assert_eq!(frames.last().unwrap().clip_time_sec, Some(0.60));
+        assert!(frames.windows(2).all(|w| w[1].tick == w[0].tick + 1));
+        assert!(frames.iter().all(|f| f.poses.len() == 2 && f.volumes.is_empty() && f.penetrations.is_empty()));
+        for frame in [&frames[0], frames.last().unwrap()] {
+            let sparse = pairs[4].keyframes.iter().find(|kf| kf.tick == frame.tick).unwrap();
+            assert_eq!(frame.poses, sparse.poses);
+        }
+        assert_eq!(report, baseline);
+        let truncated = audit_pack_set(&packs, None, &cfg);
+        assert!(truncated.scenes[0].pairs[4].solved_take.is_empty());
+    }
+
+    #[test]
     fn shared_origin_coverage_latches_a_missing_pose_or_clock_even_after_recovery() {
         for (clock, fresh) in [(Some(0.2), false), (None, true), (Some(0.3), true)] {
             let mut coverage = SharedPlayback::default();
@@ -2585,6 +2900,18 @@ mod tests {
             coverage.observe(3, clock, 0.4, 0.1, false, fresh);
             coverage.observe(4, Some(0.3), 0.4, 0.1, false, true);
             assert_eq!(coverage.first_gap, Some(3));
+        }
+    }
+
+    #[test]
+    fn shared_origin_completion_requires_both_layers_on_the_clamped_endpoint() {
+        for fresh in [false, true] {
+            let mut coverage = SharedPlayback::default();
+            coverage.observe(1, Some(0.06), 0.10, 0.06, false, true);
+            assert!(!coverage.completed);
+            coverage.observe(2, Some(0.10), 0.10, 0.06, false, fresh);
+            assert_eq!(coverage.completed, fresh);
+            assert_eq!(coverage.first_gap, (!fresh).then_some(2));
         }
     }
 
@@ -2956,6 +3283,35 @@ contact_rules = [
             !clip_res.passed && clip_res.worst_unexpected_penetration_mm > 15.0,
             "even with pelvis/torso AllowOverlap, a forearm/hand clip into partner torso must still fail audit: {clip_res:?}"
         );
+        for pair in &clip_res.pairs {
+            let first = pair.flagged_ticks.iter().find(|f| {
+                f.kind == AuditFlagKind::FirstUnexpectedPenetrationOverBudget
+            });
+            let budget = clip_cfg.budgets.max_unexpected_penetration_mm;
+            assert_eq!(first.is_some(), pair.max_unexpected_penetration_mm > budget);
+            for flag in pair.flagged_ticks.iter().filter(|f| matches!(
+                f.kind, AuditFlagKind::FirstUnexpectedPenetrationOverBudget
+                    | AuditFlagKind::WorstPenetration
+            )) {
+                if pair.max_unexpected_penetration_mm == 0.0 {
+                    continue;
+                }
+                let frame = pair.keyframes.iter().find(|k| k.tick == flag.tick).unwrap();
+                let p = frame.penetrations.iter().find(|p| !p.expected).unwrap();
+                assert_eq!(flag.value, p.depth_mm);
+                assert_eq!(flag.detail, format!(
+                    "{}.{} <-> {}.{}", p.role_a, p.part_a, p.role_b, p.part_b
+                ));
+                if flag.kind == AuditFlagKind::WorstPenetration {
+                    assert_eq!(flag.value, pair.max_unexpected_penetration_mm);
+                } else {
+                    assert!(flag.value > budget);
+                    assert!(pair.keyframes.iter().filter(|k| k.tick < flag.tick).all(|k| {
+                        k.penetrations.iter().all(|p| p.expected || p.depth_mm <= budget)
+                    }));
+                }
+            }
+        }
         let has_forearm_or_hand_clip = clip_res.pairs.iter().any(|p| {
             p.keyframes.iter().any(|kf| {
                 kf.penetrations.iter().any(|pen| {

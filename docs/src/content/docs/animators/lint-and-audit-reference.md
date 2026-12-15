@@ -1,7 +1,9 @@
 ---
 title: "Testing, Lint & Audit Diagnostic Reference"
-description: "Local backlot-cli verification loop (lint, audit, ik-probe, smooth-clip, studio), pack/QA troubleshooting, and E0200-E1007 diagnostic codes."
+description: "Local backlot-cli verification loop (lint, audit, ik-probe, smooth-clip, studio), pack/QA troubleshooting, and diagnostic codes for pack loading, clip editing and audit."
 ---
+
+[Review your first pair](/animators/first-pair/) walks through `new pair`, the `--expect` TOML format and a local `--review` HTML report. Use it to test a pose change without Blender or a game.
 
 Related guides: [Animator & Pack Creator Guide](/animators/animator-guide/) (`manifest.toml` schema), [Blender Pipeline, Overrides & Layers](/animators/blender-and-overrides/), and [Player Troubleshooting](/start/troubleshooting/).
 
@@ -105,7 +107,7 @@ Symptoms seen while authoring packs and verifying scenes in RDR2 Story Mode (`D1
 
 ---
 
-## 3. Lint, Pack-Loader & Audit Diagnostic Reference (`E0200`–`E0229`, `E1001`–`E1007`)
+## 3. Lint, Pack-Loader & Audit Diagnostic Reference (`E0200`–`E0229`, `E0720`–`E0725`, `E1001`–`E1010`)
 
 | Code | Severity | Meaning & Fix |
 | :--- | :--- | :--- |
@@ -136,6 +138,12 @@ Symptoms seen while authoring packs and verifying scenes in RDR2 Story Mode (`D1
 | `E0227` | Error | Invalid `[[anim_layers]]` spec (empty `id`/clip/mask, non-positive `rate`, invalid condition operator/range, or nesting depth > 16). |
 | `E0228` | Error | Unknown `contact_profile` reference or invalid body-proxy part name in `[contact_profiles.<name>]` / `[[scenes.nodes.contact_rules]]`. |
 | `E0229` | Error | Invalid `[sockets.<name>]` definition (empty socket name/`parent_bone` or invalid `proxy_part`) or `kind = "bone_to_bone"` / `corridor_align` contact anchor error. |
+| `E0720` | Key Clip Error | Could not load the input clip. Check the path and binary format. |
+| `E0721` | Key Clip Error | Could not read or resolve the key file. Check access, UTF-8 encoding and the 1 MiB limit. |
+| `E0722` | Key Clip Error | Unsupported clip or invalid keys. Check the [key format and track requirements](/animators/first-pair/#how-the-keys-work). |
+| `E0723` | Key Clip Error | The edited clip could not be encoded. Inspect the reported clip data error. |
+| `E0724` | Key Clip Error | Choose a resolvable `.bclip` output whose path and backup both differ from the key source. |
+| `E0725` | Key Clip Error | Could not write the clip or backup. Check directory permissions and file locks. |
 | `E1001` | Audit Error | `backlot-cli audit`: Unexpected inter-body penetration or over-budget `surface_contact` squish depth. |
 | `E1002` | Audit Error | `backlot-cli audit`: Ground sink violation (foot/pelvis penetrates below floor plane). |
 | `E1003` | Audit Error | `backlot-cli audit`: IK tracking error / hovering pin beyond tolerance. |
@@ -143,6 +151,8 @@ Symptoms seen while authoring packs and verifying scenes in RDR2 Story Mode (`D1
 | `E1005` | Audit Error | `backlot-cli audit`: Joint range-of-motion (ROM) violation. |
 | `E1006` | Audit Error | `backlot-cli audit`: Planted foot skate violation. |
 | `E1007` | Audit Error | `backlot-cli audit`: Angular velocity spike or looping clip seam discontinuity. |
+| `E1009` | Audit Error | A motion check exceeded its limit or lacks valid playback samples. Inspect the check ID, clip time and role in the review. |
+| `E1010` | Audit Error | The expectations file could not be read or validated. Check its schema, scene selection, bone tracks and time bounds. |
 | `I1000`–`I1002` | Audit Info | `backlot-cli audit`: Summary metrics, JSON report output, and 4-panel SVG contact sheet export status. |
 | `I1003` | Audit Info | `backlot-cli audit`: Minimum clearance (mm) the hand holding a corridor probe keeps in front of the opening's entry plane on the solved pose, and how many pairs had the probe depth capped for hand clearance. A negative clearance fails the pair ("hand holding the probe reaches … past the opening's entry plane"). |
 | `W0201` | Warning | Orphaned graph node unreachable from `entry_node` via `[[scenes.edges]]`. |

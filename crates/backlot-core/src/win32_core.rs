@@ -488,6 +488,7 @@ fn try_start_direct_rage(meta: &CoreMeta) -> Result<CoreSessionKind, String> {
     let cb_halted = Arc::clone(&fiber_halted);
     let cb_restored = Arc::clone(&fiber_restored);
     let cb_unload = Arc::clone(&unload_requested);
+    let mut restore_attempts = 0u8;
 
     let detour = backlot_native::DirectScriptFiberDetour::install(
         player_ped_va,
@@ -513,7 +514,13 @@ fn try_start_direct_rage(meta: &CoreMeta) -> Result<CoreSessionKind, String> {
                 || crate::LIFECYCLE.is_shutdown_requested()
             {
                 if st.fiber_bound {
-                    let _ = st.session.restore_game_state();
+                    if restore_attempts >= 3 || !backlot_native::global_safety_gate().is_confirmed() {
+                        return;
+                    }
+                    restore_attempts += 1;
+                    if !st.session.restore_game_state() {
+                        return;
+                    }
                 }
                 cb_restored.store(true, Ordering::Release);
                 return;

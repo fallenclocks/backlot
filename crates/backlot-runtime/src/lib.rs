@@ -22,6 +22,8 @@ mod preview;
 #[cfg(feature = "menu")]
 mod bodies;
 #[cfg(feature = "menu")]
+pub use bodies::native_assets::startup::{prepare_body_startup, stage_body_startup};
+#[cfg(feature = "menu")]
 mod contact_inspector;
 pub mod safe_mode;
 
@@ -563,6 +565,8 @@ impl AsiLifecycleController {
 
 #[derive(Debug)]
 enum WorkerRequest {
+    #[cfg(feature = "menu")]
+    SaveFit(bodies::Save),
     SaveSidecar {
         path: std::path::PathBuf,
         save_slot_hash: u64,
@@ -759,6 +763,8 @@ fn run_cast_worker(
 
             if let Some(req) = req_opt {
                 match req {
+                    #[cfg(feature = "menu")]
+                    WorkerRequest::SaveFit(request) => request.run(),
                     WorkerRequest::SaveSidecar {
                         path,
                         save_slot_hash,
@@ -1469,6 +1475,10 @@ impl<B: GameBridge> Drop for RuntimeHost<B> {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
+            #[cfg(feature = "menu")]
+            if let Some(logger) = &self.logger {
+                self.bodies.drain_logs_on_shutdown(logger, &mut ctrl.pending_requests);
+            }
             ctrl.shutdown = true;
             self.worker_shared.wake.notify_all();
         }
@@ -1521,7 +1531,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                 worker_exited: false,
                 active_actor_tags: Vec::with_capacity(32),
                 pending_mutations: VecDeque::with_capacity(32),
-                pending_requests: VecDeque::new(),
+                pending_requests: VecDeque::with_capacity(4),
             }),
             wake: Condvar::new(),
             done: Condvar::new(),
@@ -2536,7 +2546,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                 command,
             });
         }
-        self.bridge.execute_commands(tick, &self.stamped_scratch);
+        self.execute_stamped_commands(tick, false);
         self.cmd_scratch.clear();
         self.stamped_scratch.clear();
     }
@@ -2588,6 +2598,15 @@ impl<B: GameBridge> RuntimeHost<B> {
     fn log_fresh_op_report(&mut self, fresh: OpReport) {
         for op in fresh.unsupported_ops() {
             self.op_report_lines_logged = self.op_report_lines_logged.saturating_add(1);
+            let reason = match op {
+                BridgeOp::PreviewAppearanceLocked => Some("Preview or shared-origin scene preserves this actor's clothing."),
+                BridgeOp::OutfitCaptureUnavailable => Some("Scene wardrobe change blocked because exact outfit recovery is unavailable."),
+                _ => None,
+            };
+            if let Some(reason) = reason {
+                self.log_msg("WARN", "bridge", reason);
+                continue;
+            }
             warn!(
                 op = op.name(),
                 capability = op.capability().name(),
@@ -2606,6 +2625,10 @@ impl<B: GameBridge> RuntimeHost<B> {
         }
         for op in fresh.failed_ops() {
             self.op_report_lines_logged = self.op_report_lines_logged.saturating_add(1);
+            if op == BridgeOp::OutfitRestore {
+                self.log_msg("WARN", "bridge", "Outfit restore failed. The original actor or exact component readback could not be verified.");
+                continue;
+            }
             warn!(op = op.name(), "op failed in the live backend");
             self.log_msg(
                 "WARN",
@@ -2837,6 +2860,65 @@ impl<B: GameBridge> RuntimeHost<B> {
             ),
         );
         Ok(report)
+    }
+
+    #[cfg(not(feature = "menu"))]
+    fn preserves_appearance(&self, actor: EntityHandle) -> bool {
+        self.runner.preserves_appearance(actor)
+    }
+
+    fn allow_garment_write(&mut self, actor: EntityHandle) -> bool {
+        if !self.preserves_appearance(actor) {
+            return true;
+        }
+        self.note_op_report(OpReport::unsupported(BridgeOp::PreviewAppearanceLocked));
+        false
+    }
+
+    fn execute_stamped_commands(&mut self, tick: TickId, notify: bool) {
+        // Commands may predate a preview started on this same tick.
+        let mut batch = std::mem::take(&mut self.stamped_scratch);
+        batch.retain(|stamped| match stamped.command {
+            SceneCommand::SetGarmentState { actor, .. }
+            | SceneCommand::SwapVariation { actor, .. }
+            | SceneCommand::ApplyGarmentAction { actor, .. } => self.allow_garment_write(actor),
+            _ => true,
+        });
+        let dropped = self.bridge.execute_commands(tick, &batch);
+        let report = self.bridge.take_op_report();
+        self.note_op_report(report);
+        // The bridge reports refusals per operation, not per actor. Never publish
+        // a speculative cache entry or hook if this batch cannot confirm the write.
+        let uncertain = dropped != 0 || [
+            BridgeOp::GarmentState, BridgeOp::GarmentCategoryAction,
+            BridgeOp::GarmentUncategorizedSlot, BridgeOp::GarmentExpressionSquash,
+            BridgeOp::GarmentSubMeshMask, BridgeOp::OutfitCaptureUnavailable,
+            BridgeOp::OutfitRestore,
+        ].into_iter().any(|op| report.is_failed(op) || report.is_unsupported(op));
+        if !uncertain {
+            // Keep hook work bounded even for a plugin that floods the command queue.
+            let mut remaining = 32;
+            for (index, stamped) in batch.iter().enumerate() {
+                let SceneCommand::SetGarmentState { actor, slot, state, .. } = stamped.command else {
+                    continue;
+                };
+                let previous = self.garment_states.insert((actor, slot), state);
+                if notify && remaining > 0 && previous != Some(state)
+                    && !BridgeOp::is_garment_action_record(&batch, index)
+                {
+                    remaining -= 1;
+                    let event = HookEvent::new(
+                        HookKind::OnGarmentStateChanged, tick, 0,
+                        pack_opaque_handle(actor.raw, actor.gen),
+                        (u64::from(slot) << 8) | u64::from(state),
+                    );
+                    // This tick's commands have run. Use the hot query view and the
+                    // terminal hook depth so a callback cannot feed back into itself.
+                    let _ = self.dispatch_hook_into_depth(&event, false, 4, true, 0.0);
+                }
+            }
+        }
+        self.stamped_scratch = batch;
     }
 
     fn resolve_garment_variant(&self, actor: EntityHandle, slot_u8: u8, state_u8: u8) -> (i32, i32, f32) {
@@ -3314,8 +3396,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                 }
                 CreatorOverlayAction::CycleGarmentState { slot, state } => {
                     let target = self.main_snapshot.player_handle;
-                    if target.is_valid() {
-                        self.garment_states.insert((target, slot), state);
+                    if target.is_valid() && self.allow_garment_write(target) {
                         let (drawable, texture, thickness_mm) =
                             self.resolve_garment_variant(target, slot, state);
                         self.pending_init_cmds.push(SceneCommand::SetGarmentState {
@@ -3935,7 +4016,9 @@ impl<B: GameBridge> RuntimeHost<B> {
                     raw: actor_raw as u32,
                     gen: 0,
                 });
-            self.garment_states.insert((actor, slot), state);
+            if !self.allow_garment_write(actor) {
+                continue;
+            }
             let (drawable, texture, thickness_mm) =
                 self.resolve_garment_variant(actor, slot, state);
             self.pending_init_cmds.push(SceneCommand::SetGarmentState {
@@ -4254,7 +4337,7 @@ impl<B: GameBridge> RuntimeHost<B> {
     ) -> Result<(), String> {
         self.last_backlot_paths = Some(paths.clone());
         #[cfg(feature = "menu")]
-        self.load_bodies(&paths.user_dir);
+        self.load_bodies(&paths.user_dir, skip_third_party_mods);
         self.user_overrides = load_user_overrides(&paths.user_overrides_path())
             .map_err(|e| format!("failed to load user overrides: {e}"))?;
 
@@ -4268,7 +4351,8 @@ impl<B: GameBridge> RuntimeHost<B> {
             self.loaded_author_body_profiles.clear();
             self.load_user_body_profiles_from_dir(&paths.user_dir);
             self.rebuild_runner_body_profiles();
-            self.rebuild_vfs_from_packs(&[], &BTreeMap::new());
+            self.rebuild_vfs_from_packs(&[], &BTreeMap::new())
+                .map_err(|e| e.to_string())?;
             self.unload_loaded_plugins();
             self.mod_storage_root = Some(paths.user_dir.join("mods"));
             self.log_msg(
@@ -4341,19 +4425,10 @@ impl<B: GameBridge> RuntimeHost<B> {
                     .map(|p| p.pack.id.clone())
                     .collect();
             }
-            let pack_dirs: BTreeMap<String, std::path::PathBuf> = qset
-                .loaded
-                .packs
-                .iter()
-                .zip(&qset.loaded.manifest_paths)
-                .filter_map(|(p, mpath)| {
-                    mpath
-                        .parent()
-                        .map(|dir| (p.pack.id.clone(), dir.to_path_buf()))
-                })
-                .collect();
+            let pack_dirs = Self::pack_dirs_from_manifests(&qset.loaded);
             let filtered = apply_user_overrides(qset.loaded.packs, &merged_overrides);
-            self.apply_loaded_packs_with_dirs(&filtered, &pack_dirs, tick);
+            self.apply_loaded_packs_with_dirs(&filtered, &pack_dirs, tick)
+                .map_err(|e| e.to_string())?;
         } else {
             self.quarantined_packs.clear();
             #[cfg(feature = "menu")]
@@ -4362,7 +4437,8 @@ impl<B: GameBridge> RuntimeHost<B> {
             self.local_sdf_library = Arc::new(LocalSdfLibrary::new());
             self.runner.set_local_sdf_library(None);
             self.loaded_author_body_profiles.clear();
-            self.rebuild_vfs_from_packs(&[], &BTreeMap::new());
+            self.rebuild_vfs_from_packs(&[], &BTreeMap::new())
+                .map_err(|e| e.to_string())?;
         }
 
         self.load_user_body_profiles_from_dir(&paths.user_dir);
@@ -5125,19 +5201,36 @@ impl<B: GameBridge> RuntimeHost<B> {
         }
         if let Some(pack_id) = self.builtin_pack_toggle_map.get(&item_id_hash).cloned() {
             let enabled = self.menu_host.get_toggle(item_id_hash).unwrap_or(true);
+            let Some(paths) = self.last_backlot_paths.clone() else {
+                self.push_toast_error("Pack Toggle Failed", "Pack directory unavailable");
+                self.sync_builtin_system_tabs();
+                return;
+            };
+            let previous = self.user_overrides.disabled_packs.clone();
             if enabled {
                 self.user_overrides.disabled_packs.remove(&pack_id);
             } else {
                 self.user_overrides.disabled_packs.insert(pack_id.clone());
             }
-            if let Some(paths) = self.last_backlot_paths.clone() {
-                let _ =
-                    save_user_overrides_atomic(&paths.user_overrides_path(), &self.user_overrides);
-                let _ = self.reload_packs_from_paths_with_skip(
-                    &paths,
-                    &BTreeSet::new(),
-                    self.last_tick,
+            if let Err(err) = self.reload_packs_from_paths_with_skip(
+                &paths,
+                &BTreeSet::new(),
+                self.last_tick,
+            ) {
+                self.user_overrides.disabled_packs = previous;
+                self.push_toast_error("Pack Toggle Failed", format!("{pack_id}: {err}"));
+                self.sync_builtin_system_tabs();
+                return;
+            }
+            if let Err(err) =
+                save_user_overrides_atomic(&paths.user_overrides_path(), &self.user_overrides)
+            {
+                self.push_toast_error(
+                    "Pack Setting Not Saved",
+                    format!("{pack_id} changed for this session only: {err}"),
                 );
+                self.sync_builtin_system_tabs();
+                return;
             }
             self.push_toast_success(
                 "Pack Toggled",
@@ -5834,7 +5927,11 @@ impl<B: GameBridge> RuntimeHost<B> {
 
     /// Hot-swap active pack manifests, flush dict refcount diffs to the bridge, and return the new generation.
     pub fn swap_packs(&mut self, next_packs: &[PackManifest], tick: TickId) -> u64 {
-        self.swap_packs_with_dirs(next_packs, &BTreeMap::new(), tick)
+        if let Err(err) = self.rebuild_vfs_from_packs(next_packs, &BTreeMap::new()) {
+            self.log_msg("WARN", "vfs", &format!("Pack swap rejected: {err}"));
+            return self.manifests.current().generation;
+        }
+        self.commit_packs(next_packs, tick)
     }
 
     fn load_pack_sdfs_into(
@@ -5891,7 +5988,8 @@ impl<B: GameBridge> RuntimeHost<B> {
         filtered: &[PackManifest],
         pack_dirs: &BTreeMap<String, std::path::PathBuf>,
         tick: TickId,
-    ) -> u64 {
+    ) -> Result<u64, backlot_vfs::VfsError> {
+        self.rebuild_vfs_from_packs(filtered, pack_dirs)?;
         self.bclip_library.clear();
         let mut sdf_lib = LocalSdfLibrary::new();
         self.loaded_author_body_profiles.clear();
@@ -6046,17 +6144,11 @@ impl<B: GameBridge> RuntimeHost<B> {
         });
         self.rebuild_runner_body_profiles();
 
-        self.swap_packs_with_dirs(filtered, pack_dirs, tick)
+        Ok(self.commit_packs(filtered, tick))
     }
 
-    fn swap_packs_with_dirs(
-        &mut self,
-        next_packs: &[PackManifest],
-        pack_dirs: &BTreeMap<String, std::path::PathBuf>,
-        tick: TickId,
-    ) -> u64 {
+    fn commit_packs(&mut self, next_packs: &[PackManifest], tick: TickId) -> u64 {
         let next_gen = self.manifests.swap_packs(next_packs, &mut self.cmd_scratch);
-        self.rebuild_vfs_from_packs(next_packs, pack_dirs);
         self.register_pack_anim_names();
         self.bridge_anim_names_synced = false;
         self.hook_query_cold_dirty = true;
@@ -6070,7 +6162,7 @@ impl<B: GameBridge> RuntimeHost<B> {
         &mut self,
         packs: &[PackManifest],
         pack_dirs: &BTreeMap<String, std::path::PathBuf>,
-    ) {
+    ) -> Result<(), backlot_vfs::VfsError> {
         let mut base_builder = VfsMountBuilder::new();
         let mut mounted_count = 0usize;
         let mut carve_outs = Vec::new();
@@ -6078,21 +6170,14 @@ impl<B: GameBridge> RuntimeHost<B> {
         let mut swap_sources: Vec<(&str, &[WorldSwapSpec])> = Vec::new();
         let mut audio_ovr_sources: Vec<(&str, &[backlot_audio::AudioOverrideSpec])> = Vec::new();
         let prev_station = self.radio.active_station_id().map(ToString::to_string);
-        self.radio.clear();
         let mut grouped_patches: BTreeMap<String, Vec<(&str, MetaPatchSpec)>> = BTreeMap::new();
 
         for pack in packs {
             let pid = pack.pack.id.as_str();
             if let Some(dir) = pack_dirs.get(pid) {
                 for m in &pack.vfs_mounts {
-                    match base_builder.mount_pack_file(pid, dir, m) {
-                        Ok(()) => mounted_count += 1,
-                        Err(err) => self.log_msg(
-                            "WARN",
-                            "vfs",
-                            &format!("pack `{pid}` vfs_mount skipped: {err}"),
-                        ),
-                    }
+                    base_builder.mount_pack_file(pid, dir, m)?;
+                    mounted_count += 1;
                 }
             }
             for mlo in &pack.mlo_carve_outs {
@@ -6104,9 +6189,6 @@ impl<B: GameBridge> RuntimeHost<B> {
             }
             if !pack.audio_overrides.is_empty() {
                 audio_ovr_sources.push((pid, &pack.audio_overrides));
-            }
-            for st in &pack.radio_stations {
-                self.radio.register_station(st.clone());
             }
             for patch in &pack.meta_patches {
                 let target = patch
@@ -6141,43 +6223,11 @@ impl<B: GameBridge> RuntimeHost<B> {
             }
         }
 
-        let base_snap = base_builder.build();
-        let mut final_builder = VfsMountBuilder::new();
-        for (vpath, entry) in &base_snap.entries {
-            match &entry.origin {
-                backlot_vfs::VfsOrigin::FilePath(p) => {
-                    if let Some(base_dir) = pack_dirs.get(&entry.owner_pack) {
-                        if let Ok(rel) = p.strip_prefix(base_dir) {
-                            let spec = backlot_vfs::VfsMountSpec {
-                                virtual_path: vpath.clone(),
-                                source_path: rel.to_string_lossy().into_owned(),
-                                priority: entry.priority,
-                                format: entry.format.clone(),
-                            };
-                            let _ = final_builder.mount_pack_file(
-                                entry.owner_pack.clone(),
-                                base_dir,
-                                &spec,
-                            );
-                        }
-                    }
-                }
-                backlot_vfs::VfsOrigin::VirtualBytes(bytes) => {
-                    let _ = final_builder.mount_virtual_bytes(
-                        entry.owner_pack.clone(),
-                        vpath,
-                        entry.priority,
-                        entry.format.clone(),
-                        bytes.clone(),
-                    );
-                }
-            }
-        }
-
+        let mut snap = base_builder.build();
         let mut lazy_patches: BTreeMap<String, Vec<backlot_vfs::PendingMetaPatchRule>> =
             BTreeMap::new();
         for (vpath, plist) in &grouped_patches {
-            if let Ok(Some(raw_bytes)) = base_snap.read_virtual(vpath) {
+            if let Some(raw_bytes) = snap.read_virtual(vpath)? {
                 let txt = String::from_utf8_lossy(&raw_bytes);
                 let trimmed = txt.trim_start();
                 let refs: Vec<(&str, &MetaPatchSpec)> =
@@ -6201,13 +6251,12 @@ impl<B: GameBridge> RuntimeHost<B> {
                     let _ = doc.apply_patches(&refs);
                     (false, doc.to_json_bytes().unwrap_or_default())
                 };
-                let _ = final_builder.mount_virtual_bytes(
-                    "backlot.vfs.patched",
-                    vpath,
-                    1000,
-                    Some(if is_xml { "xml" } else { "json" }.to_string()),
-                    encoded,
-                );
+                if let Some(entry) = snap.entries.get_mut(vpath).filter(|entry| entry.priority <= 1000) {
+                    entry.owner_pack = "backlot.vfs.patched".to_string();
+                    entry.priority = 1000;
+                    entry.format = Some(if is_xml { "xml" } else { "json" }.to_string());
+                    entry.origin = backlot_vfs::VfsOrigin::VirtualBytes(encoded);
+                }
             } else {
                 // VS3 Guardrail #2: NEVER construct an empty MetaDocument::new() that would shadow
                 // an unmounted base game `.ymt`/`.meta`. Register lazy open-time patches over
@@ -6223,11 +6272,10 @@ impl<B: GameBridge> RuntimeHost<B> {
             }
         }
 
-        let snap = final_builder.build();
-        if let Err(err) = self.fi_device.rebuild_from_snapshot(&snap, lazy_patches) {
-            self.log_msg("WARN", "vfs", &format!("BacklotFiDevice rebuild failed: {err}"));
-        }
-        for conflict in &base_snap.conflicts {
+        #[cfg(feature = "menu")]
+        self.append_native_assets(&mut snap)?;
+        self.vfs_snapshot = Arc::new(self.fi_device.publish(snap, lazy_patches)?);
+        for conflict in &self.vfs_snapshot.conflicts {
             self.log_msg(
                 "WARN",
                 "vfs",
@@ -6242,13 +6290,19 @@ impl<B: GameBridge> RuntimeHost<B> {
             "vfs",
             &format!(
                 "VFS rebuilt: mounts={} patched_docs={} mlo_carve_outs={} world_swap_packs={}",
-                snap.len(),
+                self.vfs_snapshot.len(),
                 grouped_patches.len(),
                 carve_outs.len(),
                 swap_sources.len()
             ),
         );
 
+        self.radio.clear();
+        for pack in packs {
+            for st in &pack.radio_stations {
+                self.radio.register_station(st.clone());
+            }
+        }
         if let Some(st) = prev_station {
             let _ = self.radio.tune(Some(&st));
         }
@@ -6260,7 +6314,7 @@ impl<B: GameBridge> RuntimeHost<B> {
         self.world_swaps = WorldSwapEngine::from_pack_rules(swap_sources);
         self.mlo_carve_outs = carve_outs;
         self.pool_plan = plan;
-        self.vfs_snapshot = Arc::new(snap);
+        Ok(())
     }
 
     fn index_pack_audio_cues(&mut self, packs: &[PackManifest]) {
@@ -6751,6 +6805,26 @@ impl<B: GameBridge> RuntimeHost<B> {
         }
     }
 
+    fn pack_dirs_from_manifests(
+        loaded: &backlot_stage::LoadedPackSet,
+    ) -> BTreeMap<String, std::path::PathBuf> {
+        loaded.packs.iter().zip(&loaded.manifest_paths)
+            .filter_map(|(pack, path)| {
+                path.parent().map(|dir| (pack.pack.id.clone(), dir.to_path_buf()))
+            })
+            .collect()
+    }
+
+    fn preload_issue(err: backlot_vfs::VfsError) -> backlot_stage::PackLoadIssue {
+        backlot_stage::PackLoadIssue {
+            code: "vfs_preload",
+            pack_id: None,
+            path: None,
+            message: err.to_string(),
+            hint: Some("Previous pack generation retained".into()),
+        }
+    }
+
     /// Poll a pack directory watcher and hot-swap active packs when manifests change.
     pub fn poll_pack_watcher(
         &mut self,
@@ -6758,7 +6832,14 @@ impl<B: GameBridge> RuntimeHost<B> {
         tick: TickId,
     ) -> Option<Result<u64, Vec<backlot_stage::PackLoadIssue>>> {
         match watcher.poll_reload()? {
-            Ok(loaded) => Some(Ok(self.swap_packs(&loaded.packs, tick))),
+            Ok(loaded) => {
+                let dirs = Self::pack_dirs_from_manifests(&loaded);
+                let packs = apply_user_overrides(loaded.packs, &self.user_overrides);
+                match self.rebuild_vfs_from_packs(&packs, &dirs) {
+                    Ok(()) => Some(Ok(self.commit_packs(&packs, tick))),
+                    Err(err) => Some(Err(vec![Self::preload_issue(err)])),
+                }
+            }
             Err(issues) => Some(Err(issues)),
         }
     }
@@ -6794,19 +6875,12 @@ impl<B: GameBridge> RuntimeHost<B> {
                 .map(|p| p.pack.id.clone())
                 .collect();
         }
-        let pack_dirs: BTreeMap<String, std::path::PathBuf> = qset
-            .loaded
-            .packs
-            .iter()
-            .zip(&qset.loaded.manifest_paths)
-            .filter_map(|(p, mpath)| {
-                mpath
-                    .parent()
-                    .map(|dir| (p.pack.id.clone(), dir.to_path_buf()))
-            })
-            .collect();
+        let pack_dirs = Self::pack_dirs_from_manifests(&qset.loaded);
         let filtered = apply_user_overrides(qset.loaded.packs, &self.user_overrides);
-        let gen = self.apply_loaded_packs_with_dirs(&filtered, &pack_dirs, tick);
+        let gen = match self.apply_loaded_packs_with_dirs(&filtered, &pack_dirs, tick) {
+            Ok(gen) => gen,
+            Err(err) => return Some(Err(Self::preload_issue(err))),
+        };
         if let Some(paths) = self.last_backlot_paths.clone() {
             self.load_user_body_profiles_from_dir(&paths.user_dir);
             self.rebuild_runner_body_profiles();
@@ -6835,12 +6909,20 @@ impl<B: GameBridge> RuntimeHost<B> {
                 self.dispatch_scene_end_into(sid, tick, true);
             }
         }
+        #[cfg(feature = "menu")]
+        self.drain_preview_for_save();
         self.runner
             .cancel_all_fading_releases(&mut self.cmd_scratch);
         self.direct_clips
             .stop_all(Some(&mut self.manifests.ledger), &mut self.cmd_scratch);
         self.leases.clear_all(&mut self.cmd_scratch);
         self.flush_pending_and_scratch_commands(tick);
+        #[cfg(feature = "menu")]
+        self.release_native_meshes();
+        #[cfg(feature = "menu")]
+        if let Err(reason) = self.remove_test_actor() {
+            self.push_toast_warning("Test actor removal pending", reason);
+        }
         self.flush_cast_worker();
         self.discard_stale_cast_outputs();
         if torn_down > 0 {
@@ -7639,6 +7721,8 @@ impl<B: GameBridge> RuntimeHost<B> {
         role_bindings: BTreeMap<String, EntityHandle>,
         anchor_id: Option<u64>,
     ) -> Option<SceneInstanceId> {
+        #[cfg(feature = "menu")]
+        self.dress_before_scene().ok()?;
         let sid = self.runner.start_scene(
             &mut self.manifests,
             scene_hash,
@@ -9050,6 +9134,14 @@ impl<B: GameBridge> RuntimeHost<B> {
     ) {
         let mut custom_events = Vec::new();
         for action in actions {
+            #[cfg(feature = "menu")]
+            if matches!(
+                &action,
+                DeferredPluginAction::TriggerScene { .. } | DeferredPluginAction::TriggerSceneMulti { .. }
+            ) && self.dress_before_scene().is_err()
+            {
+                continue;
+            }
             match action {
                 DeferredPluginAction::AbortScene { scene_id } => {
                     let out_cmds = if in_tick {
@@ -9496,7 +9588,9 @@ impl<B: GameBridge> RuntimeHost<B> {
                     ));
                 }
                 DeferredPluginAction::SetGarmentState { actor, slot, state } => {
-                    self.garment_states.insert((actor, slot), state);
+                    if depth >= 4 || !self.allow_garment_write(actor) {
+                        continue;
+                    }
                     let (drawable, texture, thickness_mm) =
                         self.resolve_garment_variant(actor, slot, state);
                     let out_cmds = if in_tick {
@@ -9512,18 +9606,6 @@ impl<B: GameBridge> RuntimeHost<B> {
                         texture,
                         thickness_mm,
                     });
-                    if depth < 4 {
-                        custom_events.push((
-                            HookEvent::new(
-                                HookKind::OnGarmentStateChanged,
-                                tick,
-                                0,
-                                pack_opaque_handle(actor.raw, actor.gen),
-                                ((slot as u64) << 8) | (state as u64),
-                            ),
-                            0,
-                        ));
-                    }
                 }
                 DeferredPluginAction::SetCustomMeter {
                     actor_handle,
@@ -10056,7 +10138,11 @@ impl<B: GameBridge> RuntimeHost<B> {
             let t_brg = std::time::Instant::now();
             self.bridge.capture_snapshot(tick, &mut self.main_snapshot);
             #[cfg(feature = "menu")]
-            self.reconcile_bodies();
+            {
+                self.reconcile_bodies();
+                self.probe_next_startup_body(backlot_native::safety_gate::global_safety_gate());
+                self.poll_test_actor();
+            }
             timing.bridge_us = timing
                 .bridge_us
                 .saturating_add(t_brg.elapsed().as_micros() as u64);
@@ -10596,7 +10682,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                                 backlot_native::NativeDeformFieldPod::from_bytes(&pod.to_bytes());
                             count += 1;
                         }
-                        let (actor_entity_ptr, vertex_buffer_hash) = self
+                        let (actor_entity_ptr, _skeleton_signature) = self
                             .bridge
                             .resolve_actor_native_binding(entry.actor_id)
                             .unwrap_or((0, 0));
@@ -10605,7 +10691,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                                 actor: entry.actor_id,
                                 actor_slot: entry.actor_slot,
                                 actor_entity_ptr,
-                                vertex_buffer_hash,
+                                vertex_buffer_hash: 0,
                                 primitive_offset: 0,
                                 primitive_count: 0,
                                 tier1_region_mask: entry.tier1_coverage.tier1_region_mask,
@@ -10972,30 +11058,12 @@ impl<B: GameBridge> RuntimeHost<B> {
             let t_brg_exec = std::time::Instant::now();
             let pre_len = pre_tick_pending_len.min(self.pending_init_cmds.len());
             for command in self.pending_init_cmds.drain(..pre_len) {
-                if let SceneCommand::SetGarmentState {
-                    actor,
-                    slot,
-                    state,
-                    ..
-                } = &command
-                {
-                    self.garment_states.insert((*actor, *slot), *state);
-                }
                 self.stamped_scratch.push(StampedCommand {
                     issued_tick: tick,
                     command,
                 });
             }
             for command in self.cmd_scratch.drain(..) {
-                if let SceneCommand::SetGarmentState {
-                    actor,
-                    slot,
-                    state,
-                    ..
-                } = &command
-                {
-                    self.garment_states.insert((*actor, *slot), *state);
-                }
                 self.stamped_scratch.push(StampedCommand {
                     issued_tick: tick,
                     command,
@@ -11005,23 +11073,12 @@ impl<B: GameBridge> RuntimeHost<B> {
             // teardown `stop_clip` commands emitted by `OnSceneEnd` hooks) AFTER `cmd_scratch`
             // so earlier commands from the same tick can never overwrite them.
             for command in self.pending_init_cmds.drain(..) {
-                if let SceneCommand::SetGarmentState {
-                    actor,
-                    slot,
-                    state,
-                    ..
-                } = &command
-                {
-                    self.garment_states.insert((*actor, *slot), *state);
-                }
                 self.stamped_scratch.push(StampedCommand {
                     issued_tick: tick,
                     command,
                 });
             }
-            self.bridge.execute_commands(tick, &self.stamped_scratch);
-            let op_report = self.bridge.take_op_report();
-            self.note_op_report(op_report);
+            self.execute_stamped_commands(tick, true);
             timing.bridge_us = timing
                 .bridge_us
                 .saturating_add(t_brg_exec.elapsed().as_micros() as u64);
@@ -11924,7 +11981,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                     31.0,
                     1.0,
                     OverlayColor::WHITE,
-                    "BACKLOT LIVE MENU [F4 | / Search | Mouse/Pad]",
+                    "BACKLOT F4   Tab/Shift+Tab or [ ]   / Search   Enter",
                 );
                 dl.push_text(
                     34.0,
@@ -11946,27 +12003,20 @@ impl<B: GameBridge> RuntimeHost<B> {
                 } else {
                     self.ui_ctrl.drawer.selected_tab.min(tabs.len() - 1)
                 };
-                let mut tab_x = 34.0f32;
-                for (t_idx, tab) in tabs.iter().take(6).enumerate() {
-                    let is_active = t_idx == active_tab_idx;
+                for (idx, x, _, title) in self.ui_ctrl.drawer.tab_strip(&self.menu_host) {
                     dl.push_text(
-                        tab_x,
+                        24.0 + x,
                         80.0,
                         0.95,
-                        if is_active {
-                            OverlayColor::CYAN
-                        } else {
-                            OverlayColor::AMBER
-                        },
-                        format!("[{}]", tab.title),
+                        if idx == active_tab_idx { OverlayColor::CYAN } else { OverlayColor::AMBER },
+                        format!("[{title}]"),
                     );
-                    tab_x += ((tab.title.len() + 3) as f32) * 7.0;
-                    if tab_x > 444.0 {
-                        break;
-                    }
                 }
 
                 if let Some(active_tab) = tabs.get(active_tab_idx) {
+                    if active_tab.id_hash == hash_canonical_str("backlot.sys.bodies") {
+                        self.draw_inspection(&mut dl, viewport_w, viewport_h);
+                    }
                     let items = self.ui_ctrl.drawer.filtered_items(&self.menu_host, active_tab.id_hash);
                     let total_items = items.len();
                     let vis_rows = self.ui_ctrl.drawer.visible_rows.max(1);
@@ -12729,9 +12779,20 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
     /// fiber. It does nothing, and returns `false`, unless the gate is confirmed: a tripped or
     /// unproved session must not issue natives, not even to clean up. It also returns `false`
     /// (and leaves the restore pending) when the bridge rejected the restore for coming from
-    /// off its script fiber.
+    /// off its script fiber or a scene, preview or fitting release is still pending.
     pub fn restore_game_state(&mut self) -> bool {
         if self.halted_by_safety_gate || !self.gate.get().is_confirmed() {
+            return false;
+        }
+        self.restored_game_state = false;
+        if !self.host.bridge.can_restore_game_state() {
+            if let Some(log) = &self.logger {
+                let _ = log.log(
+                    "WARN",
+                    "bootstrap",
+                    "game state NOT restored: off the script fiber, teardown deferred",
+                );
+            }
             return false;
         }
         let violations_before = self.host.bridge.fiber_violations();
@@ -12747,6 +12808,21 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                         "game state NOT restored: called off the script fiber, so the bridge rejected the release commands ({torn_down} scenes ended in memory only); frozen or AI-locked actors may remain"
                     ),
                 );
+            }
+            return false;
+        }
+        #[cfg(feature = "menu")]
+        if self.host.preview_release_pending() {
+            return false;
+        }
+        if self.host.bridge.has_pending_scene_releases() {
+            return false;
+        }
+        #[cfg(feature = "menu")]
+        if self.host.body_restore_pending() {
+            self.restored_game_state = false;
+            if let Some(log) = &self.logger {
+                let _ = log.log("WARN", "bootstrap", "Game state restore incomplete. Body or outfit restore pending.");
             }
             return false;
         }
@@ -12829,6 +12905,8 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             self.halt_on_gate_trip("latched outside the session");
             return;
         }
+        // A resumed session may acquire new scene ownership after a previous restore.
+        self.restored_game_state = false;
         self.tick = self.tick.saturating_add(1);
 
         let probe = self.host.bridge.probe_session();
@@ -13248,6 +13326,18 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                             0x0D if is_fresh_press => {
                                 self.host.ui_ctrl.drawer.activate(&mut self.host.menu_host)
                             }
+                            0x09 if is_fresh_press && ev.modifiers & 0x06 == 0
+                                && !self.host.ui_ctrl.creator.visible
+                                && self.host.menu_host.welcome_guide().dismissed
+                                && !self.host.ui_ctrl.drawer.search_active =>
+                            {
+                                if ev.modifiers & 1 != 0 {
+                                    self.host.ui_ctrl.drawer.prev_tab(&self.host.menu_host);
+                                } else {
+                                    self.host.ui_ctrl.drawer.next_tab(&self.host.menu_host);
+                                }
+                                true
+                            }
                             0xDB if is_fresh_press => {
                                 self.host.ui_ctrl.drawer.prev_tab(&self.host.menu_host);
                                 true
@@ -13543,10 +13633,13 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
         // active scenes, zero detached fading releases, and release kinematic shells / AI locks
         // cleanly. When `prepare_unload` already restored on the script fiber, this is a no-op;
         // when the safety gate has tripped, `restore_game_state()` fails closed with zero natives.
-        if !self.restored_game_state {
+        if self.halted_by_safety_gate || !self.gate.get().is_confirmed() {
+            // Drop otherwise attempts a last-resort native visibility restore.
+            self.host.active_custom_bodies.clear();
+        } else if !self.restored_game_state {
             let _ = self.restore_game_state();
         }
-        if !self.halted_by_safety_gate {
+        if !self.halted_by_safety_gate && !self.gate.get().is_tripped() {
             self.safe_mode_state.mark_boot_healthy(now_unix_ms());
             let _ = save_safe_mode_state_atomic(&self.safe_mode_path, &self.safe_mode_state);
             self.healthy_boot_marked = true;
@@ -14141,6 +14234,12 @@ mod tests {
         let _ = std::fs::remove_file(&nudge_path);
     }
 
+    const TEST_MOUNT: &str = r#"
+[[vfs_mounts]]
+virtual_path = "common:/control.bin"
+source_path = "control.bin"
+"#;
+
     #[test]
     fn runtime_host_poll_pack_watcher_hot_reloads_and_isolates_invalid_edits() {
         struct TempDirGuard(std::path::PathBuf);
@@ -14163,7 +14262,10 @@ mod tests {
         let _guard = TempDirGuard(root.clone());
 
         let base_manifest = root.join("base_pack").join("manifest.toml");
-        std::fs::write(&base_manifest, SAMPLE_PACK).unwrap();
+        let source = root.join("base_pack/control.bin");
+        std::fs::write(&source, b"first").unwrap();
+        let mounted = format!("{SAMPLE_PACK}\n{TEST_MOUNT}");
+        std::fs::write(&base_manifest, &mounted).unwrap();
 
         let mut host = RuntimeHost::<backlot_native::Rage9Bridge<backlot_native::StubNativeOps>>::new(
             backlot_native::Rage9Bridge::default(),
@@ -14181,6 +14283,17 @@ mod tests {
         assert!(host.manifests.current().overrides.is_empty());
 
         assert!(host.poll_pack_watcher(&mut watcher, 2).is_none());
+
+        let previous = Arc::clone(&host.vfs_snapshot);
+        std::fs::remove_file(&source).unwrap();
+        std::fs::write(&base_manifest, format!("{mounted}\n# trigger reload")).unwrap();
+        let issues = host.poll_pack_watcher(&mut watcher, 2).unwrap().unwrap_err();
+        assert_eq!(issues[0].code, "vfs_preload");
+        assert_eq!(host.manifests.current().generation, gen1);
+        assert!(Arc::ptr_eq(&previous, &host.vfs_snapshot));
+        assert_eq!(previous.read_virtual("common:/control.bin").unwrap(), Some(b"first".to_vec()));
+        assert!(host.fi_device.has_override_or_patch("common:/control.bin"));
+        std::fs::write(&source, b"next").unwrap();
 
         std::fs::create_dir_all(root.join("override_pack")).unwrap();
         let override_manifest = root.join("override_pack").join("manifest.toml");
@@ -15640,6 +15753,7 @@ end
         }
         assert!(!session.is_halted_by_safety_gate());
         assert_eq!(session.safety_gate().state(), backlot_bridge::GateState::Unknown);
+        assert!(!session.restore_game_state());
         assert_eq!(
             session.host.bridge.executed_command_total, 0,
             "an unproved session must not send any command"
@@ -18700,6 +18814,21 @@ end
         let overrides = load_user_overrides(&session.paths.user_overrides_path()).unwrap();
         assert!(overrides.disabled_packs.contains("acme.grappling-core"));
 
+        // An invalid preload must leave the pack disabled both on disk and in F4.
+        std::fs::write(sample_dir.join("manifest.toml"), format!("{SAMPLE_PACK}\n{TEST_MOUNT}")).unwrap();
+        let generation = session.host.manifests.current().generation;
+        session.host.menu_host.set_toggle(pack_toggle_id, true).unwrap();
+        session.step_once();
+        assert_eq!(session.host.manifests.current().generation, generation);
+        assert_eq!(session.host.menu_host.get_toggle(pack_toggle_id), Some(false));
+        assert!(session.host.user_overrides.disabled_packs.contains("acme.grappling-core"));
+        let saved = load_user_overrides(&session.paths.user_overrides_path()).unwrap();
+        assert!(saved.disabled_packs.contains("acme.grappling-core"));
+        assert!(session.host.toasts.active().iter().any(|t|
+            t.severity == ToastSeverity::Error && t.title == "Pack Toggle Failed"
+        ));
+        std::fs::write(sample_dir.join("manifest.toml"), SAMPLE_PACK).unwrap();
+
         // Re-enable pack via same toggle -> reloads back to 1 pack!
         session.host.menu_host.set_toggle(pack_toggle_id, true).unwrap();
         session.step_once();
@@ -18721,6 +18850,42 @@ end
         session.host.menu_host.welcome_guide_mut().next_page();
         assert_eq!(session.host.menu_host.welcome_guide().current_page, 1);
         session.host.menu_host.welcome_guide_mut().dismiss();
+
+        // Send WndProc events through a refresh cycle on every tab, including plugin tabs.
+        let queue = backlot_native::global_overlay_queue();
+        queue.drain_keys(128, &mut Vec::new());
+        session.host.menu_host.set_open(true);
+        session.host.ui_ctrl.drawer.selected_tab = 0;
+        let count = session.host.menu_host.tab_count();
+        assert!(count >= 6);
+        for modifier in [0, 1] {
+            for step in 1..=count {
+                let expected = if modifier == 0 { step % count } else { count - step };
+                for repeat in [false, true] {
+                    assert!(queue.push_key(backlot_native::OverlayKeyEvent::with_modifiers(
+                        0x09, true, repeat, modifier,
+                    )));
+                }
+                for _ in 0..16 {
+                    session.step_once();
+                }
+                assert_eq!(session.host.ui_ctrl.drawer.selected_tab, expected);
+                let title = format!("[{}]", session.host.menu_host.tabs()[expected].title);
+                let list = session.host.build_overlay_draw_list(11, None, 1280, 720);
+                assert!(list.commands.iter().any(|c| matches!(c,
+                    backlot_native::OverlayCommand::Text { x, y, text, color, .. }
+                        if *y == 80.0 && *x + text.len() as f32 * 7.0 <= 454.0
+                        && *color == backlot_native::OverlayColor::CYAN && text == &title
+                )));
+            }
+        }
+        for modifier in [2, 4] {
+            assert!(queue.push_key(backlot_native::OverlayKeyEvent::with_modifiers(
+                0x09, true, false, modifier,
+            )));
+            session.step_once();
+            assert_eq!(session.host.ui_ctrl.drawer.selected_tab, 0);
+        }
 
         // Scroll & filter the 14 items in "Demo Mod" tab and verify overlay renders filter + rows.
         session.host.ui_ctrl.drawer.selected_tab = 0;
@@ -20881,7 +21046,7 @@ looping = true
         bridge.set_actor_bones(h_actor, default_biped_bones(TransformPod::IDENTITY, skel));
         let ptr_val = 0x0000_7FF0_CAFE_4200u64;
         let vb_hash = 0x1122_3344_5566_7788u64;
-        bridge.set_actor_native_binding(h_actor, ptr_val, vb_hash);
+        bridge.set_actor_native_binding(h_actor, ptr_val, 0xCAFE);
 
         let mut host = RuntimeHost::new(bridge, &[]);
         host.main_snapshot = WorldSnapshot::with_capacity(2, 64, 1, 1);
@@ -20929,7 +21094,7 @@ looping = true
         let _ = host.apply_custom_body_request(u64::from(h_actor.raw), None, false, false);
 
         // Inject an active Tier 2 deform field for h_actor across two ticks and verify
-        // RuntimeHost resolves native CPed* + vb_hash and carries previous-tick primitives forward.
+        // RuntimeHost resolves the native CPed* and carries previous-tick primitives forward.
         let pod_t1 = backlot_stage::DeformFieldPod::new(
             backlot_stage::DeformPrimitiveKind::Indent,
             [0.0, 0.0, 1.0],
@@ -20965,7 +21130,7 @@ looping = true
                 &host.prev_tier2_snapshot.actors,
                 &host.prev_tier2_snapshot.primitives,
             );
-            let (ep, vb) = host
+            let (ep, _signature) = host
                 .bridge
                 .resolve_actor_native_binding(h_actor)
                 .expect("mock native binding");
@@ -20975,7 +21140,7 @@ looping = true
                     actor: h_actor,
                     actor_slot: 0,
                     actor_entity_ptr: ep,
-                    vertex_buffer_hash: vb,
+                    vertex_buffer_hash: 0,
                     primitive_offset: 0,
                     primitive_count: 0,
                     tier1_region_mask: 0,
@@ -20995,7 +21160,7 @@ looping = true
         assert_eq!(snap.prev_tick, 10);
         assert_eq!(snap.actors.len(), 1);
         assert_eq!(snap.actors[0].actor_entity_ptr, ptr_val);
-        assert_eq!(snap.actors[0].vertex_buffer_hash, vb_hash);
+        assert_eq!(snap.actors[0].vertex_buffer_hash, 0);
         assert_eq!(snap.prev_actors.len(), 1);
         assert_eq!(snap.prev_primitives.len(), 1);
 
@@ -21012,7 +21177,7 @@ looping = true
                 &cand,
                 &snap
             ),
-            backlot_native::GBufferDeformDecision::DispatchComputeAndRebind(_)
+            backlot_native::GBufferDeformDecision::SkipBackgroundPed
         ));
         assert!(matches!(
             cache.evaluate_draw(
@@ -21020,7 +21185,7 @@ looping = true
                 &cand,
                 &snap
             ),
-            backlot_native::GBufferDeformDecision::ReuseTransientVb { actor_slot: 0, .. }
+            backlot_native::GBufferDeformDecision::SkipBackgroundPed
         ));
     }
 
@@ -21075,6 +21240,17 @@ ops = [{ op = "set_field", field = "BareBodyHash", value = 998877 }]
         let bridge = MockBridge::new(1.0 / 60.0);
         let mut host = RuntimeHost::new(bridge, &[]);
         host.load_from_paths(&paths, 1).expect("load_from_paths");
+
+        let old_generation = host.manifests.current().generation;
+        let old_snapshot = Arc::clone(&host.vfs_snapshot);
+        std::fs::remove_file(pack_dir.join("vfs/bodies/graft_pelvis.ydd")).unwrap();
+        assert!(host.reload_packs_from_paths_with_skip(&paths, &BTreeSet::new(), 2).is_err());
+        assert_eq!(old_generation, host.manifests.current().generation);
+        assert!(Arc::ptr_eq(&old_snapshot, &host.vfs_snapshot));
+        assert_eq!(
+            host.vfs_snapshot.read_virtual("platform:/models/cdimages/graft_pelvis.ydd").unwrap(),
+            Some(rsc7)
+        );
 
         // Guardrail #2: unmounted base file is NOT shadowed by an empty MetaDocument in vfs_snapshot.
         assert_eq!(
@@ -21540,6 +21716,7 @@ end
         assert!(host.reported_ops().is_unsupported(BridgeOp::GarmentState));
         assert_eq!(bridge_lines("'garment_state'"), 1);
         assert_eq!(host.bridge.actor_garment_state(actor, 3), None);
+        assert!(!host.garment_states.contains_key(&(actor, 3)));
 
         // A second op the backend cannot do gets its own single line; the first stays at one.
         host.bridge.set_capability(Capability::SkeletonPose, false);
@@ -21562,6 +21739,14 @@ end
         host.note_op_report(OpReport::unsupported(BridgeOp::BonePoseOverrides));
         assert_eq!(host.op_report_lines_logged(), 3);
         assert_eq!(bridge_lines("'bone_pose_overrides'"), 1);
+
+        let mut wardrobe = OpReport::unsupported(BridgeOp::OutfitCaptureUnavailable);
+        wardrobe.record(BridgeOp::OutfitRestore, backlot_bridge::OpOutcome::Failed);
+        host.note_op_report(wardrobe);
+        host.note_op_report(wardrobe);
+        assert_eq!(bridge_lines("exact outfit recovery is unavailable"), 1);
+        assert_eq!(bridge_lines("Outfit restore failed"), 1);
+        assert_eq!(bridge_lines("garment_uncategorized_slot"), 0);
 
         // What plugins are told follows the bridge on the next dispatch.
         host.refresh_full_hook_query_state(121, 0.0);
@@ -22094,15 +22279,47 @@ target_bone = "pelvis_corridor"
         assert_eq!(session2.host.bridge.ai_locked_count(), 2);
 
         session2.gate.get().trip();
-        session2.halted_by_safety_gate = true;
+        // The latch alone must protect shutdown even before the next tick.
         let cmds_before = session2.host.bridge.executed_command_total;
+        assert!(!session2.restore_game_state());
+        let healthy_before = session2.healthy_boot_marked;
         session2.shutdown();
+        assert_eq!(session2.healthy_boot_marked, healthy_before);
         assert_eq!(
             session2.host.bridge.executed_command_total,
             cmds_before,
             "tripped safety gate must execute zero native commands during shutdown"
         );
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn restore_game_state_waits_for_deferred_scene_releases() {
+        let tmp = std::env::temp_dir().join(format!(
+            "backlot_restore_deferred_test_{}_{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let mut session = LiveBootstrapSession::start_with_audio(
+            MockBridge::default(),
+            tmp.clone(),
+            "RDR2.exe",
+            0,
+            Some(tmp.join("data")),
+            AudioEngine::new(DEFAULT_OUTPUT_SAMPLE_RATE),
+        );
+        session.step_once();
+        assert!(session.gate.get().is_confirmed());
+        assert!(session.restore_game_state());
+        // Ownership can change directly through the host, without an intervening tick.
+        session.host.bridge.pending_scene_releases = true;
+        assert!(!session.restore_game_state());
+        assert!(!session.restored_game_state);
+        assert!(!session.restore_game_state());
+        session.host.bridge.pending_scene_releases = false;
+        assert!(session.restore_game_state());
+        session.shutdown();
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -22116,6 +22333,21 @@ target_bone = "pelvis_corridor"
         let mut bridge =
             backlot_native::Rage9Bridge::new_strict(backlot_native::StubNativeOps::default());
         bridge.bind_current_thread_as_script_fiber();
+        let packs = tmp.join("Backlot/packs/sample-pack");
+        std::fs::create_dir_all(&packs).unwrap();
+        std::fs::write(packs.join("manifest.toml"), SAMPLE_PACK).unwrap();
+        let a = bridge.ops_mut().spawn_actor(
+            1, TransformPod::IDENTITY, SkeletonMetrics::preset_average(), true,
+        );
+        let b = bridge.ops_mut().spawn_actor(
+            2,
+            TransformPod {
+                position: [0.0, -0.55, 0.0],
+                rotation: [0.0, 0.0, 1.0, 0.0],
+            },
+            SkeletonMetrics::preset_average(),
+            false,
+        );
         let mut session = LiveBootstrapSession::start_with_audio(
             bridge,
             tmp.clone(),
@@ -22128,13 +22360,22 @@ target_bone = "pelvis_corridor"
         session.step_once();
         assert!(session.gate.get().is_confirmed());
 
-        // A shutdown / hot-reload path running on another thread: the bridge rejects the batch.
+        let roles = BTreeMap::from([("initiator".into(), a), ("target".into(), b)]);
+        let scene = hash_canonical_str("acme.grappling-core:cqc_wall_pin");
+        session.host.start_scene(scene, roles, None).unwrap();
+        session.step_once();
+        let before = session.host.bridge.ops().recorded_calls().len();
+
+        // Refuse teardown before even attempting a command batch.
         let restored = std::thread::scope(|s| {
             s.spawn(|| session.restore_game_state())
                 .join()
                 .expect("restore thread")
         });
         assert!(!restored, "a rejected restore must not report success");
+        assert_eq!(session.host.runner.active_count(), 1);
+        assert_eq!(session.host.bridge.ops().recorded_calls().len(), before);
+        assert_eq!(session.host.bridge.fiber_violations(), 0);
         assert!(!session.restored_game_state, "the restore stays pending");
         let log = std::fs::read_to_string(session.paths.logs_dir.join("backlot.log"))
             .unwrap_or_default();
@@ -22147,6 +22388,17 @@ target_bone = "pelvis_corridor"
         // On the script fiber the same call restores and records it.
         assert!(session.restore_game_state());
         assert!(session.restored_game_state);
+        assert_eq!(session.host.runner.active_count(), 0);
+        let calls = session.host.bridge.ops().recorded_calls();
+        for owner in [a, b] {
+            assert_eq!(calls[before..].iter().filter(|call| matches!(
+                call, backlot_native::RecordedNativeCall::SetAmbientAiLock { actor, locked: false }
+                    if *actor == owner
+            )).count(), 1);
+        }
+        let after = calls.len();
+        assert!(session.restore_game_state());
+        assert_eq!(session.host.bridge.ops().recorded_calls().len(), after);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

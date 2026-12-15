@@ -1,0 +1,95 @@
+schema_version = 1
+pack_id = "mod.hello"
+scene_id = "turn_and_nod"
+
+[[rotation]]
+id = "initiator_head_1s"
+role = "initiator"
+bone = "SKEL_Head"
+at_sec = 1.0
+degrees_xyz = [0.0, 0.0, 35.0]
+tolerance_deg = 1.0
+
+[[rotation]]
+id = "target_head_1s"
+role = "target"
+bone = "SKEL_Head"
+at_sec = 1.0
+degrees_xyz = [0.0, 0.0, 0.0]
+tolerance_deg = 1.0
+
+[[rotation]]
+id = "initiator_head_3s"
+role = "initiator"
+bone = "SKEL_Head"
+at_sec = 3.0
+degrees_xyz = [0.0, 0.0, 0.0]
+tolerance_deg = 1.0
+
+[[rotation]]
+id = "target_head_3s"
+role = "target"
+bone = "SKEL_Head"
+at_sec = 3.0
+degrees_xyz = [22.0, 0.0, 0.0]
+tolerance_deg = 1.0
+
+[[rotation]]
+id = "initiator_head_4s"
+role = "initiator"
+bone = "SKEL_Head"
+at_sec = 4.0
+degrees_xyz = [0.0, 0.0, 8.0]
+tolerance_deg = 1.0
+
+[[rotation]]
+id = "target_head_4s"
+role = "target"
+bone = "SKEL_Head"
+at_sec = 4.0
+degrees_xyz = [-6.0, 0.0, 0.0]
+tolerance_deg = 1.0
+
+[[plant]]
+id = "initiator_L_foot"
+role = "initiator"
+bone = "SKEL_L_Foot"
+from_sec = 0.0
+to_sec = 4.0
+max_drift_mm = 5.0
+
+[[plant]]
+id = "initiator_R_foot"
+role = "initiator"
+bone = "SKEL_R_Foot"
+from_sec = 0.0
+to_sec = 4.0
+max_drift_mm = 5.0
+
+[[plant]]
+id = "target_L_foot"
+role = "target"
+bone = "SKEL_L_Foot"
+from_sec = 0.0
+to_sec = 4.0
+max_drift_mm = 5.0
+
+[[plant]]
+id = "target_R_foot"
+role = "target"
+bone = "SKEL_R_Foot"
+from_sec = 0.0
+to_sec = 4.0
+max_drift_mm = 5.0
+
+[[contact]]
+id = "palm_markers"
+role = "initiator"
+bone = "SKEL_R_Hand"
+other_role = "target"
+other_bone = "SKEL_L_Hand"
+offset_m = [-0.12, 0.0, 0.0]
+other_offset_m = [0.12, 0.0, 0.0]
+from_sec = 1.6
+to_sec = 2.4
+max_gap_mm = 20.0

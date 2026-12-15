@@ -167,7 +167,7 @@ fn real_tonic_scene_joins_only_observed_pose_and_same_tick_boxes() {
         .join("../../showcase/phase1-pocs/tonic-care/packs/backlot.poc.tonic-care");
     let dirs = BTreeMap::from([(pack.pack.id.clone(), dir)]);
     let mut host = RuntimeHost::new(f, &[]);
-    host.apply_loaded_packs_with_dirs(&[pack], &dirs, 0);
+    host.apply_loaded_packs_with_dirs(&[pack], &dirs, 0).unwrap();
     assert_eq!(host.bclip_library.len(), 2);
     let roles = BTreeMap::from([("initiator".into(), p.player), ("target".into(), p.target)]);
     p.scene_id = host
@@ -179,6 +179,11 @@ fn real_tonic_scene_joins_only_observed_pose_and_same_tick_boxes() {
         tick += 1;
         assert!(tick < 240, "tonic attachment was never active");
         assert!(host.guarded_tick(tick));
+        // Make the first Cast meter snapshot available at tick 2 on every test run.
+        // Otherwise worker scheduling changes the breathing phase during the reach.
+        if tick == 1 {
+            host.flush_cast_worker();
+        }
         if resolve_query(&p, tick, &host.runner, &host.main_snapshot).is_ok() {
             break;
         }

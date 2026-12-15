@@ -4,9 +4,17 @@ use super::*;
 use backlot_bridge::{bones::SKEL_SPINE3, BODY_PROPORTION_CLIP_HASH, BODY_PROPORTION_MASK};
 
 mod catalog;
+mod favorite;
+mod fitting;
+mod inspect_ui;
+mod package;
+mod native_mesh;
+pub(crate) mod native_assets;
+mod test_actor;
 use catalog::Preset;
+pub(crate) use favorite::{Event, Save};
 
-const ACTIONS: [&str; 7] = [
+const ACTIONS: [&str; 25] = [
     "backlot.sys.bodies.next",
     "backlot.sys.bodies.player.apply",
     "backlot.sys.bodies.player.restore",
@@ -14,6 +22,24 @@ const ACTIONS: [&str; 7] = [
     "backlot.sys.bodies.npc.apply",
     "backlot.sys.bodies.npc.restore",
     "backlot.sys.bodies.pair",
+    "backlot.sys.bodies.save",
+    "backlot.sys.bodies.recall",
+    "backlot.sys.bodies.outfits.check",
+    "backlot.sys.bodies.fitting.toggle",
+    "backlot.sys.bodies.player.dress",
+    "backlot.sys.bodies.npc.dress",
+    "backlot.sys.bodies.player.remove_clothes",
+    "backlot.sys.bodies.npc.remove_clothes",
+    "backlot.sys.bodies.spawn.woman",
+    "backlot.sys.bodies.spawn.man",
+    "backlot.sys.bodies.spawn.remove",
+    "backlot.sys.bodies.inspect",
+    "backlot.sys.bodies.rotate",
+    "backlot.sys.bodies.player.mesh",
+    "backlot.sys.bodies.npc.mesh",
+    "backlot.sys.bodies.player.mesh.restore",
+    "backlot.sys.bodies.npc.mesh.restore",
+    "backlot.sys.bodies.mesh.check",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +63,7 @@ impl std::fmt::Debug for Binding {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FitState {
     Sent(TickId),
+    Queued,
     Active,
     Waiting,
     RecoverySent(TickId),
@@ -60,6 +87,11 @@ impl Target {
 
 #[derive(Debug)]
 pub(super) struct Bodies {
+    native: [native_mesh::Slot; 2],
+    assets: native_assets::Assets,
+    startup_matched: bool,
+    view: inspect_ui::View,
+    degrees: u16,
     presets: Vec<Preset>,
     choice: usize,
     npc: Option<Target>,
@@ -67,11 +99,32 @@ pub(super) struct Bodies {
     fits: [Option<Fit>; 2],
     scratch: Vec<BonePoseOverride>,
     loaded: bool,
+    favorite: favorite::Favorites,
+    remove_on_apply: bool,
+    body_logs: std::collections::VecDeque<Event>,
+    test_actor: test_actor::OwnedActor,
+    clothing: Box<[fitting::Clothing; 2]>,
+}
+
+impl Bodies {
+    // The worker drains pending requests before exiting. Only teardown can grow its
+    // queue to include every event retained after a busy lock or a full queue.
+    pub(super) fn drain_logs_on_shutdown(
+        &mut self,
+        logger: &std::sync::Arc<StructuredFileLogger>,
+        requests: &mut std::collections::VecDeque<WorkerRequest>,
+    ) {
+        requests.extend(self.body_logs.drain(..).map(|event| {
+            WorkerRequest::SaveFit(Save::Event(logger.clone(), event))
+        }));
+    }
 }
 
 impl Default for Bodies {
     fn default() -> Self {
         Self {
+            view: Default::default(),
+            degrees: 0,
             presets: [
                 ("Broad", [1.05, 1.02, 1.01]),
                 ("Lean", [0.97, 0.96, 0.97]),
@@ -79,6 +132,8 @@ impl Default for Bodies {
             ]
             .into_iter()
             .map(|(name, scales)| Preset {
+                package: None,
+                error: None,
                 name: name.into(),
                 scales,
             })
@@ -88,16 +143,38 @@ impl Default for Bodies {
             fits: [None; 2],
             scratch: Vec::with_capacity(5),
             loaded: false,
+            favorite: favorite::Favorites::default(),
+            remove_on_apply: false,
+            body_logs: std::collections::VecDeque::with_capacity(32),
+            test_actor: Default::default(),
+            native: Default::default(),
+            assets: Default::default(),
+            startup_matched: false,
+            clothing: Box::default(),
         }
     }
 }
 
 impl<B: GameBridge> RuntimeHost<B> {
-    pub(super) fn load_bodies(&mut self, dir: &Path) {
+    pub(super) fn load_bodies(&mut self, dir: &Path, skip: bool) {
+        self.bodies.test_actor.disabled |= skip || self.safe_mode_active;
         // A host can reload packs from F4 or IPC. Only first startup may read meshes.
         if !self.bodies.loaded {
-            self.bodies.presets.extend(catalog::load(dir));
+            // A safe startup also consumes the one startup opportunity. Never
+            // defer heavy package verification to a later menu or IPC reload.
             self.bodies.loaded = true;
+            if skip || self.safe_mode_active {
+                return;
+            }
+            self.bodies.presets.extend(catalog::load(dir));
+            self.bodies.favorite = favorite::Favorites::load(dir);
+            let native = dir.join("native-bodies");
+            self.bodies.assets = native_assets::load(dir, &native, &self.bodies.presets);
+            self.bodies.startup_matched = self.last_backlot_paths.as_ref().is_some_and(|paths| {
+                native_assets::startup::matches_install(
+                    &paths.game_root, &native, &self.bodies.presets, &self.bodies.assets,
+                )
+            });
         }
     }
 
@@ -138,7 +215,10 @@ impl<B: GameBridge> RuntimeHost<B> {
     pub(super) fn same_body_owner(&mut self, target: Target) -> Option<bool> {
         // A proven identity change outranks an equal (possibly reused) CPed address.
         // An omitted actor, in contrast, can still be released by its original owner.
-        if let Some(actor) = self.main_snapshot.actors.iter()
+        if let Some(actor) = self
+            .main_snapshot
+            .actors
+            .iter()
             .find(|a| a.handle.raw == target.handle.raw)
         {
             if actor.handle != target.handle
@@ -154,7 +234,8 @@ impl<B: GameBridge> RuntimeHost<B> {
                 return None;
             }
         }
-        self.bridge.actor_owner_matches(target.handle, target.binding?.0)
+        self.bridge
+            .actor_owner_matches(target.handle, target.binding?.0)
     }
 
     fn retained_actor(&self, slot: usize, target: Target) -> Option<&ActorSnapshot> {
@@ -252,6 +333,9 @@ impl<B: GameBridge> RuntimeHost<B> {
     }
 
     fn next_fit_npc(&mut self) -> Result<(), &'static str> {
+        if self.has_test_actor() {
+            return Err("Remove the test actor first");
+        }
         let previous = self.bodies.npc;
         let next = self
             .main_snapshot
@@ -276,6 +360,7 @@ impl<B: GameBridge> RuntimeHost<B> {
             })
             .map(|(t, _)| t);
         if next != previous {
+            self.restore_native_mesh(1)?;
             self.restore_fit(1)?;
             self.invalidate_body_pair();
             self.bodies.npc = next;
@@ -340,6 +425,29 @@ impl<B: GameBridge> RuntimeHost<B> {
     }
 
     fn apply_fit(&mut self, slot: usize) -> Result<(), &'static str> {
+        let result = self.try_apply_fit(slot);
+        if let Err(reason) = result {
+            let actor = if slot == 0 {
+                self.main_snapshot.player_handle
+            } else {
+                self.bodies.npc.map_or(EntityHandle::INVALID, |t| t.handle)
+            };
+            self.log_body_event(Event::new(
+                "body_fit",
+                ["Player rejected", "NPC rejected"][slot],
+                reason,
+                [actor, EntityHandle::INVALID],
+                &self.bodies.presets[self.bodies.choice].name,
+            ));
+        }
+        result
+    }
+
+    fn try_apply_fit(&mut self, slot: usize) -> Result<(), &'static str> {
+        self.cancel_clothing(slot);
+        if self.bodies.presets[self.bodies.choice].error.is_some() {
+            return Err("Repair package and restart");
+        }
         let caps = self.live_capabilities();
         if self.safe_mode_active
             || !caps.contains(Capability::GameCommands)
@@ -355,24 +463,46 @@ impl<B: GameBridge> RuntimeHost<B> {
             } else {
                 "Select a nearby NPC first"
             })?;
-        if self.bodies.fits[slot]
-            .is_some_and(|fit| fit.target != actor || matches!(fit.state, FitState::RestorePending | FitState::RestoreFailed))
-        {
+        if self.bodies.fits[slot].is_some_and(|fit| {
+            fit.target != actor
+                || matches!(
+                    fit.state,
+                    FitState::RestorePending | FitState::RestoreFailed
+                )
+        }) {
             self.restore_fit(slot)?;
         }
         let choice = self.bodies.choice;
         if !self.dispatch_fit(actor.handle, Some(choice)) {
             return Err("Bridge rejected fit");
         }
-        self.bodies.fits[slot] = Some(Fit {
+        let fit = Fit {
             target: actor,
             choice,
             state: FitState::Sent(self.last_tick),
-        });
+        };
+        self.bodies.fits[slot] = Some(fit);
+        self.log_fit(slot, fit, "Apply");
         Ok(())
     }
 
+    fn log_fit(&mut self, slot: usize, fit: Fit, result: &'static str) {
+        self.log_body_event(Event::new(
+            "body_fit",
+            ["Player", "NPC"][slot],
+            result,
+            [fit.target.handle, EntityHandle::INVALID],
+            &self.bodies.presets[fit.choice].name,
+        ));
+    }
+
     fn restore_fit(&mut self, slot: usize) -> Result<(), &'static str> {
+        if let Err(reason) = self.dress_fit(slot) {
+            if let Some(fit) = &mut self.bodies.fits[slot] {
+                fit.state = FitState::RestorePending;
+            }
+            return Err(reason);
+        }
         if let Some(mut fit) = self.bodies.fits[slot] {
             match self.same_body_owner(fit.target) {
                 Some(false) => {
@@ -397,15 +527,42 @@ impl<B: GameBridge> RuntimeHost<B> {
     }
 
     pub(super) fn release_bodies(&mut self) {
+        self.bodies.remove_on_apply = false;
         for slot in 0..2 {
-            let _ = self.restore_fit(slot);
+            for attempt in 1..=3 {
+                self.bodies.clothing[slot].allow_teardown_attempt();
+                let Err(reason) = self.restore_fit(slot) else {
+                    break;
+                };
+                if attempt == 3 || !self.bodies.clothing[slot].has_snapshot() {
+                    let title = if slot == 0 { "Player restore pending" } else { "NPC restore pending" };
+                    self.log_msg("WARN", title, reason);
+                    self.push_toast_warning(title, reason);
+                    break;
+                }
+            }
         }
         self.bodies.npc = None;
         self.invalidate_body_pair();
     }
 
+    pub(super) fn body_restore_pending(&self) -> bool {
+        self.has_test_actor()
+            || self.native_mesh_pending()
+            || self.coat_restore_pending()
+            || self.bodies.fits.iter().any(Option::is_some)
+            || self.bodies.clothing.iter().any(fitting::Clothing::has_snapshot)
+    }
+
     pub(super) fn forget_bodies(&mut self) {
         self.forget_preview_cleanup();
+        self.bodies.native = Default::default();
+        self.bodies.test_actor = test_actor::OwnedActor {
+            disabled: true,
+            ..Default::default()
+        };
+        self.bodies.remove_on_apply = false;
+        *self.bodies.clothing = Default::default();
         self.bodies.fits = [None; 2];
         self.bodies.npc = None;
         self.invalidate_body_pair();
@@ -415,12 +572,23 @@ impl<B: GameBridge> RuntimeHost<B> {
     // Allow one recovery per loss, including a replacement rig before the first
     // acknowledgement. Repeated menu actions can see the same pre-command snapshot.
     pub(super) fn reconcile_bodies(&mut self) {
+        self.flush_body_logs();
+        self.bodies.favorite.poll();
         self.validate_playing_pair();
+        self.poll_native_meshes();
         for slot in 0..2 {
             let Some(mut fit) = self.bodies.fits[slot] else {
                 continue;
             };
             let target = fit.target;
+            if self.bodies.clothing[slot].retry_paused(self.last_tick) {
+                if self.same_body_owner(target) == Some(false) {
+                    self.bodies.clothing[slot] = Default::default();
+                    self.clothing_result(slot, "Actor replaced");
+                    self.bodies.fits[slot] = None;
+                }
+                continue;
+            }
             if fit.state == FitState::RestorePending {
                 let _ = self.restore_fit(slot);
                 continue;
@@ -444,8 +612,13 @@ impl<B: GameBridge> RuntimeHost<B> {
             {
                 continue;
             }
+            let prior = fit.state;
             fit.state = if a.flags.contains(ActorStateFlags::BODY_FIT_ACTIVE) {
-                FitState::Active
+                if a.flags.contains(ActorStateFlags::BODY_FIT_CONFIRMED) {
+                    FitState::Active
+                } else {
+                    FitState::Queued
+                }
             } else if target.binding.is_none()
                 || matches!(
                     fit.state,
@@ -464,6 +637,10 @@ impl<B: GameBridge> RuntimeHost<B> {
                 FitState::RecoveryFailed
             };
             self.bodies.fits[slot] = Some(fit);
+            if fit.state != prior && fit.state == FitState::Active {
+                self.log_fit(slot, fit, "Worker confirmed");
+            }
+            self.reconcile_fitting(slot, fit);
         }
         if self
             .bodies
@@ -494,13 +671,14 @@ impl<B: GameBridge> RuntimeHost<B> {
                 || "No fit".to_owned(),
                 |fit| {
                     let status = match fit.state {
-                        FitState::Sent(_) => "Sent",
+                        FitState::Sent(_) => "Requested",
                         FitState::Waiting => "Waiting",
                         FitState::RecoverySent(_) => "Recovering",
-                        FitState::Active => "Active",
-                        FitState::RecoveryFailed => "Reapply",
+                        FitState::Queued => "Queued",
+                        FitState::Active => "Scales written",
+                        FitState::RecoveryFailed => "Failed - retry",
                         FitState::RestorePending => "Restore pending",
-                        FitState::RestoreFailed => "Retry restore",
+                        FitState::RestoreFailed => "Failed - restore",
                     };
                     format!("{}: {}", status, self.bodies.presets[fit.choice].name)
                 },
@@ -532,8 +710,45 @@ impl<B: GameBridge> RuntimeHost<B> {
             ("Apply to NPC", state(1)),
             ("Restore NPC", "Clear fit".into()),
             ("Use selected pair", "Preview / Swap".into()),
+            ("Save player fit", self.bodies.favorite.status().into()),
+            ("Recall player fit", self.bodies.favorite.label()),
+            ("Check outfits", "Read only".into()),
+            (
+                "Remove clothing on Apply (Enter)",
+                if self.bodies.remove_on_apply {
+                    "ON - once"
+                } else {
+                    "OFF"
+                }
+                .into(),
+            ),
+            ("Dress player", self.bodies.clothing[0].label()),
+            ("Dress NPC", self.bodies.clothing[1].label()),
+            ("Remove player clothing", self.bodies.clothing[0].label()),
+            ("Remove NPC clothing", self.bodies.clothing[1].label()),
+            ("Spawn woman", "Adult test actor".into()),
+            ("Spawn man", "Adult test actor".into()),
+            ("Remove test actor", self.test_actor_label()),
+            ("Inspect mesh", self.bodies.view.label().into()),
+            ("Rotate mesh", format!("{} deg", self.bodies.degrees)),
+            ("Apply player mesh", self.native_label(0)),
+            ("Apply NPC mesh", self.native_label(1)),
+            ("Restore player mesh", self.native_label(0)),
+            ("Restore NPC mesh", self.native_label(1)),
+            ("Check mesh assets", "Read only".into()),
         ];
         for (i, (label, value)) in rows.into_iter().enumerate() {
+            if matches!(i, 20 | 21 | 24) && !self.native_package_available()
+                || (22..24).contains(&i) && !self.bodies.native[i - 22].active()
+            {
+                continue;
+            }
+            if (18..20).contains(&i) && self.bodies.view == inspect_ui::View::Off {
+                let preset = &self.bodies.presets[self.bodies.choice];
+                if preset.package.is_none() && preset.error.is_none() {
+                    continue;
+                }
+            }
             let id_hash = hash_canonical_str(ACTIONS[i]);
             if self
                 .menu_host
@@ -543,21 +758,146 @@ impl<B: GameBridge> RuntimeHost<B> {
                     tab_id_hash,
                     label: label.into(),
                     value: MenuValue::Action,
-                    priority: 100 - i as i32,
+                    priority: match i {
+                        0 => 106,
+                        24 => 105,
+                        20 => 104,
+                        21 => 103,
+                        22 => 102,
+                        23 => 101,
+                        18 => 99,
+                        19 => 98,
+                        10 => 96,
+                        13 => 95,
+                        14 => 93,
+                        2 => 81,
+                        5 => 80,
+                        15 => 87,
+                        16 => 86,
+                        17 => 85,
+                        _ => 100 - 3 * i as i32,
+                    },
                 })
                 .is_ok()
             {
                 self.menu_host.set_item_value_label(id_hash, value);
             }
         }
+        let selected = &self.bodies.presets[self.bodies.choice];
+        let [chest, arms, thighs] = selected.scales.map(|s| (s.clamp(0.94, 1.06) - 1.) * 100.);
         let _ = self.menu_host.register_item(MenuItem {
             id_hash: hash_canonical_str("backlot.sys.bodies.mode"),
             owner_id,
             tab_id_hash,
-            label: "Proportions only".into(),
+            label: if self.native_package_available() || self.native_mesh_pending() {
+                "Fit actions".into()
+            } else {
+                "Proportions only".into()
+            },
             value: MenuValue::ReadOnly("No mesh swap".into()),
-            priority: 90,
+            priority: 99,
         });
+        let _ = self.menu_host.register_item(MenuItem {
+            id_hash: hash_canonical_str("backlot.sys.bodies.scales"),
+            owner_id,
+            tab_id_hash,
+            label: "Chest / arms / thighs".into(),
+            value: MenuValue::ReadOnly(format!("{chest:+.1}% / {arms:+.1}% / {thighs:+.1}%")),
+            priority: 98,
+        });
+        let detail = if let Some(pkg) = &selected.package {
+            Some((format!("Set #{}", &pkg.identity[..12]), pkg.summary.clone()))
+        } else {
+            selected
+                .error
+                .as_ref()
+                .map(|e| ("Failed".to_owned(), e.clone()))
+        };
+        if let Some((label, value)) = detail {
+            let _ = self.menu_host.register_item(MenuItem {
+                id_hash: hash_canonical_str("backlot.sys.bodies.package"),
+                owner_id,
+                tab_id_hash,
+                label,
+                value: MenuValue::ReadOnly(value),
+                priority: 75,
+            });
+        }
+    }
+
+    fn check_outfits(&mut self, gate: &backlot_bridge::SafetyGate) -> Option<String> {
+        if self.safe_mode_active || !gate.is_confirmed() {
+            return None;
+        }
+        let player = self.main_snapshot.player_handle;
+        let player = self
+            .main_snapshot
+            .actors
+            .iter()
+            .find(|a| a.handle == player)
+            .map(|a| a.handle);
+        let npc = self.bodies.npc.and_then(|target| {
+            self.retained_actor(1, target)
+                .filter(|a| self.fit_target(a) == target)
+                .map(|a| a.handle)
+        });
+        let mut slots = |actor: Option<EntityHandle>, roles: [&'static str; 2]| {
+            let Some(handle) = actor.filter(|h| h.is_valid() && h.gen != 0 && gate.is_confirmed()) else {
+                return String::new();
+            };
+            let capture = match self.bridge.rendered_body_slots(handle) {
+                Ok(c) if gate.is_confirmed() => c,
+                Ok(_) | Err("unsupported") => return String::new(),
+                Err(reason) => return format!(", slots {reason}"),
+            };
+            let mut status = String::with_capacity(13);
+            status.push_str(", slots");
+            for (role, label, slot) in [(roles[0], "U", capture.upper), (roles[1], "L", capture.lower)] {
+                status.push(' ');
+                status.push_str(label);
+                let (legend, hashes) = if let Some(s) = slot {
+                    status.push('+');
+                    ("model/category/drawable/albedo/normal/material (hex)",
+                        format!("{:08X}/{:08X}/{:08X}/{:08X}/{:08X}/{:08X}",
+                            capture.model, s.category, s.drawable, s.albedo, s.normal, s.material))
+                } else {
+                    status.push('-');
+                    ("absent, model (hex)", format!("{:08X}", capture.model))
+                };
+                self.log_body_event(Event::new("outfit_capture", role, legend,
+                    [handle, EntityHandle::INVALID], &hashes));
+            }
+            status
+        };
+        let player_slots = slots(player, ["Player upper", "Player lower"]);
+        let npc_slots = slots(npc, ["NPC upper", "NPC lower"]);
+
+        let probe = |actor: Option<EntityHandle>| {
+            let Some(handle) = actor.filter(|h| h.is_valid() && h.gen != 0 && gate.is_confirmed()) else {
+                return "unavailable".to_owned();
+            };
+            match self.bridge.probe_outfit_capture(handle, true) {
+                Err(reason) => reason.to_owned(),
+                Ok(count) => {
+                    let available = gate.is_confirmed()
+                        .then(|| self.bridge.capture_exact_outfit(handle))
+                        .flatten()
+                        .filter(|(owner, _)| *owner != 0 && gate.is_confirmed())
+                        .and_then(|(owner, _)| self.bridge.fitting_clothing_count(handle, owner));
+                    match available {
+                        Some(n) => format!("{count}, {n} removable"),
+                        None => format!("{count}, no exact restore"),
+                    }
+                }
+            }
+        };
+        let player = probe(player);
+        let npc = if self.bodies.npc.is_some() {
+            probe(npc)
+        } else {
+            "not selected".into()
+        };
+        Some(format!("Player {player}{player_slots}, NPC {npc}{npc_slots}. No changes."))
     }
 
     pub(super) fn handle_bodies_action(&mut self, item: u64) -> bool {
@@ -567,7 +907,40 @@ impl<B: GameBridge> RuntimeHost<B> {
         else {
             return false;
         };
+        if i == 24 {
+            let result = self.check_mesh_registration(backlot_native::safety_gate::global_safety_gate());
+            self.push_toast_info("Mesh assets", result);
+            return true;
+        }
+        if i >= 20 {
+            self.native_action(i - 20, backlot_native::safety_gate::global_safety_gate());
+            return true;
+        }
+        if i >= 18 {
+            self.inspect_action(i == 19);
+            return true;
+        }
+        // Bypass reconciliation: even a pending fit restore must not run on a read-only check.
+        if i == 9 {
+            if let Some(message) =
+                self.check_outfits(backlot_native::safety_gate::global_safety_gate())
+            {
+                self.log_msg("INFO", "outfit_capture", &message);
+                self.push_toast_info("Outfit components", message);
+            } else {
+                self.push_toast_warning("Outfits", "Unavailable. No changes.");
+            }
+            return true;
+        }
+        // A new Apply, Restore, Recall or Dress supersedes the pending request
+        // even if its confirmation arrived in this very snapshot.
+        match i {
+            1 | 2 | 8 | 11 => self.cancel_clothing(0),
+            3..=5 | 12 => self.cancel_clothing(1),
+            _ => {}
+        }
         self.reconcile_bodies();
+        let clothing_requested = self.bodies.remove_on_apply && matches!(i, 1 | 4);
         let result = match i {
             0 => {
                 self.bodies.choice = (self.bodies.choice + 1) % self.bodies.presets.len();
@@ -575,12 +948,34 @@ impl<B: GameBridge> RuntimeHost<B> {
             }
             3 => self.next_fit_npc(),
             6 => self.select_body_pair(),
-            1 | 4 => self.apply_fit(i / 3),
+            7 => self.save_player_fit(),
+            8 => {
+                self.bodies.remove_on_apply = false;
+                self.recall_player_fit()
+            }
+            1 | 4 => self.manual_fit(i / 3),
+            10 => {
+                self.bodies.remove_on_apply = !self.bodies.remove_on_apply;
+                let state = if self.bodies.remove_on_apply {
+                    "ON"
+                } else {
+                    "OFF"
+                };
+                self.log_clothing("Next Apply", state);
+                Ok(())
+            }
+            11 | 12 => self.dress_fit(i - 11),
+            13 | 14 => self.remove_confirmed_clothing(i - 13),
+            15 | 16 => self.spawn_test_actor(i == 15),
+            17 => self.remove_test_actor(),
             _ => self.restore_fit(i / 3),
         };
         match result {
             Err(reason) => self.push_toast_warning("Bodies", reason),
-            Ok(()) if matches!(i, 1 | 4) => self.push_toast_info("Bodies", "Proportion fit sent"),
+            Ok(()) if i == 7 => self.push_toast_info("Bodies", "Saving player fit across saves"),
+            Ok(()) if !clothing_requested && matches!(i, 1 | 4 | 8) => {
+                self.push_toast_info("Bodies", "Proportion fit sent")
+            }
             _ => {}
         }
         true
@@ -772,12 +1167,15 @@ mod tests {
         let list = host.build_overlay_draw_list(1, None, 1920, 1080);
         for label in [
             "Next fit: [RUN | Lean]",
-            "Apply to player: [RUN | Sent: Broad]",
-            "Restore player: [RUN | Clear fit]",
+            "Proportions only: No mesh swap",
+            "Chest / arms / thighs: -3.0% / -4.0% / -3.0%",
+            "Apply to player: [RUN | Requested: Broad]",
             &format!("Next NPC: [RUN | #{} / 1.0 m]", npc.raw),
-            "Apply to NPC: [RUN | Sent: Lean]",
-            "Restore NPC: [RUN | Clear fit]",
-            "Use selected pair: [RUN | Preview / Swap]",
+            "Apply to NPC: [RUN | Requested: Lean]",
+            "Spawn woman: [RUN | Adult test actor]",
+            "Remove clothing on Apply (Enter): [RUN | OFF]",
+            "Remove player clothing: [RUN | No changes]",
+            "Remove NPC clothing: [RUN | No changes]",
         ] {
             assert!(
                 list.commands.iter().any(|command| matches!(command,
@@ -786,6 +1184,38 @@ mod tests {
                 "missing {label}"
             );
         }
+        host.ui_ctrl.drawer.scroll_offset = 8;
+        let list = host.build_overlay_draw_list(1, None, 1920, 1080);
+        for label in [
+            "Spawn man: [RUN | Adult test actor]",
+            "Remove test actor: [RUN | None]",
+        ] {
+            assert!(list.commands.iter().any(|command| matches!(command,
+                backlot_native::OverlayCommand::Text { text, .. } if text.contains(label)
+            )), "missing {label}");
+        }
+        host.ui_ctrl.drawer.scroll_offset = 10;
+        let list = host.build_overlay_draw_list(1, None, 1920, 1080);
+        for label in [
+            "Use selected pair: [RUN | Preview / Swap]",
+            "Restore player: [RUN | Clear fit]",
+            "Restore NPC: [RUN | Clear fit]",
+            "Save player fit: [RUN | All saves]",
+            "Dress player: [RUN | No changes]",
+            "Dress NPC: [RUN | No changes]",
+        ] {
+            assert!(list.commands.iter().any(|command| matches!(command,
+                backlot_native::OverlayCommand::Text { text, .. } if text.contains(label)
+            )), "missing {label}");
+        }
+        assert!(list.commands.iter().any(|command| matches!(command,
+            backlot_native::OverlayCommand::Text { text, .. }
+                if text.contains("Recall player fit: [RUN | None]")
+        )));
+        assert!(list.commands.iter().any(|command| matches!(command,
+            backlot_native::OverlayCommand::Text { text, .. }
+                if text.contains("Check outfits: [RUN | Read only]")
+        )));
     }
 
     #[test]
@@ -863,6 +1293,45 @@ mod tests {
     }
 
     #[test]
+    fn outfit_check_does_nothing_before_single_player_confirmation() {
+        let (mut host, _, _) = fixture();
+        host.next_fit_npc().unwrap();
+        host.apply_fit(0).unwrap();
+        let fits = host.bodies.fits;
+        let gate = backlot_bridge::SafetyGate::new(1);
+        assert!(!gate.is_confirmed());
+        assert_eq!(host.check_outfits(&gate), None);
+        assert_eq!(host.bodies.fits, fits);
+    }
+
+    #[test]
+    fn queued_fit_waits_for_worker_without_resending_and_clears_on_restore() {
+        let (mut host, player, _) = fixture();
+        host.apply_fit(0).unwrap();
+        let queued = ActorStateFlags::IS_PLAYER
+            | ActorStateFlags::BONES_LIVE_WORLD_SPACE
+            | ActorStateFlags::BODY_FIT_ACTIVE;
+        assert!(host.bridge.set_actor_flags(player, queued));
+        for tick in 2..=4 {
+            assert!(host.guarded_tick(tick));
+            assert_eq!(host.bodies.fits[0].unwrap().state, FitState::Queued);
+        }
+        assert!(host
+            .bridge
+            .set_actor_flags(player, queued | ActorStateFlags::BODY_FIT_CONFIRMED));
+        assert!(host.guarded_tick(5));
+        assert_eq!(host.bodies.fits[0].unwrap().state, FitState::Active);
+        host.restore_fit(0).unwrap();
+        assert!(host.guarded_tick(6));
+        assert!(host.bodies.fits[0].is_none());
+        assert!(!host
+            .fit_actor(0)
+            .unwrap()
+            .flags
+            .intersects(ActorStateFlags::BODY_FIT_ACTIVE | ActorStateFlags::BODY_FIT_CONFIRMED));
+    }
+
+    #[test]
     fn fit_recovers_once_after_outfit_change_only_on_original_actor() {
         let (mut host, _, npc) = fixture();
         host.next_fit_npc().unwrap();
@@ -907,6 +1376,14 @@ mod tests {
     fn preview_fixture_with_origin(
         shared: bool,
     ) -> (RuntimeHost<MockBridge>, EntityHandle, EntityHandle) {
+        configured_preview(shared, false, false)
+    }
+
+    fn configured_preview(
+        shared: bool,
+        adult: bool,
+        coats: bool,
+    ) -> (RuntimeHost<MockBridge>, EntityHandle, EntityHandle) {
         let base = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../showcase/phase1-pocs/tonic-care/packs/backlot.poc.tonic-care");
         let mut pack = backlot_stage::parse_manifest_toml(
@@ -914,6 +1391,14 @@ mod tests {
         )
         .unwrap();
         pack.scenes[0].nodes[0].looping = false;
+        if adult {
+            pack.pack.content_rating = backlot_stage::manifest::ContentRating::Mature;
+            pack.scenes[0].content_rating = backlot_stage::manifest::ContentRating::Mature;
+            pack.scenes[0].tags.push("adult".into());
+        }
+        if coats {
+            pack.scenes[0].tags.push("temporary_coats".into());
+        }
         if shared {
             let mask = pack.bone_masks.remove("full_body_locomotion").unwrap();
             pack.bone_masks
@@ -939,6 +1424,15 @@ mod tests {
                 clip.header.flags = BclipFlags::from_bits_raw(
                     clip.header.flags.bits() & !BclipFlags::LOOPING.bits(),
                 );
+                // The tonic demo uses local pelvis tracks. Give its target a
+                // distinct origin so this fixture is a valid shared take.
+                if binding.role == "target" {
+                    let pelvis = clip.tracks.iter_mut()
+                        .find(|t| t.bone_id == backlot_bridge::bones::SKEL_PELVIS).unwrap();
+                    for t in pelvis.translations.as_mut().unwrap() {
+                        t[1] += 0.3;
+                    }
+                }
                 lib.insert_for_pack(&pack.pack.id, path, std::sync::Arc::new(clip));
             }
         }
@@ -997,6 +1491,8 @@ mod tests {
                 expected[slot] = scales;
                 host.bodies.choice = host.bodies.presets.len();
                 host.bodies.presets.push(Preset {
+                    package: None,
+                    error: None,
                     name: key.into(),
                     scales,
                 });
@@ -1083,6 +1579,725 @@ mod tests {
         }
     }
 
+    fn mock_outfit(id: u64) -> (u64, backlot_bridge::bridge::ExactOutfit) {
+        use backlot_bridge::bridge::{ExactComponent, ExactOutfit};
+        let mut outfit = ExactOutfit {
+            model: 0x1000,
+            count: 2,
+            ..Default::default()
+        };
+        for (i, e) in outfit.components[..2].iter_mut().enumerate() {
+            *e = ExactComponent {
+                component_hash: 100 + i as u32,
+                category_hash: 1 + i as u32,
+                wearable_state_hash: id as u32,
+                tint0: -(id as i32),
+                layer_order: i as u16,
+                ..Default::default()
+            };
+        }
+        (id, outfit)
+    }
+
+    fn fitting_action(h: &mut RuntimeHost<MockBridge>, index: usize) {
+        assert!(h.handle_bodies_action(hash_canonical_str(ACTIONS[index])));
+    }
+
+    #[test]
+    fn fitting_check_reports_removable_count_without_changing_outfit() {
+        let (mut h, p, _) = fixture();
+        h.bridge.set_exact_outfit(p, Some(mock_outfit(1)), 0);
+        h.next_fit_npc().unwrap();
+        let gate = backlot_bridge::SafetyGate::new(1);
+        gate.observe(backlot_bridge::SessionProbe::SinglePlayer, false);
+        assert_eq!(
+            h.check_outfits(&gate).as_deref(),
+            Some("Player 2, 1 removable, NPC unavailable. No changes.")
+        );
+        assert_eq!(h.bridge.capture_exact_outfit(p), Some(mock_outfit(1)));
+    }
+
+    #[test]
+    fn fitting_manual_removal_requires_confirmation_and_dress_is_idempotent() {
+        let (mut h, p, n) = fixture();
+        for (actor, id) in [(p, 1), (n, 2)] {
+            h.bridge.set_exact_outfit(actor, Some(mock_outfit(id)), 0);
+        }
+        for i in [3, 1, 4, 13, 14] {
+            fitting_action(&mut h, i);
+        }
+        assert!(h.guarded_tick(2));
+        let applies = h.bridge.pose_override_apply_count();
+        for (slot, actor, id) in [(0, p, 1), (1, n, 2)] {
+            assert_eq!(h.bridge.capture_exact_outfit(actor), Some(mock_outfit(id)));
+            assert_eq!(h.bodies.clothing[slot].label(), "Fit unconfirmed");
+            fitting_action(&mut h, 13 + slot);
+            assert_eq!(h.bridge.capture_exact_outfit(actor).unwrap().1.count, 1);
+            assert_eq!(h.bodies.clothing[slot].label(), "1 removed");
+            fitting_action(&mut h, 11 + slot);
+            fitting_action(&mut h, 11 + slot);
+            assert_eq!(h.bridge.capture_exact_outfit(actor), Some(mock_outfit(id)));
+            assert_eq!(h.bodies.clothing[slot].label(), "Restored");
+        }
+        assert_eq!(h.bridge.pose_override_apply_count(), applies);
+    }
+
+    #[test]
+    fn body_logs_drain_in_order_on_drop_after_full_worker_queue() {
+        let (mut host, _, _) = fixture();
+        let dir = std::env::temp_dir().join(format!("backlot-fit-drain-{}", std::process::id()));
+        let logger = std::sync::Arc::new(StructuredFileLogger::new(&dir, 16384).unwrap());
+        host.set_logger(logger.clone());
+        let worker = host.worker_shared.clone();
+        {
+            // Hold the worker off while saturating its regular queue and exercising
+            // the producer's nonblocking fallback. No further tick will run.
+            let mut ctrl = worker.control.lock().unwrap();
+            assert_eq!(ctrl.pending_requests.capacity(), 4);
+            for label in ["one", "two", "three", "four"] {
+                let event = Event::new("fitting_clothes", "Player", label, [EntityHandle::INVALID; 2], "");
+                ctrl.pending_requests.push_back(WorkerRequest::SaveFit(
+                    Save::Event(logger.clone(), event),
+                ));
+            }
+            host.log_clothing("Player", "five");
+            host.log_clothing("Player", "six");
+            assert_eq!(ctrl.pending_requests.len(), 4);
+            assert_eq!(host.bodies.body_logs.len(), 2);
+        }
+        drop(host);
+        let messages: Vec<_> = logger.recent_entries(0, None, 128).0.into_iter()
+            .filter(|entry| entry.target == "fitting_clothes")
+            .map(|entry| entry.msg)
+            .collect();
+        assert_eq!(messages, [
+            "Player: one", "Player: two", "Player: three", "Player: four",
+            "Player: five", "Player: six",
+        ]);
+        let _ = std::fs::remove_file(dir.join("backlot.log"));
+        let _ = std::fs::remove_dir(dir);
+    }
+
+    #[test]
+    fn fitting_capture_failure_stays_visible_and_logs_without_check_outfits() {
+        let (mut h, p, _) = fixture();
+        let dir = std::env::temp_dir().join(format!("backlot-fit-log-{}", std::process::id()));
+        let logger = std::sync::Arc::new(StructuredFileLogger::new(&dir, 16384).unwrap());
+        h.set_logger(logger.clone());
+        for i in [10, 1] {
+            fitting_action(&mut h, i);
+        }
+        assert!(h.guarded_tick(2));
+        assert!(!h.bodies.remove_on_apply);
+        assert_eq!(h.bodies.clothing[0].label(), "unavailable");
+        assert_eq!(h.bodies.clothing[1].label(), "No changes");
+        assert!(h.guarded_tick(3));
+        assert_eq!(h.bodies.clothing[0].label(), "unavailable");
+        assert!(h.bridge.capture_exact_outfit(p).is_none());
+        h.sync_builtin_system_tabs();
+        h.menu_host.set_open(true);
+        h.ui_ctrl.drawer.selected_tab = h
+            .menu_host
+            .tabs()
+            .iter()
+            .position(|t| t.title == "Bodies")
+            .unwrap();
+        let list = h.build_overlay_draw_list(1, None, 1920, 1080);
+        assert!(list.commands.iter().any(|command| matches!(command,
+            backlot_native::OverlayCommand::Text { text, .. }
+                if text.contains("Remove player clothing: [RUN | unavailable]")
+        )));
+        h.bridge.set_exact_outfit(p, Some(mock_outfit(1)), 0);
+        fitting_action(&mut h, 13);
+        drop(h); // Joining the worker also waits for its last in-flight write.
+        let entries = logger.recent_entries(0, None, 128).0;
+        for expected in [
+            "Next Apply: ON",
+            "Player: unavailable",
+            "Player: Clothing removed",
+        ] {
+            assert!(entries
+                .iter()
+                .any(|e| e.target == "fitting_clothes" && e.msg == expected),
+                "missing {expected:?} after worker join: {entries:?}");
+        }
+        for prefix in ["Player: Apply", "Player: Worker confirmed"] {
+            assert_eq!(entries.iter().filter(|entry| {
+                entry.target == "body_fit" && entry.msg.starts_with(prefix)
+                    && entry.msg.contains("Broad") && entry.msg.contains(&format!("actor=#{}:{}", p.raw, p.gen))
+            }).count(), 1, "expected one {prefix:?} after worker join: {entries:?}");
+        }
+        let _ = std::fs::remove_file(dir.join("backlot.log"));
+        let _ = std::fs::remove_dir(dir);
+    }
+
+    #[test]
+    fn fitting_waits_through_recovery_for_original_actors_confirmation() {
+        let (mut h, p, _) = fixture();
+        h.bridge.set_exact_outfit(p, Some(mock_outfit(1)), 0);
+        for i in [10, 1] {
+            fitting_action(&mut h, i);
+        }
+        assert!(h.dispatch_fit(p, None));
+        assert!(h.guarded_tick(2));
+        assert_eq!(h.bodies.fits[0].unwrap().state, FitState::RecoverySent(2));
+        assert_eq!(h.bodies.clothing[0].label(), "Waiting for fit");
+        assert_eq!(h.bridge.capture_exact_outfit(p), Some(mock_outfit(1)));
+        assert!(h.guarded_tick(3));
+        assert_eq!(h.bodies.clothing[0].label(), "1 removed");
+    }
+
+    #[test]
+    fn fitting_restore_caps_retries_and_retains_manual_recovery() {
+        let (mut h, p, _) = fixture();
+        h.bridge.set_exact_outfit(p, Some(mock_outfit(1)), 3);
+        fitting_action(&mut h, 10);
+        fitting_action(&mut h, 1);
+        assert!(h.guarded_tick(2));
+        fitting_action(&mut h, 11);
+        for tick in 3..=9 {
+            h.reconcile_bodies();
+            assert!(h.guarded_tick(tick));
+        }
+        assert_eq!(h.bridge.capture_exact_outfit(p).unwrap().1.count, 1);
+        fitting_action(&mut h, 11);
+        assert_eq!(h.bridge.capture_exact_outfit(p), Some(mock_outfit(1)));
+        assert!(h.bodies.fits[0].is_some());
+    }
+
+    #[test]
+    fn fitting_one_shot_is_actor_local_and_dress_keeps_fit() {
+        let (mut h, p, n) = fixture();
+        h.bridge.set_exact_outfit(p, Some(mock_outfit(1)), 0);
+        h.bridge.set_exact_outfit(n, Some(mock_outfit(2)), 0);
+        for i in [3, 10, 1, 4] {
+            fitting_action(&mut h, i);
+        }
+        assert_eq!(h.bridge.capture_exact_outfit(p), Some(mock_outfit(1)));
+        assert!(h.guarded_tick(2));
+        assert_eq!(h.bridge.capture_exact_outfit(p).unwrap().1.count, 1);
+        assert_eq!(h.bridge.capture_exact_outfit(n), Some(mock_outfit(2)));
+        for i in [0, 1, 10, 4] {
+            fitting_action(&mut h, i);
+        }
+        assert!(h.guarded_tick(3));
+        assert_eq!(h.bridge.capture_exact_outfit(n).unwrap().1.count, 1);
+        fitting_action(&mut h, 11);
+        assert_eq!(h.bridge.capture_exact_outfit(p), Some(mock_outfit(1)));
+        assert_eq!(h.bodies.fits[0].unwrap().choice, 1);
+        assert_eq!(h.bridge.capture_exact_outfit(n).unwrap().1.count, 1);
+        fitting_action(&mut h, 3);
+        assert_eq!(h.bridge.capture_exact_outfit(n), Some(mock_outfit(2)));
+    }
+
+    #[test]
+    fn fitting_cancels_on_timeout_recall_or_incomplete_snapshot() {
+        for case in 0..5 {
+            let (mut h, p, _) = fixture();
+            let mut original = mock_outfit(1);
+            if case == 3 {
+                original.1.model += 1;
+            }
+            if case == 2 {
+                original.1.components[0].wearable_state_hash = 0;
+            }
+            h.bridge.set_exact_outfit(p, Some(original.clone()), 0);
+            fitting_action(&mut h, 10);
+            fitting_action(&mut h, 1);
+            if case == 1 {
+                fitting_action(&mut h, 8);
+            } else if case == 4 {
+                fitting_action(&mut h, 1);
+            }
+            assert!(h.guarded_tick(if case == 0 { 121 } else { 2 }));
+            assert!(h.guarded_tick(122));
+            assert_eq!(h.bridge.capture_exact_outfit(p), Some(original));
+        }
+    }
+
+    #[test]
+    fn fitting_blocks_ordinary_preview_until_dressed_and_skips_during_play() {
+        let (mut h, p, _) = preview_fixture();
+        h.bridge.set_exact_outfit(p, Some(mock_outfit(1)), 1);
+        fitting_action(&mut h, 10);
+        fitting_action(&mut h, 1);
+        assert!(h.guarded_tick(3));
+        assert_eq!(h.bridge.capture_exact_outfit(p).unwrap().1.count, 1);
+        preview_action(&mut h, "play");
+        assert!(h.preview_instance().is_none());
+        assert!(h.guarded_tick(4));
+        preview_action(&mut h, "play");
+        assert!(h.preview_instance().is_some());
+        assert_eq!(h.bridge.capture_exact_outfit(p), Some(mock_outfit(1)));
+        fitting_action(&mut h, 10);
+        fitting_action(&mut h, 1);
+        assert!(h.guarded_tick(5));
+        assert_eq!(h.bridge.capture_exact_outfit(p), Some(mock_outfit(1)));
+    }
+
+    #[test]
+    fn fitting_teardown_bounds_attempts_and_preserves_failed_snapshot() {
+        let (mut h, p, n) = fixture();
+        h.bridge.set_exact_outfit(p, Some(mock_outfit(1)), 4);
+        h.bridge.set_exact_outfit(n, Some(mock_outfit(2)), 1);
+        for i in [3, 10, 1, 10, 4] {
+            fitting_action(&mut h, i);
+        }
+        assert!(h.guarded_tick(2));
+        assert!(h.dress_fit(0).is_err());
+        h.restore_native_state(2);
+        assert!(h.body_restore_pending());
+        assert_eq!(h.bridge.capture_exact_outfit(p).unwrap().1.count, 1);
+        assert_eq!(h.bridge.capture_exact_outfit(n), Some(mock_outfit(2)));
+        h.restore_native_state(2);
+        assert!(!h.body_restore_pending());
+        assert_eq!(h.bridge.capture_exact_outfit(p), Some(mock_outfit(1)));
+    }
+
+    #[test]
+    fn fitting_save_dresses_trip_forgets_and_replacement_is_untouched() {
+        for case in 0..3 {
+            let (mut h, p, _) = fixture();
+            h.bridge.set_exact_outfit(p, Some(mock_outfit(1)), u8::from(case == 0));
+            fitting_action(&mut h, 10);
+            fitting_action(&mut h, 1);
+            assert!(h.guarded_tick(2));
+            let changed = h.bridge.capture_exact_outfit(p);
+            assert_eq!(changed.as_ref().unwrap().1.count, 1);
+            match case {
+                0 => {
+                    h.prepare_for_save_or_load(3);
+                    assert!(!h.body_restore_pending());
+                    assert_eq!(h.bridge.capture_exact_outfit(p), Some(mock_outfit(1)));
+                }
+                1 => {
+                    h.halt_without_native_output(3);
+                    assert_eq!(h.bridge.capture_exact_outfit(p), changed);
+                }
+                _ => {
+                    h.bridge.set_actor_native_binding(p, 999, 1);
+                    fitting_action(&mut h, 11);
+                    assert_eq!(h.bridge.capture_exact_outfit(p), changed);
+                }
+            }
+        }
+    }
+
+    fn preview_action(host: &mut RuntimeHost<MockBridge>, name: &str) {
+        let key = hash_canonical_str(&format!("backlot.sys.preview.{name}"));
+        host.handle_builtin_system_action(key);
+    }
+
+    #[test]
+    fn test_actor_binds_only_after_snapshot_and_keeps_bystanders_intact() {
+        for spawn in [15, 16] {
+            let (mut h, player, near) = fixture();
+            h.bridge.set_exact_outfit(near, Some(mock_outfit(2)), 0);
+            for action in [1, 3, spawn] {
+                fitting_action(&mut h, action);
+            }
+            assert!(h.has_test_actor());
+            assert!(h.bodies.npc.is_none());
+            assert!(h.spawn_test_actor(true).is_err());
+            assert!(h.next_fit_npc().is_err());
+            assert!(h.guarded_tick(2));
+            let actor = h.bodies.npc.expect("selected after capture").handle;
+            assert_ne!(actor, player);
+            assert_ne!(actor, near);
+            assert!(h.test_actor_label().contains("Selected"));
+            let outfit = h.bridge.capture_exact_outfit(actor).unwrap();
+            h.bridge.set_exact_outfit(actor, Some(outfit), 1);
+            fitting_action(&mut h, 4);
+            assert!(h.guarded_tick(3));
+            fitting_action(&mut h, 14);
+            assert_eq!(h.bridge.capture_exact_outfit(actor).unwrap().1.count, 1);
+            fitting_action(&mut h, 17);
+            assert!(h.body_restore_pending());
+            assert!(h.has_test_actor());
+            assert!(h.bridge.actor_root(actor).is_some());
+            assert!(h.guarded_tick(4));
+            fitting_action(&mut h, 17);
+            assert!(!h.has_test_actor());
+            assert!(h.bridge.actor_root(actor).is_none());
+            assert_eq!(h.bridge.capture_exact_outfit(near), Some(mock_outfit(2)));
+            assert!(h.bodies.fits[1].is_none());
+            assert_eq!(h.bodies.fits[0].unwrap().target.handle, player);
+        }
+    }
+
+    #[test]
+    fn test_actor_requires_explicit_pair_and_teardown_releases_scene_before_delete() {
+        let (mut h, _, near) = preview_fixture_with_origin(false);
+        fitting_action(&mut h, 15);
+        assert!(!h.has_test_actor(), "must not replace another actor's fit");
+        fitting_action(&mut h, 5);
+        fitting_action(&mut h, 15);
+        assert!(h.guarded_tick(3));
+        let spawned = h.bodies.npc.unwrap().handle;
+        preview_action(&mut h, "play");
+        assert!(h.preview_instance().is_none());
+        fitting_action(&mut h, 6);
+        preview_action(&mut h, "swap");
+        preview_action(&mut h, "play");
+        assert!(h.preview_instance().is_some());
+        assert!(h.runner.is_actor_in_scene(spawned));
+        assert!(!h.runner.is_actor_in_scene(near));
+        assert!(h.remove_test_actor().is_err());
+        assert_eq!(h.prepare_for_save_or_load(4), 1);
+        assert!(!h.body_restore_pending());
+        assert!(h.bridge.actor_root(spawned).is_none());
+        assert!(h.bridge.actor_root(near).is_some());
+    }
+
+    #[test]
+    fn test_actor_cancel_before_snapshot_disabled_load_and_gate_trip() {
+        let (mut h, player, _) = fixture();
+        let lease = h
+            .leases
+            .acquire(
+                player,
+                17,
+                LeaseScope::Appearance,
+                1,
+                None,
+                EmergencyReleaseMask::default(),
+                &mut h.pending_init_cmds,
+            )
+            .unwrap();
+        assert!(h.spawn_test_actor(true).is_err());
+        assert!(h.leases.release(lease, &mut h.pending_init_cmds));
+        fitting_action(&mut h, 16);
+        assert!(h.has_test_actor());
+        fitting_action(&mut h, 17);
+        assert!(!h.body_restore_pending());
+        assert!(h.guarded_tick(2));
+        assert!(h.bodies.npc.is_none());
+        h.load_bodies(Path::new("."), true);
+        assert!(h.spawn_test_actor(false).is_err());
+
+        let (mut h, _, _) = fixture();
+        fitting_action(&mut h, 15);
+        assert!(h.guarded_tick(2));
+        let spawned = h.bodies.npc.unwrap().handle;
+        h.halt_without_native_output(3);
+        assert!(!h.has_test_actor());
+        assert!(h.bridge.actor_root(spawned).is_some());
+        assert!(h.spawn_test_actor(true).is_err());
+    }
+
+    #[test]
+    fn test_actor_lost_binding_never_picks_a_nearby_replacement() {
+        let (mut h, _, near) = fixture();
+        fitting_action(&mut h, 15);
+        assert!(h.guarded_tick(2));
+        let spawned = h.bodies.npc.unwrap().handle;
+        assert!(h.bridge.despawn_actor(spawned));
+        assert!(h.guarded_tick(3));
+        assert!(h.bodies.npc.is_none());
+        assert!(h.test_actor_label().contains("Lost actor"));
+        assert!(h.next_fit_npc().is_err());
+        assert!(h.bridge.actor_root(near).is_some());
+        fitting_action(&mut h, 17);
+        assert!(!h.has_test_actor());
+    }
+
+    #[test]
+    fn temporary_coats_require_both_classifications_opt_in_and_exact_pair() {
+        for (adult, configured, actions, incomplete) in [
+            (false, true, &["coats", "play"][..], false),
+            (true, false, &["coats", "play"], false),
+            (true, true, &["play"], false),
+            (true, true, &["coats", "cancel", "play"], false),
+            (true, true, &["coats", "swap", "play"], false),
+            (true, true, &["coats", "scene", "play"], false),
+            (true, true, &["coats", "play"], true),
+        ] {
+            let (mut h, a, b) = configured_preview(true, adult, configured);
+            h.bridge.set_exact_outfit(a, Some(mock_outfit(1)), 3);
+            let mut second = mock_outfit(2);
+            if incomplete {
+                second.1.components[1].wearable_state_hash = 0;
+            }
+            h.bridge.set_exact_outfit(b, Some(second.clone()), 0);
+            for action in actions {
+                preview_action(&mut h, action);
+            }
+            assert!(h.preview_instance().is_some());
+            assert_eq!(h.bridge.capture_exact_outfit(a), Some(mock_outfit(1)));
+            assert_eq!(h.bridge.capture_exact_outfit(b), Some(second));
+        }
+    }
+
+    #[test]
+    fn temporary_coats_fresh_request_after_idle_cancel_is_honored() {
+        let (mut h, a, b) = configured_preview(true, true, true);
+        h.bridge.set_exact_outfit(a, Some(mock_outfit(1)), 0);
+        h.bridge.set_exact_outfit(b, Some(mock_outfit(2)), 0);
+        for action in ["coats", "cancel", "coats", "play"] {
+            preview_action(&mut h, action);
+        }
+        assert!(h.preview_instance().is_some());
+        for actor in [a, b] {
+            assert_eq!(h.bridge.capture_exact_outfit(actor).unwrap().1.count, 1);
+        }
+    }
+
+    #[test]
+    fn temporary_coats_missing_second_coat_or_snapshot_never_touches_first() {
+        let mut without_coat = mock_outfit(2);
+        without_coat.1.components[0].category_hash = 3;
+        for second in [None, Some(without_coat)] {
+            let (mut h, a, b) = configured_preview(true, true, true);
+            // An accidental first write cannot be hidden by a successful rollback.
+            h.bridge.set_exact_outfit(a, Some(mock_outfit(1)), 3);
+            h.bridge.set_exact_outfit(b, second, 0);
+            preview_action(&mut h, "coats");
+            preview_action(&mut h, "play");
+            assert!(h.preview_instance().is_some());
+            assert_eq!(h.bridge.capture_exact_outfit(a), Some(mock_outfit(1)));
+        }
+    }
+
+    #[test]
+    fn temporary_coats_restore_on_cancel_and_completion_with_independent_fits() {
+        for cancel in [true, false] {
+            let (mut h, a, b) = configured_preview(true, true, true);
+            let selected = h.body_pair();
+            h.bridge.set_exact_outfit(a, Some(mock_outfit(1)), 1);
+            h.bridge.set_exact_outfit(b, Some(mock_outfit(2)), 0);
+            preview_action(&mut h, "swap");
+            preview_action(&mut h, "coats");
+            h.sync_builtin_system_tabs();
+            preview_action(&mut h, "play");
+            let active = h.runner.active_scene(h.preview_instance().unwrap()).unwrap();
+            assert_eq!(active.role_bindings["initiator"], b);
+            for actor in [a, b] {
+                let current = h.bridge.capture_exact_outfit(actor).unwrap().1;
+                assert_eq!(current.count, 1);
+                assert_eq!(current.components[0].category_hash, 2);
+            }
+            if cancel {
+                preview_action(&mut h, "cancel");
+                h.reconcile_preview();
+                assert_eq!(h.leases.active_count(), 2);
+                assert_eq!(h.bridge.capture_exact_outfit(a).unwrap().1.count, 1);
+                assert_eq!(h.bridge.capture_exact_outfit(b), Some(mock_outfit(2)));
+            }
+            for tick in 3..600 {
+                assert!(h.guarded_tick(tick));
+                if h.leases.active_count() == 0 {
+                    break;
+                }
+            }
+            assert!(h.preview_instance().is_none());
+            assert_eq!(h.leases.active_count(), 0);
+            assert_eq!(h.body_pair(), selected);
+            for (actor, owner, scale) in [(a, 1, 1.05), (b, 2, 0.97)] {
+                assert_eq!(h.bridge.capture_exact_outfit(actor), Some(mock_outfit(owner)));
+                let layers = h.bridge.actor_pose_override_layers(actor).unwrap();
+                assert_eq!(layers[&BODY_PROPORTION_MASK].2[0].local_scale, Some([scale; 3]));
+            }
+        }
+    }
+
+    #[test]
+    fn temporary_coats_failed_play_consumes_consent_and_trip_forgets_without_writes() {
+        let (mut h, a, b) = configured_preview(true, true, true);
+        h.bridge.set_exact_outfit(a, Some(mock_outfit(1)), 0);
+        h.bridge.set_exact_outfit(b, Some(mock_outfit(2)), 0);
+        let start = h.main_snapshot.actors.iter().find(|s| s.handle == b).unwrap().bone_slice.0 as usize;
+        let before = h.main_snapshot.bones[start];
+        h.main_snapshot.bones[start].1.rotation = [0.0; 4];
+        preview_action(&mut h, "coats");
+        preview_action(&mut h, "play");
+        assert!(h.preview_instance().is_none());
+        assert_eq!(h.bridge.capture_exact_outfit(a), Some(mock_outfit(1)));
+        h.main_snapshot.bones[start] = before;
+        preview_action(&mut h, "play");
+        assert!(h.preview_instance().is_some());
+        assert_eq!(h.bridge.capture_exact_outfit(b), Some(mock_outfit(2)));
+        preview_action(&mut h, "cancel");
+        preview_action(&mut h, "coats");
+        preview_action(&mut h, "play");
+        assert!(h.preview_instance().is_some());
+        h.halt_without_native_output(3);
+        for actor in [a, b] {
+            assert_eq!(h.bridge.capture_exact_outfit(actor).unwrap().1.count, 1);
+        }
+    }
+
+    #[test]
+    fn temporary_coats_reused_address_and_handle_with_new_seed_is_retired() {
+        let (mut h, a, b) = configured_preview(true, true, true);
+        h.bridge.set_exact_outfit(a, Some(mock_outfit(1)), 0);
+        h.bridge.set_exact_outfit(b, Some(mock_outfit(2)), 0);
+        preview_action(&mut h, "coats");
+        preview_action(&mut h, "play");
+        let replacement = h.bridge.capture_exact_outfit(b).unwrap();
+        assert_eq!(replacement.1.count, 1);
+        h.main_snapshot.actors.iter_mut().find(|s| s.handle == b).unwrap().actor_seed += 1;
+        h.validate_playing_pair();
+        assert_eq!(h.bridge.capture_exact_outfit(b), Some(replacement));
+        assert_eq!(h.bridge.capture_exact_outfit(a), Some(mock_outfit(1)));
+        assert_eq!(h.leases.active_count(), 0);
+    }
+
+    #[test]
+    fn temporary_coats_manual_retry_after_exhaustion_releases_leases_and_blocks_play() {
+        let (mut h, a, b) = configured_preview(true, true, true);
+        h.bridge.set_exact_outfit(a, Some(mock_outfit(1)), 3);
+        h.bridge.set_exact_outfit(b, Some(mock_outfit(2)), 0);
+        for action in ["coats", "play", "cancel"] {
+            preview_action(&mut h, action);
+        }
+        for tick in 3..=6 {
+            assert!(h.guarded_tick(tick));
+        }
+        assert_eq!(h.leases.active_count(), 0);
+        assert_eq!(h.bridge.capture_exact_outfit(a).unwrap().1.count, 1);
+        preview_action(&mut h, "play");
+        assert!(h.preview_instance().is_none());
+        preview_action(&mut h, "cancel");
+        assert_eq!(h.bridge.capture_exact_outfit(a), Some(mock_outfit(1)));
+    }
+
+    #[test]
+    fn temporary_coats_actor_loss_never_restores_a_replacement() {
+        let (mut h, a, b) = configured_preview(true, true, true);
+        h.bridge.set_exact_outfit(a, Some(mock_outfit(1)), 0);
+        h.bridge.set_exact_outfit(b, Some(mock_outfit(2)), 0);
+        preview_action(&mut h, "coats");
+        preview_action(&mut h, "play");
+        assert_eq!(h.bridge.capture_exact_outfit(b).unwrap().1.count, 1);
+        h.bridge.set_actor_native_binding(b, 997, 999);
+        h.bridge.set_exact_outfit(b, Some(mock_outfit(3)), 0);
+        for tick in 3..=5 {
+            assert!(h.guarded_tick(tick));
+            assert!(!h.stamped_scratch.iter().any(|s| matches!(s.command,
+                SceneCommand::SetAmbientAiLock { actor, locked: false } if actor == b
+            )));
+            assert_eq!(h.bridge.capture_exact_outfit(b), Some(mock_outfit(3)));
+            assert_eq!(h.bridge.capture_exact_outfit(a), Some(mock_outfit(1)));
+        }
+        assert_eq!(h.leases.active_count(), 0);
+    }
+
+    mod paired_reach {
+        use super::*;
+        use backlot_bridge::bones::*;
+        use backlot_stage::bclip::{Bclip, BclipFlags, BclipHeader, BclipTrack, BCLIP_VERSION};
+
+        fn fixture(missing: Option<u16>) -> (RuntimeHost<MockBridge>, [EntityHandle; 2]) {
+            let template = include_str!("../../backlot-cli/src/scaffold/pair.toml");
+            let hands = include_str!("../../../tools/dev/paired-reach/paired-hands.toml");
+            let pack = backlot_stage::parse_manifest_toml(&format!(
+                "{}\n{hands}", template.replace("$id", "test.reach")
+            )).unwrap();
+            let (mut host, a, b) = fixture_with_packs(std::slice::from_ref(&pack));
+            for binding in &pack.scenes[0].nodes[0].clips {
+                let path = binding.bclip_path.as_deref().unwrap();
+                let first = binding.role == "initiator";
+                let arm = if first {
+                    [SKEL_R_CLAVICLE, SKEL_R_UPPER_ARM, SKEL_R_FOREARM, SKEL_R_HAND]
+                } else {
+                    [SKEL_L_CLAVICLE, SKEL_L_UPPER_ARM, SKEL_L_FOREARM, SKEL_L_HAND]
+                };
+                // Opposite headings, straight T-pose arms. Only the paired correction
+                // can rotate the authored identity upper arms during the hold.
+                let pelvis = if first { [0.0, 0.0, 1.0, 0.0] } else { TransformPod::IDENTITY.rotation };
+                let origin = [0.0, if first { -0.45 } else { 0.45 }, 0.0];
+                let tracks: Vec<_> = [SKEL_PELVIS, SKEL_SPINE0, SKEL_SPINE1, SKEL_SPINE2, SKEL_SPINE3]
+                    .into_iter().chain(arm).filter(|id| Some(*id) != missing)
+                    .map(|bone_id| BclipTrack {
+                        bone_id,
+                        translations: (bone_id == SKEL_PELVIS).then(|| vec![origin; 121]),
+                        rotations: Some(vec![if bone_id == SKEL_PELVIS { pelvis } else { TransformPod::IDENTITY.rotation }; 121]),
+                    }).collect();
+                let clip = Bclip {
+                    header: BclipHeader {
+                        version: BCLIP_VERSION, flags: BclipFlags::TPOSE_REFERENCE,
+                        fps: 30, frame_count: 121, duration_ms: 4000,
+                        bone_count: tracks.len() as u16, marker_count: 0, reserved: 0,
+                        clip_id_hash: hash_canonical_str(path),
+                    },
+                    tracks, root_motion: None, markers: Vec::new(),
+                };
+                host.bclip_library_mut().insert_for_pack(&pack.pack.id, path, std::sync::Arc::new(clip));
+            }
+            for i in [1, 0, 3, 4, 6] {
+                host.handle_builtin_system_action(hash_canonical_str(ACTIONS[i]));
+            }
+            assert!(host.guarded_tick(2));
+            assert!(host.body_pair().is_some());
+            (host, [a, b])
+        }
+
+        #[test]
+        fn incomplete_arm_refuses_preview_before_ownership() {
+            for missing in [SKEL_R_FOREARM, SKEL_L_HAND] {
+                let (mut host, _) = fixture(Some(missing));
+                let before = host.bridge.executed_command_total;
+                host.handle_builtin_system_action(hash_canonical_str("backlot.sys.preview.play"));
+                assert!(host.preview_instance().is_none());
+                assert_eq!(host.leases.active_count(), 0);
+                assert!(host.pending_init_cmds.is_empty());
+                assert_eq!(host.bridge.executed_command_total, before);
+            }
+        }
+
+        #[test]
+        fn cancel_hold_cancel_release_and_finish_reacquire_the_same_cast() {
+            let (mut host, pair) = fixture(None);
+            let extra = host.main_snapshot.actors.iter().find(|a| !pair.contains(&a.handle)).unwrap().handle;
+            let before = host.bridge.actor_root(extra);
+            let mask = hash_canonical_str("shared_origin_full_body");
+            let mut tick = 2;
+            for cancel_at in [Some(2.0), Some(2.9), None] {
+                host.handle_builtin_system_action(hash_canonical_str("backlot.sys.preview.play"));
+                let id = host.preview_instance().expect("pair must be reacquirable");
+                let mut held = false;
+                let mut released = false;
+                for _ in 0..540 {
+                    tick += 1;
+                    assert!(host.guarded_tick(tick));
+                    assert_eq!(host.bridge.actor_root(extra), before);
+                    assert!(host.bridge.actor_pose_override_layers(extra).unwrap().is_empty());
+                    if host.preview_instance().is_none() {
+                        break;
+                    }
+                    let elapsed = host.runner.node_elapsed_sec(id).unwrap();
+                    if (1.8..3.1).contains(&elapsed) {
+                        assert_eq!(host.bridge.ai_locked_count(), 2);
+                        for (actor, upper) in pair.into_iter().zip([SKEL_R_UPPER_ARM, SKEL_L_UPPER_ARM]) {
+                            let (_, weight, poses) = &host.bridge.actor_pose_override_layers(actor).unwrap()[&mask];
+                            assert_eq!(*weight, 1.0);
+                            let q = poses.iter().find(|p| p.bone_id == upper).unwrap().local_rotation.unwrap();
+                            assert!(q[3].abs() < 0.999999, "unchanged arm at {elapsed}");
+                        }
+                        held |= elapsed < 2.4;
+                        released |= elapsed >= 2.8;
+                    }
+                    if cancel_at.is_some_and(|at| elapsed >= at) {
+                        host.handle_builtin_system_action(hash_canonical_str("backlot.sys.preview.cancel"));
+                        break;
+                    }
+                }
+                assert!(held);
+                assert_eq!(released, cancel_at != Some(2.0));
+                tick += 1;
+                assert!(host.guarded_tick(tick));
+                assert!(host.preview_instance().is_none());
+                assert_eq!(host.runner.active_count(), 0);
+                assert_eq!(host.leases.active_count(), 0);
+                assert_eq!(host.bridge.ai_locked_count(), 0);
+                for actor in pair {
+                    assert!(!host.bridge.is_kinematic_shell_active(actor));
+                    assert!(!host.bridge.actor_pose_override_layers(actor).unwrap().contains_key(&mask));
+                }
+            }
+        }
+    }
+
     #[test]
     fn shared_origin_requires_selected_pair_and_live_pose_through_release() {
         let (mut host, player, npc) = preview_fixture_with_origin(true);
@@ -1107,6 +2322,15 @@ mod tests {
             assert_eq!(host.leases.active_count(), 0);
         }
         host.main_snapshot.bones[start] = original;
+        let bystander = host.main_snapshot.actors.iter_mut()
+            .find(|a| a.handle != player && a.handle != npc).unwrap();
+        let before = bystander.root;
+        bystander.root.position = [0.5, 0.0, 0.0];
+        host.handle_builtin_system_action(play);
+        assert!(host.preview_instance().is_none());
+        assert_eq!(host.leases.active_count(), 0);
+        host.main_snapshot.actors.iter_mut()
+            .find(|a| a.handle != player && a.handle != npc).unwrap().root = before;
         host.handle_builtin_system_action(hash_canonical_str("backlot.sys.preview.swap"));
         host.handle_builtin_system_action(play);
         assert!(host.preview_instance().is_some());
@@ -1179,7 +2403,7 @@ mod tests {
             .active_scene(host.preview_instance().unwrap())
             .unwrap();
         check(&host);
-        assert_eq!(scene.outerwear_status([npc, player]), None);
+        assert!(!scene.permits_outerwear([npc, player]));
         assert_eq!(scene.role_bindings["initiator"], npc);
         assert_eq!(scene.role_bindings["target"], player);
         for t in 4..90 {
@@ -1312,8 +2536,10 @@ mod tests {
             assert!(host.preview_instance().is_none());
             assert!(host.bridge.is_kinematic_shell_active(npc));
             assert!(host.bodies.fits[1].is_some());
+            assert!(host.preview_release_pending());
             host.bridge.set_actor_native_binding(npc, owner, 2);
             assert!(host.guarded_tick(91));
+            assert!(!host.preview_release_pending());
             assert_eq!(host.bridge.is_kinematic_shell_active(npc), owner != 103);
             assert_eq!(host.bridge.unclosed_appearance_snapshots(), 0);
             assert_eq!(host.bodies.fits[1].is_some(), owner == 103);
@@ -1432,6 +2658,180 @@ mod tests {
             assert_eq!(actor.outfit_hash, 98765);
             host.handle_builtin_system_action(hash_canonical_str("backlot.sys.preview.play"));
             assert!(host.preview_instance().is_none());
+        }
+    }
+    #[test]
+    fn safe_start_skips_catalog_even_on_later_reload() {
+        let root = std::env::temp_dir().join(format!("backlot-safe-fit-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let paths = BacklotPaths::resolve(&root, Some(root.join("data")));
+        let dir = paths.user_dir.join("bodies/Old");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("body.bmesh"), catalog::tests::fixture().to_bytes()).unwrap();
+        let (mut host, _, _) = fixture();
+        host.load_from_paths_with_options(&paths, 0, &BTreeSet::new(), true).unwrap();
+        host.load_bodies(&paths.user_dir, false);
+        assert_eq!(host.bodies.presets.len(), 3);
+        assert_eq!(catalog::load(&paths.user_dir).len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn only_explicit_player_recall_accepts_current_model_and_verified_identity() {
+        let root = std::env::temp_dir().join(format!("backlot-fit-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let (mut host, _, _) = fixture();
+        host.load_bodies(&root, false);
+        let pkg = package::Package {
+            identity: "a".repeat(64).into(),
+            summary: "test".into(),
+            ..Default::default()
+        };
+        host.bodies.presets[0].package = Some(pkg.clone());
+        host.apply_fit(0).unwrap();
+        assert!(host.guarded_tick(2));
+        host.flush_cast_worker();
+        host.save_player_fit().unwrap();
+        for _ in 0..500 {
+            host.bodies.favorite.poll();
+            if host.bodies.favorite.status() != "Requested" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(host.bodies.favorite.label().contains("#aaaaaaaaaaaa"));
+        let (mut next, player, _) = fixture();
+        next.load_bodies(&root, false);
+        assert_eq!(next.bodies.fits, [None, None]);
+        assert!(next.recall_player_fit().is_err());
+        next.bodies.presets[1].package = Some(package::Package {
+            identity: "b".repeat(64).into(),
+            summary: "changed".into(),
+            ..Default::default()
+        });
+        assert!(next.recall_player_fit().is_err());
+        next.bodies.presets[1].package = Some(pkg);
+        let i = next
+            .main_snapshot
+            .actors
+            .iter()
+            .position(|a| a.handle == player)
+            .unwrap();
+        let model = next.main_snapshot.actors[i].archetype_hash;
+        next.main_snapshot.actors[i].archetype_hash = model + 1;
+        assert!(next.recall_player_fit().is_err());
+        next.main_snapshot.actors[i].archetype_hash = model;
+        next.main_snapshot.actors[i]
+            .flags
+            .remove(ActorStateFlags::IS_PLAYER);
+        assert!(next.recall_player_fit().is_err());
+        next.main_snapshot.actors[i]
+            .flags
+            .insert(ActorStateFlags::IS_PLAYER);
+        next.recall_player_fit().unwrap();
+        assert_eq!(next.bodies.fits[0].unwrap().choice, 1);
+        assert!(next.bodies.fits[1].is_none());
+        next.bodies.presets[0].error = Some("Broken".into());
+        assert!(next.apply_fit(0).is_err());
+        assert_eq!(next.bodies.fits[0].unwrap().choice, 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn inspection_host(pkg: package::Package) -> RuntimeHost<MockBridge> {
+        let (mut host, _, _) = fixture();
+        host.bodies.presets[0].package = Some(pkg);
+        host.sync_builtin_system_tabs();
+        host.menu_host.set_open(true);
+        host.ui_ctrl.drawer.selected_tab = host
+            .menu_host
+            .tabs()
+            .iter()
+            .position(|t| t.title == "Bodies")
+            .unwrap();
+        host
+    }
+
+    #[test]
+    fn inspection_follows_drawer_and_current_choice_without_applying() {
+        use backlot_native::{dx12_overlay::InspectMesh, OverlayCommand};
+        let mut host = inspection_host(package::Package {
+            identity: "a".repeat(64).into(),
+            arm: Some(Arc::new(InspectMesh {
+                id: 17,
+                parts: vec![],
+            })),
+            leg: Some(Arc::new(InspectMesh {
+                id: 18,
+                parts: vec![],
+            })),
+            ..Default::default()
+        });
+        let visible = |host: &RuntimeHost<MockBridge>, w| {
+            host.build_overlay_draw_list(1, None, w, 720)
+                .commands
+                .into_iter()
+                .find_map(|cmd| match cmd {
+                    OverlayCommand::Inspect {
+                        mesh,
+                        rect: [x, y, width, height],
+                        yaw,
+                    } => {
+                        assert!(x > 464. && x + width <= w as f32 && y + height <= 720.);
+                        assert_eq!(width, height);
+                        Some((mesh.id, yaw))
+                    }
+                    _ => None,
+                })
+        };
+        let action = |h: &mut RuntimeHost<MockBridge>, i: usize| {
+            assert!(h.handle_bodies_action(hash_canonical_str(ACTIONS[i])));
+        };
+        for label in ["Inspect mesh", "Rotate mesh"] {
+            assert!(host
+                .build_overlay_draw_list(1, None, 1280, 720)
+                .commands
+                .iter()
+                .any(|cmd| matches!(cmd, OverlayCommand::Text {text,..} if text.contains(label))));
+        }
+        assert_eq!(visible(&host, 1280), None);
+        action(&mut host, 18);
+        assert_eq!(visible(&host, 1280), Some((17, 0.)));
+        action(&mut host, 19);
+        assert_eq!(visible(&host, 1280), Some((17, 30f32.to_radians())));
+        assert_eq!(visible(&host, 640), None);
+        let tab = host.ui_ctrl.drawer.selected_tab;
+        host.ui_ctrl.drawer.selected_tab = usize::from(tab == 0);
+        assert_eq!(visible(&host, 1280), None);
+        host.ui_ctrl.drawer.selected_tab = tab;
+        host.menu_host.set_open(false);
+        assert_eq!(visible(&host, 1280), None);
+        host.menu_host.set_open(true);
+        action(&mut host, 18);
+        assert_eq!(visible(&host, 1280).unwrap().0, 18);
+        action(&mut host, 18);
+        assert_eq!(visible(&host, 1280), None);
+        action(&mut host, 18);
+        action(&mut host, 0);
+        assert_eq!(visible(&host, 1280), None);
+        assert_eq!(host.bodies.fits, [None, None]);
+        assert!(host.bodies.npc.is_none());
+    }
+
+    #[test]
+    #[ignore = "requires BACKLOT_PRIVATE_SETS containing three converted packages"]
+    fn private_sets_inspection_drawer() {
+        let root = std::path::PathBuf::from(std::env::var_os("BACKLOT_PRIVATE_SETS").unwrap());
+        let mut budget = 1 << 30;
+        for name in ["UBE", "HIMBO0-TNG", "HIMBO1-TNG"] {
+            let (_, pkg) = package::verify(&root.join(name), &mut budget).unwrap();
+            let mut host = inspection_host(pkg);
+            for _ in 0..2 {
+                host.handle_bodies_action(hash_canonical_str(ACTIONS[18]));
+                let list = host.build_overlay_draw_list(1, None, 1920, 1080);
+                assert!(list.commands.iter().any(|cmd| matches!(cmd,
+                    backlot_native::OverlayCommand::Inspect {mesh,..} if mesh.parts.iter().any(|p| !p.indices.is_empty() && !p.diffuse.is_empty())
+                )), "{name}");
+            }
         }
     }
 }

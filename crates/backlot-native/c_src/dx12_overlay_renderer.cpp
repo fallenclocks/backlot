@@ -322,6 +322,8 @@ void safe_release(T*& p) {
     }
 }
 
+void clear_inspection_slot(UINT i);
+
 void wait_for_fence_value_locked(uint64_t target) {
     if (target == 0 || g_state.fence == nullptr || g_state.fence_event == nullptr) {
         return;
@@ -389,6 +391,7 @@ void shutdown_locked() {
     release_depth_buffer_locked();
     release_back_buffers_locked();
     for (uint32_t i = 0; i < kOverlayFrameCount; ++i) {
+        clear_inspection_slot(i);
         safe_release(g_state.frames[i].vb);
         g_state.frames[i].vb_bytes = 0;
         safe_release(g_state.frames[i].ib);
@@ -1315,6 +1318,12 @@ bool ensure_back_buffers_locked(IDXGISwapChain3* sc3, uint32_t buf_count) {
     return clamped > 0;
 }
 
+#include "inspect_dx12.inl"
+
+void clear_inspection_slot(UINT i) {
+    inspection_slots[i].clear();
+}
+
 } // namespace
 
 extern "C" int backlot_dx12_is_direct_queue(void* command_queue) {
@@ -1860,6 +1869,13 @@ extern "C" int backlot_dx12_selftest_pipelines(
     return 1;
 }
 
+extern "C" int backlot_inspect_readback(const InspectView* view, UINT size, uint8_t* out) {
+    InspectionTest test = {};
+    bool ok = test.run(*view, size, out);
+    test.clear();
+    return ok ? 1 : 0;
+}
+
 extern "C" int backlot_dx12_render_overlay(
     void* swap_chain_raw,
     void* command_queue_raw,
@@ -1872,7 +1888,8 @@ extern "C" int backlot_dx12_render_overlay(
     uint32_t atlas_w,
     uint32_t atlas_h,
     uint32_t viewport_w,
-    uint32_t viewport_h) {
+    uint32_t viewport_h,
+    const InspectView* inspect) {
     if (swap_chain_raw == nullptr || command_queue_raw == nullptr || orig_exec_fn_raw == nullptr ||
         vertices == nullptr || indices == nullptr || vertex_count == 0 || index_count == 0) {
         return 0;
@@ -1998,6 +2015,20 @@ extern "C" int backlot_dx12_render_overlay(
                         g_state.cmd_list->IASetIndexBuffer(&ibv);
                         g_state.cmd_list->DrawIndexedInstanced(index_count, 1, 0, 0, 0);
 
+                        // Last pass: no world state and no subsequent UI bindings to restore.
+                        auto& inspection = inspection_slots[slot_idx];
+                        const auto target_desc = target->GetDesc();
+                        bool inspected = inspect && inspect->rect[0]+inspect->rect[2] <= target_desc.Width &&
+                            inspect->rect[1]+inspect->rect[3] <= target_desc.Height &&
+                            inspect_prepare(g_state.device, inspection, *inspect, UINT(target_desc.Width),
+                                target_desc.Height, g_state.rtv_format);
+                        if (inspected) {
+                            inspect_draw(g_state.device, g_state.cmd_list, rtv, inspection, *inspect);
+                        } else if (!inspect && inspection.depth) {
+                            inspection.clear_mesh();
+                            safe_release(inspection.depth);
+                        }
+
                         D3D12_RESOURCE_BARRIER to_present;
                         memset(&to_present, 0, sizeof(to_present));
                         to_present.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -2013,12 +2044,13 @@ extern "C" int backlot_dx12_render_overlay(
                             auto exec_fn =
                                 reinterpret_cast<FnExecuteCommandLists>(orig_exec_fn_raw);
                             exec_fn(queue, 1, lists);
+                            if (inspected) inspection.uploaded = true;
                             g_state.next_fence_value += 1;
                             uint64_t sig_val = g_state.next_fence_value;
                             if (SUCCEEDED(queue->Signal(g_state.fence, sig_val))) {
                                 slot.fence_value = sig_val;
                             } else {
-                                slot.fence_value = 0;
+                                slot.fence_value = UINT64_MAX; // Never recycle an untracked submission.
                             }
                             g_state.frame_cursor = (slot_idx + 1) % kOverlayFrameCount;
                             result = 1;

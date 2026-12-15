@@ -811,12 +811,15 @@ impl Tier2DeformSnapshot {
         if actor_entity_ptr == 0 {
             return None;
         }
-        self.actors
+        let mut matches = self
+            .actors
             .iter()
-            .find(|a| a.actor_entity_ptr == actor_entity_ptr)
+            .filter(|a| a.actor_entity_ptr == actor_entity_ptr);
+        let actor = matches.next()?;
+        matches.next().is_none().then_some(actor)
     }
 
-    /// Look up an active scene actor binding by RAGE vertex-buffer hash (`vertex_buffer_hash != 0`).
+    /// Diagnostic lookup only. Even a unique scene VB can be shared by a bystander.
     pub fn find_actor_by_vertex_buffer_hash(
         &self,
         vertex_buffer_hash: u64,
@@ -824,9 +827,26 @@ impl Tier2DeformSnapshot {
         if vertex_buffer_hash == 0 {
             return None;
         }
-        self.actors
+        let mut matches = self
+            .actors
             .iter()
-            .find(|a| a.vertex_buffer_hash == vertex_buffer_hash)
+            .filter(|a| a.vertex_buffer_hash == vertex_buffer_hash);
+        let actor = matches.next()?;
+        matches.next().is_none().then_some(actor)
+    }
+
+    fn draw_owner(&self, candidate: &SkinningBufferCandidate) -> Option<&Tier2ActorBinding> {
+        let owner = self.find_actor_by_entity_ptr(candidate.actor_entity_ptr)?;
+        if candidate.vertex_buffer_hash == 0
+            || owner.vertex_buffer_hash != candidate.vertex_buffer_hash
+            || self.actors.iter().any(|other| {
+                other.actor_entity_ptr != owner.actor_entity_ptr
+                    && (other.actor.raw == owner.actor.raw || other.actor_slot == owner.actor_slot)
+            })
+        {
+            return None;
+        }
+        Some(owner)
     }
 
     /// Look up a previous-frame actor binding by RAGE entity pointer (`actor_entity_ptr != 0`).
@@ -837,9 +857,12 @@ impl Tier2DeformSnapshot {
         if actor_entity_ptr == 0 {
             return None;
         }
-        self.prev_actors
+        let mut matches = self
+            .prev_actors
             .iter()
-            .find(|a| a.actor_entity_ptr == actor_entity_ptr)
+            .filter(|a| a.actor_entity_ptr == actor_entity_ptr);
+        let actor = matches.next()?;
+        matches.next().is_none().then_some(actor)
     }
 
     /// Look up a previous-frame actor binding by `EntityHandle`.
@@ -1148,9 +1171,7 @@ impl RageSkinningHookContract {
             if cand.vertex_count == 0 {
                 continue;
             }
-            let binding = snapshot
-                .find_actor_by_entity_ptr(cand.actor_entity_ptr)
-                .or_else(|| snapshot.find_actor_by_vertex_buffer_hash(cand.vertex_buffer_hash));
+            let binding = snapshot.draw_owner(cand);
             let Some(actor_binding) = binding else {
                 // Background pedestrian not participating in an active Backlot scene -> O(1) skip.
                 continue;
@@ -1232,6 +1253,7 @@ pub enum RageRenderPassKind {
 /// archetype `grmGeometry` vertex buffers are never mutated in place across NPC clones.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransientVbSlotState {
+    pub actor: EntityHandle,
     pub actor_slot: u32,
     pub actor_entity_ptr: u64,
     pub vertex_buffer_hash: u64,
@@ -1309,9 +1331,7 @@ impl NativeGBufferDeformCache {
         if candidate.vertex_count == 0 {
             return GBufferDeformDecision::SkipBackgroundPed;
         }
-        let binding = snapshot
-            .find_actor_by_entity_ptr(candidate.actor_entity_ptr)
-            .or_else(|| snapshot.find_actor_by_vertex_buffer_hash(candidate.vertex_buffer_hash));
+        let binding = snapshot.draw_owner(candidate);
         let Some(actor_binding) = binding else {
             return GBufferDeformDecision::SkipBackgroundPed;
         };
@@ -1322,7 +1342,7 @@ impl NativeGBufferDeformCache {
 
         let prev_binding = snapshot
             .find_prev_actor_by_entity_ptr(actor_binding.actor_entity_ptr)
-            .or_else(|| snapshot.find_prev_actor_by_handle(actor_binding.actor))
+            .filter(|prev| prev.actor == actor_binding.actor)
             .copied()
             .unwrap_or_default();
 
@@ -1338,6 +1358,7 @@ impl NativeGBufferDeformCache {
 
         if let Some(existing) = self.slots[slot_idx] {
             if existing.last_dispatched_tick == snapshot.tick
+                && existing.actor == actor_binding.actor
                 && existing.actor_entity_ptr == candidate.actor_entity_ptr
                 && existing.vertex_buffer_hash == candidate.vertex_buffer_hash
                 && existing.vertex_count == candidate.vertex_count
@@ -1352,6 +1373,7 @@ impl NativeGBufferDeformCache {
 
         let transient_vb_slot = actor_binding.actor_slot;
         let state = TransientVbSlotState {
+            actor: actor_binding.actor,
             actor_slot: actor_binding.actor_slot,
             actor_entity_ptr: candidate.actor_entity_ptr,
             vertex_buffer_hash: candidate.vertex_buffer_hash,
@@ -2436,6 +2458,80 @@ mod tests {
             .expect("temporal velocity SPIR-V blob must be a valid Vulkan 1.3 SPIR-V module");
         assert_eq!(vel_spv.version_major, 1);
         assert!(vel_spv.id_bound > 10);
+    }
+
+    #[test]
+    fn vs2_shared_geometry_needs_unique_owner_and_matching_generation() {
+        let mut snap = Tier2DeformSnapshot::with_fixed_capacity();
+        snap.clear_for_tick(7, Tier2GraphicsBackend::DirectX12);
+        let mut cache = NativeGBufferDeformCache::new();
+        let contract = RageSkinningHookContract::for_backend(snap.backend);
+        let candidate = |actor_entity_ptr, vertex_buffer_hash| SkinningBufferCandidate {
+            actor_entity_ptr,
+            vertex_buffer_hash,
+            vertex_count: 128,
+            region_mask_filter: 0,
+        };
+        let pass = RageRenderPassKind::GBufferOpaque;
+        for id in [1, 2] {
+            let binding = Tier2ActorBinding {
+                actor: EntityHandle::new(id, 1),
+                actor_entity_ptr: u64::from(id),
+                vertex_buffer_hash: 42,
+                ..Default::default()
+            };
+            snap.push_actor_primitives(binding, &[NativeDeformFieldPod::default()])
+                .unwrap();
+        }
+        assert!(snap.find_actor_by_vertex_buffer_hash(42).is_none());
+        for bad in [
+            candidate(3, 42),
+            candidate(0, 42),
+            candidate(1, 43),
+            candidate(1, 0),
+        ] {
+            assert!(contract.build_dispatch_plan(&snap, &[bad]).items.is_empty());
+            assert_eq!(
+                cache.evaluate_draw(pass, &bad, &snap),
+                GBufferDeformDecision::SkipBackgroundPed
+            );
+        }
+        // An entity match alone cannot identify a body among head and clothing buffers.
+        snap.actors[0].vertex_buffer_hash = 0;
+        for draw in [candidate(1, 0), candidate(1, 42), candidate(1, 43)] {
+            assert!(contract.build_dispatch_plan(&snap, &[draw]).items.is_empty());
+            assert_eq!(
+                cache.evaluate_draw(pass, &draw, &snap),
+                GBufferDeformDecision::SkipBackgroundPed
+            );
+        }
+        snap.actors[0].vertex_buffer_hash = 42;
+        for (slot, draw) in [candidate(1, 42), candidate(2, 42)].iter().enumerate() {
+            let GBufferDeformDecision::DispatchComputeAndRebind(item) =
+                cache.evaluate_draw(pass, draw, &snap)
+            else {
+                panic!("expected a private slot");
+            };
+            assert_eq!(item.transient_vb_slot as usize, slot);
+        }
+        snap.set_previous_frame(6, &[snap.actors[0]], &[NativeDeformFieldPod::default()]);
+        snap.actors[0].actor = EntityHandle::new(1, 2);
+        let draw = candidate(1, 42);
+        let GBufferDeformDecision::DispatchComputeAndRebind(item) =
+            cache.evaluate_draw(pass, &draw, &snap)
+        else {
+            panic!("recycled slot must dispatch again");
+        };
+        assert_eq!(item.params.prev_primitive_count, 0);
+        snap.actors[1].actor_entity_ptr = 1;
+        assert!(contract
+            .build_dispatch_plan(&snap, &[draw])
+            .items
+            .is_empty());
+        assert_eq!(
+            cache.evaluate_draw(pass, &draw, &snap),
+            GBufferDeformDecision::SkipBackgroundPed
+        );
     }
 
     #[test]

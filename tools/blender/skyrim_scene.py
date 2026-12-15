@@ -154,9 +154,18 @@ def list_scenes(archive, query=""):
                         rows.append(row)
     return rows
 
-def _manifest(scene_id, animation, clock, adult):
+def validate_clothing(adult, temporary_coats):
+    require(type(adult) is bool, "adult must be a boolean")
+    require(type(temporary_coats) is bool, "temporary_coats must be a boolean")
+    require(not temporary_coats or adult, "--temporary-coats requires --adult")
+
+
+def _manifest(scene_id, animation, clock, adult, temporary_coats=False):
+    validate_clothing(adult, temporary_coats)
     rating = "mature" if adult else "sfw"
     tags = ["shared_origin"] + (["adult"] if adult else [])
+    if temporary_coats:
+        tags.append("temporary_coats")
     header = f'''schema_version = 2
 
 [pack]
@@ -217,8 +226,8 @@ rate = 1.0
 
 
 def import_scene(archive, member, speed, male, female, decoder, out, adult=False,
-                 bake_affine=False, blender_suffixes=False):
-    require(type(adult) is bool, "adult must be a boolean")
+                 bake_affine=False, blender_suffixes=False, temporary_coats=False):
+    validate_clothing(adult, temporary_coats)
     require(not out.exists() and not out.is_symlink(), "output already exists")
     rigs = {"male": male, "female": female}
     settings = {"paired": True, "mode": "reference", "blender_suffixes": blender_suffixes}
@@ -273,8 +282,10 @@ def import_scene(archive, member, speed, male, female, decoder, out, adult=False
             if peak > .52:
                 warnings.append(f"{role}: {peak:.6f} m pelvis displacement needs a skeleton "
                                 f"scale of at least {math.ceil(scale * 10000) / 10000:.4f}.")
-        digest = hashlib.sha256(json.dumps([row["animation"], adult, first["clip_sha256"],
-                                            second["clip_sha256"]]).encode()).hexdigest()
+        identity = [row["animation"], adult, first["clip_sha256"], second["clip_sha256"]]
+        if temporary_coats:
+            identity.append("temporary_coats")
+        digest = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
         scene_id = "pair_" + digest[:16]
         gold = bundle / "reference"
         gold.mkdir()
@@ -282,9 +293,10 @@ def import_scene(archive, member, speed, male, female, decoder, out, adult=False
             (root / role / "reference.bclip").rename(gold / f"{role}.bclip")
             (root / role / "centers.npz").rename(gold / f"{role}.npz")
             (root / role / "motion.bclip").rename(clips / f"{scene_id}_{role}.bclip")
-        manifest = _manifest(scene_id, row["animation"], first, adult)
+        manifest = _manifest(scene_id, row["animation"], first, adult, temporary_coats)
         (pack / "manifest.toml").write_text(manifest, encoding="utf8")
-        private = dict(row, roles=reports, scene=scene_id, adult=adult, bake_affine=bake_affine)
+        private = dict(row, roles=reports, scene=scene_id, adult=adult,
+                       temporary_coats=temporary_coats, bake_affine=bake_affine)
         (bundle / "report.json").write_text(json.dumps(private, indent=2, allow_nan=False) + "\n",
                                             encoding="utf8")
         bundle.rename(out)
@@ -306,6 +318,8 @@ def main():
         build.add_argument("--" + arg, required=True, type=Path)
     for arg in ("adult", "bake-affine", "blender-suffixes"):
         build.add_argument("--" + arg, action="store_true")
+    build.add_argument("--temporary-coats", action="store_true",
+                       help="Allow an F4 request to remove both coats temporarily (requires --adult).")
     args = vars(parser.parse_args())
     try:
         if args.pop("command") == "list":
