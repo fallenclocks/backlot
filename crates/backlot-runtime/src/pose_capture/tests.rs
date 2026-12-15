@@ -146,6 +146,19 @@ pub(crate) fn request(
 
 #[test]
 fn real_tonic_scene_joins_only_observed_pose_and_same_tick_boxes() {
+    real_tonic_scene(0.0);
+}
+
+/// Sub-micron target offsets stand in for platform libm differences. Each
+/// once flipped the wrist rescue at tick 218 on Linux, as CI saw on Windows.
+#[test]
+fn real_tonic_scene_reach_is_stable_under_sub_micron_offsets() {
+    for nudge_m in [2e-7, 1e-6, -1e-6] {
+        real_tonic_scene(nudge_m);
+    }
+}
+
+fn real_tonic_scene(nudge_m: f32) {
     let mut f = Fixture::default();
     let mut p = plan();
     let skel = SkeletonMetrics::preset_average();
@@ -153,7 +166,7 @@ fn real_tonic_scene_joins_only_observed_pose_and_same_tick_boxes() {
     p.target = f.inner.spawn_actor(
         2,
         TransformPod {
-            position: [0.0, -0.8, 0.0],
+            position: [0.0, -0.8 + nudge_m, 0.0],
             rotation: [0.0, 0.0, 1.0, 0.0],
         },
         skel,

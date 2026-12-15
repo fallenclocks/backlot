@@ -1719,7 +1719,11 @@ fn nearby_free_roll(
     let primary_tip = hand_seed * source_offset_local;
     let primary_axis = (hand_seed * loc_ax_y).normalize_or(target_ax);
     let desired = (Quat::IDENTITY.slerp(arc, ori_w) * base_ax_world).normalize_or(target_ax);
-    let min_dot = desired.dot(primary_axis);
+    // Compare angles, not cosines: near alignment a cosine moves by under
+    // one f32 step for microradian changes, so an improving roll could
+    // read as equal and flip with sub-micron input or libm differences.
+    let axis_err = |axis: Vec3| desired.cross(axis).length().atan2(desired.dot(axis));
+    let max_axis_err = axis_err(primary_axis);
     // Forearm twist cannot change the angle to X, and no wrist swing
     // can cover more than the widest radius of its anatomical ellipse.
     let local_target = f_solved.conjugate() * desired;
@@ -1807,7 +1811,7 @@ fn nearby_free_roll(
             let signed_local = if seed_local.dot(local) < 0.0 { -local } else { local };
             if angle > 1.5_f32.to_radians()
                 || signed_local.dot(base_local) * seed_local.dot(base_local) <= 0.0
-                || desired.dot((candidate * loc_ax_y).normalize_or_zero()) <= min_dot
+                || axis_err((candidate * loc_ax_y).normalize_or_zero()) >= max_axis_err
             {
                 continue;
             }
