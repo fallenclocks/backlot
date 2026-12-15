@@ -24,7 +24,7 @@ impl Metadata {
             let diffuse = format!("{drawable}_ab");
             for (i, guid) in [&drawable, &diffuse].into_iter().enumerate() {
                 let dst = &mut self.groups[i][usize::from(female)];
-                write!(dst, r#"<Item><slodMask value="0"/><slodMask1 value="0"/><slodMask2 value="0"/><guid>{guid}</guid><guidHd>{guid}</guidHd>"#).unwrap();
+                write!(dst, r#"<Item><slodMask value="0"/><slodMask1 value="0"/><slodMask2 value="0"/><guid>{guid}</guid>"#).unwrap();
                 if i == 0 {
                     write!(
                         dst,
@@ -35,9 +35,10 @@ impl Metadata {
                     write!(dst, "<propertyTags/><matchTags><Item>{diffuse}</Item>").unwrap();
                 }
                 writeln!(dst, r#"<Item>{drawable}</Item></matchTags><restrictions/><expressions/><expressionSet/><lodThresh0 value="0.00000000"/><lodThresh1 value="0.00000000"/><slodColor value="0xFFFFFFFF"/><slodLayer value="0"/><shaderId value="0"/><useTintPalette value="false"/></Item>"#).unwrap();
+                // Both validated profiles have one entry and no HD companion.
+                // Index 0 / absent is a candidate mapping, not a retail guarantee.
+                writeln!(self.owners, r#"<Item key="{guid}"><owner>{guid}</owner><index1 value="0"/><index2 value="65535"/></Item>"#).unwrap();
             }
-            // One texture in each dictionary. No separate HD or second entry.
-            writeln!(self.owners, r#"<Item key="{diffuse}"><owner>{diffuse}</owner><ownerHd>{diffuse}</ownerHd><index1 value="0"/><index2 value="65535"/></Item>"#).unwrap();
             writeln!(self.streams, "<StreamingFile>{drawable}.ydd</StreamingFile>\n<StreamingFile>{diffuse}.ytd</StreamingFile>").unwrap();
         }
     }
@@ -119,13 +120,13 @@ fn exact_names(dir: &Path, names: &std::collections::BTreeSet<String>) -> Result
 }
 
 fn assemble(root: &Path, presets: &[Preset], assets: &Assets) -> Result<Files, String> {
-    if assets.0.is_empty() {
+    if assets.sets.is_empty() {
         return Err("No verified native body resources".into());
     }
     let mut files = Files::new();
     let mut metadata = Metadata::default();
     let mut names = std::collections::BTreeSet::new();
-    for (id, resources) in &assets.0 {
+    for (id, resources) in &assets.sets {
         let mut matching = presets
             .iter()
             .filter_map(|p| p.package.as_ref())
@@ -152,6 +153,25 @@ fn assemble(root: &Path, presets: &[Preset], assets: &Assets) -> Result<Files, S
     exact_names(root, &names)?;
     metadata.finish(&mut files);
     Ok(files)
+}
+
+// Stage the same owner table and typed registry as the private export. The
+// loader-specific installer is never mounted. Both metadata entries travel with
+// one immutable VFS snapshot, regardless of whether any external loader exists.
+pub(super) fn host_metadata(
+    root: &Path,
+    presets: &[Preset],
+    assets: &Assets,
+) -> Option<[VfsMountEntry; 2]> {
+    let files = assemble(root, presets, assets).ok()?;
+    Some([MANIFEST, METAPED].map(|name| VfsMountEntry {
+        normalized_path: format!("{PREFIX}{name}"),
+        owner_pack: "backlot.native-bodies".into(),
+        priority: 0,
+        order_index: usize::from(name == METAPED),
+        format: None,
+        origin: VfsOrigin::Preloaded(files[name].clone()),
+    }))
 }
 
 fn verify(out: &Path, files: &Files) -> Result<(), String> {
@@ -205,7 +225,7 @@ pub fn prepare_body_startup(
     } else {
         write_new(out, &files)?
     }
-    Ok(assets.0.len())
+    Ok(assets.sets.len())
 }
 
 pub(in crate::bodies) fn matches_install(
@@ -255,7 +275,7 @@ pub(in crate::bodies) fn mount_fixture<B: GameBridge>(h: &mut RuntimeHost<B>, ch
     let pkg = h.bodies.presets[choice].package.as_ref().unwrap();
     h.bodies
         .assets
-        .0
+        .sets
         .insert(pkg.identity.clone(), fixture_files(&pkg.identity));
     let mut snapshot = VfsMountSnapshot::default();
     h.bodies.assets.append(&mut snapshot).unwrap();
@@ -287,7 +307,7 @@ mod tests {
         for (n, female) in [('a', false), ('b', true)] {
             let id: Arc<str> = n.to_string().repeat(64).into();
             fs::create_dir(root.join(format!("bl_{}", &id[..10]))).unwrap();
-            assets.0.insert(id.clone(), fixture_files(&id));
+            assets.sets.insert(id.clone(), fixture_files(&id));
             presets.push(Preset {
                 package: Some(package::Package {
                     identity: id,
@@ -306,6 +326,29 @@ mod tests {
         let registry = std::str::from_utf8(&files[METAPED]).unwrap();
         assert!(registry.contains("<drawableTeen/>") && registry.contains("<drawableAnimal/>"));
         assert!(!registry.contains("Display name"));
+        let manifest = std::str::from_utf8(&files[MANIFEST]).unwrap();
+        assert_eq!(manifest.matches("<Item key=").count(), 8);
+        assert!(!manifest.contains("<ownerHd") && !registry.contains("<guidHd"));
+        for name in files
+            .keys()
+            .filter(|n| n.ends_with(".ydd") || n.ends_with(".ytd"))
+        {
+            let (stem, _) = name.rsplit_once('.').unwrap();
+            assert_eq!(manifest.matches(&format!(
+                r#"<Item key="{stem}"><owner>{stem}</owner><index1 value="0"/><index2 value="65535"/></Item>"#
+            )).count(), 1);
+            assert_eq!(registry.matches(&format!("<guid>{stem}</guid>")).count(), 1);
+        }
+        assets.metadata = host_metadata(&root, &presets, &assets);
+        let mut snap = VfsMountSnapshot::default();
+        assets.append(&mut snap).unwrap();
+        assert_eq!(snap.len(), 10);
+        assert!(assets.metadata_mounted(&snap));
+        assert!(!snap.entries.contains_key(&format!("{PREFIX}{INSTALL}")));
+        let other = host_metadata(&root, &presets, &assets).unwrap();
+        snap.entries
+            .insert(other[0].normalized_path.clone(), other[0].clone());
+        assert!(!assets.metadata_mounted(&snap));
         for (group, name) in [("Male", "bl_aaaaaaaaaa"), ("Female", "bl_bbbbbbbbbb")] {
             for kind in ["drawable", "albedo"] {
                 let rows = registry
@@ -336,6 +379,7 @@ mod tests {
         assert!(assemble(&root, &presets, &assets).is_err());
         presets.pop();
         fs::create_dir(root.join("unverified")).unwrap();
+        assert!(host_metadata(&root, &presets, &assets).is_none());
         assert!(assemble(&root, &presets, &assets).is_err());
         fs::remove_dir_all(temp).unwrap();
     }

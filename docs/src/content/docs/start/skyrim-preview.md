@@ -59,6 +59,8 @@ For a verified textured import, choose **Inspect mesh** in **Bodies** to see a D
 
 **Apply** still adjusts the native chest, upper arms and thighs by at most ±6%. The inspector draws separately from the character. **Check outfits** reports the current upper and lower body tags on two consistent reads and records their hashes under `outfit_capture`. A plus means the tag is present. A minus indicates an absent tag. Neither confirms a mesh swap.
 
+**Check mesh assets** in **Bodies** checks the selected textured package without choosing an NPC or changing an outfit. It records Backlot's catalog status and four game texture lookups in the `native_mesh` log. **Texture controls inconclusive** means the game did not return the expected answers for the control dictionaries. **Both dictionaries found. Mesh unverified** still leaves the geometry and in-game appearance unconfirmed.
+
 The experimental **Apply player mesh** and **Apply NPC mesh** actions require **Remove clothing on Apply** to be off. Backlot looks for a separate actor of the same model who already wears both matching body parts and textures. **No matching wearer** means the check found no such actor. **Catalog only** means the local files matched. A prepared package also needs both texture dictionaries to be visible in the game. A failed check leaves the target unchanged.
 
 Backlot cannot load new assets into RDR2 on its own yet. **Pending** means the game has time to update. **Tags verified** means Backlot read both expected body slots and confirmed the rest of the outfit stayed the same. Visual fit still needs a separate check. **Restore player mesh** and **Restore NPC mesh** act independently.

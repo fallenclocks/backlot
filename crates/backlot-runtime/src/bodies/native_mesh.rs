@@ -617,6 +617,10 @@ mod tests {
         );
         assert_eq!(h.bridge.commands.len(), sent);
         h.bridge.textures = Some((ua, la));
+        // No wearer or target is needed to check dictionary visibility. The
+        // test bridge lacks the stock control, so even two hits are inconclusive.
+        assert_eq!(h.check_mesh_registration(&gate), "Texture controls inconclusive");
+        assert_eq!(h.bridge.commands.len(), sent);
         for i in 0..2 {
             assert_eq!(h.start_native_mesh(i, &gate), Err("No matching wearer"));
         }

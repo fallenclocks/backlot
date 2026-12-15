@@ -8959,6 +8959,9 @@ impl Rage9NativeOps for Win32Rage9Ops {
             return None;
         }
         let exists = self.call_native_readonly(DOES_STREAMED_TXD_EXIST, &[id.into()])?[0];
+        if !safe() {
+            return None;
+        }
         let loaded = self.call_native_readonly(HAS_STREAMED_TXD_LOADED, &[id.into()])?[0];
         if !safe() {
             return None;

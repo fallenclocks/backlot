@@ -14,7 +14,7 @@ mod test_actor;
 use catalog::Preset;
 pub(crate) use favorite::{Event, Save};
 
-const ACTIONS: [&str; 24] = [
+const ACTIONS: [&str; 25] = [
     "backlot.sys.bodies.next",
     "backlot.sys.bodies.player.apply",
     "backlot.sys.bodies.player.restore",
@@ -39,6 +39,7 @@ const ACTIONS: [&str; 24] = [
     "backlot.sys.bodies.npc.mesh",
     "backlot.sys.bodies.player.mesh.restore",
     "backlot.sys.bodies.npc.mesh.restore",
+    "backlot.sys.bodies.mesh.check",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -720,10 +721,11 @@ impl<B: GameBridge> RuntimeHost<B> {
             ("Apply NPC mesh", self.native_label(1)),
             ("Restore player mesh", self.native_label(0)),
             ("Restore NPC mesh", self.native_label(1)),
+            ("Check mesh assets", "Read only".into()),
         ];
         for (i, (label, value)) in rows.into_iter().enumerate() {
-            if (20..22).contains(&i) && !self.native_package_available()
-                || i >= 22 && !self.bodies.native[i - 22].active()
+            if matches!(i, 20 | 21 | 24) && !self.native_package_available()
+                || (22..24).contains(&i) && !self.bodies.native[i - 22].active()
             {
                 continue;
             }
@@ -743,7 +745,8 @@ impl<B: GameBridge> RuntimeHost<B> {
                     label: label.into(),
                     value: MenuValue::Action,
                     priority: match i {
-                        0 => 105,
+                        0 => 106,
+                        24 => 105,
                         20 => 104,
                         21 => 103,
                         22 => 102,
@@ -890,6 +893,11 @@ impl<B: GameBridge> RuntimeHost<B> {
         else {
             return false;
         };
+        if i == 24 {
+            let result = self.check_mesh_registration(backlot_native::safety_gate::global_safety_gate());
+            self.push_toast_info("Mesh assets", result);
+            return true;
+        }
         if i >= 20 {
             self.native_action(i - 20, backlot_native::safety_gate::global_safety_gate());
             return true;

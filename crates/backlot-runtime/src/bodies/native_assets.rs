@@ -1,6 +1,7 @@
 //! Cold host-side checks cover dictionary identities and source texture bytes.
 //! The native binding and game registration require independent proof.
 mod payload;
+mod probe;
 pub(crate) mod startup;
 use super::*;
 use backlot_bridge::bridge::StreamedTextureStatus;
@@ -12,13 +13,20 @@ use std::{collections::BTreeMap, sync::Arc};
 const PREFIX: &str = "backlot:/native-bodies/";
 const SUFFIXES: [&str; 4] = ["_u.ydd", "_u_ab.ytd", "_l.ydd", "_l_ab.ytd"];
 
+fn hash_hex(key: u32) -> [u8; 8] {
+    std::array::from_fn(|j| b"0123456789abcdef"[((key >> (28 - j * 4)) & 15) as usize])
+}
+
 #[derive(Default)]
-pub(super) struct Assets(BTreeMap<Arc<str>, Vec<VfsMountEntry>>);
+pub(super) struct Assets {
+    sets: BTreeMap<Arc<str>, Vec<VfsMountEntry>>,
+    metadata: Option<[VfsMountEntry; 2]>,
+}
 
 impl std::fmt::Debug for Assets {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("Native asset sets")
-            .field(&self.0.len())
+            .field(&self.sets.len())
             .finish()
     }
 }
@@ -197,16 +205,17 @@ pub(super) fn load(user: &Path, root: &Path, presets: &[Preset]) -> Assets {
     }
     let mut budget = 64 << 20;
     for pkg in presets.iter().filter_map(|p| p.package.as_ref()) {
-        if out.0.contains_key(&pkg.identity) {
+        if out.sets.contains_key(&pkg.identity) {
             continue;
         }
         let Ok(ids) = native_mesh::unique_ids(&pkg.identity, presets) else {
             continue;
         };
         if let Some(files) = read_set(root, pkg, ids, &mut budget) {
-            out.0.insert(pkg.identity.clone(), files);
+            out.sets.insert(pkg.identity.clone(), files);
         }
     }
+    out.metadata = startup::host_metadata(root, presets, &out);
     out
 }
 
@@ -220,20 +229,34 @@ impl Assets {
         {
             return Err(VfsError::InvalidPreload(path.clone()));
         }
-        for file in self.0.values().flatten() {
+        for file in self
+            .sets
+            .values()
+            .flatten()
+            .chain(self.metadata.iter().flatten())
+        {
             snap.entries
                 .insert(file.normalized_path.clone(), file.clone());
         }
         Ok(())
     }
+    fn same_preload(snap: &VfsMountSnapshot, f: &VfsMountEntry) -> bool {
+        matches!(
+            (&f.origin, snap.entries.get(&f.normalized_path).map(|e| &e.origin)),
+            (VfsOrigin::Preloaded(a), Some(VfsOrigin::Preloaded(b))) if Arc::ptr_eq(a, b)
+        )
+    }
+
+    fn metadata_mounted(&self, snap: &VfsMountSnapshot) -> bool {
+        self.metadata
+            .as_ref()
+            .is_some_and(|files| files.iter().all(|f| Self::same_preload(snap, f)))
+    }
+
     fn mounted(&self, snap: &VfsMountSnapshot, identity: &str) -> bool {
-        self.0.get(identity).is_some_and(|files| {
-            files.iter().all(|f| {
-                matches!(
-            (&f.origin,snap.entries.get(&f.normalized_path).map(|e|&e.origin)),
-            (VfsOrigin::Preloaded(a),Some(VfsOrigin::Preloaded(b))) if Arc::ptr_eq(a,b))
-            })
-        })
+        self.sets
+            .get(identity)
+            .is_some_and(|files| files.iter().all(|f| Self::same_preload(snap, f)))
     }
 }
 
@@ -257,6 +280,18 @@ impl<B: GameBridge> RuntimeHost<B> {
             .bodies
             .assets
             .mounted(&self.vfs_snapshot, &pkg.identity);
+        let metadata = self.bodies.assets.metadata_mounted(&self.vfs_snapshot);
+        self.log_body_event(Event::new(
+            "native_mesh",
+            "Owner map / registry",
+            if mounted && metadata {
+                "Host staged only"
+            } else {
+                "Host catalog incomplete"
+            },
+            [actor, EntityHandle::INVALID],
+            "",
+        ));
         for (i, key) in keys.into_iter().enumerate() {
             let status = if i.is_multiple_of(2) {
                 if mounted {
@@ -278,8 +313,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                     None => "Host absent, game unknown",
                 }
             };
-            let hex: [u8; 8] =
-                std::array::from_fn(|j| b"0123456789abcdef"[((key >> (28 - j * 4)) & 15) as usize]);
+            let hex = hash_hex(key);
             self.log_body_event(Event::new(
                 "native_mesh",
                 [
@@ -328,7 +362,7 @@ mod tests {
     fn private_mount_is_exclusive_and_old_handles_survive_unmount() {
         let path = format!("{PREFIX}bl_test/file.ydd");
         let mut assets = Assets::default();
-        assets.0.insert(
+        assets.sets.insert(
             "case".into(),
             vec![VfsMountEntry {
                 normalized_path: path.clone(),
@@ -366,10 +400,24 @@ mod tests {
         let assets = load(user, &root, &presets);
         let mut snap = VfsMountSnapshot::default();
         assets.append(&mut snap).unwrap();
-        assert_eq!(snap.len(), 12);
+        assert_eq!(snap.len(), 14);
+        assert!(assets.metadata_mounted(&snap));
         let device = BacklotFiDevice::new();
         let published = device.publish(snap, BTreeMap::new()).unwrap();
-        for (id, files) in &assets.0 {
+        for entry in assets.metadata.as_ref().unwrap() {
+            let handle = device
+                .open_preloaded(&entry.normalized_path)
+                .unwrap()
+                .unwrap();
+            let mut data = vec![0; device.file_size(handle).unwrap()];
+            assert!(device.read_exact_bulk(handle, 0, &mut data));
+            let VfsOrigin::Preloaded(expected) = &entry.origin else {
+                panic!()
+            };
+            assert_eq!(data, expected.as_ref());
+            assert!(device.close(handle));
+        }
+        for (id, files) in &assets.sets {
             assert!(assets.mounted(&published, id));
             for file in files {
                 let handle = device
