@@ -766,6 +766,37 @@ impl<B: GameBridge> RuntimeHost<B> {
                 .filter(|a| self.fit_target(a) == target)
                 .map(|a| a.handle)
         });
+        let mut slots = |actor: Option<EntityHandle>, roles: [&'static str; 2]| {
+            let Some(handle) = actor.filter(|h| h.is_valid() && h.gen != 0 && gate.is_confirmed()) else {
+                return String::new();
+            };
+            let capture = match self.bridge.rendered_body_slots(handle) {
+                Ok(c) if gate.is_confirmed() => c,
+                Ok(_) | Err("unsupported") => return String::new(),
+                Err(reason) => return format!(", slots {reason}"),
+            };
+            let mut status = String::with_capacity(13);
+            status.push_str(", slots");
+            for (role, label, slot) in [(roles[0], "U", capture.upper), (roles[1], "L", capture.lower)] {
+                status.push(' ');
+                status.push_str(label);
+                let (legend, hashes) = if let Some(s) = slot {
+                    status.push('+');
+                    ("model/category/drawable/albedo/normal/material (hex)",
+                        format!("{:08X}/{:08X}/{:08X}/{:08X}/{:08X}/{:08X}",
+                            capture.model, s.category, s.drawable, s.albedo, s.normal, s.material))
+                } else {
+                    status.push('-');
+                    ("absent, model (hex)", format!("{:08X}", capture.model))
+                };
+                self.log_body_event(Event::new("outfit_capture", role, legend,
+                    [handle, EntityHandle::INVALID], &hashes));
+            }
+            status
+        };
+        let player_slots = slots(player, ["Player upper", "Player lower"]);
+        let npc_slots = slots(npc, ["NPC upper", "NPC lower"]);
+
         let probe = |actor: Option<EntityHandle>| {
             let Some(handle) = actor.filter(|h| h.is_valid() && h.gen != 0 && gate.is_confirmed()) else {
                 return "unavailable".to_owned();
@@ -791,7 +822,7 @@ impl<B: GameBridge> RuntimeHost<B> {
         } else {
             "not selected".into()
         };
-        Some(format!("Player {player}, NPC {npc}. No changes."))
+        Some(format!("Player {player}{player_slots}, NPC {npc}{npc_slots}. No changes."))
     }
 
     pub(super) fn handle_bodies_action(&mut self, item: u64) -> bool {
