@@ -117,6 +117,80 @@ def analyze(doc, operations, depth=3):
                 shared_count=len(shared), truncated=len(nodes) != len(shared), nodes=nodes)
 
 
+def request_routes(calls, reads, writes, roots, lookup, sibling, manifest):
+    """Compare two named request paths with a separate manifest-linked caller.
+
+    Only follow direct edges. Missing or ambiguous relationships never identify
+    a registration operation. Bound expansion independently of harvest size.
+    """
+    def unique(values):
+        check(len(values) == 1, "missing or ambiguous request link")
+        return next(iter(values))
+
+    parents = {a for a, b in calls if b == lookup} & {a for a, b in calls if b == sibling}
+    check(1 <= len(parents) <= 64, "unexpected dual caller count")
+    manifest_calls = {b for a, b in calls if a == manifest}
+    branch, common = unique({(a, b) for a, b in calls if a in parents and b in manifest_calls})
+    blocked = set(roots.values())
+    paths = {op: {start: (start,)} for op, start in roots.items()}
+    for depth in range(1, 5):
+        frontier = {v for tree in paths.values() for v, p in tree.items()
+                    if len(p) == depth and v not in parents}
+        if not frontier:
+            break
+        edges = defaultdict(set)
+        for a, b in calls:
+            if a in frontier and b not in blocked:
+                edges[a].add(b)
+                check(len(edges[a]) <= 1024, "request fanout limit")
+        for tree in paths.values():
+            for v in sorted(frontier & tree.keys()):
+                if len(tree[v]) != depth:
+                    continue
+                for child in sorted(edges[v]):
+                    tree.setdefault(child, tree[v] + (child,))
+                    check(len(tree) <= 10000, "request traversal limit")
+    joint = unique(parents.intersection(*(tree.keys() for tree in paths.values())))
+    check(joint != branch, "indistinguishable request and manifest branches")
+    shared = {b for a, b in reads if a == joint} & {b for a, b in reads if a == branch}
+    linked = {(a, b) for a, b in writes if b in shared}
+    source = unique({a for a, _ in linked})
+    check(len(linked) >= 2, "insufficient shared writer evidence")
+    return dict(dual_callers=len(parents), manifest_branch=hex(branch),
+                common_child=hex(common), request_branch=hex(joint),
+                request_paths={k: [hex(x) for x in tree[joint]] for k, tree in paths.items()},
+                shared_written_references=len(linked), reference_writer=hex(source))
+
+
+def registry_reachability(doc, nodes):
+    """Check all recorded direct callers, including unnamed registry targets.
+
+    Return counts only. Indirect edges and paths missing from the recording
+    remain unknown, even where the recorded graph has no route.
+    """
+    targets = defaultdict(set)
+    for registry in doc["catalog"]["registries"]:
+        for entry in registry["entries"]:
+            kind = entry["name"]["kind"]
+            check(kind in ("hash", "text") and
+                  re.fullmatch(r"0x[0-9a-fA-F]{1,8}", entry["target"]), "invalid registry target")
+            targets[kind].add(int(entry["target"], 16))
+    parents = defaultdict(list)
+    for src, dst in doc["graph"]["calls"]:
+        parents[dst].append(src)
+    results = {}
+    for label, root in nodes.items():
+        seen = {root}
+        queue = [root]
+        while queue:
+            for caller in parents.get(queue.pop(), ()):
+                if caller not in seen:
+                    seen.add(caller)
+                    queue.append(caller)
+        results[label] = {k: len(seen & values) for k, values in targets.items()}
+    return dict(targets={k: len(v) for k, v in targets.items()}, reaches=results)
+
+
 def correlate_rdr2(doc, report):
     """Optional profile-specific cross-check. No inferred function assignments."""
     def sole(items):
@@ -164,7 +238,16 @@ def correlate_rdr2(doc, report):
     child = sole(targets(calls, sibling) & children)
     shared = sole(targets(reads, sibling) & globals_seen)
     writer = sole(sources(writes, shared) & targets(calls, cache))
+    roots = resolve(doc, {"component": PROFILES["rdr2"]["request_component"],
+                          "bundle": 0x91FE941F9FCFB702})
+    routes = request_routes(calls, reads, writes, roots, lookup, sibling, manifest)
+    reach = registry_reachability(doc, {
+        "manifest_child": manifest, "writer": writer,
+        **{k: int(routes[k], 16) for k in ("request_branch", "manifest_branch", "reference_writer")},
+    })
     return dict(status="offline-only", store_references=len(stores), sibling_pool=len(readers),
+                registry_reachability=reach,
+                request_comparison=routes,
                 manifest_child=hex(manifest), convergence=hex(lookup), sibling=hex(sibling),
                 shared_child=hex(child), shared_reference=hex(shared), writer=hex(writer),
                 writer_parent=hex(cache))

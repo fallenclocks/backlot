@@ -59,3 +59,30 @@ Retail evidence still needs a supported startup consumer, registry and shader va
 The private run accepted 12 resources from UBE and the two HIMBO packages. Five modified copies of a single package passed the previous builder after recalculating the affected report sizes and digests. The new builder rejected all five. Each copy changed one item, namely the inner YDD key, a diffuse reference, the YTD name, a diffuse pixel block or the end of the compressed stream. The untouched control passed both builds. Run `cargo test --offline --profile dev-fast -p backlot-runtime --lib native_assets` for generated tests. Set the private variables above and add `-- --include-ignored` to check all three original sets.
 
 The next experiment requires a supported operation to register fresh resources and typed MetaPed entries after confirmation. No such operation has been demonstrated. A readback from an existing wearer establishes only that the four slot IDs were observed together. It cannot identify which asset source supplied them.
+
+## First-use investigation on 2026-12-14
+
+**offline-only** for first use. Backlot now assembles the dictionary owner map and the typed MetaPed list in memory at cold load. It serves them under `backlot:/native-bodies/` together with the verified resources. The installer stays outside the host VFS. Membership is checked against the same preloaded buffers. Incomplete, ambiguous or unexpected directory entries prevent staging the two catalog files. Backlot can still inspect individually valid resources.
+
+The revised export has one owner row per drawable and per albedo. The proposed single-entry indices are 0 and 65535. The catalog omits HD fields because there are no independent HD resources. The [1491.50 schema](https://github.com/alexguirre/rage-parser-dumps/blob/abbf3f34c2988b09f76dcf6fd047d108dff10960/dumps/rdr3/b1491.50.json#L460887-L460935) describes these fields. Whether retail accepts this mapping is unknown. The earlier albedo-only layout no longer matches the current verifier. A fresh offline export goes into a new private directory. Keep it outside the game.
+
+In the three-set export, the host device served 12 resources and two metadata files. A separate XML and RSC8 readback matched all 12 streamed files to unique owner rows, dictionary keys, typed GUIDs and original bytes. It checked category and match tags and both shader references at all three detail levels. The game has yet to request a resource through this route.
+
+### Distinguishing requests from registration
+
+Run `python -B tools/dev/asset_trace.py $env:BACKLOT_ASSET_HARVEST --profile rdr2 --correlate` and `python -B -m unittest discover -s tools/dev -p "test_asset_trace.py"`. The December 13 harvest identified five callers of both candidate lookup functions. The [public native data](https://github.com/alloc8or/rdr3-nativedb-data/blob/master/natives.json) identifies the component and asset bundle requests. Their recorded paths meet at one of the five callers in four and two direct calls respectively. A separate caller shares a child with the manifest path. Two references read by both branches have a single recorded writer. This writer is distinct from the earlier DLC cache candidate.
+
+The complete recorded reverse graph contained 6,991 distinct hash targets and 354 distinct text targets within their respective groups. Four hash targets reached the request branch. No target reached either candidate writer, the manifest processor or the separate manifest-linked branch through recorded direct calls. Unrecorded and indirect calls remain unknown. In particular, the validity check for a MetaPed asset request accepts a request ID. It does not establish registry membership for a supplied drawable GUID.
+
+| Sampled stack windows, seconds from trace start | Dec 11 A | Dec 11 B | Dec 13 |
+| --- | --- | --- | --- |
+| Manifest-linked caller | 285.9 | 77.4, 388.5 | 250.1, 251.9 |
+| Second shared reference writer | 34.5 | 34.6 | 34.0 |
+| Child shared with manifest processing | none | 31.4, 33.6 | none |
+| Component and bundle request convergence | none | none | none |
+
+The December 13 trace matched the harvest executable digest. The first two timelines came from the Sledgehammer session at the same candidate offsets. These are sampled windows. A sampled caller does not prove any particular child ran. The gate confirmation timestamp is absent. Do not infer a dispatch contract from these observations.
+
+**wired-but-unverified** for F4 **Check mesh assets**. A selected textured package is sufficient. The probe logs host staging separately from four read-only TXD observations. The proposed positive control is `generic_textures`, the negative control is a deliberately unused name, and the remaining two IDs come from the upper and lower albedos. An unavailable or unexpected control returns an inconclusive result. Even two positive imported TXDs do not establish inner entry resolution, provenance, a registered drawable, a typed MetaPed entry or rendered output. The probe neither requests assets nor touches an actor.
+
+The blocking experiment is still a supported, additive, revocable publication after Story Mode confirmation. Require an observed game-side read of a fresh resource and independent typed registry confirmation. A useful next recording would pair known successful publication with an otherwise identical ordinary request on the same build and time base. Sampling more ordinary requests alone cannot establish that distinction. Keep the existing-wearer check for changes until independent proof exists.
