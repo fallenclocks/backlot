@@ -546,12 +546,21 @@ impl<B: GameBridge> RuntimeHost<B> {
         self.invalidate_body_pair();
     }
 
+    #[cfg(test)]
     pub(super) fn body_restore_pending(&self) -> bool {
         self.has_test_actor()
             || self.native_mesh_pending()
             || self.coat_restore_pending()
-            || self.bodies.fits.iter().any(Option::is_some)
-            || self.bodies.clothing.iter().any(fitting::Clothing::has_snapshot)
+            || self.fitting_pending()
+    }
+
+    pub(super) fn fitting_pending(&self) -> bool {
+        self.bodies.fits.iter().any(Option::is_some)
+            || self
+                .bodies
+                .clothing
+                .iter()
+                .any(fitting::Clothing::has_snapshot)
     }
 
     pub(super) fn forget_bodies(&mut self) {
