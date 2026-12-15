@@ -202,6 +202,7 @@ pub struct RomViolation {
 #[serde(rename_all = "snake_case")]
 pub enum AuditFlagKind {
     WorstPenetration,
+    FirstUnexpectedPenetrationOverBudget,
     WorstIkError,
     PeakContactOrHit,
     WorstVelocitySpike,
@@ -1186,6 +1187,8 @@ fn audit_single_pair(
     let mut min_hand_entry_clearance_mm: Option<f32> = None;
     let mut hand_clearance_depth_clamped = false;
 
+    let mut first_over_budget = None;
+    let mut worst_was_expected = true;
     let mut worst_pen_frame: Option<(FlaggedTick, AuditKeyFrame)> = None;
     let mut worst_ik_frame: Option<(FlaggedTick, AuditKeyFrame)> = None;
     let mut peak_contact_frame: Option<(FlaggedTick, AuditKeyFrame)> = None;
@@ -1800,7 +1803,6 @@ fn audit_single_pair(
         }
         tick_penetrations.sort_by(|a, b| b.depth_mm.total_cmp(&a.depth_mm));
 
-        let mut tick_max_unexp_pen = 0.0f32;
         for pen in &tick_penetrations {
             if pen.expected {
                 if pen.allowed_squish_mm.is_finite() {
@@ -1824,7 +1826,6 @@ fn audit_single_pair(
                 tick_peak_contact = tick_peak_contact.max(1.0 + pen.depth_mm * 0.01);
             } else {
                 max_unexpected_pen_mm = max_unexpected_pen_mm.max(pen.depth_mm);
-                tick_max_unexp_pen = tick_max_unexp_pen.max(pen.depth_mm);
             }
         }
 
@@ -1885,31 +1886,42 @@ fn audit_single_pair(
                 penetrations: tick_penetrations.clone(),
             };
 
-            let pen_score = if tick_max_unexp_pen > 0.0 {
-                tick_max_unexp_pen
-            } else {
-                tick_penetrations.first().map_or(0.0, |p| p.depth_mm)
-            };
-            if pen_score > 0.0
-                && worst_pen_frame
-                    .as_ref()
-                    .is_none_or(|(f, _)| pen_score > f.value)
-            {
-                let part_desc = tick_penetrations
-                    .first()
-                    .map(|p| format!("{}.{} <-> {}.{}", p.role_a, p.part_a, p.role_b, p.part_b))
-                    .unwrap_or_default();
-                worst_pen_frame = Some((
-                    FlaggedTick {
-                        kind: AuditFlagKind::WorstPenetration,
-                        tick,
-                        time_sec: snap.sim_time_sec as f32,
-                        node_id: node_id.clone(),
-                        value: pen_score,
-                        detail: part_desc,
-                    },
-                    make_kf("worst_penetration"),
-                ));
+            // Samples are depth-sorted. Score and label the same contact, and
+            // only use a permitted one until an unexpected contact exists.
+            let unexpected = tick_penetrations.iter().find(|p| !p.expected);
+            if let Some(pen) = unexpected.or_else(|| tick_penetrations.first()) {
+                let flag = |kind| FlaggedTick {
+                    kind,
+                    tick,
+                    time_sec: snap.sim_time_sec as f32,
+                    node_id: node_id.clone(),
+                    value: pen.depth_mm,
+                    detail: format!(
+                        "{}.{} <-> {}.{}",
+                        pen.role_a, pen.part_a, pen.role_b, pen.part_b
+                    ),
+                };
+                if !pen.expected
+                    && pen.depth_mm > config.budgets.max_unexpected_penetration_mm
+                    && first_over_budget.is_none()
+                {
+                    first_over_budget = Some((
+                        flag(AuditFlagKind::FirstUnexpectedPenetrationOverBudget),
+                        make_kf("first_unexpected_penetration_over_budget"),
+                    ));
+                }
+                let wins = match (worst_was_expected, pen.expected) {
+                    (true, false) => true,
+                    (false, true) => false,
+                    _ => worst_pen_frame.as_ref().is_none_or(|(f, _)| pen.depth_mm > f.value),
+                };
+                if pen.depth_mm > 0.0 && wins {
+                    worst_was_expected = pen.expected;
+                    worst_pen_frame = Some((
+                        flag(AuditFlagKind::WorstPenetration),
+                        make_kf("worst_penetration"),
+                    ));
+                }
             }
 
             if tick_max_ik_err > 0.0
@@ -2077,6 +2089,7 @@ fn audit_single_pair(
         peak_contact_frame,
         worst_vel_frame,
         worst_ground_frame,
+        first_over_budget,
     ]
     .into_iter()
     .flatten()
@@ -2966,6 +2979,35 @@ contact_rules = [
             !clip_res.passed && clip_res.worst_unexpected_penetration_mm > 15.0,
             "even with pelvis/torso AllowOverlap, a forearm/hand clip into partner torso must still fail audit: {clip_res:?}"
         );
+        for pair in &clip_res.pairs {
+            let first = pair.flagged_ticks.iter().find(|f| {
+                f.kind == AuditFlagKind::FirstUnexpectedPenetrationOverBudget
+            });
+            let budget = clip_cfg.budgets.max_unexpected_penetration_mm;
+            assert_eq!(first.is_some(), pair.max_unexpected_penetration_mm > budget);
+            for flag in pair.flagged_ticks.iter().filter(|f| matches!(
+                f.kind, AuditFlagKind::FirstUnexpectedPenetrationOverBudget
+                    | AuditFlagKind::WorstPenetration
+            )) {
+                if pair.max_unexpected_penetration_mm == 0.0 {
+                    continue;
+                }
+                let frame = pair.keyframes.iter().find(|k| k.tick == flag.tick).unwrap();
+                let p = frame.penetrations.iter().find(|p| !p.expected).unwrap();
+                assert_eq!(flag.value, p.depth_mm);
+                assert_eq!(flag.detail, format!(
+                    "{}.{} <-> {}.{}", p.role_a, p.part_a, p.role_b, p.part_b
+                ));
+                if flag.kind == AuditFlagKind::WorstPenetration {
+                    assert_eq!(flag.value, pair.max_unexpected_penetration_mm);
+                } else {
+                    assert!(flag.value > budget);
+                    assert!(pair.keyframes.iter().filter(|k| k.tick < flag.tick).all(|k| {
+                        k.penetrations.iter().all(|p| p.expected || p.depth_mm <= budget)
+                    }));
+                }
+            }
+        }
         let has_forearm_or_hand_clip = clip_res.pairs.iter().any(|p| {
             p.keyframes.iter().any(|kf| {
                 kf.penetrations.iter().any(|pen| {

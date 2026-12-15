@@ -1284,6 +1284,7 @@ struct SelectedFrame<'a> {
 fn flag_kind_label(kind: AuditFlagKind) -> &'static str {
     match kind {
         AuditFlagKind::WorstPenetration => "WORST PENETRATION",
+        AuditFlagKind::FirstUnexpectedPenetrationOverBudget => "FIRST OVERLAP OVER LIMIT",
         AuditFlagKind::WorstIkError => "WORST IK ERROR",
         AuditFlagKind::PeakContactOrHit => "PEAK CONTACT / HIT",
         AuditFlagKind::WorstVelocitySpike => "VELOCITY SPIKE",
@@ -1295,6 +1296,7 @@ fn flag_kind_label(kind: AuditFlagKind) -> &'static str {
 
 fn reason_badge(reason: &str) -> String {
     match reason {
+        "first_unexpected_penetration_over_budget" => "FIRST OVERLAP OVER LIMIT".into(),
         "worst_penetration" => "WORST PENETRATION".into(),
         "worst_ik_error" => "WORST IK ERROR".into(),
         "peak_contact_or_hit" => "PEAK CONTACT / HIT".into(),
