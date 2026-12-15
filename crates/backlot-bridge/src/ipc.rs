@@ -621,6 +621,23 @@ pub enum StudioIpcRequest {
         #[serde(default)]
         source_dll_path: Option<String>,
     },
+    /// Spawn, poll, query status, or remove a single temporary bench/test actor on the script fiber.
+    TestActor {
+        action: String,
+        #[serde(default)]
+        preset: Option<String>,
+        #[serde(default)]
+        outfit_preset: Option<i32>,
+        #[serde(default)]
+        distance_m: Option<f32>,
+    },
+    /// Capture or snap the player back to a deterministic stage anchor `(pos, heading_deg)`.
+    ResetBenchStage {
+        #[serde(default)]
+        anchor_pos: Option<[f32; 3]>,
+        #[serde(default)]
+        anchor_heading_deg: Option<f32>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -682,6 +699,25 @@ pub enum StudioIpcResponse {
         vertex_count: u32,
         morph_count: u16,
         gpu_compute_active: bool,
+        message: String,
+    },
+    TestActorStatus {
+        ok: bool,
+        state: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        handle_raw: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        handle_gen: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preset: Option<String>,
+        message: String,
+    },
+    BenchStageStatus {
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        anchor_pos: Option<[f32; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        anchor_heading_deg: Option<f32>,
         message: String,
     },
 }
@@ -871,12 +907,52 @@ mod tests {
                 gpu_compute_active: true,
                 message: "loaded custom body".into(),
             },
+            StudioIpcResponse::TestActorStatus {
+                ok: true,
+                state: "ready".into(),
+                handle_raw: Some(88),
+                handle_gen: Some(1),
+                preset: Some("male_heavy".into()),
+                message: "test actor ready".into(),
+            },
+            StudioIpcResponse::BenchStageStatus {
+                ok: true,
+                anchor_pos: Some([125.5, -42.25, 68.0]),
+                anchor_heading_deg: Some(135.0),
+                message: "stage anchor applied".into(),
+            },
         ];
         for resp in resps {
             let line = String::from_utf8(encode_ipc_line(&resp).unwrap()).unwrap();
             let decoded: StudioIpcResponse = decode_ipc_line(&line).unwrap();
             assert_eq!(decoded, resp);
         }
+
+        let test_actor_req: StudioIpcRequest = decode_ipc_line(
+            r#"{"op":"test_actor","action":"spawn","preset":"male_heavy","outfit_preset":2,"distance_m":2.1}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            test_actor_req,
+            StudioIpcRequest::TestActor {
+                action: "spawn".into(),
+                preset: Some("male_heavy".into()),
+                outfit_preset: Some(2),
+                distance_m: Some(2.1),
+            }
+        );
+
+        let reset_stage_req: StudioIpcRequest = decode_ipc_line(
+            r#"{"op":"reset_bench_stage","anchor_pos":[10.0,20.0,3.0],"anchor_heading_deg":90.0}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            reset_stage_req,
+            StudioIpcRequest::ResetBenchStage {
+                anchor_pos: Some([10.0, 20.0, 3.0]),
+                anchor_heading_deg: Some(90.0),
+            }
+        );
 
         let tagged_req: StudioIpcRequest = decode_ipc_line(
             r#"{"op":"set_actor_custom_body","actor_handle":42,"bmesh_path":"a.bmesh","hide_vanilla":true,"cutaway_mode":false}"#,

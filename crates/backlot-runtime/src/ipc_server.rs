@@ -120,6 +120,22 @@ pub type PendingPreExprTestPose = (
     std::sync::mpsc::SyncSender<StudioIpcResponse>,
 );
 
+/// Queued `TestActor` request `(action, preset, outfit_preset, distance_m, reply)`.
+pub type PendingTestActor = (
+    String,
+    Option<String>,
+    Option<i32>,
+    Option<f32>,
+    std::sync::mpsc::SyncSender<StudioIpcResponse>,
+);
+
+/// Queued `ResetBenchStage` request `(anchor_pos, anchor_heading_deg, reply)`.
+pub type PendingBenchStageReset = (
+    Option<[f32; 3]>,
+    Option<f32>,
+    std::sync::mpsc::SyncSender<StudioIpcResponse>,
+);
+
 /// Handler invoked by `StudioIpcRequest::ReloadCore`.
 pub type CoreReloadHandler = Arc<dyn Fn(Option<String>) -> Result<String, String> + Send + Sync>;
 
@@ -170,6 +186,8 @@ pub struct LiveIpcState {
     pub pending_xpbd_tethers: Vec<PendingXpbdTether>,
     pub pending_pose_composers: Vec<PendingPoseComposer>,
     pub pending_pre_expr_test_poses: Vec<PendingPreExprTestPose>,
+    pub pending_test_actors: Vec<PendingTestActor>,
+    pub pending_bench_stage_resets: Vec<PendingBenchStageReset>,
     pub pending_injected_keys: Vec<u32>,
     pub struct_probe_snapshots: BTreeMap<String, (u64, Vec<u8>)>,
     pub mock_probe_memory: BTreeMap<u64, Vec<u8>>,
@@ -934,6 +952,50 @@ fn process_request(req: StudioIpcRequest, state: &Arc<Mutex<LiveIpcState>>) -> S
                 Err(message) => StudioIpcResponse::Error { message },
             }
         }
+        StudioIpcRequest::TestActor {
+            action,
+            preset,
+            outfit_preset,
+            distance_m,
+        } => {
+            if !guard.status.attached || !guard.status.single_player_safe {
+                return StudioIpcResponse::Error {
+                    message: "test_actor requires a confirmed single-player session".into(),
+                };
+            }
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            guard
+                .pending_test_actors
+                .push((action, preset, outfit_preset, distance_m, tx));
+            drop(guard);
+            match rx.recv_timeout(Duration::from_millis(2000)) {
+                Ok(resp) => resp,
+                Err(_) => StudioIpcResponse::Error {
+                    message: "timed out waiting for live script fiber to advance test actor".into(),
+                },
+            }
+        }
+        StudioIpcRequest::ResetBenchStage {
+            anchor_pos,
+            anchor_heading_deg,
+        } => {
+            if !guard.status.attached || !guard.status.single_player_safe {
+                return StudioIpcResponse::Error {
+                    message: "reset_bench_stage requires a confirmed single-player session".into(),
+                };
+            }
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            guard
+                .pending_bench_stage_resets
+                .push((anchor_pos, anchor_heading_deg, tx));
+            drop(guard);
+            match rx.recv_timeout(Duration::from_millis(2000)) {
+                Ok(resp) => resp,
+                Err(_) => StudioIpcResponse::Error {
+                    message: "timed out waiting for live script fiber to reset bench stage".into(),
+                },
+            }
+        }
     }
 }
 
@@ -1528,5 +1590,186 @@ mod tests {
             StudioIpcResponse::ActionAck { ok: true, .. }
         ));
         assert_eq!(state.lock().unwrap().pending_garments.len(), 2);
+    }
+
+    #[test]
+    fn test_actor_and_reset_bench_stage_require_confirmed_single_player_and_roundtrip() {
+        use backlot_bridge::{MockBridge, SkeletonMetrics, TransformPod};
+
+        // 1. Fail closed before attached/confirmed single-player status.
+        let unconfirmed = Arc::new(Mutex::new(LiveIpcState::default()));
+        {
+            let mut st = unconfirmed.lock().unwrap();
+            st.status.attached = true;
+            st.status.single_player_safe = false;
+        }
+        let spawn_line = String::from_utf8(
+            encode_ipc_line(&StudioIpcRequest::TestActor {
+                action: "spawn".into(),
+                preset: Some("male_heavy".into()),
+                outfit_preset: Some(1),
+                distance_m: Some(2.0),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let spawn_err: StudioIpcResponse =
+            decode_ipc_line(&dispatch_ipc_line(&spawn_line, &unconfirmed)).unwrap();
+        assert!(matches!(spawn_err, StudioIpcResponse::Error { .. }));
+        assert!(unconfirmed.lock().unwrap().pending_test_actors.is_empty());
+
+        let reset_line = String::from_utf8(
+            encode_ipc_line(&StudioIpcRequest::ResetBenchStage {
+                anchor_pos: Some([10.0, 20.0, 3.0]),
+                anchor_heading_deg: Some(45.0),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let reset_err: StudioIpcResponse =
+            decode_ipc_line(&dispatch_ipc_line(&reset_line, &unconfirmed)).unwrap();
+        assert!(matches!(reset_err, StudioIpcResponse::Error { .. }));
+        assert!(unconfirmed
+            .lock()
+            .unwrap()
+            .pending_bench_stage_resets
+            .is_empty());
+
+        // 2. End-to-end IPC round-trip through RuntimeHost with MockBridge.
+        let mut bridge = MockBridge::default();
+        let _player = bridge.spawn_actor(
+            1,
+            TransformPod {
+                position: [15.0, 25.0, 4.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+            SkeletonMetrics::preset_average(),
+            true,
+        );
+        let mut host = crate::RuntimeHost::new(bridge, &[]);
+        let mut server = StudioIpcServer::bind(0).expect("bind IPC");
+        let port = server.port();
+        {
+            let mut st = server.state().lock().unwrap();
+            st.status.attached = true;
+            st.status.single_player_safe = true;
+        }
+        let state = Arc::clone(server.state());
+        let client = thread::spawn(move || {
+            let r1 = send_ipc_request(
+                port,
+                &StudioIpcRequest::ResetBenchStage {
+                    anchor_pos: None,
+                    anchor_heading_deg: None,
+                },
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            let r2 = send_ipc_request(
+                port,
+                &StudioIpcRequest::TestActor {
+                    action: "spawn".into(),
+                    preset: Some("male_heavy".into()),
+                    outfit_preset: Some(1),
+                    distance_m: Some(2.2),
+                },
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            let r3 = send_ipc_request(
+                port,
+                &StudioIpcRequest::TestActor {
+                    action: "status".into(),
+                    preset: None,
+                    outfit_preset: None,
+                    distance_m: None,
+                },
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            let r4 = send_ipc_request(
+                port,
+                &StudioIpcRequest::TestActor {
+                    action: "remove".into(),
+                    preset: None,
+                    outfit_preset: None,
+                    distance_m: None,
+                },
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            (r1, r2, r3, r4)
+        });
+
+        let paths = backlot_bridge::BacklotPaths::resolve(
+            std::env::temp_dir().join("backlot_ipc_test_actor_game"),
+            Some(std::env::temp_dir().join("backlot_ipc_test_actor_data")),
+        );
+        for _ in 1..=200 {
+            let _ = host.process_ipc_devtools_actions(&state, &paths);
+            if client.is_finished() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let (r1, r2, r3, r4) = client.join().unwrap();
+        server.stop();
+
+        match r1 {
+            StudioIpcResponse::BenchStageStatus {
+                ok,
+                anchor_pos,
+                anchor_heading_deg,
+                ..
+            } => {
+                assert!(ok);
+                assert_eq!(anchor_pos, Some([15.0, 25.0, 4.0]));
+                assert_eq!(anchor_heading_deg, Some(0.0));
+            }
+            other => panic!("unexpected reset stage resp: {other:?}"),
+        }
+        let spawned_raw = match r2 {
+            StudioIpcResponse::TestActorStatus {
+                ok,
+                state,
+                handle_raw,
+                preset,
+                ..
+            } => {
+                assert!(ok);
+                assert_eq!(state, "ready");
+                assert_eq!(preset.as_deref(), Some("male_heavy"));
+                handle_raw.expect("handle_raw")
+            }
+            other => panic!("unexpected spawn resp: {other:?}"),
+        };
+        match r3 {
+            StudioIpcResponse::TestActorStatus {
+                ok,
+                state,
+                handle_raw,
+                preset,
+                ..
+            } => {
+                assert!(ok);
+                assert_eq!(state, "ready");
+                assert_eq!(handle_raw, Some(spawned_raw));
+                assert_eq!(preset.as_deref(), Some("male_heavy"));
+            }
+            other => panic!("unexpected status resp: {other:?}"),
+        }
+        match r4 {
+            StudioIpcResponse::TestActorStatus {
+                ok,
+                state,
+                handle_raw,
+                ..
+            } => {
+                assert!(ok);
+                assert_eq!(state, "empty");
+                assert_eq!(handle_raw, None);
+            }
+            other => panic!("unexpected remove resp: {other:?}"),
+        }
     }
 }

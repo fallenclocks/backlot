@@ -21,7 +21,7 @@ pub mod rdr2_natives;
 mod test_actor;
 mod body_slots;
 use backlot_bridge::bridge::{BodyBinding, BodySlotCommand, BodySlotError, BodySlotStatus, StreamedTextureStatus};
-use backlot_bridge::bridge::{TestActorCommand, TestActorStatus};
+use backlot_bridge::bridge::{BenchStageAnchor, TestActorCommand, TestActorStatus};
 pub mod safety_gate;
 pub mod scripthook_rdr2;
 pub mod seh;
@@ -803,6 +803,14 @@ pub trait Rage9NativeOps: Send + std::fmt::Debug + 'static {
     }
 
     fn test_actor(&mut self, _command: TestActorCommand) -> Result<TestActorStatus, &'static str> {
+        Err("Unavailable")
+    }
+
+    fn reset_bench_stage(
+        &mut self,
+        _anchor_pos: Option<[f32; 3]>,
+        _anchor_heading_deg: Option<f32>,
+    ) -> Result<BenchStageAnchor, &'static str> {
         Err("Unavailable")
     }
 
@@ -7483,6 +7491,14 @@ fn ground_normal_from_surface_hit(hit: Option<SurfaceHit>) -> [f32; 3] {
 impl Rage9NativeOps for Win32Rage9Ops {
     fn test_actor(&mut self, command: TestActorCommand) -> Result<TestActorStatus, &'static str> {
         self.advance_test_actor(command)
+    }
+
+    fn reset_bench_stage(
+        &mut self,
+        anchor_pos: Option<[f32; 3]>,
+        anchor_heading_deg: Option<f32>,
+    ) -> Result<BenchStageAnchor, &'static str> {
+        Win32Rage9Ops::reset_bench_stage(self, anchor_pos, anchor_heading_deg)
     }
 
     fn capabilities(&self) -> BridgeCapabilities {
@@ -14668,6 +14684,17 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
             return Err("Wrong fiber");
         }
         self.ops.test_actor(command)
+    }
+
+    fn reset_bench_stage(
+        &mut self,
+        anchor_pos: Option<[f32; 3]>,
+        anchor_heading_deg: Option<f32>,
+    ) -> Result<BenchStageAnchor, &'static str> {
+        if !self.enforce_fiber_affinity() {
+            return Err("Wrong fiber");
+        }
+        self.ops.reset_bench_stage(anchor_pos, anchor_heading_deg)
     }
 
     fn capabilities(&self) -> BridgeCapabilities {

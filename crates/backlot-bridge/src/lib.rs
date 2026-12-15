@@ -49,7 +49,11 @@ pub use bones::{
     SKEL_R_FINGER30, SKEL_R_FINGER31, SKEL_R_FINGER32, SKEL_R_FINGER33, SKEL_R_FINGER40,
     SKEL_R_FINGER41, SKEL_R_FINGER42, SKEL_R_FINGER43,
 };
-pub use bridge::{AnimDictStatus, BridgeCapabilities, GameBridge};
+pub use bridge::{
+    AnimDictStatus, BenchStageAnchor, BridgeCapabilities, GameBridge, TestActorCommand,
+    TestActorPreset, TestActorStatus, TEST_ACTOR_DEFAULT_DISTANCE_M, TEST_ACTOR_MAX_DISTANCE_M,
+    TEST_ACTOR_MIN_DISTANCE_M,
+};
 pub use capability::{BridgeOp, Capability, CapabilitySet, OpOutcome, OpReport};
 pub use safety_gate::{GateState, SafetyGate, SessionProbe};
 pub use calibration::{
