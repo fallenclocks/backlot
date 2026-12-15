@@ -62,8 +62,8 @@ impl BodySetId {
             return None;
         }
         let mut out = [0u8; 32];
-        for (dst, pair) in out.iter_mut().zip(raw.chunks_exact(2)) {
-            *dst = (nibble(pair[0])? << 4) | nibble(pair[1])?;
+        for (dst, [high, low]) in out.iter_mut().zip(raw.as_chunks::<2>().0) {
+            *dst = (nibble(*high)? << 4) | nibble(*low)?;
         }
         let id = Self(out);
         (!id.is_none()).then_some(id)
