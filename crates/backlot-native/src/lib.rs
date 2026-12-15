@@ -14841,8 +14841,12 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
                 || !self.ops.owns_body_transaction(target) => return Err(BodySlotError::StaleActor),
             _ => {}
         }
-        if let BodySlotCommand::Begin(src) | BodySlotCommand::Change(src) = command {
-            let witness = src.witness.actor;
+        let witness = match command {
+            BodySlotCommand::Begin(src) | BodySlotCommand::Change(src) => Some(src.witness.actor),
+            BodySlotCommand::BeginPrepared(_, w) | BodySlotCommand::ChangePrepared(_, w) => Some(w.actor),
+            BodySlotCommand::Poll | BodySlotCommand::Restore => None,
+        };
+        if let Some(witness) = witness {
             if !witness.is_valid() || witness.gen == 0
                 || self.known_generations.get(&witness.raw) != Some(&witness.gen)
             {

@@ -125,9 +125,9 @@ impl<B: GameBridge> RuntimeHost<B> {
         }
         if state.result.is_empty() {
             if self.prepared_body_candidate(self.bodies.choice).is_some() {
-                "Check startup assets".into()
+                "Catalog only".into()
             } else {
-                "Check registration".into()
+                "Check worn pair".into()
             }
         } else {
             state.result.into()
@@ -190,7 +190,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                 });
             }
         }
-        Err("Mesh not registered")
+        Err("No matching wearer")
     }
 
     fn start_native_mesh(
@@ -232,9 +232,8 @@ impl<B: GameBridge> RuntimeHost<B> {
             return Err("Restore mesh first");
         }
         self.log_streaming_evidence(choice, keys, bound.actor, gate);
-        // Only an explicit F4 command can try the first binding. The cold
-        // byte comparison covers the complete catalog and both native reads
-        // must agree that the new texture dictionaries exist in this session.
+        // A local catalog and TXD visibility say nothing about the drawable
+        // registry. Both paths need a separate, already-rendered pair.
         let command = if let Some(female) = self.prepared_body_candidate(choice) {
             for id in [keys[1], keys[3]] {
                 if !gate.is_confirmed() {
@@ -248,10 +247,11 @@ impl<B: GameBridge> RuntimeHost<B> {
             }
             let pkg = self.bodies.presets[choice].package.as_ref().unwrap();
             let src = prepared(&pkg.identity, female).ok_or("Invalid mesh identity")?;
+            let witness = self.source_for(bound, keys, gate)?.witness;
             if prior.is_some() {
-                Command::ChangePrepared(src)
+                Command::ChangePrepared(src, witness)
             } else {
-                Command::BeginPrepared(src)
+                Command::BeginPrepared(src, witness)
             }
         } else {
             let source = self.source_for(bound, keys, gate)?;
@@ -310,7 +310,7 @@ impl<B: GameBridge> RuntimeHost<B> {
             Ok(Status::Applied) => {
                 tx.applied = tx.requested.or(tx.applied);
                 tx.pending = false;
-                "Applied"
+                "Tags verified"
             }
             Ok(Status::Pending) => {
                 tx.pending = true;
@@ -477,8 +477,8 @@ mod tests {
         ) -> Result<Status, Error> {
             self.commands.push((target.actor, cmd));
             Ok(match cmd {
-                Command::Begin(_) | Command::BeginPrepared(_) => Status::Pending,
-                Command::Change(_) | Command::ChangePrepared(_) => Status::RolledBack,
+                Command::Begin(_) | Command::BeginPrepared(..) => Status::Pending,
+                Command::Change(_) | Command::ChangePrepared(..) => Status::RolledBack,
                 Command::Poll => Status::Applied,
                 Command::Restore => Status::Restored,
             })
@@ -566,10 +566,10 @@ mod tests {
         let gate = backlot_bridge::SafetyGate::new(1);
         assert!(h.start_native_mesh(0, &gate).is_err());
         gate.observe(backlot_bridge::SessionProbe::SinglePlayer, false);
-        assert_eq!(h.start_native_mesh(0, &gate), Err("Mesh not registered"));
+        assert_eq!(h.start_native_mesh(0, &gate), Err("No matching wearer"));
         h.bridge.witness = witness;
         h.bridge.rendered.lower = slot(l, la ^ 1);
-        assert_eq!(h.start_native_mesh(0, &gate), Err("Mesh not registered"));
+        assert_eq!(h.start_native_mesh(0, &gate), Err("No matching wearer"));
         h.bridge.rendered = rendered;
         h.bodies.presets[1].package = Some(package::Package {
             identity: format!("aaaaaaaaaa{}", "b".repeat(54)).into(),
@@ -588,7 +588,7 @@ mod tests {
         h.bridge.witness = EntityHandle::INVALID;
         h.last_tick += 1;
         h.poll_native_meshes();
-        assert!(h.native_label(0).contains("Applied"));
+        assert!(h.native_label(0).contains("Tags verified"));
         assert!(h.native_mesh_bound(player) && h.native_mesh_bound(npc));
         assert!(h.bodies.fits.iter().all(Option::is_none));
         h.bridge.witness = witness;
@@ -603,7 +603,7 @@ mod tests {
         // A matching directory alone cannot authorize even the initial attempt.
         h.bridge.witness = EntityHandle::INVALID;
         h.bodies.startup_matched = true;
-        assert_eq!(h.start_native_mesh(0, &gate), Err("Mesh not registered"));
+        assert_eq!(h.start_native_mesh(0, &gate), Err("No matching wearer"));
         native_assets::startup::mount_fixture(&mut h, 0);
         let sent = h.bridge.commands.len();
         assert_eq!(
@@ -618,19 +618,31 @@ mod tests {
         assert_eq!(h.bridge.commands.len(), sent);
         h.bridge.textures = Some((ua, la));
         for i in 0..2 {
+            assert_eq!(h.start_native_mesh(i, &gate), Err("No matching wearer"));
+        }
+        assert_eq!(h.bridge.commands.len(), sent);
+        assert!(!h.native_mesh_pending());
+        h.bridge.witness = witness;
+        for i in 0..2 {
             h.start_native_mesh(i, &gate).unwrap();
             assert!(
-                matches!(h.bridge.commands.last(), Some((_, Command::BeginPrepared(src))) if src.ids()==Some([u,ua,l,la]))
+                matches!(h.bridge.commands.last(), Some((_, Command::BeginPrepared(src, w))) if w.actor == witness && src.ids()==Some([u,ua,l,la]))
             );
             assert_eq!(h.native_label(i), "Pending");
         }
         h.last_tick += 1;
         h.poll_native_meshes();
-        assert!(h.native_label(0).contains("Applied"));
+        assert!(h.native_label(0).contains("Tags verified"));
+        h.bridge.witness = EntityHandle::INVALID;
+        let sent = h.bridge.commands.len();
+        assert_eq!(h.start_native_mesh(1, &gate), Err("No matching wearer"));
+        assert_eq!(h.bridge.commands.len(), sent);
+        assert!(h.native_mesh_bound(npc));
+        h.bridge.witness = witness;
         h.start_native_mesh(1, &gate).unwrap();
         assert!(matches!(
             h.bridge.commands.last(),
-            Some((_, Command::ChangePrepared(_)))
+            Some((_, Command::ChangePrepared(..)))
         ));
         assert!(h.native_label(1).contains("Rolled back"));
         h.restore_native_mesh(0).unwrap();

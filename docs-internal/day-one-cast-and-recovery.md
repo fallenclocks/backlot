@@ -25,7 +25,7 @@ Day one should offer a choice of individual supported clothing categories or all
 
 ## Asset-loading decision
 
-The startup tool prepares a private experiment. A matching local catalog and two texture dictionary results cannot establish drawable ownership, typed MetaPed registration or visible output. The existing experimental prepared-body path checks those weaker signals. Keep it out of release until independent evidence is available. Do not suggest restarting to solve missing platform support.
+The startup tool prepares a private experiment. A matching local catalog and two texture dictionary results cannot establish drawable ownership, typed MetaPed registration or visible output. The experimental prepared-body path also requires an independent same-model actor already wearing the complete pair. That permits testing existing appearances. First use of fresh imports remains blocked pending independent evidence. Do not suggest restarting to solve missing platform support.
 
 Require a supported Story Mode activation path after confirmation, or platform-enforced isolation with activation deferred until then. For each slot, distinguish the owner, dictionary entry, registry GUID, compatibility tags, shader reference and optional HD binding. Test stock, fresh and absent IDs independently. Check one original clothed fixture with distinct geometry and texture markers, then both actors and an unchanged bystander. Test a partial write, a gate trip between writes and stale completions in mocks. A two-write transaction cannot promise automatic reversal after a trip that prohibits all calls.
 

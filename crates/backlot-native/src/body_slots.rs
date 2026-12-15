@@ -401,12 +401,12 @@ impl Win32Rage9Ops {
             return self.check_body_result(i, failed);
         }
         let i = match (command, index) {
-            (Command::Begin(_) | Command::BeginPrepared(_), None) => self
+            (Command::Begin(_) | Command::BeginPrepared(..), None) => self
                 .body_slots
                 .iter()
                 .position(Option::is_none)
                 .ok_or(Error::Busy)?,
-            (Command::Change(_) | Command::ChangePrepared(_), Some(i))
+            (Command::Change(_) | Command::ChangePrepared(..), Some(i))
                 if self.body_slots[i].as_ref().unwrap().phase == Phase::Applied =>
             {
                 i
@@ -420,11 +420,18 @@ impl Win32Rage9Ops {
                 let pair = self.witness_pair(target, before.kind, src)?;
                 (pair, WAIT_TICKS)
             }
-            Command::BeginPrepared(body) | Command::ChangePrepared(body) => {
+            Command::BeginPrepared(body, witness) | Command::ChangePrepared(body, witness) => {
                 if before.kind != u64::from(body.female) {
                     return Err(Error::Unsupported);
                 }
                 let [ud, ua, ld, la] = body.ids().ok_or(Error::Unsupported)?;
+                self.witness_pair(target, before.kind, BodySlotSource {
+                    witness,
+                    upper_drawable: ud,
+                    upper_albedo: ua,
+                    lower_drawable: ld,
+                    lower_albedo: la,
+                })?;
                 // Never borrow another ped's secondary maps or palette. Even
                 // changing from a witnessed pair uses this actor's baseline.
                 let mut pair = self.body_slots[i]
@@ -443,9 +450,8 @@ impl Win32Rage9Ops {
         }
         match command {
             Command::Begin(src) | Command::Change(src) => self.body_identity(src.witness)?,
-            Command::BeginPrepared(_) | Command::ChangePrepared(_) => {
-                // Texture visibility only permits an explicit attempt. The
-                // complete rendered-pair check below decides success.
+            Command::BeginPrepared(_, witness) | Command::ChangePrepared(_, witness) => {
+                // Texture visibility supplements the independently observed pair.
                 use super::StreamedTextureStatus::{Loaded, Registered};
                 for tag in intended {
                     self.body_gate()?;
@@ -455,6 +461,7 @@ impl Win32Rage9Ops {
                         return Err(Error::Unavailable);
                     }
                 }
+                self.body_identity(witness)?;
                 self.body_identity(target)?;
             }
             _ => return Err(Error::Busy),
@@ -652,6 +659,7 @@ mod tests {
         ];
         thread_local! {
             static ROWS: Cell<[[u32; 8]; 4]> = const { Cell::new(ORIGINAL) };
+            static WORN: Cell<PreparedBody> = const { Cell::new(A) };
             static MISSING: Cell<u32> = const { Cell::new(0) };
             static DROP_DRAWABLE: Cell<u32> = const { Cell::new(0) };
             static COUNT: Cell<usize> = const { Cell::new(0) };
@@ -663,7 +671,10 @@ mod tests {
         unsafe extern "C" fn read<const OFFSET: usize>(c: *mut Ctx) {
             let c = &mut *c;
             let i = c.arg_u64(1).unwrap() as usize;
-            let row = if i < 2 {
+            let row = if i < 2 && c.arg_u64(0) == Some(43) {
+                let keys = WORN.get().ids().unwrap();
+                [keys[2*i], keys[2*i+1], 91, 92, 93, 94, 95, 96]
+            } else if i < 2 {
                 ROWS.get()[usize::from(c.arg_u64(0) == Some(44)) * 2 + i]
             } else {
                 [100 + i as u32; 8]
@@ -713,7 +724,7 @@ mod tests {
         let mut ops = Win32Rage9Ops::from_direct_natives(table, None, None, 0);
         ops.bind_safety_gate(&SESSION);
         ops.test_owner = Some((42, 0x10000));
-        ops.test_witness = [None, Some((44, 0x40000))];
+        ops.test_witness = [Some((43, 0x30000)), Some((44, 0x40000))];
         let mut b = Rage9Bridge::new(ops);
         b.bind_current_thread_as_script_fiber();
         let player = Binding {
@@ -728,6 +739,11 @@ mod tests {
         };
         b.known_generations.insert(42, 1);
         b.known_generations.insert(44, 1);
+        let witness = Binding {
+            actor: EntityHandle::new(43, 1),
+            owner: 0x30000,
+            model: 1,
+        };
         assert_eq!(
             A.ids().unwrap()[0],
             backlot_bridge::joaat("bl_0123456789_u")
@@ -736,8 +752,9 @@ mod tests {
             B.ids().unwrap()[3],
             backlot_bridge::joaat("bl_abcdef0123_l_ab")
         );
+        b.known_generations.insert(43, 1);
         assert_eq!(
-            b.body_slot_transaction(player, BeginPrepared(A)),
+            b.body_slot_transaction(player, BeginPrepared(A, witness)),
             Err(Error::GateClosed)
         );
         SESSION.observe(SessionProbe::SinglePlayer, false);
@@ -749,25 +766,36 @@ mod tests {
             },
         ] {
             assert_eq!(
-                b.body_slot_transaction(player, BeginPrepared(invalid)),
+                b.body_slot_transaction(player, BeginPrepared(invalid, witness)),
                 Err(Error::Unsupported)
             );
         }
         for i in [1, 3] {
             MISSING.set(A.ids().unwrap()[i]);
             assert_eq!(
-                b.body_slot_transaction(player, BeginPrepared(A)),
+                b.body_slot_transaction(player, BeginPrepared(A, witness)),
                 Err(Error::Unavailable)
             );
         }
         assert_eq!(COUNT.get(), 0);
         MISSING.set(0);
+        // Both TXDs resolve. A mismatched, recycled or self witness still fails.
+        assert_eq!(b.body_slot_transaction(player, BeginPrepared(B, witness)), Err(Error::Unsupported));
+        assert_eq!(b.body_slot_transaction(player, BeginPrepared(A, player)), Err(Error::Unsupported));
+        b.known_generations.insert(43, 2);
+        assert_eq!(b.body_slot_transaction(player, BeginPrepared(A, witness)), Err(Error::StaleActor));
+        b.known_generations.insert(43, 1);
+        assert_eq!(COUNT.get(), 0);
         assert_eq!(
-            b.body_slot_transaction(player, BeginPrepared(A)),
+            b.body_slot_transaction(player, BeginPrepared(A, witness)),
             Ok(Status::Applied)
         );
+        let writes = COUNT.get();
+        assert_eq!(b.body_slot_transaction(player, ChangePrepared(B, witness)), Err(Error::Unsupported));
+        assert_eq!(COUNT.get(), writes);
+        WORN.set(B);
         assert_eq!(
-            b.body_slot_transaction(npc, BeginPrepared(B)),
+            b.body_slot_transaction(npc, BeginPrepared(B, witness)),
             Ok(Status::Applied)
         );
         let applied = ROWS.get();
@@ -779,7 +807,7 @@ mod tests {
         }
         DROP_DRAWABLE.set(B.ids().unwrap()[2]);
         assert_eq!(
-            b.body_slot_transaction(player, ChangePrepared(B)),
+            b.body_slot_transaction(player, ChangePrepared(B, witness)),
             Ok(Status::Pending)
         );
         b.ops_mut().skeleton_tick = WAIT_TICKS + 1;
@@ -792,7 +820,7 @@ mod tests {
         assert_eq!(ROWS.get(), applied);
         DROP_DRAWABLE.set(0);
         assert_eq!(
-            b.body_slot_transaction(player, ChangePrepared(B)),
+            b.body_slot_transaction(player, ChangePrepared(B, witness)),
             Ok(Status::Applied)
         );
         assert_eq!(

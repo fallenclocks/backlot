@@ -194,8 +194,10 @@ impl PreparedBody {
 pub enum BodySlotCommand {
     Begin(BodySlotSource),
     Change(BodySlotSource),
-    BeginPrepared(PreparedBody),
-    ChangePrepared(PreparedBody),
+    /// A prepared catalog cannot authorize first use. A distinct same-model
+    /// actor must already render both pairs. Preserve the target's secondary maps.
+    BeginPrepared(PreparedBody, BodyBinding),
+    ChangePrepared(PreparedBody, BodyBinding),
     Poll,
     Restore,
 }
