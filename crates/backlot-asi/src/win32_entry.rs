@@ -12,6 +12,7 @@ use std::{
     time::Duration,
 };
 
+use backlot_bridge::core_abi::{preparation, FnCorePreparationStatus, SYM_CORE_PREPARATION_STATUS};
 use backlot_bridge::{
     BacklotCoreHostV1, CoreHostError, DetourSlotId, FnCoreAbiVersion, FnCoreInit,
     FnCoreOnFiberTick, FnCorePrepareUnloadOnFiber, FnCoreShutdown, BACKLOT_CORE_ABI_VERSION,
@@ -362,8 +363,8 @@ unsafe extern "C" fn shim_scripthook_main() {
                 if inst != 0 && prep != 0 {
                     let f = core::mem::transmute::<usize, FnCorePrepareUnloadOnFiber>(prep);
                     f(inst as *mut c_void);
+                    SHIM_PREPARE_UNLOAD_DONE.store(true, Ordering::Release);
                 }
-                SHIM_PREPARE_UNLOAD_DONE.store(true, Ordering::Release);
             } else if CORE_FIBER_TICK_ACTIVE.load(Ordering::Acquire)
                 && !trampolines::is_shim_gate_tripped()
             {
@@ -536,38 +537,105 @@ fn load_and_init_core(
     result
 }
 
+fn preparation_result(
+    callback: Result<bool, &'static str>,
+    core_status: Option<u8>,
+    warn: impl FnOnce(&str),
+) -> Result<(), String> {
+    match (callback, core_status) {
+        (Ok(false), _) => return Err("ScriptHookRDR2 prepare_unload TimedOut after 1500ms".into()),
+        (Ok(true), Some(preparation::TIMED_OUT)) => {
+            return Err("core prepare_unload TimedOut waiting for script fiber".into());
+        }
+        (Err(reason), _) => warn(reason),
+        // Earlier ABI v1 cores have only the void preparation callback.
+        (_, None | Some(preparation::PREPARED | preparation::NOT_NEEDED)) => {}
+        (_, Some(preparation::GATE_TRIPPED)) => warn("core prepare_unload SkippedGateTripped"),
+        (_, Some(preparation::RESTORE_FAILED)) => {
+            warn("core prepare_unload Failed: restoration incomplete")
+        }
+        (_, Some(_)) => warn("core prepare_unload Failed: missing or invalid acknowledgment"),
+    }
+    Ok(())
+}
+
+#[test]
+fn preparation_timeout_fails_unload() {
+    for (callback, status, abort, warning) in [
+        (Ok(false), None, true, false),
+        (Ok(false), Some(preparation::PREPARED), true, false),
+        (Ok(true), Some(preparation::TIMED_OUT), true, false),
+        (Ok(true), None, false, false),
+        (Ok(true), Some(preparation::PREPARED), false, false),
+        (Ok(true), Some(preparation::NOT_NEEDED), false, false),
+        (Ok(true), Some(preparation::GATE_TRIPPED), false, true),
+        (Ok(true), Some(preparation::RESTORE_FAILED), false, true),
+        (Ok(true), Some(preparation::PENDING), false, true),
+        (Ok(true), Some(255), false, true),
+        (Err("panic"), None, false, true),
+    ] {
+        let mut warned = false;
+        let result = preparation_result(callback, status, |_| warned = true);
+        let mut state = ShimStateMachine::new("core.dll".into());
+        assert_eq!(reload_after_unload(&mut state, result), !abort);
+        assert_eq!(state.last_reload_error.is_some(), abort);
+        assert_eq!(warned, warning);
+        if abort {
+            assert!(state.last_reload_error.unwrap().contains("TimedOut"));
+        }
+    }
+}
+
 fn unload_core(loaded: LoadedCore, sup: &ShimSupervisorCtx) -> Result<(), String> {
     let gen = loaded.generation;
     CORE_FIBER_TICK_ACTIVE.store(false, Ordering::Release);
 
-    if sup.scripthook_mode.load(Ordering::Acquire) {
+    let callback = if sup.scripthook_mode.load(Ordering::Acquire) {
         SHIM_PREPARE_UNLOAD_DONE.store(false, Ordering::Release);
         SHIM_PREPARE_UNLOAD_REQ.store(true, Ordering::Release);
-        let mut restored = false;
         for _ in 0..75 {
             if SHIM_PREPARE_UNLOAD_DONE.load(Ordering::Acquire) {
-                restored = true;
                 break;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
         SHIM_PREPARE_UNLOAD_REQ.store(false, Ordering::Release);
-        if !restored {
-            append_shim_log(
-                &sup.log_path,
-                "WARN",
-                gen,
-                "unload",
-                "ScriptHookRDR2 fiber did not execute prepare_unload within 1500ms; proceeding with trampoline detach",
-                DEFAULT_SHIM_LOG_MAX_BYTES,
-            );
-        }
+        Ok(SHIM_PREPARE_UNLOAD_DONE.load(Ordering::Acquire))
     } else {
         SHIM_PREPARE_UNLOAD_REQ.store(true, Ordering::Release);
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
             (loaded.fn_prepare_unload)(loaded.instance);
         }));
         SHIM_PREPARE_UNLOAD_REQ.store(false, Ordering::Release);
+        result.map(|()| true).map_err(|_| "prepare_unload panicked")
+    };
+    // Finalize arming on the supervisor before draining, even if the fiber never replied.
+    let status = unsafe {
+        resolve_export::<FnCorePreparationStatus>(loaded.hmod, SYM_CORE_PREPARATION_STATUS)
+            .ok()
+            .map(|finalize| finalize(loaded.instance))
+    };
+    let preparation = preparation_result(callback, status, |warning| {
+        append_shim_log(
+            &sup.log_path,
+            "WARN",
+            gen,
+            "unload",
+            warning,
+            DEFAULT_SHIM_LOG_MAX_BYTES,
+        );
+    });
+    if let Err(error) = &preparation {
+        // TODO: Keep the generation and host storage mapped until any in-flight
+        // ScriptHook preparation returns. For now retain the existing detach policy.
+        append_shim_log(
+            &sup.log_path,
+            "ERROR",
+            gen,
+            "unload",
+            error,
+            DEFAULT_SHIM_LOG_MAX_BYTES,
+        );
     }
 
     match trampolines::detach_all_and_drain(Duration::from_millis(500)) {
@@ -602,9 +670,20 @@ fn unload_core(loaded: LoadedCore, sup: &ShimSupervisorCtx) -> Result<(), String
     CORE_FIBER_TICK_FN.store(0, Ordering::Release);
     CORE_PREPARE_UNLOAD_FN.store(0, Ordering::Release);
 
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
         (loaded.fn_shutdown)(loaded.instance);
-    }));
+    }))
+    .is_err()
+    {
+        append_shim_log(
+            &sup.log_path,
+            "ERROR",
+            gen,
+            "shutdown",
+            "core shutdown panicked",
+            DEFAULT_SHIM_LOG_MAX_BYTES,
+        );
+    }
 
     let freed = unsafe { FreeLibrary(loaded.hmod) } != 0;
     if !freed {
@@ -643,7 +722,15 @@ fn unload_core(loaded: LoadedCore, sup: &ShimSupervisorCtx) -> Result<(), String
     }
 
     let _ = &loaded.fn_on_fiber_tick;
-    Ok(())
+    preparation
+}
+
+fn reload_after_unload(state: &mut ShimStateMachine, unload: Result<(), String>) -> bool {
+    if let Err(error) = unload {
+        state.last_reload_error = Some(error);
+        return false;
+    }
+    true
 }
 
 fn is_reload_hotkey_pressed() -> bool {
@@ -727,9 +814,9 @@ fn perform_reload(
     };
 
     if let Some(prev) = current.take() {
-        if let Err(unload_err) = unload_core(prev, sup) {
-            let mut sm = sup.state.lock().unwrap_or_else(|p| p.into_inner());
-            sm.last_reload_error = Some(unload_err);
+        let unload = unload_core(prev, sup);
+        let mut sm = sup.state.lock().unwrap_or_else(|p| p.into_inner());
+        if !reload_after_unload(&mut sm, unload) {
             let _ = std::fs::remove_file(&staged_path);
             return;
         }
@@ -996,7 +1083,17 @@ unsafe extern "system" fn backlot_bootstrap_thread(hinst_dll: *mut c_void) -> u3
         }
 
         if let Some(loaded) = active_core.take() {
-            let _ = unload_core(loaded, sup);
+            let generation = loaded.generation;
+            if let Err(error) = unload_core(loaded, sup) {
+                append_shim_log(
+                    &sup.log_path,
+                    "ERROR",
+                    generation,
+                    "shutdown",
+                    &error,
+                    DEFAULT_SHIM_LOG_MAX_BYTES,
+                );
+            }
         }
         let pid = std::process::id();
         prune_stale_temp_dlls(&tmp_dir, pid, &[]);

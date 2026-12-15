@@ -17,6 +17,10 @@ pub mod diagnostics;
 pub mod ipc_server;
 pub mod perf_hud;
 mod pose_capture;
+mod shutdown;
+#[doc(hidden)]
+pub use shutdown::SkeletonClose;
+use shutdown::{Outcome, RestoreReport};
 #[cfg(feature = "menu")]
 mod preview;
 #[cfg(feature = "menu")]
@@ -1469,7 +1473,11 @@ impl<B: GameBridge> Drop for RuntimeHost<B> {
     fn drop(&mut self) {
         // Last resort only. A live session restores on the script fiber before it gets here
         // (`restore_native_state`), and a gate trip has already emptied the list.
-        self.restore_hidden_vanilla_actors();
+        if self.bridge.can_restore_game_state() {
+            self.restore_hidden_vanilla_actors();
+        } else {
+            self.clear_custom_meshes(self.last_tick);
+        }
         {
             let mut ctrl = match self.worker_shared.control.lock() {
                 Ok(g) => g,
@@ -6935,18 +6943,28 @@ impl<B: GameBridge> RuntimeHost<B> {
     /// Makes every vanilla actor that a custom body had hidden visible again, and empties the
     /// in-process custom-mesh queue. Issues natives, so it only works on the script fiber. An
     /// actor Backlot never actually hid gets no native at all.
-    fn restore_hidden_vanilla_actors(&mut self) {
+    fn restore_hidden_vanilla_actors(&mut self) -> Outcome {
+        let mut outcome = Outcome::NotNeeded;
         for (&actor, entry) in &mut self.active_custom_bodies {
             if entry.vanilla_hidden {
-                Self::set_actor_native_visibility(&mut self.bridge, actor, true);
+                if !Self::set_actor_native_visibility(&mut self.bridge, actor, true) {
+                    outcome = Outcome::Failed("visibility rejected");
+                } else if outcome == Outcome::NotNeeded {
+                    outcome = Outcome::Restored;
+                }
                 entry.vanilla_hidden = false;
             }
         }
+        self.clear_custom_meshes(self.last_tick);
+        outcome
+    }
+
+    fn clear_custom_meshes(&mut self, tick: TickId) {
         if !self.active_custom_bodies.is_empty() {
             self.active_custom_bodies.clear();
             let _ = backlot_native::global_custom_mesh_queue().publish_with(|dst| {
                 dst.clear_for_tick(
-                    self.last_tick,
+                    tick,
                     [
                         1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
                         1.0,
@@ -7003,19 +7021,7 @@ impl<B: GameBridge> RuntimeHost<B> {
         self.discard_stale_cast_outputs();
         // Forget hidden vanilla actors so `Drop` does not restore them through a native, and
         // empty the in-process custom-mesh queue so nothing of ours is left to draw.
-        if !self.active_custom_bodies.is_empty() {
-            self.active_custom_bodies.clear();
-            let _ = backlot_native::global_custom_mesh_queue().publish_with(|dst| {
-                dst.clear_for_tick(
-                    tick,
-                    [
-                        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
-                        1.0,
-                    ],
-                    [0.0; 3],
-                );
-            });
-        }
+        self.clear_custom_meshes(tick);
         self.crash_ring
             .push(tick, "safety_gate_halt", "backlot-asi");
         torn_down
@@ -12326,7 +12332,7 @@ pub struct LiveBootstrapSession<B: GameBridge> {
     processed_dump_count: u64,
     recent_dumps: Vec<(DumpKind, std::path::PathBuf)>,
     halted_by_safety_gate: bool,
-    restored_game_state: bool,
+    last_restore: Option<RestoreReport>,
     gate: SessionGate,
     safe_mode_path: std::path::PathBuf,
     safe_mode_state: SafeModeState,
@@ -12610,7 +12616,7 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             processed_dump_count: 0,
             recent_dumps: Vec::new(),
             halted_by_safety_gate: false,
-            restored_game_state: false,
+            last_restore: None,
             gate: SessionGate::Owned(backlot_bridge::SafetyGate::new(1)),
             safe_mode_path: safe_mode_file,
             safe_mode_state,
@@ -12781,60 +12787,9 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
     /// (and leaves the restore pending) when the bridge rejected the restore for coming from
     /// off its script fiber or a scene, preview or fitting release is still pending.
     pub fn restore_game_state(&mut self) -> bool {
-        if self.halted_by_safety_gate || !self.gate.get().is_confirmed() {
-            return false;
-        }
-        self.restored_game_state = false;
-        if !self.host.bridge.can_restore_game_state() {
-            if let Some(log) = &self.logger {
-                let _ = log.log(
-                    "WARN",
-                    "bootstrap",
-                    "game state NOT restored: off the script fiber, teardown deferred",
-                );
-            }
-            return false;
-        }
-        let violations_before = self.host.bridge.fiber_violations();
-        let torn_down = self.host.restore_native_state(self.tick);
-        if self.host.bridge.fiber_violations() != violations_before {
-            // Off the script fiber the bridge rejects every command batch: the scenes ended in
-            // memory only and nothing in the game was released or un-hidden.
-            if let Some(log) = &self.logger {
-                let _ = log.log(
-                    "WARN",
-                    "bootstrap",
-                    &format!(
-                        "game state NOT restored: called off the script fiber, so the bridge rejected the release commands ({torn_down} scenes ended in memory only); frozen or AI-locked actors may remain"
-                    ),
-                );
-            }
-            return false;
-        }
-        #[cfg(feature = "menu")]
-        if self.host.preview_release_pending() {
-            return false;
-        }
-        if self.host.bridge.has_pending_scene_releases() {
-            return false;
-        }
-        #[cfg(feature = "menu")]
-        if self.host.body_restore_pending() {
-            self.restored_game_state = false;
-            if let Some(log) = &self.logger {
-                let _ = log.log("WARN", "bootstrap", "Game state restore incomplete. Body or outfit restore pending.");
-            }
-            return false;
-        }
-        self.restored_game_state = true;
-        if let Some(log) = &self.logger {
-            let _ = log.log(
-                "INFO",
-                "bootstrap",
-                &format!("restored game state on the script fiber (scenes ended={torn_down})"),
-            );
-        }
-        true
+        let report = self.restore_on_fiber();
+        self.last_restore = Some(report);
+        self.gate.get().is_confirmed() && report.success()
     }
 
     /// Mirrors the gate into the Studio IPC status. Blocks briefly on the IPC lock, so it is
@@ -12906,7 +12861,7 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             return;
         }
         // A resumed session may acquire new scene ownership after a previous restore.
-        self.restored_game_state = false;
+        self.last_restore = None;
         self.tick = self.tick.saturating_add(1);
 
         let probe = self.host.bridge.probe_session();
@@ -13624,32 +13579,6 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                     }
                 }
             }
-        }
-    }
-
-    pub fn shutdown(&mut self) {
-        // Active-scene teardown guard: if the caller invoked `shutdown()` directly without first
-        // calling `restore_game_state()` (and the safety gate is still confirmed), abort any
-        // active scenes, zero detached fading releases, and release kinematic shells / AI locks
-        // cleanly. When `prepare_unload` already restored on the script fiber, this is a no-op;
-        // when the safety gate has tripped, `restore_game_state()` fails closed with zero natives.
-        if self.halted_by_safety_gate || !self.gate.get().is_confirmed() {
-            // Drop otherwise attempts a last-resort native visibility restore.
-            self.host.active_custom_bodies.clear();
-        } else if !self.restored_game_state {
-            let _ = self.restore_game_state();
-        }
-        if !self.halted_by_safety_gate && !self.gate.get().is_tripped() {
-            self.safe_mode_state.mark_boot_healthy(now_unix_ms());
-            let _ = save_safe_mode_state_atomic(&self.safe_mode_path, &self.safe_mode_state);
-            self.healthy_boot_marked = true;
-        }
-        if let Some(log) = &self.logger {
-            let _ = log.log("INFO", "bootstrap", "shutting down Backlot runtime");
-        }
-        self.host.flush_cast_worker();
-        if let Some(mut server) = self.ipc.take() {
-            server.stop();
         }
     }
 }
@@ -15754,6 +15683,10 @@ end
         assert!(!session.is_halted_by_safety_gate());
         assert_eq!(session.safety_gate().state(), backlot_bridge::GateState::Unknown);
         assert!(!session.restore_game_state());
+        assert_eq!(
+            session.last_restore,
+            Some(RestoreReport::all(Outcome::NotNeeded))
+        );
         assert_eq!(
             session.host.bridge.executed_command_total, 0,
             "an unproved session must not send any command"
@@ -22249,7 +22182,9 @@ target_bone = "pelvis_corridor"
         assert_eq!(session.host.runner.active_count(), 1);
         assert_eq!(session.host.bridge.ai_locked_count(), 2);
 
-        session.shutdown();
+        let report = session.finish_shutdown("runtime", true);
+        assert_eq!(report.restore.scenes, Outcome::Restored);
+        assert!(report.restore.success());
         assert_eq!(session.host.runner.active_count(), 0);
         assert_eq!(session.host.runner.active_fading_release_count(), 0);
         assert_eq!(session.host.bridge.ai_locked_count(), 0);
@@ -22283,7 +22218,11 @@ target_bone = "pelvis_corridor"
         let cmds_before = session2.host.bridge.executed_command_total;
         assert!(!session2.restore_game_state());
         let healthy_before = session2.healthy_boot_marked;
-        session2.shutdown();
+        let report = session2.finish_shutdown("runtime", true);
+        assert_eq!(
+            report.restore,
+            RestoreReport::all(Outcome::SkippedGateTripped)
+        );
         assert_eq!(session2.healthy_boot_marked, healthy_before);
         assert_eq!(
             session2.host.bridge.executed_command_total,
@@ -22291,6 +22230,79 @@ target_bone = "pelvis_corridor"
             "tripped safety gate must execute zero native commands during shutdown"
         );
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn shutdown_stub_before_first_probe_needs_no_restore_and_marks_boot_healthy() {
+        let tmp = std::env::temp_dir().join(format!(
+            "backlot_shutdown_stub_{}_{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let mut session = LiveBootstrapSession::start_with_audio(
+            MockBridge::default(),
+            tmp.clone(),
+            "RDR2.exe",
+            0,
+            Some(tmp.join("data")),
+            AudioEngine::new(DEFAULT_OUTPUT_SAMPLE_RATE),
+        );
+        assert_eq!(
+            session.safety_gate().state(),
+            backlot_bridge::GateState::Unknown
+        );
+        assert!(load_safe_mode_state(&session.safe_mode_path).boot_in_progress);
+        let before = session.host.bridge.executed_command_total;
+        session.shutdown_stub();
+        assert_eq!(
+            session.last_restore,
+            Some(RestoreReport::all(Outcome::NotNeeded))
+        );
+        assert_eq!(session.host.bridge.executed_command_total, before);
+        let saved = load_safe_mode_state(&session.safe_mode_path);
+        assert!(!saved.boot_in_progress);
+        assert!(saved.last_clean_shutdown_ms > 0);
+        let log = std::fs::read_to_string(session.paths.logs_dir.join("backlot.log")).unwrap();
+        assert!(log.contains("shutdown path=StubFallback success=true"));
+        drop(session);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn shutdown_after_fiber_timeout_never_retries_native_restore() {
+        let tmp = std::env::temp_dir().join(format!(
+            "backlot_restore_timeout_{}_{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let mut session = LiveBootstrapSession::start_with_audio(
+            MockBridge::default(),
+            tmp.clone(),
+            "RDR2.exe",
+            0,
+            Some(tmp.join("data")),
+            AudioEngine::new(DEFAULT_OUTPUT_SAMPLE_RATE),
+        );
+        session.step_once();
+        assert!(session.gate.get().is_confirmed());
+        session.host.bridge.pending_scene_releases = true;
+        let before = session.host.bridge.executed_command_total;
+        session.shutdown_after_fiber(
+            "ScriptHookFiber",
+            SkeletonClose::PlanDropped,
+            backlot_bridge::core_abi::preparation::TIMED_OUT,
+        );
+        let report = session.last_restore.unwrap();
+        assert_eq!(report.scenes, Outcome::TimedOut);
+        assert_eq!(session.host.bridge.executed_command_total, before);
+        assert!(!report.success());
+        let saved = load_safe_mode_state(&session.safe_mode_path);
+        assert!(!saved.boot_in_progress);
+        assert!(saved.last_clean_shutdown_ms > 0);
+        let log = std::fs::read_to_string(session.paths.logs_dir.join("backlot.log")).unwrap();
+        assert!(log.contains("skeleton_hook: PlanDropped"));
+        assert!(log.contains("scenes: TimedOut"));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -22315,11 +22327,24 @@ target_bone = "pelvis_corridor"
         // Ownership can change directly through the host, without an intervening tick.
         session.host.bridge.pending_scene_releases = true;
         assert!(!session.restore_game_state());
-        assert!(!session.restored_game_state);
+        assert!(matches!(
+            session.last_restore.unwrap().scenes,
+            Outcome::Failed(_)
+        ));
         assert!(!session.restore_game_state());
         session.host.bridge.pending_scene_releases = false;
         assert!(session.restore_game_state());
-        session.shutdown();
+        session.host.bridge.pending_scene_releases = true;
+        assert!(!session.restore_game_state());
+        // The supervisor must preserve the fiber's failure even if a retry would now succeed.
+        session.host.bridge.pending_scene_releases = false;
+        let report = session.finish_shutdown("DirectRage", false);
+        assert_eq!(report.restore.scenes, Outcome::Failed("release pending"));
+        assert!(!report.restore.success());
+        assert!(session.healthy_boot_marked);
+        assert!(!load_safe_mode_state(&session.safe_mode_path).boot_in_progress);
+        let log = std::fs::read_to_string(session.paths.logs_dir.join("backlot.log")).unwrap();
+        assert!(log.contains("shutdown path=DirectRage success=false"));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -22353,7 +22378,6 @@ target_bone = "pelvis_corridor"
             tmp.clone(),
             "RDR2.exe",
             0,
-            // A private data root, so the log read below is this session's alone.
             Some(tmp.join("data")),
             AudioEngine::new(DEFAULT_OUTPUT_SAMPLE_RATE),
         );
@@ -22376,18 +22400,19 @@ target_bone = "pelvis_corridor"
         assert_eq!(session.host.runner.active_count(), 1);
         assert_eq!(session.host.bridge.ops().recorded_calls().len(), before);
         assert_eq!(session.host.bridge.fiber_violations(), 0);
-        assert!(!session.restored_game_state, "the restore stays pending");
-        let log = std::fs::read_to_string(session.paths.logs_dir.join("backlot.log"))
-            .unwrap_or_default();
         assert!(
-            log.contains("WARN") && log.contains("game state NOT restored"),
-            "the rejection is logged as a warning: {log}"
+            !session.last_restore.unwrap().success(),
+            "the restore stays pending"
         );
-        assert!(!log.contains("restored game state on the script fiber"));
+        assert_eq!(
+            session.last_restore.unwrap().scenes,
+            Outcome::Failed("off script fiber")
+        );
 
-        // On the script fiber the same call restores and records it.
-        assert!(session.restore_game_state());
-        assert!(session.restored_game_state);
+        // A local shutdown on the owning fiber retries the previously rejected restore.
+        session.shutdown();
+        assert_eq!(session.last_restore.unwrap().scenes, Outcome::Restored);
+        assert!(session.last_restore.unwrap().success());
         assert_eq!(session.host.runner.active_count(), 0);
         let calls = session.host.bridge.ops().recorded_calls();
         for owner in [a, b] {
