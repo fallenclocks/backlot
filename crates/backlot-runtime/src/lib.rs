@@ -12234,17 +12234,12 @@ impl<B: GameBridge> RuntimeHost<B> {
 }
 
 /// Detect the active `GameTargetProfile` from the host executable name.
-/// Defaults to GTA VI (`rage9`) for all executables except the RDR2 (`rage8`) testbed.
+/// Only the RDR2 testbed has an attachable host profile.
 pub fn detect_target_profile(exe_name: &str) -> GameTargetProfile {
-    let lower = std::path::Path::new(exe_name)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(exe_name)
-        .to_ascii_lowercase();
-    if lower == "rdr2.exe" || lower == "rdr2" {
+    if GameTargetProfile::supports_host(exe_name) {
         GameTargetProfile::rdr2_testbed()
     } else {
-        GameTargetProfile::gta6_default()
+        GameTargetProfile::unsupported()
     }
 }
 
@@ -12364,7 +12359,9 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
         ipc_port: u16,
         data_root_override: Option<std::path::PathBuf>,
     ) -> Self {
-        let audio = if std::any::type_name::<B>().ends_with("MockBridge") {
+        let audio = if !GameTargetProfile::supports_host(exe_name)
+            || std::any::type_name::<B>().ends_with("MockBridge")
+        {
             // Keep headless/mock unit tests deterministic without opening host WASAPI devices.
             AudioEngine::new(DEFAULT_OUTPUT_SAMPLE_RATE)
         } else {
@@ -12383,6 +12380,34 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
     ) -> Self {
         let profile = detect_target_profile(exe_name);
         let paths = BacklotPaths::resolve(game_root, data_root_override);
+        if !GameTargetProfile::supports_host(exe_name) {
+            // Direct Rust callers can bypass both Windows entry points. Keep
+            // this session inert before filesystem, plugin or IPC bootstrap.
+            let mut host = RuntimeHost::new_with_audio(bridge, &[], audio);
+            host.target_profile = profile.clone();
+            return Self {
+                safe_mode_path: safe_mode_path(&paths.data_root),
+                paths,
+                profile,
+                logger: None,
+                ipc: None,
+                host,
+                capture_scratch: pose_capture::CaptureScratch::default(),
+                tick: 0,
+                applied_nudges_count: 0,
+                processed_dump_count: 0,
+                recent_dumps: Vec::new(),
+                halted_by_safety_gate: true,
+                restored_game_state: false,
+                gate: SessionGate::Owned(backlot_bridge::SafetyGate::new(1)),
+                safe_mode_state: SafeModeState::default(),
+                healthy_boot_marked: false,
+                pack_watcher: None,
+                plugin_watcher: None,
+                #[cfg(feature = "menu")]
+                last_creator_pointer_pos: None,
+            };
+        }
         let _ = paths.ensure_dirs();
 
         let logger = StructuredFileLogger::new(&paths.logs_dir, DEFAULT_MAX_LOG_BYTES)
@@ -12731,6 +12756,9 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
     /// hook entries and the native backend see the same state the session does. The process
     /// gate needs [`backlot_bridge::SafetyGate::LIVE_CONFIRM_PROBES`] clean probes to confirm.
     pub fn bind_process_safety_gate(&mut self, gate: &'static backlot_bridge::SafetyGate) {
+        if self.halted_by_safety_gate {
+            return;
+        }
         self.gate = SessionGate::Process(gate);
         self.publish_safety_status();
     }
@@ -12846,6 +12874,9 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
+            if let SessionGate::Process(gate) = &self.gate {
+                guard.process_gate = Some(gate);
+            }
             guard.status.single_player_safe = safe;
             if safe {
                 // A capture armed during confirmation starts at this tick.
@@ -15811,11 +15842,39 @@ end
     }
 
     #[test]
+    fn unsupported_bootstrap_never_runs_or_serves_ipc() {
+        static CONFIRMED: backlot_bridge::SafetyGate = backlot_bridge::SafetyGate::new(1);
+        CONFIRMED.observe(backlot_bridge::SessionProbe::SinglePlayer, false);
+        let root = std::env::temp_dir().join(format!(
+            "backlot_refused_{}_{}", std::process::id(), now_unix_ms()
+        ));
+        let mut session = LiveBootstrapSession::start(
+            MockBridge::default(), &root, "renamed.exe", 0, Some(root.join("data")),
+        );
+        session.bind_process_safety_gate(&CONFIRMED);
+        session.step_once();
+        assert!(!session.restore_game_state());
+        assert!(session.is_halted_by_safety_gate());
+        assert!(!session.safety_gate().is_confirmed());
+        assert!(session.ipc.is_none());
+        assert!(session.logger.is_none());
+        assert_eq!(session.tick, 0);
+        assert_eq!(session.host.loaded_plugin_count(), 0);
+        session.shutdown();
+        drop(session);
+        assert!(!root.exists());
+    }
+
+    #[test]
     fn live_bootstrap_session_detects_profile_loads_packs_and_serves_ipc() {
         assert_eq!(detect_target_profile("RDR2.exe").game_id, "rdr2_testbed");
         assert_eq!(detect_target_profile("RDR2.exe").engine_gen, "rage8");
-        assert_eq!(detect_target_profile("GTA6.exe").game_id, "gta6");
-        assert_eq!(detect_target_profile("GTA6.exe").engine_gen, "rage9");
+        assert_eq!(detect_target_profile("games/rDr2.EXE").game_id, "rdr2_testbed");
+        for name in ["", "rdr2", "GTA6.exe", "renamed.exe", "RDR2.exe.bak", "RDR2.exe/"] {
+            let profile = detect_target_profile(name);
+            assert_eq!(profile.game_id, "unsupported");
+            assert!(profile.module_name.is_empty());
+        }
 
         let tmp = std::env::temp_dir().join(format!(
             "backlot_live_bootstrap_test_{}",
@@ -16168,7 +16227,7 @@ end
         let mut session = LiveBootstrapSession::start(
             bridge,
             &game_root,
-            "GTA6.exe",
+            "RDR2.exe",
             0,
             Some(data_root.clone()),
         );
@@ -16315,7 +16374,7 @@ end
             std::fs::read_to_string(data_root.join("logs/natives_dump.json")).unwrap();
         let natives_dump: NativeTableDump = serde_json::from_str(&natives_json).unwrap();
         assert_eq!(natives_dump.schema_version, 1);
-        assert_eq!(natives_dump.game_build, "gta6:rage9");
+        assert_eq!(natives_dump.game_build, "rdr2_testbed:rage8");
 
         let skel_json =
             std::fs::read_to_string(data_root.join("logs/skeleton_dump.json")).unwrap();
@@ -18584,7 +18643,7 @@ end
         let mut session = LiveBootstrapSession::start(
             bridge,
             &game_root,
-            "GTA6.exe",
+            "RDR2.exe",
             0,
             Some(data_root.clone()),
         );
@@ -18696,7 +18755,7 @@ end
         let safe_session = LiveBootstrapSession::start(
             MockBridge::default(),
             &game_root,
-            "GTA6.exe",
+            "RDR2.exe",
             0,
             Some(data_root.clone()),
         );
@@ -18784,7 +18843,7 @@ end
         let mut session = LiveBootstrapSession::start(
             bridge,
             &game_root,
-            "GTA6.exe",
+            "RDR2.exe",
             0,
             Some(data_root.clone()),
         );
@@ -19677,7 +19736,7 @@ bone_mask = "full"
         let _overlay_guard = OVERLAY_QUEUE_TEST_GUARD
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut session = LiveBootstrapSession::start(b2, &game_root, "GTA6.exe", 0, Some(data_root));
+        let mut session = LiveBootstrapSession::start(b2, &game_root, "RDR2.exe", 0, Some(data_root));
         session.step_once(); // populate tick 1 snapshot so Snapshot #1 + #2 both execute
         let ipc_arc = Arc::clone(session.ipc.as_ref().expect("ipc bound").state());
         {

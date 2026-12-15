@@ -11,12 +11,13 @@ mod win32_cycle {
         ffi::OsStr,
         os::windows::ffi::OsStrExt,
         path::{Path, PathBuf},
+        sync::atomic::{AtomicBool, AtomicU32, Ordering},
     };
 
     use backlot_bridge::{
         BacklotCoreHostV1, CoreHostError, FnCoreAbiVersion, FnCoreHeadlessSelfTest,
         BACKLOT_CORE_ABI_VERSION, HOST_FLAG_HEADLESS_TEST, SYM_CORE_ABI_VERSION,
-        SYM_CORE_HEADLESS_SELF_TEST,
+        FnCoreInit, SafetyGate, SessionProbe, SYM_CORE_HEADLESS_SELF_TEST, SYM_CORE_INIT,
     };
 
     #[link(name = "kernel32")]
@@ -48,14 +49,7 @@ mod win32_cycle {
             .map(PathBuf::from)
             .unwrap_or_else(|| repo_root.join("target"));
 
-        for candidate_profile in [profile_name, "dev-fast", "debug", "release"] {
-            let candidate = target_dir.join(candidate_profile).join("backlot_core.dll");
-            if candidate.is_file() {
-                return candidate;
-            }
-        }
-
-        // Fallback when someone runs `cargo test -p backlot-asi` cold without building `backlot-core` first.
+        // An existing DLL, even in this profile, can predate the change under test.
         let mut cmd = std::process::Command::new("cargo");
         cmd.current_dir(&repo_root).arg("build");
         match profile_name {
@@ -114,9 +108,22 @@ mod win32_cycle {
     ) -> i32 {
         CoreHostError::Ok as i32
     }
-    unsafe extern "C" fn stub_trip_gate(_ctx: *mut c_void) {}
-    unsafe extern "C" fn stub_is_gate_tripped(_ctx: *mut c_void) -> u8 {
-        0
+    #[derive(Default)]
+    struct ShimLatch {
+        tripped: AtomicBool,
+        publications: AtomicU32,
+        reads: AtomicU32,
+    }
+
+    unsafe extern "C" fn stub_trip_gate(ctx: *mut c_void) {
+        let latch = unsafe { &*ctx.cast::<ShimLatch>() };
+        latch.tripped.store(true, Ordering::Release);
+        latch.publications.fetch_add(1, Ordering::Relaxed);
+    }
+    unsafe extern "C" fn stub_is_gate_tripped(ctx: *mut c_void) -> u8 {
+        let latch = unsafe { &*ctx.cast::<ShimLatch>() };
+        latch.reads.fetch_add(1, Ordering::Relaxed);
+        u8::from(latch.tripped.load(Ordering::Acquire))
     }
     unsafe extern "C" fn stub_is_shutdown(_ctx: *mut c_void) -> u8 {
         0
@@ -145,7 +152,8 @@ mod win32_cycle {
         let game_root = tmp_dir.to_string_lossy().into_owned();
         let exe_name = "RDR2.exe";
 
-        for cycle in 1..=3u32 {
+        let latch = ShimLatch::default();
+        for cycle in 1..=4u32 {
             let staged = backlot_asi::stage_temp_core_copy(
                 &src_dll,
                 &tmp_dir,
@@ -182,7 +190,7 @@ mod win32_cycle {
                 struct_size: core::mem::size_of::<BacklotCoreHostV1>() as u32,
                 core_generation: cycle,
                 flags: HOST_FLAG_HEADLESS_TEST,
-                host_ctx: core::ptr::null_mut(),
+                host_ctx: core::ptr::from_ref(&latch).cast_mut().cast(),
                 game_root_utf8: game_root.as_ptr(),
                 game_root_len: game_root.len(),
                 exe_name_utf8: exe_name.as_ptr(),
@@ -204,8 +212,54 @@ mod win32_cycle {
                 scripthook_wait: stub_sh_wait,
             };
 
-            let rc = unsafe { fn_selftest(&host) };
-            assert_eq!(rc, 0, "cycle {cycle}: headless self-test failed ({rc})");
+            if cycle <= 3 {
+                let rc = unsafe { fn_selftest(&host) };
+                assert_eq!(rc, 0, "cycle {cycle}: headless self-test failed ({rc})");
+            }
+            if cycle == 3 {
+                // This integration binary has its own native crate instance.
+                // Drive the real guard here without exposing a DLL test backdoor.
+                unsafe { backlot_native::shim_host::register_shim_host(&host) }.unwrap();
+                let gate = backlot_native::global_safety_gate();
+                let confirm = || {
+                    for _ in 0..SafetyGate::LIVE_CONFIRM_PROBES {
+                        gate.observe(SessionProbe::SinglePlayer, false);
+                    }
+                    assert!(backlot_native::hooks_permitted());
+                };
+                confirm();
+                std::thread::spawn(|| {
+                    for _ in 0..=SafetyGate::MAX_PROBE_AGE {
+                        backlot_native::safety_gate::monitor_heartbeat();
+                    }
+                }).join().unwrap();
+                assert!(!backlot_native::hooks_permitted());
+                let mut entered = false;
+                let result = backlot_native::hook_entry_guard(|| {
+                    entered = true;
+                    "hook"
+                }).unwrap_or("original");
+                assert_eq!(result, "original");
+                assert!(!entered);
+                confirm();
+                let fault: Option<()> = backlot_native::hook_entry_guard(|| panic!("offline hook fault"));
+                assert!(fault.is_none());
+                assert!(latch.tripped.load(Ordering::Acquire));
+                assert_eq!(latch.publications.load(Ordering::Relaxed), 1);
+                backlot_native::shim_host::publish_trip_and_clear_shim_host();
+                assert_eq!(latch.publications.load(Ordering::Relaxed), 2);
+                assert!(!backlot_native::shim_host::is_shim_hosted());
+            }
+            if cycle == 4 {
+                let init: FnCoreInit = unsafe {
+                    let entry = GetProcAddress(hmod, SYM_CORE_INIT.as_ptr());
+                    assert!(!entry.is_null());
+                    core::mem::transmute_copy(&entry)
+                };
+                let reads = latch.reads.load(Ordering::Relaxed);
+                assert!(unsafe { init(&host) }.is_null());
+                assert!(latch.reads.load(Ordering::Relaxed) > reads);
+            }
 
             let freed = unsafe { FreeLibrary(hmod) };
             assert_ne!(

@@ -157,6 +157,12 @@ impl Default for ScrNativeCallContext {
 }
 
 impl ScrNativeCallContext {
+    /// Seed the low BOOL word so even a 32-bit store of zero is distinguishable
+    /// from an untouched return slot. Only 0 and 1 are valid probe answers.
+    pub(crate) fn mark_bool_unwritten(&mut self) {
+        self.result_storage[0] = 2;
+    }
+
     pub fn new() -> Self {
         Self {
             return_value: core::ptr::null_mut(),

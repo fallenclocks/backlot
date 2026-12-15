@@ -46,6 +46,14 @@ pub fn clear_shim_host() {
     SHIM_HOST_PTR.store(0, Ordering::Release);
 }
 
+/// Publish any trip that raced teardown before dropping the host callback.
+pub fn publish_trip_and_clear_shim_host() {
+    if crate::global_safety_gate().is_tripped() {
+        shim_trip_process_gate();
+    }
+    clear_shim_host();
+}
+
 /// Returns `true` when running inside a `Backlot.asi`-hosted `BacklotCore.dll` session.
 pub fn is_shim_hosted() -> bool {
     SHIM_HOST_PTR.load(Ordering::Acquire) != 0

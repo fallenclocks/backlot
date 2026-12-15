@@ -4,8 +4,8 @@ description: "Installing Backlot, folder layout, Vortex & MO2 tips, non-destruct
 ---
 
 :::caution[Pre-Release Status — Can I Play With This Today?]
-Backlot is currently **`0.1.0-preview`** targeting **Grand Theft Auto VI (PC, Single-Player)**, which has not released yet.
-- **Today:** Backlot runs offline tools and an early **Red Dead Redemption 2 (`RDR2.exe`) Story Mode** testbed. No feature is `live-verified` yet, and there is no turnkey Nexus Mods player release zip yet.
+Backlot **`0.1.0-preview`** includes offline tools and an early **Red Dead Redemption 2 Story Mode** testbed. Only `RDR2.exe` can load the runtime. GTA V and GTA VI are unsupported.
+- The safety gate changes are **wired-but-unverified**. There is no turnkey Nexus Mods player release zip yet.
 - **How to get a build today:** Watch [GitHub Releases](https://github.com/fallenclocks/backlot/releases) for preview `.zip` drops, or follow the [Live QA Guide](/start/live-qa-guide/) if you are comfortable building from source for RDR2 Story Mode.
 - **What is not active in-game yet:** Per-save NPC memory persistence (`*.simstate` sidecars + rolling backups), automatic pre-scene outfit restoration on abort, and standalone `BacklotMenu.asi` rendering are still `offline-only` today (see [What Works Today](/reference/status/)).
 :::
@@ -18,7 +18,7 @@ Backlot is currently **`0.1.0-preview`** targeting **Grand Theft Auto VI (PC, Si
 
 ### Prerequisites
 - **OS:** Windows 10 / 11 (64-bit).
-- **Game:** Single-Player Story Mode only (`RDR2.exe` testbed today; `GTA VI` PC once launched).
+- **Game:** Red Dead Redemption 2 Story Mode only. The proxy skips all ASIs unless the executable is named `RDR2.exe`. The shim and core also refuse renamed executables and other games.
 - **Graphics API:** **DirectX 12** recommended (debug custom-body cutaway visuals only render on DX12 today, not Vulkan).
 - **Antivirus note:** Because mod loaders use a proxy `version.dll` to load `.asi` mods, Windows Defender or third-party antivirus software may flag it as a false positive. Download only from official [GitHub Releases](https://github.com/fallenclocks/backlot/releases) (verify `SHA256SUMS.txt`) and add an exclusion if needed.
 
@@ -46,7 +46,7 @@ Backlot is currently **`0.1.0-preview`** targeting **Grand Theft Auto VI (PC, Si
 2. Because `version.dll` and `BacklotLoader.toml` sit directly next to the game `.exe`, either use MO2's **Root Builder** plugin or copy `version.dll`, `BacklotLoader.toml`, and `Backlot/Backlot.asi` manually into `<GAME_ROOT>/`.
 
 ### Option C — Manual Installation & Extracting Mod Archives
-1. Place **`version.dll`** (or another compatible ASI loader) and optional **`BacklotLoader.toml`** in **`<GAME_ROOT>/`** (the folder containing `RDR2.exe` / future `GTA6.exe`).
+1. Place **`version.dll`** (or another compatible ASI loader) and optional **`BacklotLoader.toml`** in **`<GAME_ROOT>/`** (the folder containing `RDR2.exe`).
    *(Note: If you use ScriptHook's `dinput8.dll` without Backlot's `version.dll`, check your ASI loader's documentation — some `dinput8.dll` loaders only scan `<GAME_ROOT>/` or `scripts/`, not `<GAME_ROOT>/Backlot/`.)*
 2. Place **`Backlot.asi`** and **`BacklotCore.dll`** inside **`<GAME_ROOT>/Backlot/`** (`Backlot.asi` is the pinned loader shim; `BacklotCore.dll` holds the hot-reloadable runtime).
 3. Create **`<GAME_ROOT>/Backlot/packs/`** and **`<GAME_ROOT>/Backlot/plugins/`**.
@@ -60,7 +60,7 @@ Backlot is currently **`0.1.0-preview`** targeting **Grand Theft Auto VI (PC, Si
 Backlot keeps mod files inside your game folder and saves your settings and logs separately under `%LOCALAPPDATA%\Backlot\` so reinstalling a mod never wipes your preferences and Windows OneDrive never locks active logs:
 
 ```text
-<GAME_ROOT>/                             # e.g., ...\Red Dead Redemption 2\ (future GTA VI)
+<GAME_ROOT>/                             # e.g., ...\Red Dead Redemption 2\
 ├── version.dll                          # Proxy ASI loader (or your existing loader)
 ├── BacklotLoader.toml                   # Optional loader configuration
 └── Backlot/
@@ -89,7 +89,7 @@ Backlot keeps mod files inside your game folder and saves your settings and logs
 
 ### First Launch Verification
 1. Launch **Single-Player Story Mode** and load into free roam.
-2. Wait **3–5 seconds** for the single-player check to finish.
+2. Wait for the single-player check to confirm Story Mode. It requires 30 consecutive clean probes.
 3. Press **`F4`** to open the Backlot Pause Menu drawer. You should see built-in tabs (**Mods & Packs**, **Keybinds & Conflicts**, **Health & Diagnostics**) alongside any installed mod tabs.
 
 ---
@@ -149,10 +149,11 @@ Backlot includes an internal **Single-Player Safety Gate**, **but anti-cheat sys
 :::
 
 ### How the Single-Player Safety Gate Works (Fail-Closed)
-Backlot treats "cannot tell" as unsafe and runs in three states (`wired-but-unverified` in boot tests; the Online-trip recovery path is offline-tested only):
-- **Unknown (startup):** Backlot checks the game's session status each tick and issues zero gameplay calls — plugins do not run and graphics/skeleton hooks stay off.
-- **Confirmed:** After **30 clean consecutive ticks** in Story Mode with no anti-cheat module loaded, hooks arm and mods start.
-- **Tripped (permanent until game restart):** If an Online session or anti-cheat module is detected, Backlot halts immediately for the rest of the process and issues zero further game calls.
+The latest safety checks are **wired-but-unverified**. They have offline test coverage.
+
+- **Unknown** is the startup state. Missing or invalid session answers return Backlot to this state. ScriptHook must show that the game wrote a fresh answer. If its return buffer cannot establish that, mods stay paused.
+- **Confirmed** requires 30 consecutive clean probes. A separate monitor tolerates 19 missed beats and withdraws confirmation on the 20th, about one second at 50 ms per beat. It keeps checking even if a reload is cancelled. Hooks pass through to the game until confirmation returns.
+- **Tripped** lasts until the game exits. Online activity, anti-cheat detection, a module inspection error or unreadable launch arguments block startup or stop Backlot from making further game calls. Reloading the core cannot clear a trip.
 
 ### Clean Teardown & Save Safety
 - **Native saves stay untouched:** Backlot never writes to your Rockstar save files. *(Note: Separate per-save NPC memory sidecars in `saves\` and rolling `.simstate.bak*` backups are implemented offline but are not written live yet — NPC memory resets when you exit the game today.)*

@@ -19,6 +19,13 @@ pub fn hooks_permitted() -> bool {
     GLOBAL_SAFETY_GATE.is_confirmed()
 }
 
+/// One independent worker iteration. Keep ticking after hook installation,
+/// even if no script fiber ever runs again.
+/// Returns true only on the transition from confirmed to expired.
+pub fn monitor_heartbeat() -> bool {
+    GLOBAL_SAFETY_GATE.heartbeat()
+}
+
 /// Runs a hook body under the two rules every hook entry must follow: do nothing unless the
 /// gate is confirmed, and never let a panic unwind into the game.
 ///
@@ -34,6 +41,7 @@ pub fn hook_entry_guard<R>(body: impl FnOnce() -> R) -> Option<R> {
         Ok(value) => Some(value),
         Err(_) => {
             GLOBAL_SAFETY_GATE.trip();
+            crate::shim_host::shim_trip_process_gate();
             None
         }
     }
@@ -65,6 +73,28 @@ mod win32_sp_gate {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetModuleHandleA(lp_module_name: *const u8) -> *mut c_void;
+        fn GetLastError() -> u32;
+    }
+
+    #[derive(Debug, Eq, PartialEq)]
+    struct InspectionError;
+
+    fn module_present(found: bool, error: u32) -> Result<bool, InspectionError> {
+        const ERROR_MOD_NOT_FOUND: u32 = 126;
+        match (found, error) {
+            (true, _) => Ok(true),
+            (false, ERROR_MOD_NOT_FOUND) => Ok(false),
+            _ => Err(InspectionError),
+        }
+    }
+
+    #[test]
+    fn module_inspection_error_is_not_evidence_of_absence() {
+        assert_eq!(module_present(false, 126), Ok(false));
+        assert_eq!(module_present(true, 0), Ok(true));
+        for error in [0, 5, 87] {
+            assert_eq!(module_present(false, error), Err(InspectionError));
+        }
     }
 
     pub fn is_online_or_anticheat_active() -> bool {
@@ -79,16 +109,24 @@ mod win32_sp_gate {
             c"EasyAntiCheat_WOW64.dll",
             c"RockstarAntiCheat.dll",
         ];
-        // SAFETY: Null-terminated static ASCII module names passed to `GetModuleHandleA`.
-        let anticheat_loaded = unsafe {
-            FORBIDDEN_DLLS
-                .iter()
-                .any(|name| !GetModuleHandleA(name.as_ptr().cast::<u8>()).is_null())
-        };
-        if anticheat_loaded {
-            return true;
+        for name in FORBIDDEN_DLLS {
+            // SAFETY: static NUL-terminated names. Only a definite missing
+            // module is safe. Capture the thread's error before another call.
+            let found = unsafe { !GetModuleHandleA(name.as_ptr().cast::<u8>()).is_null() };
+            if module_present(found, unsafe { GetLastError() }).unwrap_or(true) {
+                return true;
+            }
         }
-        std::env::args().any(|arg| {
+        // Bootstrap primes this immutable process fact before fiber attachment.
+        static BLOCKED_ARGS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *BLOCKED_ARGS.get_or_init(blocked_launch_args)
+    }
+
+    fn blocked_launch_args() -> bool {
+        std::env::args_os().any(|arg| {
+            let Some(arg) = arg.to_str() else {
+                return true;
+            };
             matches!(
                 arg.to_ascii_lowercase().as_str(),
                 "-online"

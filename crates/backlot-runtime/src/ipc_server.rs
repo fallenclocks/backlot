@@ -137,6 +137,7 @@ pub const IPC_CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Default)]
 pub struct LiveIpcState {
+    pub(crate) process_gate: Option<&'static backlot_bridge::SafetyGate>,
     pub(crate) pose_capture: Option<crate::pose_capture::CaptureWindow>,
     pub(crate) missed_capture_tick: Arc<AtomicU64>,
     pub status: LiveSessionStatus,
@@ -378,6 +379,15 @@ fn log_level_rank(level: &str) -> u8 {
 
 fn process_request(req: StudioIpcRequest, state: &Arc<Mutex<LiveIpcState>>) -> StudioIpcResponse {
     let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
+    // A stopped fiber cannot publish a status transition. Consult the same
+    // atomic proof as hook readers before exposing safety or serving capture.
+    if guard.status.single_player_safe && guard.process_gate.is_some_and(|gate| !gate.is_confirmed()) {
+        guard.status.single_player_safe = false;
+        guard.reconcile_capture();
+        if let Some(window) = &mut guard.pose_capture {
+            window.stop(backlot_bridge::pose_capture::CaptureStop::Safety);
+        }
+    }
     match req {
         StudioIpcRequest::Ping => StudioIpcResponse::Pong { version: 1 },
         StudioIpcRequest::GetStatus => StudioIpcResponse::Status(guard.status.clone()),
@@ -950,6 +960,23 @@ pub fn send_ipc_request(
 mod tests {
     use super::*;
     use backlot_bridge::ipc::{LiveCorridorTelemetryEntry, LiveLeaseEntry};
+
+    #[test]
+    fn stale_monitor_heartbeat_revokes_ipc_status_without_a_fiber_tick() {
+        static GATE: backlot_bridge::SafetyGate = backlot_bridge::SafetyGate::new(1);
+        GATE.observe(backlot_bridge::SessionProbe::SinglePlayer, false);
+        let state = Arc::new(Mutex::new(LiveIpcState::default()));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.process_gate = Some(&GATE);
+            guard.status.single_player_safe = true;
+        }
+        for _ in 0..=backlot_bridge::SafetyGate::MAX_PROBE_AGE {
+            GATE.heartbeat();
+        }
+        assert!(matches!(process_request(StudioIpcRequest::GetStatus, &state),
+            StudioIpcResponse::Status(status) if !status.single_player_safe));
+    }
 
     #[test]
     fn ipc_devtools_requests_update_state_and_return_typed_responses() {

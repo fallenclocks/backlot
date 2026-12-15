@@ -244,6 +244,21 @@ pub struct GameTargetProfile {
 }
 
 impl GameTargetProfile {
+    pub fn unsupported() -> Self {
+        Self {
+            game_id: "unsupported".into(),
+            engine_gen: "unknown".into(),
+            module_name: String::new(),
+            ..Self::gta6_default()
+        }
+    }
+
+    pub fn supports_host(exe_name: &str) -> bool {
+        exe_name.rsplit(['/', '\\']).next().is_some_and(|name| {
+            name.eq_ignore_ascii_case("RDR2.exe")
+        })
+    }
+
     pub fn gta6_default() -> Self {
         Self {
             game_id: "gta6".into(),
@@ -6931,13 +6946,14 @@ impl Win32Rage9Ops {
                 let hash = self.translate_hash(canonical_hash);
                 // SAFETY: Caller (`Rage9Bridge`) enforces execution strictly on the RAGE script fiber,
                 // and `invoke_raw_slots` executes inside `crate::seh::try_seh`.
-                unsafe { sh.invoke_raw_slots(hash, args) }.ok()
+                unsafe { sh.invoke_raw_slots(hash, args) }.ok().flatten()
             }
             LiveBackendMode::DirectRage => {
                 let mut ctx = ScrNativeCallContext::new();
-                // An unwritten TXD result must not look like a definite false.
-                if matches!(canonical_hash, rdr2_natives::DOES_STREAMED_TXD_EXIST | rdr2_natives::HAS_STREAMED_TXD_LOADED) {
-                    ctx.result_storage[0] = 2;
+                if SESSION_PROBE_NATIVES.contains(&canonical_hash)
+                    || matches!(canonical_hash, rdr2_natives::DOES_STREAMED_TXD_EXIST | rdr2_natives::HAS_STREAMED_TXD_LOADED)
+                {
+                    ctx.mark_bool_unwritten();
                 }
                 for &arg in args {
                     if !ctx.push_u64(arg) {
@@ -7504,19 +7520,7 @@ impl Rage9NativeOps for Win32Rage9Ops {
         if self.mode == LiveBackendMode::StubFallback {
             return self.inner.is_online_session_active();
         }
-        for hash in [
-            crate::rdr2_natives::NETWORK_IS_SESSION_STARTED,
-            crate::rdr2_natives::NETWORK_IS_IN_SESSION,
-            crate::rdr2_natives::NETWORK_IS_GAME_IN_PROGRESS,
-        ] {
-            if self
-                .call_native_readonly(hash, &[])
-                .is_some_and(|r| (r[0] & 0xFFFF_FFFF) != 0)
-            {
-                return true;
-            }
-        }
-        false
+        self.probe_session() != SessionProbe::SinglePlayer
     }
 
     fn probe_session(&mut self) -> SessionProbe {
@@ -7529,8 +7533,24 @@ impl Rage9NativeOps for Win32Rage9Ops {
             };
         }
         let answers = SESSION_PROBE_NATIVES.map(|hash| {
-            self.call_native_readonly(hash, &[])
-                .map(|r| (r[0] & 0xFFFF_FFFF) != 0)
+            if let LiveBackendMode::ScriptHookRdr2 = self.mode {
+                let sh = self.scripthook.as_ref()?;
+                // SAFETY: same active fiber contract as call_native_readonly.
+                // The canary is internal to this probe, never a general grant.
+                #[allow(unsafe_code)]
+                return unsafe {
+                    sh.probe_session_bool(
+                        self.translate_hash(rdr2_natives::GET_FRAME_COUNT),
+                        self.translate_hash(hash),
+                        || !self.gate_allows_native(hash),
+                    )
+                }.ok().flatten();
+            }
+            match self.call_native_readonly(hash, &[])?[0] as u32 {
+                0 => Some(false),
+                1 => Some(true),
+                _ => None,
+            }
         });
         SessionProbe::from_answers(&answers)
     }
@@ -16494,6 +16514,8 @@ mod tests {
 
         static LAST_HASH: AtomicU64 = AtomicU64::new(0);
         static ONLINE_MOCK: AtomicBool = AtomicBool::new(false);
+        static PROBE_MODE: AtomicU64 = AtomicU64::new(0);
+        static SECOND_SLOT: AtomicU64 = AtomicU64::new(0);
         static ARGS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
         static RET: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 
@@ -16502,6 +16524,9 @@ mod tests {
         unsafe extern "C" fn sh_wait(_ms: u32) {}
         unsafe extern "C" fn sh_init(hash: u64) {
             LAST_HASH.store(hash, Ordering::SeqCst);
+            if PROBE_MODE.load(Ordering::SeqCst) == 4 {
+                RET[0].store(0, Ordering::SeqCst);
+            }
             if let Ok(mut g) = ARGS.lock() {
                 g.clear();
             }
@@ -16513,7 +16538,23 @@ mod tests {
         }
         unsafe extern "C" fn sh_call() -> *mut u64 {
             let h = LAST_HASH.load(Ordering::SeqCst);
+            if SESSION_PROBE_NATIVES.contains(&h) {
+                match PROBE_MODE.load(Ordering::SeqCst) {
+                    1 => return core::ptr::null_mut(),
+                    2 | 4 => return RET[0].as_ptr(),
+                    3 => return SECOND_SLOT.as_ptr(),
+                    5 => {
+                        RET[0].store(7, Ordering::SeqCst);
+                        return RET[0].as_ptr();
+                    }
+                    6 if h != rdr2_natives::NETWORK_IS_SESSION_STARTED => {
+                        return core::ptr::null_mut();
+                    }
+                    _ => {}
+                }
+            }
             match h {
+                rdr2_natives::GET_FRAME_COUNT => RET[0].store(42, Ordering::SeqCst),
                 crate::rdr2_natives::PLAYER_PED_ID => {
                     RET[0].store(77, Ordering::SeqCst);
                 }
@@ -16570,8 +16611,23 @@ mod tests {
 
         ONLINE_MOCK.store(false, Ordering::SeqCst);
         assert!(!ops.is_online_session_active());
+        assert_eq!(ops.probe_session(), SessionProbe::SinglePlayer);
+        let proof = SafetyGate::new(SafetyGate::LIVE_CONFIRM_PROBES);
+        for _ in 0..SafetyGate::LIVE_CONFIRM_PROBES {
+            proof.observe(ops.probe_session(), false);
+        }
+        assert!(proof.is_confirmed());
+        // Null, retained canary, switched buffer, init-cleared slot, invalid BOOL.
+        for mode in 1..=5 {
+            PROBE_MODE.store(mode, Ordering::SeqCst);
+            assert_eq!(ops.probe_session(), SessionProbe::Unknown, "mode {mode}");
+            assert!(ops.is_online_session_active());
+        }
+        PROBE_MODE.store(6, Ordering::SeqCst);
         ONLINE_MOCK.store(true, Ordering::SeqCst);
         assert!(ops.is_online_session_active());
+        assert_eq!(ops.probe_session(), SessionProbe::Online);
+        PROBE_MODE.store(0, Ordering::SeqCst);
         ONLINE_MOCK.store(false, Ordering::SeqCst);
 
         ops.set_cinematic_camera(CinematicCameraParams {
@@ -16607,6 +16663,13 @@ mod tests {
     #[test]
     #[allow(unsafe_code)]
     fn session_probe_never_reads_unanswered_natives_as_single_player() {
+        unsafe extern "C" fn unwritten(_: *mut ScrNativeCallContext) {}
+        unsafe extern "C" fn invalid(ctx: *mut ScrNativeCallContext) {
+            unsafe { &mut *ctx }.set_result_u64(17);
+        }
+        unsafe extern "C" fn writes_bool_zero(ctx: *mut ScrNativeCallContext) {
+            unsafe { (*ctx).return_value.cast::<u32>().write(0) };
+        }
         unsafe extern "C" fn answers_zero(ctx: *mut ScrNativeCallContext) {
             unsafe { &mut *ctx }.set_result_u64(0);
         }
@@ -16614,10 +16677,23 @@ mod tests {
             unsafe { &mut *ctx }.set_result_u64(1);
         }
 
-        // No session native resolves: the old check said "not online"; the probe says "unknown".
-        let mut ops = Win32Rage9Ops::from_direct_natives(LiveNativeHandlerTable::new(), None, None, 0);
-        assert!(!ops.is_online_session_active());
+        // An empty table selects StubFallback. Keep DirectRage active without session handlers.
+        let mut table = LiveNativeHandlerTable::new();
+        table.register(rdr2_natives::GET_FRAME_COUNT, answers_zero);
+        let mut ops = Win32Rage9Ops::from_direct_natives(table, None, None, 0);
+        assert_eq!(ops.mode(), LiveBackendMode::DirectRage);
+        assert!(ops.is_online_session_active());
         assert_eq!(ops.probe_session(), SessionProbe::Unknown);
+
+        // A resolved handler must actually write a canonical BOOL.
+        for handler in [unwritten as unsafe extern "C" fn(*mut ScrNativeCallContext), invalid] {
+            let mut table = LiveNativeHandlerTable::new();
+            for hash in SESSION_PROBE_NATIVES {
+                table.register(hash, handler);
+            }
+            let mut ops = Win32Rage9Ops::from_direct_natives(table, None, None, 0);
+            assert_eq!(ops.probe_session(), SessionProbe::Unknown);
+        }
 
         // One of three answering is still not proof.
         let mut table = LiveNativeHandlerTable::new();
@@ -16628,7 +16704,7 @@ mod tests {
         // All three answering "no" is.
         let mut table = LiveNativeHandlerTable::new();
         for hash in SESSION_PROBE_NATIVES {
-            table.register(hash, answers_zero);
+            table.register(hash, writes_bool_zero);
         }
         let mut ops = Win32Rage9Ops::from_direct_natives(table, None, None, 0);
         assert_eq!(ops.probe_session(), SessionProbe::SinglePlayer);
@@ -16646,6 +16722,28 @@ mod tests {
         assert_eq!(GameBridge::probe_session(&mut strict), SessionProbe::Unknown);
         strict.bind_current_thread_as_script_fiber();
         assert_eq!(GameBridge::probe_session(&mut strict), SessionProbe::SinglePlayer);
+    }
+
+    #[cfg(all(target_os = "windows", target_env = "msvc"))]
+    #[test]
+    #[allow(unsafe_code)]
+    fn caught_session_probe_exception_invalidates_even_a_written_zero() {
+        unsafe extern "C" fn fault(ctx: *mut ScrNativeCallContext) {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn RaiseException(code: u32, flags: u32, count: u32, args: *const usize);
+            }
+            unsafe {
+                (*ctx).set_result_u64(0);
+                RaiseException(0xC000_0005, 0, 0, core::ptr::null());
+            }
+        }
+        let mut table = LiveNativeHandlerTable::new();
+        for hash in SESSION_PROBE_NATIVES {
+            table.register(hash, fault);
+        }
+        let mut ops = Win32Rage9Ops::from_direct_natives(table, None, None, 0);
+        assert_eq!(ops.probe_session(), SessionProbe::Unknown);
     }
 
     #[test]
