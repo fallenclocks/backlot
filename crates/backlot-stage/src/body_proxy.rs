@@ -2298,6 +2298,7 @@ mod tests {
             },
         );
         let node = NodeSpec {
+            paired_hands: None,
             id: "n1".into(),
             duration_sec: 1.0,
             looping: false,

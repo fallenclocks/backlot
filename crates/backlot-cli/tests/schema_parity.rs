@@ -554,6 +554,13 @@ fn manifest_schema_matches_pack_manifest_struct() {
     let mut manifest =
         backlot_stage::parse_manifest_toml(include_str!("fixtures/schema_parity/manifest.toml"))
             .expect("manifest fixture parses");
+    // The schema fixture must populate mutually exclusive IK fields. Validate the
+    // reach on its own, then include the table only for the serialization checks.
+    let pair = include_str!("../src/scaffold/pair.toml").replace("$id", "fixture.reach");
+    let reach = include_str!("../../../tools/dev/paired-reach/paired-hands.toml");
+    let mut paired = backlot_stage::parse_manifest_toml(&format!("{pair}\n{reach}"))
+        .expect("paired reach fixture parses");
+    manifest.scenes[0].nodes[0].paired_hands = paired.scenes[0].nodes[0].paired_hands.take();
     manifest.body_profiles.push(full_body_profile());
     assert_struct_parity("manifest.schema.json", &manifest, MANIFEST_OPEN_SECTIONS);
 }

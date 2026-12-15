@@ -1,3 +1,5 @@
+mod review;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as FmtWrite,
@@ -19,10 +21,12 @@ use crate::diagnostics::{set_no_color, Diagnostic, DiagnosticReport, OutputForma
 /// Parsed configuration options for `backlot-cli audit`.
 #[derive(Debug, Clone)]
 pub struct AuditCliOptions {
+    pub expect: Option<PathBuf>,
     pub target: PathBuf,
     pub scene: Option<String>,
     pub matrix: AuditMatrixMode,
     pub profile: AuditSceneProfile,
+    pub review: Option<PathBuf>,
     pub out_report: Option<PathBuf>,
     pub render_sheet: Option<PathBuf>,
     /// `--stage1-ik`: opt into [`AuditConfig::stage1_ik_layer`].
@@ -32,6 +36,7 @@ pub struct AuditCliOptions {
     /// Preview hand clearance on the blended Stage-1 pose offline.
     pub blend_clearance: bool,
     pub contact_trace: bool,
+    pub metrics_only: bool,
     pub fps: u32,
 }
 
@@ -44,7 +49,7 @@ pub struct AuditExecution {
     pub exported_sheets: Vec<PathBuf>,
 }
 
-const AUDIT_USAGE: &str = "usage: backlot-cli audit <pack_or_dir> [--scene <id>] [--matrix fast|full] [--profile auto|standoff|strike|grapple|hug|seated|prone] [--out-report <file.json> [--contact-trace]] [--fps 30|60|120] [--render-sheet <dir>] [--stage1-ik [--canonical-pelvis] [--blend-clearance]] [--format human|json]";
+const AUDIT_USAGE: &str = "usage: backlot-cli audit <pack_or_dir> [--scene <id>] [--expect <path.toml>] [--matrix fast|full] [--profile auto|standoff|strike|grapple|hug|seated|prone] [--out-report <file.json> [--contact-trace | --metrics-only]] [--fps 30|60|120] [--render-sheet <dir>] [--review <file.html>] [--stage1-ik [--canonical-pelvis] [--blend-clearance]] [--format human|json]";
 
 fn parse_matrix_mode(raw: &str) -> Option<AuditMatrixMode> {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -72,12 +77,15 @@ fn parse_audit_args(args: &[String]) -> Result<AuditCliOptions, Box<Diagnostic>>
     let mut scene: Option<String> = None;
     let mut matrix = AuditMatrixMode::Fast;
     let mut profile = AuditSceneProfile::Auto;
+    let mut review_path = None;
     let mut out_report: Option<PathBuf> = None;
     let mut render_sheet: Option<PathBuf> = None;
     let mut stage1_ik_layer = false;
     let mut canonical_pelvis = false;
     let mut blend_clearance = false;
     let mut contact_trace = false;
+    let mut metrics_only = false;
+    let mut expect = None;
     let mut fps = None;
     let flag_error = |flag: &str, message: &str| {
         Box::new(Diagnostic {
@@ -124,6 +132,13 @@ fn parse_audit_args(args: &[String]) -> Result<AuditCliOptions, Box<Diagnostic>>
                 *enabled = true;
                 i += 1;
             }
+            "--metrics-only" => {
+                if metrics_only {
+                    return Err(flag_error(arg, "duplicate --metrics-only"));
+                }
+                metrics_only = true;
+                i += 1;
+            }
             "--contact-trace" => {
                 if contact_trace {
                     return Err(flag_error(arg, "duplicate --contact-trace"));
@@ -131,8 +146,8 @@ fn parse_audit_args(args: &[String]) -> Result<AuditCliOptions, Box<Diagnostic>>
                 contact_trace = true;
                 i += 1;
             }
-            "--fps" | "--scene" | "--matrix" | "--profile" | "--out-report" | "--render-sheet"
-            | "--format" => {
+            "--expect" | "--fps" | "--scene" | "--matrix" | "--profile" | "--out-report" | "--render-sheet"
+            | "--review" | "--format" => {
                 let Some(val) = args.get(i + 1) else {
                     return Err(Box::new(Diagnostic {
                         code: "E0002".into(),
@@ -144,6 +159,12 @@ fn parse_audit_args(args: &[String]) -> Result<AuditCliOptions, Box<Diagnostic>>
                     }));
                 };
                 match arg {
+                    "--expect" => {
+                        if val.starts_with("--") || val.trim().is_empty() || expect.is_some() {
+                            return Err(flag_error(arg, "provide one motion expectation TOML path"));
+                        }
+                        expect = Some(PathBuf::from(val));
+                    }
                     "--fps" => {
                         if fps.is_some() || !matches!(val.as_str(), "30" | "60" | "120") {
                             return Err(flag_error(arg, "provide one simulation rate of 30, 60 or 120 Hz"));
@@ -177,6 +198,15 @@ fn parse_audit_args(args: &[String]) -> Result<AuditCliOptions, Box<Diagnostic>>
                                 ),
                             })
                         })?;
+                    }
+                    "--review" => {
+                        if review_path.is_some() || val.starts_with('-') || !val.to_ascii_lowercase().ends_with(".html") {
+                            return Err(flag_error(arg, "provide one output path ending in .html"));
+                        }
+                        review_path = Some(PathBuf::from(val));
+                    }
+                    "--out-report" if val.starts_with("--") || val.trim().is_empty() => {
+                        return Err(flag_error(arg, "provide a JSON report path"));
                     }
                     "--out-report" => out_report = Some(PathBuf::from(val)),
                     "--render-sheet" => render_sheet = Some(PathBuf::from(val)),
@@ -241,11 +271,31 @@ fn parse_audit_args(args: &[String]) -> Result<AuditCliOptions, Box<Diagnostic>>
         }));
     };
 
+    if metrics_only && out_report.is_none() {
+        return Err(flag_error("--metrics-only", "--metrics-only requires --out-report"));
+    }
+    if metrics_only && contact_trace {
+        return Err(flag_error("--metrics-only", "--metrics-only cannot be combined with --contact-trace"));
+    }
     if contact_trace && out_report.is_none() {
         return Err(flag_error("--contact-trace", "contact traces require --out-report"));
     }
+    if let Some(path) = &review_path {
+        if [Some(&target), expect.as_ref(), out_report.as_ref(), render_sheet.as_ref()].into_iter()
+            .flatten().any(|other| review::same_path(path, other)) {
+            return Err(flag_error("--review", "review output must differ from the inputs, report and sheet directory"));
+        }
+    }
+    if let (Some(input), Some(output)) = (&expect, &out_report) {
+        if review::same_path(input, output) {
+            return Err(flag_error("--out-report", "report must not overwrite the motion expectations"));
+        }
+    }
     Ok(AuditCliOptions {
+        review: review_path,
+        expect,
         contact_trace,
+        metrics_only,
         fps: fps.unwrap_or(60),
         target,
         scene,
@@ -699,6 +749,17 @@ fn emit_pair_diagnostics(
         });
     }
 
+    for issue in pair.motion_checks.iter().filter_map(|c| c.issue.as_ref()) {
+        emitted_error = true;
+        report.push(Diagnostic {
+            code: "E1009".into(),
+            severity: Severity::Error,
+            path: None,
+            field: Some(field_tag.clone()),
+            message: format!("scene `{}` pair `{}`: {issue}", scene.scene_id, pair_label),
+            hint: Some("Check role mapping, bone channels and authored clip timing.".into()),
+        });
+    }
     if !pair.passed && !emitted_error {
         report.push(Diagnostic {
             code: "E1000".into(),
@@ -718,6 +779,35 @@ fn emit_pair_diagnostics(
             hint: None,
         });
     }
+}
+
+fn report_json(report: &mut AuditReport, options: &AuditCliOptions) -> serde_json::Result<String> {
+    if !options.metrics_only {
+        return serde_json::to_string_pretty(report);
+    }
+    #[derive(serde::Serialize)]
+    struct Metrics<'a> {
+        keyframes_omitted: bool,
+        fps: u32,
+        #[serde(flatten)]
+        report: &'a AuditReport,
+    }
+
+    // Move only Vec headers. Restore all poses before propagating a serialization
+    // error so review, contact sheets and programmatic callers retain the take.
+    let frames: Vec<_> = report.scenes.iter_mut()
+        .flat_map(|scene| &mut scene.pairs)
+        .map(|pair| std::mem::take(&mut pair.keyframes))
+        .collect();
+    let result = serde_json::to_string_pretty(&Metrics {
+        keyframes_omitted: true,
+        fps: options.fps,
+        report,
+    });
+    for (pair, saved) in report.scenes.iter_mut().flat_map(|scene| &mut scene.pairs).zip(frames) {
+        pair.keyframes = saved;
+    }
+    result
 }
 
 /// Run the pack + `.bclip` loader and `audit_pack_set` for `options`, emitting `10xx` diagnostics
@@ -891,7 +981,41 @@ pub fn execute_audit(options: &AuditCliOptions) -> AuditExecution {
         qset.loaded.packs
     };
 
-    let audit_report = audit_pack_set(&audit_packs, Some(&clips), &config);
+    if let Some(path) = &options.expect {
+        match std::fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|text| {
+            backlot_stage::audit::MotionExpectations::parse(&text, &audit_packs, &clips)
+        }) {
+            Ok(motion) => config.motion = Some(motion),
+            Err(message) => {
+                report.push(Diagnostic {
+                    code: "E1010".into(),
+                    severity: Severity::Error,
+                    path: Some(path.display().to_string()),
+                    field: Some("--expect".into()),
+                    message,
+                    hint: Some("Select one matching non-looping shared_origin scene with --scene.".into()),
+                });
+                return AuditExecution { audit_report: empty_report(), diagnostics: report, exported_sheets };
+            }
+        }
+    }
+    if options.review.is_some() {
+        if !review::within_budget(&audit_packs, config.mode) {
+            report.push(Diagnostic {
+                code: "E0002".into(),
+                severity: Severity::Error,
+                path: Some(options.target.display().to_string()),
+                field: Some("--review".into()),
+                message: "review exceeds 100 actor simulations across the build matrix".into(),
+                hint: Some("Choose a smaller pack, --scene <id> or --matrix fast.".into()),
+            });
+            return AuditExecution { audit_report: empty_report(), diagnostics: report, exported_sheets };
+        }
+        config.review_frames = true;
+        config.sample_stride_ticks = u64::from((options.fps / 30).max(1));
+    }
+
+    let mut audit_report = audit_pack_set(&audit_packs, Some(&clips), &config);
 
     for issue in audit_prop_contracts(&audit_packs) {
         report.push(Diagnostic {
@@ -993,7 +1117,7 @@ pub fn execute_audit(options: &AuditCliOptions) -> AuditExecution {
                     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                 }
             }
-            let json = serde_json::to_string_pretty(&audit_report).map_err(|e| e.to_string())?;
+            let json = report_json(&mut audit_report, options).map_err(|e| e.to_string())?;
             fs::write(out_path, json).map_err(|e| e.to_string())
         })();
         match write_res {
@@ -1017,6 +1141,21 @@ pub fn execute_audit(options: &AuditCliOptions) -> AuditExecution {
                 hint: None,
             }),
         }
+    }
+
+    if let Some(path) = &options.review {
+        let (code, severity, message) = match review::export(path, &audit_report, options.fps) {
+            Ok(()) => ("I1004", Severity::Info, "exported offline motion review".to_owned()),
+            Err(err) => ("E0004", Severity::Error, format!("failed to write motion review: {err}")),
+        };
+        report.push(Diagnostic {
+            code: code.into(),
+            severity,
+            path: Some(path.display().to_string()),
+            field: Some("--review".into()),
+            message,
+            hint: None,
+        });
     }
 
     let mut peak_unexp_pen = 0.0f32;
@@ -2267,6 +2406,69 @@ mod tests {
     }
 
     #[test]
+    fn metrics_only_requires_a_report_and_excludes_traces() {
+        let parse = |flags: &[&str]| {
+            let mut args = vec!["pack".to_owned()];
+            args.extend(flags.iter().map(|s| s.to_string()));
+            parse_audit_args(&args)
+        };
+        assert!(!parse(&["--out-report", "full.json"]).unwrap().metrics_only);
+        for flags in [
+            &["--metrics-only"][..],
+            &["--out-report", "--metrics-only"],
+            &["--out-report", "a.json", "--metrics-only", "--metrics-only"],
+            &["--contact-trace", "--metrics-only", "--out-report", "a.json"],
+            &["--metrics-only", "--out-report", "a.json", "--review", "./a.json"],
+        ] {
+            assert!(parse(flags).is_err(), "{flags:?}");
+        }
+    }
+
+    #[test]
+    fn metrics_only_keeps_the_full_take_for_other_outputs() {
+        let dir = std::env::temp_dir().join(format!("backlot-metrics-{}", std::process::id()));
+        let json = dir.join("metrics.json");
+        let html = dir.join("review.html");
+        let mut opts = parse_audit_args(&[
+            workspace_root().join("templates/sample-anim-pack").display().to_string(),
+            "--scene".into(), "cqc_wall_pin".into(),
+            "--fps".into(), "30".into(),
+            "--metrics-only".into(),
+            "--out-report".into(), json.display().to_string(),
+            "--review".into(), html.display().to_string(),
+            "--render-sheet".into(), dir.join("sheets").display().to_string(),
+        ]).unwrap();
+        let exec = execute_audit(&opts);
+        let mut report = exec.audit_report;
+        assert_eq!(exec.exported_sheets.len(), report.total_pairs);
+        let page = fs::read_to_string(html).unwrap();
+        let payload = page.split_once(r#"<script id="data" type="application/json">"#).unwrap().1;
+        let data: serde_json::Value = serde_json::from_str(payload.split_once("</script>").unwrap().0).unwrap();
+        let frames = data["scenes"][0]["pairs"][0]["frames"].as_array().unwrap();
+        assert_eq!(frames.len(), report.scenes[0].pairs[0].keyframes.len());
+        assert_eq!(frames[0]["actors"].as_array().unwrap().len(), 2);
+        let mut compact: serde_json::Value = serde_json::from_slice(&fs::read(json).unwrap()).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(compact["keyframes_omitted"], true);
+        assert_eq!(compact["fps"], 30);
+        compact.as_object_mut().unwrap().remove("keyframes_omitted");
+        compact.as_object_mut().unwrap().remove("fps");
+        // Keep one pose per pair to exercise the default serializer cheaply.
+        for pair in &mut report.scenes[0].pairs {
+            assert!(!pair.keyframes.is_empty());
+            pair.keyframes.truncate(1);
+        }
+        opts.metrics_only = false;
+        let default = report_json(&mut report, &opts).unwrap();
+        assert_eq!(default, serde_json::to_string_pretty(&report).unwrap());
+        let mut expected: serde_json::Value = serde_json::from_str(&default).unwrap();
+        for pair in expected["scenes"][0]["pairs"].as_array_mut().unwrap() {
+            pair["keyframes"] = serde_json::json!([]);
+        }
+        assert_eq!(compact, expected);
+    }
+
+    #[test]
     fn audit_args_accept_no_color_flag_like_lint() {
         let args: Vec<String> = ["some/pack", "--matrix", "fast", "--no-color"]
             .iter()
@@ -2407,7 +2609,10 @@ mod tests {
 
         let opts = AuditCliOptions {
             fps: 60,
+            expect: None,
+            review: None,
             contact_trace: false,
+            metrics_only: false,
             target: pack_dir,
             scene: None,
             matrix: AuditMatrixMode::Fast,
@@ -2560,7 +2765,10 @@ duration_sec = 0.6
 
         let clean_exec = execute_audit(&AuditCliOptions {
             fps: 60,
+            expect: None,
+            review: None,
             contact_trace: false,
+            metrics_only: false,
             target: clean_dir,
             scene: None,
             matrix: AuditMatrixMode::Fast,
@@ -2648,7 +2856,10 @@ contact_anchor = { source_role = "initiator", target_role = "target", kind = "pe
 
         let bad_exec = execute_audit(&AuditCliOptions {
             fps: 60,
+            expect: None,
+            review: None,
             contact_trace: false,
+            metrics_only: false,
             target: bad_dir,
             scene: None,
             matrix: AuditMatrixMode::Fast,
@@ -2708,6 +2919,8 @@ contact_anchor = { source_role = "initiator", target_role = "target", kind = "pe
             blend_clearance: false,
         };
         let pair = AuditPairResult {
+            paired_fit: None,
+            motion_checks: Vec::new(),
             contact_trace: None,
             initiator_build: "5'0\" Skinny".into(),
             target_build: "5'11\" Heavy".into(),
@@ -2811,7 +3024,10 @@ duration_sec = 0.5
 
         let exec = execute_audit(&AuditCliOptions {
             fps: 60,
+            expect: None,
+            review: None,
             contact_trace: false,
+            metrics_only: false,
             target: tmp.clone(),
             scene: None,
             matrix: AuditMatrixMode::Fast,
