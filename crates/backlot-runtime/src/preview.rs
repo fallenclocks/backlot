@@ -1,17 +1,49 @@
 //! Session-only cast and playback ownership. A menu row is never an actor index.
 use super::*;
+use backlot_bridge::bridge::ExactOutfit;
 use backlot_stage::manifest::SceneSpec;
+use backlot_stage::runner::outerwear::{Category, ExactOuterwear, Status, Transaction};
+
+struct Wardrobe<'a, B>(&'a mut B);
+
+impl<B: GameBridge> ExactOuterwear for Wardrobe<'_, B> {
+    type Outfit = ExactOutfit;
+
+    fn capture(&self, actor: EntityHandle) -> Option<(u64, ExactOutfit)> {
+        let (owner, outfit) = self.0.capture_exact_outfit(actor)?;
+        let entries = outfit.components.get(..outfit.count)?;
+        if outfit.model == 0 || entries.is_empty() || entries.iter().any(|e| {
+            e.component_hash == 0 || e.category_hash == 0 || e.wearable_state_hash == 0
+        }) {
+            return None;
+        }
+        Some((owner, outfit))
+    }
+
+    fn ready(&self, actor: EntityHandle, owner: u64, category: Category) -> bool {
+        category == Category::Coat && self.0.exact_coat_ready(actor, owner)
+    }
+
+    fn remove(&mut self, actor: EntityHandle, owner: u64, category: Category) -> bool {
+        category == Category::Coat && self.0.remove_exact_coat(actor, owner)
+    }
+
+    fn restore(&mut self, actor: EntityHandle, owner: u64, outfit: &ExactOutfit) -> bool {
+        self.0.restore_exact_outfit(actor, owner, outfit)
+    }
+}
 
 const TONIC: &str = "backlot.poc.tonic-care:tonic_care_feed";
 const TAB: &str = "backlot.sys.preview";
 const ROLES: [&str; 2] = ["initiator", "target"];
-const ACTIONS: [&str; 6] = [
+const ACTIONS: [&str; 7] = [
     "backlot.sys.preview.scene",
     "backlot.sys.preview.initiator",
     "backlot.sys.preview.target",
     "backlot.sys.preview.play",
     "backlot.sys.preview.cancel",
     "backlot.sys.preview.swap",
+    "backlot.sys.preview.coats",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +69,8 @@ struct Playing {
     leases: [u64; 2],
     pinned: Option<[bodies::Target; 2]>,
     shared_origin: bool,
+    coats: Option<Transaction<ExactOutfit>>,
+    last_restore: Option<TickId>,
     original_clock: Option<(bool, f32)>,
 }
 
@@ -55,6 +89,7 @@ pub(super) struct Preview {
     playing: Option<Playing>,
     // Explicit Bodies selection remains pinned across scene cycling and role swaps.
     body_pair: Pair,
+    coats_requested: bool,
     cleanup: DeferredRelease,
 }
 
@@ -92,6 +127,8 @@ fn range(scene: &SceneSpec) -> f32 {
 impl<B: GameBridge> RuntimeHost<B> {
     pub(super) fn preserves_appearance(&self, actor: EntityHandle) -> bool {
         self.runner.preserves_appearance(actor)
+            || self.preview.playing.as_ref().and_then(|p| p.pinned)
+                .is_some_and(|pair| pair.iter().any(|t| t.handle == actor))
             || self.preview.cleanup.pair.is_some_and(|pair| pair.iter().any(|t| t.handle == actor))
     }
 
@@ -177,6 +214,7 @@ impl<B: GameBridge> RuntimeHost<B> {
     }
 
     fn select_scene(&mut self, cycle: bool) {
+        self.preview.coats_requested = false;
         let snap = self.manifests.current();
         let current = self.preview.scene.map(|s| s.0);
         let choice = snap
@@ -205,6 +243,7 @@ impl<B: GameBridge> RuntimeHost<B> {
     }
 
     pub(super) fn invalidate_body_pair(&mut self) {
+        self.preview.coats_requested = false;
         if self.preview.body_pair != Pair::Automatic {
             self.preview.body_pair = Pair::Reselect;
             self.preview.cast = [None; 2];
@@ -218,6 +257,7 @@ impl<B: GameBridge> RuntimeHost<B> {
         }
         // Suppress automatic casting even if this request fails. A subsequent
         // Play must never silently substitute a different actor.
+        self.preview.coats_requested = false;
         self.preview.body_pair = Pair::Reselect;
         self.preview.cast = [None; 2];
         let pair = self
@@ -277,14 +317,25 @@ impl<B: GameBridge> RuntimeHost<B> {
             })
     }
 
+    fn coats_available(&self) -> bool {
+        let snap = self.manifests.current();
+        matches!(self.preview.body_pair, Pair::Selected(pair) if self.body_pair() == Some(pair))
+            && self.preview.scene.is_some_and(|(hash, generation)| {
+                generation == snap.generation
+                    && backlot_stage::runner::outerwear::configured(&snap, hash)
+            })
+    }
+
     fn play_preview(&mut self) -> Result<SceneInstanceId, &'static str> {
         self.reconcile_preview();
+        let requested = std::mem::take(&mut self.preview.coats_requested);
         if self.preview.cleanup.pair.is_some() {
             return Err("Waiting for previous actor release");
         }
         if self.safe_mode_active || self.preview.playing.is_some() {
             return Err("Exit safe mode or cancel the current preview");
         }
+        self.dress_before_scene()?;
         let snap = self.manifests.current();
         let (hash, generation) = self
             .preview
@@ -353,7 +404,24 @@ impl<B: GameBridge> RuntimeHost<B> {
             }
             return Err("Scene start rejected");
         };
+        let coats = if requested && shared_origin && pinned.is_some() {
+            self.runner.active_scene(id).and_then(|active| {
+                let mut ordered = actors;
+                if scene.roles.first()?.slot != ROLES[0] {
+                    ordered.swap(0, 1);
+                }
+                active.permits_outerwear(ordered).then(|| Transaction::start(
+                    active, ordered, [Some(Category::Coat); 2], &mut Wardrobe(&mut self.bridge),
+                ))
+            })
+        } else {
+            None
+        };
+        let last_restore = coats.as_ref().filter(|tx| tx.status() == Status::Pending)
+            .map(|_| self.last_tick);
         self.preview.playing = Some(Playing {
+            coats,
+            last_restore,
             id,
             leases,
             pinned,
@@ -454,6 +522,11 @@ impl<B: GameBridge> RuntimeHost<B> {
     }
 
     pub(super) fn forget_preview_cleanup(&mut self) {
+        // Safety-gate trip. Even readback would touch a protected session.
+        if let Some(playing) = &mut self.preview.playing {
+            playing.coats = None;
+        }
+        self.preview.coats_requested = false;
         self.preview.cleanup.pair = None;
         for cmd in self.preview.cleanup.commands.drain(..) {
             if let SceneCommand::RestoreActorAppearance { actor, scene } = cmd {
@@ -462,7 +535,16 @@ impl<B: GameBridge> RuntimeHost<B> {
         }
     }
 
+    pub(super) fn drain_preview_for_save(&mut self) {
+        // No subsequent tick is guaranteed on save, shutdown or hot reload.
+        self.reconcile_preview_inner(true);
+    }
+
     pub(super) fn reconcile_preview(&mut self) {
+        self.reconcile_preview_inner(false);
+    }
+
+    fn reconcile_preview_inner(&mut self, drain: bool) {
         let Some(playing) = self.preview.playing.as_mut() else {
             return;
         };
@@ -474,11 +556,32 @@ impl<B: GameBridge> RuntimeHost<B> {
                 self.runner.set_playback_rate(rate);
             }
         }
+        if let Some(tx) = playing.coats.as_mut() {
+            if (ended && tx.status() == Status::Active) || tx.status() == Status::Pending {
+                if !drain && playing.last_restore == Some(self.last_tick) {
+                    return;
+                }
+                playing.last_restore = Some(self.last_tick);
+                let mut status = tx.finish(&mut Wardrobe(&mut self.bridge));
+                while drain && status == Status::Pending {
+                    status = tx.finish(&mut Wardrobe(&mut self.bridge));
+                }
+                if status == Status::Pending {
+                    return;
+                }
+                playing.coats = None;
+                if status == Status::Failed {
+                    self.push_toast_warning("Preview", "Could not verify outfit restoration");
+                } else {
+                    self.push_toast_info("Preview", "Original outfits verified");
+                }
+            }
+        }
         if ended {
+            let playing = self.preview.playing.take().unwrap();
             for id in playing.leases {
                 self.leases.release(id, &mut self.pending_init_cmds);
             }
-            self.preview.playing = None;
         }
     }
 
@@ -603,6 +706,13 @@ impl<B: GameBridge> RuntimeHost<B> {
                 active.map_or_else(|| "Idle".into(), |id| format!("Preview #{id}")),
             ),
             ("Swap roles", "Initiator / Target".into()),
+            ("Temporary coats", match self.preview.playing.as_ref().and_then(|p| p.coats.as_ref()) {
+                Some(tx) if tx.status() == Status::Active => "Removed",
+                Some(tx) if tx.status() == Status::Pending => "Restoring",
+                _ if !self.coats_available() => "Unavailable",
+                _ if self.preview.coats_requested => "Remove for next Play",
+                _ => "Keep",
+            }.into()),
         ];
         for (i, (label, value)) in rows.into_iter().enumerate() {
             let id_hash = hash_canonical_str(ACTIONS[i]);
@@ -637,11 +747,21 @@ impl<B: GameBridge> RuntimeHost<B> {
                     self.abort_scene(id);
                 }
             }
-            _ if self.preview_instance().is_some() => {
+            _ if self.preview.playing.is_some() => {
                 self.push_toast_warning("Preview", "Cancel before changing the cast")
             }
             0 => self.select_scene(true),
-            5 => self.preview.cast.swap(0, 1),
+            5 => {
+                self.preview.coats_requested = false;
+                self.preview.cast.swap(0, 1);
+            }
+            6 if self.coats_available() => {
+                self.preview.coats_requested = !self.preview.coats_requested;
+            }
+            6 => {
+                self.preview.coats_requested = false;
+                self.push_toast_warning("Preview", "Choose a selected pair and a configured adult scene");
+            }
             1 | 2 => {
                 let snap = self.manifests.current();
                 if let Some(scene) = self
@@ -650,34 +770,33 @@ impl<B: GameBridge> RuntimeHost<B> {
                     .filter(|(_, g)| *g == snap.generation)
                     .and_then(|(h, _)| snap.scenes.get(&h))
                 {
+                    self.preview.coats_requested = false;
                     self.preview.body_pair = Pair::Automatic;
                     self.cycle_role(i - 1, scene);
                 } else {
                     self.push_toast_warning("Preview", "Select a scene first");
                 }
             }
-            _ => match self.play_preview() {
-                Ok(id) => {
-                    let status = self.preview.playing.as_ref().and_then(|playing| {
-                        playing.pinned?;
-                        let [Some(a), Some(b)] = self.preview.cast else {
-                            return None;
+            _ => {
+                let requested = self.preview.coats_requested;
+                match self.play_preview() {
+                    Ok(id) => {
+                        let status = self.preview.playing.as_ref()
+                            .and_then(|p| p.coats.as_ref()).map(Transaction::status);
+                        let reason = match status {
+                            Some(Status::Active) => " Temporary coats removed.",
+                            Some(Status::Pending) => " Coat change failed. Restoring outfits.",
+                            Some(Status::Restored) => " Coat change failed. Originals verified.",
+                            Some(Status::Failed) => " Outfit restoration failed.",
+                            Some(Status::Unchanged) => " Clothing kept. Exact restoration unavailable.",
+                            None if requested => " Clothing kept. Scene does not permit temporary coats.",
+                            None => "",
                         };
-                        let active = self.runner.active_scene(id)?;
-                        let spec = active.snapshot.scenes.get(&active.scene_hash)?;
-                        let mut ordered = [a.handle, b.handle];
-                        if spec.roles.first()?.slot != ROLES[0] {
-                            ordered.swap(0, 1);
-                        }
-                        active.outerwear_status(ordered)
-                    });
-                    match status {
-                        Some(reason) => self.push_toast_info("Preview", format!("Playing #{id}. {reason}")),
-                        None => self.push_toast_info("Preview", format!("Playing #{id}")),
+                        self.push_toast_info("Preview", format!("Playing #{id}.{reason}"));
                     }
+                    Err(reason) => self.push_toast_warning("Preview", reason),
                 }
-                Err(reason) => self.push_toast_warning("Preview", reason),
-            },
+            }
         }
         true
     }

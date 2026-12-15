@@ -769,6 +769,11 @@ pub trait Rage9NativeOps: Send + std::fmt::Debug + 'static {
     fn anim_dict_status(&self, dict: AnimDictHash) -> AnimDictStatus;
     fn release_anim_dict(&mut self, dict: AnimDictHash);
 
+    /// Read-only, never reserves an outfit or grants a scene permission to undress.
+    fn probe_outfit_capture(&self, _actor: EntityHandle, _safe: bool) -> Option<usize> {
+        None
+    }
+
     fn alloc_outfit_snapshot(
         &mut self,
         actor: EntityHandle,
@@ -3517,6 +3522,7 @@ impl CachedLiveSkeleton {
 
 #[derive(Debug, Clone)]
 struct ActiveSkeletonLayerEntry {
+    fit: Option<Arc<cr_skeleton::FitReceipt>>,
     bone_mask: InternedId,
     weight: f32,
     owns_full_body_root: bool,
@@ -6171,7 +6177,7 @@ impl Win32Rage9Ops {
     fn publish_active_skeleton_actors(&mut self, tick: u64) {
         self.skeleton_tick = tick;
         let actors_map = &self.active_skeleton_actors;
-        let published = self.skeleton_queue.publish_tick(tick, |dst| {
+        let fill = |dst: &mut Vec<CrActorSkeletonOverride>| {
             let mut next_pre_ik_slot = 0usize;
             for state in actors_map.values() {
                 if !state.has_any_active_work() {
@@ -6281,6 +6287,9 @@ impl Win32Rage9Ops {
                     pelvis_parent_idx: state.pelvis_parent_idx,
                 });
             }
+        };
+        let published = self.skeleton_queue.publish_tick_with_fits(tick, fill, |actor| {
+            actors_map.get(&actor)?.layers.get(&BODY_LAYER)?.fit.clone()
         });
         self.skeleton_state_dirty = !published;
         if published {
@@ -6296,13 +6305,67 @@ impl Win32Rage9Ops {
     /// asset GUIDs, material palette/tints, and canonical inside-out layer order).
     #[allow(unsafe_code)]
     fn snapshot_ped_shop_components(&self, ped: i32) -> Vec<Rdr2ComponentSnapshot> {
-        self.read_shop_components(ped, false)
+        let mut capture = [Rdr2ComponentSnapshot::default(); 128];
+        let count = self.read_shop_components(ped, false, &mut capture);
+        capture[..count].to_vec()
+    }
+
+    // Story Mode only. isMpFemale stays false even for female single-player peds.
+    fn valid_wearable_candidate(&self, component: u32, candidate: u32) -> bool {
+        if matches!(candidate, 0 | u32::MAX) {
+            return false;
+        }
+        let Some([count @ 1..=64, ..]) = self.call_native_readonly(
+            rdr2_natives::GET_SHOP_ITEM_NUM_WEARABLE_STATES,
+            &[component.into(), 0, 1],
+        ) else {
+            return false;
+        };
+        let mut found = false;
+        for index in 0..count {
+            let Some([state, ..]) = self.call_native_readonly(
+                rdr2_natives::GET_SHOP_ITEM_WEARABLE_STATE_BY_INDEX,
+                &[component.into(), index, 0, 1],
+            ) else {
+                return false;
+            };
+            match state as u32 {
+                0 | u32::MAX => return false,
+                value if value == candidate && found => return false,
+                value if value == candidate => found = true,
+                _ => {}
+            }
+        }
+        found
+    }
+
+    fn stable_outfit(
+        &self,
+        actor: EntityHandle,
+        owner: u64,
+        model: u32,
+        capture: &mut [Rdr2ComponentSnapshot; 128],
+    ) -> Option<usize> {
+        let ped = Self::resolve_entity_id(actor);
+        let current = || owner != 0 && model != 0
+            && self.actor_owner_matches(actor, owner) == Some(true)
+            && self.read_ped_model(ped) == model;
+        if !current() {
+            return None;
+        }
+        let count = self.read_shop_components(ped, true, capture);
+        if count == 0 || !current() {
+            return None;
+        }
+        let mut check = [Rdr2ComponentSnapshot::default(); 128];
+        (self.read_shop_components(ped, true, &mut check) == count
+            && check[..count] == capture[..count] && current()).then_some(count)
     }
 
     /// The diagnostic reader can skip unknown records. Exact captures cannot.
-    fn read_shop_components(&self, ped: i32, exact: bool) -> Vec<Rdr2ComponentSnapshot> {
+    fn read_shop_components(&self, ped: i32, exact: bool, snaps: &mut [Rdr2ComponentSnapshot; 128]) -> usize {
         if self.mode == LiveBackendMode::StubFallback || ped == 0 {
-            return Vec::new();
+            return 0;
         }
         use crate::rdr2_natives;
         use crate::scripthook_rdr2::{arg_bool, arg_i32};
@@ -6311,15 +6374,22 @@ impl Win32Rage9Ops {
             .map(|r| r[0] as i32)
             .unwrap_or(0);
         if count <= 0 || count > 128 {
-            return Vec::new();
+            return 0;
         }
-        let mut snaps = Vec::with_capacity(count as usize);
-        let mut seen = BTreeSet::new();
+        let ped_type = if exact {
+            match self.call_native_readonly(rdr2_natives::GET_META_PED_TYPE, &[arg_i32(ped)]) {
+                Some([kind @ 0..=1, ..]) => kind,
+                _ => return 0,
+            }
+        } else {
+            0
+        };
+        let mut len = 0;
         for idx in 0..count {
             let mut out_flag = [0u64; 16];
-            let mut out_slot = [0u64; 16];
-            // Retail RDR2 `0x77BA37622E22023B` returns the shop component hash directly in `eax`
-            // (`r[0] as u32`), while `arg3` receives a boolean flag and `arg4` receives slot metadata.
+            let mut out_state = [0u64; 16];
+            // Public native catalogs disagree about the fifth output's type. Keep the
+            // full scratch buffer and treat only its first word as a candidate state.
             let comp_hash = self
                 .call_native_readonly(
                     rdr2_natives::GET_SHOP_PED_COMPONENT_AT_INDEX,
@@ -6328,21 +6398,21 @@ impl Win32Rage9Ops {
                         arg_i32(idx),
                         arg_bool(false),
                         out_flag.as_mut_ptr() as u64,
-                        out_slot.as_mut_ptr() as u64,
+                        out_state.as_mut_ptr() as u64,
                     ],
                 )
                 .map(|r| r[0] as u32)
                 .unwrap_or(0);
-            if comp_hash == 0 || !seen.insert(comp_hash) {
+            if comp_hash == 0 || snaps[..len].iter().any(|c| c.component_hash == comp_hash) {
                 if exact {
-                    return Vec::new();
+                    return 0;
                 }
                 continue;
             }
             let category_hash = self
                 .call_native_readonly(
                     rdr2_natives::GET_SHOP_PED_COMPONENT_CATEGORY,
-                    &[u64::from(comp_hash), 0, arg_bool(true)],
+                    &[u64::from(comp_hash), ped_type, arg_bool(true)],
                 )
                 .map(|r| r[0] as u32)
                 .unwrap_or(0);
@@ -6364,9 +6434,9 @@ impl Win32Rage9Ops {
             );
 
             let mut palette_slot: u64 = 0;
-            let mut tint0_slot: u64 = 0;
-            let mut tint1_slot: u64 = 0;
-            let mut tint2_slot: u64 = 0;
+            let mut tint0_slot = if exact { u64::MAX } else { 0u64 };
+            let mut tint1_slot = if exact { u64::MAX } else { 0u64 };
+            let mut tint2_slot = if exact { u64::MAX } else { 0u64 };
             let tint = self.call_native_readonly(
                 rdr2_natives::GET_META_PED_ASSET_TINT,
                 &[
@@ -6380,11 +6450,18 @@ impl Win32Rage9Ops {
             );
 
             // The list of available variants is not evidence of the active state.
-            let wearable_state_hash = 0;
-            if exact && (category_hash == 0 || guid.is_none() || tint.is_none() || wearable_state_hash == 0) {
-                return Vec::new();
+            let wearable_state_hash = if exact { out_state[0] as u32 } else { 0 };
+            if exact && (category_hash == 0
+                || !guid.is_some_and(|r| r[0] as u32 == 1)
+                || !tint.is_some_and(|r| r[0] as u32 == 1)
+                || [drawable_slot, albedo_slot, normal_slot, material_slot, palette_slot]
+                    .iter().any(|&v| matches!(v as u32, 0 | u32::MAX))
+                || [tint0_slot, tint1_slot, tint2_slot].iter().any(|&v| v as u32 > 255)
+                || !self.valid_wearable_candidate(comp_hash, wearable_state_hash))
+            {
+                return 0;
             }
-            snaps.push(Rdr2ComponentSnapshot {
+            snaps[len] = Rdr2ComponentSnapshot {
                 component_hash: comp_hash,
                 category_hash,
                 wearable_state_hash,
@@ -6397,20 +6474,28 @@ impl Win32Rage9Ops {
                 tint1: tint1_slot as i32,
                 tint2: tint2_slot as i32,
                 layer_order: rdr2_natives::rdr2_wardrobe_category_layer_order(category_hash),
-            });
+            };
+            len += 1;
         }
-        sort_rdr2_components_inside_out(&mut snaps);
-        snaps
+        snaps[..len].sort_unstable_by_key(|c| (c.layer_order, c.category_hash, c.component_hash));
+        len
     }
 
     /// Re-apply a previously snapshotted list of meta-ped shop components strictly inside-out,
     /// restoring wearable states and material tints, then flushing once with `UPDATE_PED_VARIATION`.
     fn restore_ped_shop_components(
         &mut self,
-        ped: i32,
+        actor: EntityHandle,
+        owner: u64,
+        model: u32,
         components: &[Rdr2ComponentSnapshot],
     ) -> bool {
-        if self.mode == LiveBackendMode::StubFallback || ped == 0 || components.is_empty() {
+        let ped = Self::resolve_entity_id(actor);
+        if self.mode == LiveBackendMode::StubFallback || ped == 0 || components.is_empty()
+            || owner == 0 || model == 0 || self.actor_owner_matches(actor, owner) != Some(true)
+            || self.read_ped_model(ped) != model
+            || components.iter().any(|c| c.wearable_state_hash == 0)
+        {
             return false;
         }
         use crate::rdr2_natives;
@@ -6465,9 +6550,11 @@ impl Win32Rage9Ops {
                 ).is_some();
             }
         }
+        let mut readback = [Rdr2ComponentSnapshot::default(); 128];
         let ok = self.flush_ped_variation(ped)
             && applied
-            && self.read_shop_components(ped, true) == ordered;
+            && self.stable_outfit(actor, owner, model, &mut readback)
+                .is_some_and(|count| readback[..count] == ordered);
         self.record_native_trace(
             "RESTORE_PED_COMPONENTS",
             format!("ped={ped} restored={} ok={ok}", ordered.len()),
@@ -8280,10 +8367,21 @@ impl Rage9NativeOps for Win32Rage9Ops {
             } else {
                 None
             };
-            if !self.skeleton_state_dirty && self.active_skeleton_actors.get(&handle)
-                .is_some_and(|s| s.layers.contains_key(&BODY_LAYER))
-            {
-                flags.insert(ActorStateFlags::BODY_FIT_ACTIVE);
+            if !self.skeleton_state_dirty {
+                if let Some(receipt) = self
+                    .active_skeleton_actors
+                    .get(&handle)
+                    .and_then(|s| s.layers.get(&BODY_LAYER))
+                    .and_then(|layer| layer.fit.as_deref())
+                {
+                    flags.insert(ActorStateFlags::BODY_FIT_ACTIVE);
+                    if receipt.confirmed(
+                        cached_skel.as_ref().map(CachedLiveSkeleton::identity),
+                        &self.skeleton_queue,
+                    ) {
+                        flags.insert(ActorStateFlags::BODY_FIT_CONFIRMED);
+                    }
+                }
             }
             let height_above_ground = self
                 .call_native_readonly(rdr2_natives::GET_ENTITY_HEIGHT_ABOVE_GROUND, &[ped_arg])
@@ -8656,6 +8754,19 @@ impl Rage9NativeOps for Win32Rage9Ops {
         }
     }
 
+    fn probe_outfit_capture(&self, actor: EntityHandle, safe: bool) -> Option<usize> {
+        if !safe || !actor.is_valid()
+            || !self.safety_gate.is_some_and(|gate| gate.state() == GateState::Confirmed)
+        {
+            return None;
+        }
+        let ped = i32::try_from(actor.raw).ok()?;
+        let owner = self.live_owner(ped).filter(|&owner| owner != 0)?;
+        let model = self.read_ped_model(ped);
+        let mut capture = [Rdr2ComponentSnapshot::default(); 128];
+        self.stable_outfit(actor, owner, model, &mut capture)
+    }
+
     fn alloc_outfit_snapshot(
         &mut self,
         actor: EntityHandle,
@@ -8676,12 +8787,9 @@ impl Rage9NativeOps for Win32Rage9Ops {
         if model == 0 || self.actor_owner_matches(actor, owner) != Some(true) {
             return None;
         }
-        let components = self.read_shop_components(ped, true);
-        if components.is_empty() || self.actor_owner_matches(actor, owner) != Some(true)
-            || self.read_ped_model(ped) != model
-        {
-            return None;
-        }
+        let mut capture = [Rdr2ComponentSnapshot::default(); 128];
+        let count = self.stable_outfit(actor, owner, model, &mut capture)?;
+        let components = capture[..count].to_vec();
         let handle = self.inner.alloc_outfit_snapshot(actor, scene)?;
         self.live_outfit_snapshots.insert(handle.0, SavedOutfit { actor, owner, model, components });
         Some(handle)
@@ -8701,7 +8809,7 @@ impl Rage9NativeOps for Win32Rage9Ops {
             }
             self.garment_expression_squashes.retain(|&(p, _), _| p != ped);
             self.garment_submesh_masks.retain(|&(p, _), _| p != ped);
-            self.restore_ped_shop_components(ped, &saved.components)
+            self.restore_ped_shop_components(saved.actor, saved.owner, saved.model, &saved.components)
                 && self.actor_owner_matches(saved.actor, saved.owner) == Some(true)
                 && self.read_ped_model(ped) == saved.model
         });
@@ -10487,6 +10595,10 @@ impl Rage9NativeOps for Win32Rage9Ops {
         state.layers.insert(
             layer_key,
             ActiveSkeletonLayerEntry {
+                fit: cached_skel
+                    .as_ref()
+                    .filter(|_| body_fit)
+                    .map(|skel| Arc::new(cr_skeleton::FitReceipt::new(skel.identity(), layer_id))),
                 bone_mask,
                 weight: clamped_w,
                 owns_full_body_root,
@@ -14254,6 +14366,15 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
         }
     }
 
+    fn probe_outfit_capture(&self, actor: EntityHandle, single_player_safe: bool) -> Option<usize> {
+        if !single_player_safe || !self.check_fiber_affinity() || !actor.is_valid()
+            || self.known_generations.get(&actor.raw) != Some(&actor.gen)
+        {
+            return None;
+        }
+        self.ops.probe_outfit_capture(actor, single_player_safe)
+    }
+
     fn actor_owner_matches(&self, actor: EntityHandle, owner: u64) -> Option<bool> {
         if !self.check_fiber_affinity() {
             return None;
@@ -17067,6 +17188,25 @@ mod tests {
     #[allow(unsafe_code)]
     fn win32_ops_wardrobe_inside_out_restore_surgical_actions_and_ik_flags() {
         use std::sync::Mutex;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        static GATE: SafetyGate = SafetyGate::new(1);
+        static STATE: AtomicU32 = AtomicU32::new(0);
+        static TINT: AtomicU32 = AtomicU32::new(3);
+        static FIRST_VARIANT: AtomicU32 = AtomicU32::new(9);
+        unsafe extern "C" fn mock_variants(ctx: *mut ScrNativeCallContext) {
+            let c = &mut *ctx;
+            c.set_result_u64(2);
+        }
+        unsafe extern "C" fn mock_variant(ctx: *mut ScrNativeCallContext) {
+            let c = &mut *ctx;
+            let state = if c.arg_u64(1) == Some(0) {
+                FIRST_VARIANT.load(Ordering::Relaxed)
+            } else {
+                17
+            };
+            c.set_result_u64(state.into());
+        }
 
         static CALLS: Mutex<Vec<(u64, Vec<u64>)>> = Mutex::new(Vec::new());
 
@@ -17093,6 +17233,7 @@ mod tests {
                 2 => COMP_SHIRT,
                 _ => COMP_BODY_UP,
             };
+            *(c.arg_u64(4).unwrap() as *mut u32) = STATE.load(Ordering::Relaxed);
             c.set_result_u64(u64::from(hash));
         }
         unsafe extern "C" fn mock_comp_cat(ctx: *mut ScrNativeCallContext) {
@@ -17113,6 +17254,7 @@ mod tests {
             *(c.arg_u64(3).unwrap_or(0) as *mut u64) = u64::from(0xA000 + idx);
             *(c.arg_u64(4).unwrap_or(0) as *mut u64) = u64::from(0xB000 + idx);
             *(c.arg_u64(5).unwrap_or(0) as *mut u64) = u64::from(0xC000 + idx);
+            c.set_result_u64(1);
         }
         unsafe extern "C" fn mock_asset_tint(ctx: *mut ScrNativeCallContext) {
             let c = &mut *ctx;
@@ -17120,7 +17262,11 @@ mod tests {
             *(c.arg_u64(2).unwrap_or(0) as *mut u64) = u64::from(0xE000 + idx);
             *(c.arg_u64(3).unwrap_or(0) as *mut u64) = 1;
             *(c.arg_u64(4).unwrap_or(0) as *mut u64) = 2;
-            *(c.arg_u64(5).unwrap_or(0) as *mut u64) = 3;
+            let tint = TINT.load(Ordering::Relaxed);
+            if tint != u32::MAX {
+                *(c.arg_u64(5).unwrap_or(0) as *mut u32) = tint;
+            }
+            c.set_result_u64(1);
         }
         macro_rules! rec_handler {
             ($name:ident, $hash:expr, $argc:expr) => {
@@ -17149,6 +17295,10 @@ mod tests {
         CALLS.lock().unwrap().clear();
         let mut table = LiveNativeHandlerTable::new();
         table.register(rdr2_natives::DOES_ENTITY_EXIST, mock_does_exist);
+        table.register(rdr2_natives::GET_ENTITY_MODEL, mock_does_exist);
+        table.register(rdr2_natives::GET_META_PED_TYPE, mock_does_exist);
+        table.register(rdr2_natives::GET_SHOP_ITEM_NUM_WEARABLE_STATES, mock_variants);
+        table.register(rdr2_natives::GET_SHOP_ITEM_WEARABLE_STATE_BY_INDEX, mock_variant);
         table.register(rdr2_natives::GET_NUM_COMPONENTS_IN_PED, mock_num_comps);
         table.register(rdr2_natives::GET_SHOP_PED_COMPONENT_AT_INDEX, mock_comp_at_idx);
         table.register(rdr2_natives::GET_SHOP_PED_COMPONENT_CATEGORY, mock_comp_cat);
@@ -17173,11 +17323,30 @@ mod tests {
         // 1. Snapshot & inside-out restore with SET_META_PED_TAG + single UPDATE_PED_VARIATION!
         assert!(ops.alloc_outfit_snapshot(ped, 1).is_none());
         assert!(ops.inner.active_outfits().is_empty());
-        assert!(ops.read_shop_components(42, true).is_empty());
-        // Exercise low-level ordering independently. Missing current wearable state
-        // must prevent readback from claiming an exact restoration.
-        let diagnostic = ops.snapshot_ped_shop_components(42);
-        assert!(!ops.restore_ped_shop_components(42, &diagnostic));
+        ops.test_owner = Some((42, 0x10000));
+        ops.bind_safety_gate(&GATE);
+        assert_eq!(ops.probe_outfit_capture(ped, true), None);
+        GATE.observe(SessionProbe::SinglePlayer, false);
+        assert_eq!(ops.probe_outfit_capture(ped, true), None);
+        STATE.store(42, Ordering::Relaxed); // Not a member of this component's states.
+        assert_eq!(ops.probe_outfit_capture(ped, true), None);
+        STATE.store(17, Ordering::Relaxed);
+        FIRST_VARIANT.store(17, Ordering::Relaxed); // Ambiguous.
+        assert_eq!(ops.probe_outfit_capture(ped, true), None);
+        FIRST_VARIANT.store(9, Ordering::Relaxed);
+        TINT.store(u32::MAX, Ordering::Relaxed); // Missing output despite BOOL success.
+        assert_eq!(ops.probe_outfit_capture(ped, true), None);
+        TINT.store(3, Ordering::Relaxed);
+        assert_eq!(ops.probe_outfit_capture(ped, false), None);
+        assert_eq!(ops.probe_outfit_capture(EntityHandle::new(43, 1), true), None);
+        assert_eq!(ops.probe_outfit_capture(ped, true), Some(4));
+        assert!(ops.alloc_outfit_snapshot(ped, 1).is_none());
+        let mut capture = [Rdr2ComponentSnapshot::default(); 128];
+        assert_eq!(ops.stable_outfit(ped, 0x10000, 1, &mut capture), Some(4));
+        assert!(capture[..4].iter().all(|c| c.wearable_state_hash == 17));
+        assert!(!ops.restore_ped_shop_components(ped, 0x20000, 1, &capture[..4]));
+        assert!(CALLS.lock().unwrap().is_empty());
+        assert!(ops.restore_ped_shop_components(ped, 0x10000, 1, &capture[..4]));
         {
             let calls = CALLS.lock().unwrap();
             let applied: Vec<u32> = calls
@@ -17201,6 +17370,9 @@ mod tests {
                 .count();
             assert_eq!(var_calls, 1, "restore must flush with a SINGLE final UPDATE_PED_VARIATION");
         }
+
+        TINT.store(4, Ordering::Relaxed);
+        assert!(!ops.restore_ped_shop_components(ped, 0x10000, 1, &capture[..4]));
 
         // 2. Surgical RemoveCategory (4 args) + WearableState (6 args) + ComponentSwap!
         CALLS.lock().unwrap().clear();
@@ -21061,6 +21233,86 @@ mod tests {
             local_scale: Some([1.03; 3]),
             weight: 1.0,
         })
+    }
+
+    #[test]
+    fn body_fit_receipt_requires_current_binding_generation_and_all_five_scales() {
+        let mut ops = Win32Rage9Ops::new_stub_fallback();
+        let actor = EntityHandle::new(77, 1);
+        let mut cached = cached_test_skeleton(&ops, 77, 1);
+        let mut locals = vec![RageTransformV::IDENTITY; cached.total_bones as usize];
+        cached.transforms_ptr = locals.as_ptr() as usize;
+        let id = cached.identity();
+        ops.live_skeleton_cache.insert(77, cached);
+        let queue = Arc::clone(&ops.skeleton_queue);
+        let apply = |ops: &mut Win32Rage9Ops| {
+            let _ = ops.apply_bone_pose_overrides(
+                actor,
+                BODY_LAYER.0,
+                BODY_LAYER.1,
+                false,
+                1.0,
+                &test_body_fit(),
+            );
+            ops.active_skeleton_actors[&actor].layers[&BODY_LAYER]
+                .fit
+                .clone()
+                .unwrap()
+        };
+        let run = |buf: &mut [RageTransformV]| {
+            queue.try_apply_stage2_for_transform_v_skeleton(id.skeleton, id.count, true, buf)
+        };
+        // A sibling scene can write the same number of bones without satisfying the fit.
+        let _ = ops.apply_bone_pose_overrides(actor, 3, 4, false, 1.0, &test_body_fit());
+        let first = apply(&mut ops);
+        assert!(!first.confirmed(Some(id), &queue));
+        let stale = queue.acquire_snapshot();
+        assert!(run(&mut locals).matched);
+        assert!(first.confirmed(Some(id), &queue));
+        assert!(!first.confirmed(None, &queue));
+        let mut rebound = id;
+        rebound.signature ^= 1;
+        assert!(!first.confirmed(Some(rebound), &queue));
+
+        let next = apply(&mut ops);
+        stale.apply_stage2_pre_skin_for_transform_v_skeleton(
+            id.skeleton,
+            id.count,
+            true,
+            &mut locals,
+        );
+        assert!(!next.confirmed(Some(id), &queue));
+        assert!(run(&mut locals).matched);
+        assert!(next.confirmed(Some(id), &queue));
+        assert!(
+            !queue
+                .try_apply_stage2_for_transform_v_skeleton(
+                    id.skeleton,
+                    id.count - 1,
+                    true,
+                    &mut locals,
+                )
+                .matched
+        );
+        assert!(!next.confirmed(Some(id), &queue));
+        let mut other = locals.clone();
+        assert!(run(&mut other).matched);
+        assert!(!next.confirmed(Some(id), &queue));
+        locals.fill(RageTransformV::IDENTITY);
+        // A later scene layer overwrites just one of the five intended scales.
+        let mut conflict = test_body_fit();
+        conflict[0].local_scale = Some([0.97; 3]);
+        let _ = ops.apply_bone_pose_overrides(actor, 5, 6, true, 1.0, &conflict[..1]);
+        assert!(run(&mut locals).matched);
+        assert!(!next.confirmed(Some(id), &queue));
+        let _ = ops.apply_bone_pose_overrides(actor, 5, 6, true, 0.0, &[]);
+        assert!(run(&mut locals).matched);
+        assert!(next.confirmed(Some(id), &queue));
+        let _ = ops.apply_bone_pose_overrides(actor, BODY_LAYER.0, BODY_LAYER.1, false, 0.0, &[]);
+        assert!(!next.confirmed(Some(id), &queue));
+        assert!(ops.active_skeleton_actors[&actor]
+            .layers
+            .contains_key(&(3, 4)));
     }
 
     #[test]

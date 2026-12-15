@@ -39,9 +39,76 @@ pub enum AnimDictStatus {
     Missing,
 }
 
+/// One lossless wardrobe record. An unknown wearable state is never restorable.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExactComponent {
+    pub component_hash: u32,
+    pub category_hash: u32,
+    pub wearable_state_hash: u32,
+    pub drawable_hash: u32,
+    pub albedo_hash: u32,
+    pub normal_hash: u32,
+    pub material_hash: u32,
+    pub palette_hash: u32,
+    pub tint0: i32,
+    pub tint1: i32,
+    pub tint2: i32,
+    pub layer_order: u16,
+}
+
+/// Canonical layer order and zeroed unused entries permit exact readback comparisons.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExactOutfit {
+    pub model: u64,
+    pub count: usize,
+    pub components: [ExactComponent; 64],
+}
+
+impl Default for ExactOutfit {
+    fn default() -> Self {
+        Self { model: 0, count: 0, components: [ExactComponent::default(); 64] }
+    }
+}
+
 /// Engine-agnostic contract implemented by `MockBridge` (headless CI/macOS)
 /// and `backlot-native` (Windows RAGE 8/9 script fiber).
 pub trait GameBridge: Send + 'static {
+    /// Only return complete snapshots when both writes and exact readback are supported.
+    /// The nonzero owner token must change on replacement, including handle reuse.
+    fn capture_exact_outfit(&self, _actor: EntityHandle) -> Option<(u64, ExactOutfit)> {
+        None
+    }
+
+    /// Number of supported garments with a verified, reversible fitting path.
+    fn fitting_clothing_count(&self, _actor: EntityHandle, _owner: u64) -> Option<usize> {
+        None
+    }
+
+    /// Recheck original and owner before writing. Verify the result and roll back on failure.
+    fn remove_fitting_clothing(
+        &mut self,
+        _actor: EntityHandle,
+        _owner: u64,
+        _original: &ExactOutfit,
+    ) -> bool {
+        false
+    }
+
+    /// Read-only preflight. Require one removable coat and a verifiable remaining outfit.
+    fn exact_coat_ready(&self, _actor: EntityHandle, _owner: u64) -> bool {
+        false
+    }
+
+    /// Revalidate identity and generation on every write. Never touch body selections.
+    fn remove_exact_coat(&mut self, _actor: EntityHandle, _owner: u64) -> bool {
+        false
+    }
+
+    /// Restore and verify the previously captured components on the same owner.
+    fn restore_exact_outfit(&mut self, _actor: EntityHandle, _owner: u64, _outfit: &ExactOutfit) -> bool {
+        false
+    }
+
     /// The backend's design tier and what it can do right now. Cheap: called every tick.
     fn capabilities(&self) -> BridgeCapabilities;
 
@@ -74,6 +141,15 @@ pub trait GameBridge: Send + 'static {
 
     /// Forget stale per-actor scene writes without sending cleanup to the game.
     fn discard_actor_scene_state(&mut self, _actor: EntityHandle) {}
+
+    /// Explicit, read-only wardrobe diagnostic. A matching count grants no write authority.
+    fn probe_outfit_capture(
+        &self,
+        _actor: EntityHandle,
+        _single_player_safe: bool,
+    ) -> Result<usize, &'static str> {
+        Err("unavailable")
+    }
 
     /// Test an earlier CPed binding independently of drawable readiness and snapshot
     /// visibility. False proves disappearance or reuse. None defers all cleanup.

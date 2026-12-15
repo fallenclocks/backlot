@@ -1,6 +1,17 @@
-//! Pair-scoped temporary coats. The live reader cannot implement this contract
-//! until it can read the current wearable state and verify an exact round trip.
-use super::{ActiveScene, EntityHandle};
+//! Pair-scoped temporary coats. Requires complete wearable states and exact readback.
+use super::{ActiveScene, EntityHandle, InternedId, ManifestSnapshot};
+
+/// Menu eligibility only. The active scene must independently validate its cast.
+pub fn configured(snapshot: &ManifestSnapshot, hash: InternedId) -> bool {
+    use crate::manifest::ContentRating::Mature;
+    snapshot.scene_pack_ratings.get(&hash) == Some(&Mature)
+        && snapshot.scenes.get(&hash).is_some_and(|spec| {
+            spec.shared_origin()
+                && spec.content_rating == Mature
+                && spec.tags.iter().any(|tag| tag == "adult")
+                && spec.tags.iter().any(|tag| tag == "temporary_coats")
+        })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Category {
@@ -15,6 +26,8 @@ pub trait ExactOuterwear {
 
     /// Return None unless identity, all reads, writes and readback are supported.
     fn capture(&self, actor: EntityHandle) -> Option<(u64, Self::Outfit)>;
+    /// Confirm removal is possible before either actor is touched.
+    fn ready(&self, actor: EntityHandle, owner: u64, category: Category) -> bool;
     /// Both writes must revalidate the owner and generation before mutating.
     fn remove(&mut self, actor: EntityHandle, owner: u64, category: Category) -> bool;
     fn restore(&mut self, actor: EntityHandle, owner: u64, outfit: &Self::Outfit) -> bool;
@@ -57,6 +70,11 @@ impl<T: Eq> Transaction<T> {
         };
         if first.0 == 0 || second.0 == 0 || first.0 == second.0 {
             return tx;
+        }
+        for (i, owner) in [first.0, second.0].into_iter().enumerate() {
+            if categories[i].is_some_and(|category| !backend.ready(pair[i], owner, category)) {
+                return tx;
+            }
         }
         tx.status = Status::Active;
         for (i, (owner, outfit)) in [first, second].into_iter().enumerate() {
@@ -137,6 +155,9 @@ mod tests {
         fn capture(&self, actor: EntityHandle) -> Option<(u64, Outfit)> {
             self.actors[actor.raw as usize - 1]
         }
+        fn ready(&self, actor: EntityHandle, owner: u64, category: Category) -> bool {
+            self.capture(actor).is_some_and(|(id, outfit)| id == owner && outfit.coat == Some(category))
+        }
         fn remove(&mut self, actor: EntityHandle, owner: u64, category: Category) -> bool {
             let (id, outfit) = self.actors[actor.raw as usize - 1].as_mut().unwrap();
             assert_eq!(*id, owner);
@@ -166,6 +187,7 @@ mod tests {
         pack.pack.content_rating = Mature;
         pack.scenes[0].content_rating = Mature;
         pack.scenes[0].tags.push("adult".into());
+        pack.scenes[0].tags.push("temporary_coats".into());
         let mut cmds = Vec::new();
         let mut manager = ManifestManager::new(&[pack], &mut cmds);
         let mut runner = SceneRunner::new(1);

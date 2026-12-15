@@ -13,7 +13,9 @@ pub const MAX_DRAWER_SEARCH_LEN: usize = 48;
 
 /// Priority-ordered input focus layers preventing mod/menu keystrokes from leaking into
 /// gameplay or triggering background hotkeys while typing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
 pub enum InputFocusLevel {
     #[default]
     Gameplay = 0,
@@ -255,8 +257,8 @@ impl DrawerCursorState {
         let count = self.filtered_items(host, tab.id_hash).len();
         let rows = self.visible_rows.max(1);
         let max_scroll = count.saturating_sub(rows);
-        let next = ((self.scroll_offset as isize) + (delta as isize))
-            .clamp(0, max_scroll as isize) as usize;
+        let next = ((self.scroll_offset as isize) + (delta as isize)).clamp(0, max_scroll as isize)
+            as usize;
         self.scroll_offset = next;
         if self.selected_item < self.scroll_offset {
             self.selected_item = self.scroll_offset;
@@ -301,6 +303,57 @@ impl DrawerCursorState {
         self.hovered_item
     }
 
+    /// Seven-pixel cells in the 420px header. Reserve both edge buttons and
+    /// scroll the tab window just far enough to expose the selected title.
+    pub fn tab_strip<'a>(
+        &self,
+        host: &'a MenuHost,
+    ) -> impl Iterator<Item = (usize, f32, f32, &'a str)> + use<'a> {
+        const CELLS: usize = 54;
+        let tabs = host.tabs();
+        let n = tabs.len().max(1);
+        let active = self.selected_tab.min(n - 1);
+        let width = |s: &str| s.chars().take(CELLS - 3).count() + 3;
+        let mut start = active;
+        let mut used = 0;
+        for (i, tab) in tabs.iter().enumerate().take(active + 1).rev() {
+            used += width(&tab.title);
+            if used > CELLS {
+                break;
+            }
+            start = i;
+        }
+        let titles = tabs
+            .iter()
+            .enumerate()
+            .skip(start)
+            .scan(0, move |x, (i, tab)| {
+                let w = width(&tab.title);
+                let left = *x;
+                *x += w;
+                if *x > CELLS {
+                    return None;
+                }
+                let end = tab
+                    .title
+                    .char_indices()
+                    .nth(CELLS - 3)
+                    .map_or(tab.title.len(), |p| p.0);
+                Some((
+                    i,
+                    31.0 + left as f32 * 7.0,
+                    w as f32 * 7.0,
+                    &tab.title[..end],
+                ))
+            });
+        let arrows = (tabs.len() > 1).then_some(());
+        arrows
+            .map(|_| ((active + n - 1) % n, 10.0, 21.0, "<"))
+            .into_iter()
+            .chain(titles)
+            .chain(arrows.map(|_| ((active + 1) % n, 409.0, 21.0, ">")))
+    }
+
     pub fn hit_test_and_click(
         &mut self,
         host: &mut MenuHost,
@@ -319,20 +372,14 @@ impl DrawerCursorState {
             && click_y >= panel_y + 52.0
             && click_y < panel_y + 76.0
         {
-            let mut tab_x = panel_x + 10.0;
-            for (t_idx, tab) in tabs.iter().take(6).enumerate() {
-                let width = ((tab.title.len() + 3) as f32) * 7.0;
-                if click_x >= tab_x && click_x <= tab_x + width {
-                    self.selected_tab = t_idx;
+            for (idx, x, width, _) in self.tab_strip(host) {
+                if (panel_x + x..panel_x + x + width).contains(&click_x) {
+                    self.selected_tab = idx;
                     self.selected_item = 0;
                     self.scroll_offset = 0;
                     self.hovered_item = None;
                     self.clamp_to_host(host);
                     return true;
-                }
-                tab_x += width;
-                if tab_x > panel_x + 420.0 {
-                    break;
                 }
             }
             return false;
@@ -355,7 +402,9 @@ impl DrawerCursorState {
             return;
         }
         self.selected_tab = self.selected_tab.min(tabs.len() - 1);
-        let count = self.filtered_items(host, tabs[self.selected_tab].id_hash).len();
+        let count = self
+            .filtered_items(host, tabs[self.selected_tab].id_hash)
+            .len();
         self.ensure_selection_visible(count);
         if self.hovered_item.is_some_and(|h| h >= count) {
             self.hovered_item = None;
@@ -368,7 +417,9 @@ impl DrawerCursorState {
         if tabs.is_empty() {
             return;
         }
-        let count = self.filtered_items(host, tabs[self.selected_tab].id_hash).len();
+        let count = self
+            .filtered_items(host, tabs[self.selected_tab].id_hash)
+            .len();
         if count > 0 {
             self.selected_item = if self.selected_item == 0 {
                 count - 1
@@ -385,7 +436,9 @@ impl DrawerCursorState {
         if tabs.is_empty() {
             return;
         }
-        let count = self.filtered_items(host, tabs[self.selected_tab].id_hash).len();
+        let count = self
+            .filtered_items(host, tabs[self.selected_tab].id_hash)
+            .len();
         if count > 0 {
             self.selected_item = (self.selected_item + 1) % count;
             self.ensure_selection_visible(count);
@@ -463,7 +516,7 @@ impl DrawerCursorState {
                     host.set_choice(item_id, next).is_ok()
                 }
             }
-            MenuValue::Action => host.activate_item(item_id).is_ok(),
+            MenuValue::Action => true, // Consume arrows without firing a button.
             MenuValue::ReadOnly(_) => false,
         }
     }
@@ -602,6 +655,48 @@ mod tests {
     }
 
     #[test]
+    fn header_tracks_every_tab_and_never_fires_actions_with_arrows() {
+        let mut host = host_with_many_items(0);
+        host.register_item(MenuItem {
+            id_hash: 77,
+            tab_id_hash: 1,
+            owner_id: 10,
+            label: "Restore".into(),
+            value: MenuValue::Action,
+            priority: 0,
+        })
+        .unwrap();
+        for i in 3..=10 {
+            host.register_tab(MenuTab {
+                id_hash: i,
+                owner_id: 10,
+                title: format!("Extra panel {i} with a long title"),
+                priority: -(i as i32),
+            })
+            .unwrap();
+        }
+        let mut cursor = DrawerCursorState::new();
+        assert!(cursor.adjust_horizontal(&mut host, 1));
+        assert!(cursor.adjust_horizontal(&mut host, -1));
+        assert!(host.drain_actions().is_empty());
+        assert!(cursor.activate(&mut host));
+        assert_eq!(host.drain_actions().len(), 1);
+        for i in 0..host.tab_count() {
+            assert_eq!(cursor.selected_tab, i);
+            let mut found = false;
+            for (idx, x, w, text) in cursor.tab_strip(&host) {
+                assert!(x >= 10.0 && x + w <= 430.0);
+                found |= idx == i && text == host.tabs()[i].title;
+            }
+            assert!(found);
+            assert!(cursor.hit_test_and_click(&mut host, 24.0, 24.0, 439.0, 86.0));
+        }
+        assert_eq!(cursor.selected_tab, 0);
+        assert!(cursor.hit_test_and_click(&mut host, 24.0, 24.0, 39.0, 86.0));
+        assert_eq!(cursor.selected_tab, host.tab_count() - 1);
+    }
+
+    #[test]
     fn drawer_cursor_scrolls_filters_by_search_and_handles_mouse_clicks() {
         let mut host = host_with_many_items(15);
         let mut cursor = DrawerCursorState::new();
@@ -634,7 +729,7 @@ mod tests {
         assert_eq!(host.get_toggle(100), Some(true));
 
         // Mouse click on tab header 1 ("Extra") switches tab.
-        assert!(cursor.hit_test_and_click(&mut host, 24.0, 24.0, 95.0, 86.0));
+        assert!(cursor.hit_test_and_click(&mut host, 24.0, 24.0, 114.0, 86.0));
         assert_eq!(cursor.selected_tab, 1);
     }
 }
