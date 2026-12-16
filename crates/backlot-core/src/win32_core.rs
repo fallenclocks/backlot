@@ -28,8 +28,9 @@ impl Uninstall for backlot_native::CrSkeletonUpdateDetour {
 
 #[derive(Debug, Clone)]
 struct CoreMeta {
+    build: backlot_bridge::game_build::ApprovedBuild,
     game_root: PathBuf,
-    exe_name: String,
+
     logs_dir: PathBuf,
     core_generation: u32,
     core_dll_path: Option<String>,
@@ -537,10 +538,9 @@ fn arm_scripthook_skeleton_hook(
 }
 
 fn try_start_direct_rage(meta: &CoreMeta) -> Result<CoreSessionKind, String> {
-    let profile = crate::detect_target_profile(&meta.exe_name);
+    let profile = backlot_native::GameTargetProfile::rdr2_testbed();
     let paths = backlot_bridge::BacklotPaths::resolve(&meta.game_root, None);
-    let addr_lib = crate::load_optional_address_lib(&paths.backlot_root);
-    let crossmap = crate::load_optional_crossmap(&paths.backlot_root, &profile.game_id);
+    let (addr_lib, crossmap) = crate::load_runtime_tables(&meta.build);
     let image_base = crate::detect_live_module_base();
     if image_base == 0 {
         return Err("live image_base unavailable".into());
@@ -703,10 +703,9 @@ fn try_start_direct_rage(meta: &CoreMeta) -> Result<CoreSessionKind, String> {
     } = discover_and_configure_skeleton(image_base, &profile, &mut ops);
 
     let bridge = backlot_native::Rage9Bridge::new_strict(ops);
-    let mut session = crate::LiveBootstrapSession::start(
+    let mut session = crate::LiveBootstrapSession::start_approved(
         bridge,
-        meta.game_root.clone(),
-        &meta.exe_name,
+        &meta.build,
         backlot_bridge::DEFAULT_STUDIO_IPC_PORT,
         None,
     );
@@ -806,10 +805,9 @@ fn start_stub_fallback(meta: &CoreMeta) -> CoreSessionKind {
     ops.bind_safety_gate(backlot_native::global_safety_gate());
     let mut bridge = backlot_native::Rage9Bridge::new_strict(ops);
     bridge.bind_current_thread_as_script_fiber();
-    let mut session = crate::LiveBootstrapSession::start(
+    let mut session = crate::LiveBootstrapSession::start_approved(
         bridge,
-        meta.game_root.clone(),
-        &meta.exe_name,
+        &meta.build,
         backlot_bridge::DEFAULT_STUDIO_IPC_PORT,
         None,
     );
@@ -891,6 +889,34 @@ pub unsafe extern "C" fn backlot_core_abi_version() -> u32 {
     std::panic::catch_unwind(|| BACKLOT_CORE_ABI_VERSION).unwrap_or(0)
 }
 
+fn approved_core_host(
+    current: Option<&Path>,
+    root: &Path,
+    name: &str,
+) -> Result<backlot_bridge::game_build::ApprovedBuild, &'static str> {
+    use backlot_bridge::game_build;
+    let path = current.ok_or(game_build::REFUSAL)?;
+    if path.parent() != Some(root) || !name.eq_ignore_ascii_case(game_build::IMAGE) {
+        return Err(game_build::REFUSAL);
+    }
+    game_build::check(game_build::PROFILE, path)
+}
+
+#[cfg(test)]
+#[path = "../../game_build_fixture.rs"]
+mod game_build_fixture;
+
+#[test]
+fn core_refuses_unknown_image_before_attach_or_stub_fallback() {
+    let root = std::env::temp_dir().join(format!("backlot_core_unknown_{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let exe = root.join("RDR2.exe");
+    std::fs::write(&exe, game_build_fixture::image()).unwrap();
+    assert!(approved_core_host(Some(&exe), &root, "RDR2.exe").is_err());
+    assert!(approved_core_host(None, &root, "RDR2.exe").is_err());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn backlot_core_init(host: *const BacklotCoreHostV1) -> *mut c_void {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -915,18 +941,28 @@ pub unsafe extern "C" fn backlot_core_init(host: *const BacklotCoreHostV1) -> *m
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
         let exe_name = utf8_from_raw(h.exe_name_utf8, h.exe_name_len).unwrap_or_default();
-        if !backlot_native::GameTargetProfile::supports_host(&exe_name) {
+        let Ok(build) = approved_core_host(
+            std::env::current_exe().ok().as_deref(),
+            &game_root,
+            &exe_name,
+        ) else {
+            let paths = backlot_bridge::BacklotPaths::resolve(&game_root, None);
+            if let Ok(log) = crate::StructuredFileLogger::new(&paths.logs_dir, crate::DEFAULT_MAX_LOG_BYTES) {
+                let _ = log.log("ERROR", "bootstrap", backlot_bridge::game_build::REFUSAL);
+            }
+            backlot_native::shim_host::shim_trip_process_gate();
             backlot_native::shim_host::clear_shim_host();
             return core::ptr::null_mut();
-        }
+        };
         let core_dll_path = utf8_from_raw(h.core_dll_path_utf8, h.core_dll_path_len);
         let last_reload_error = utf8_from_raw(h.last_reload_error_utf8, h.last_reload_error_len);
         let paths = backlot_bridge::BacklotPaths::resolve(&game_root, None);
         let _ = paths.ensure_dirs();
 
         let meta = CoreMeta {
+            build,
             game_root,
-            exe_name,
+
             logs_dir: paths.logs_dir.clone(),
             core_generation: h.core_generation.max(1),
             core_dll_path,
@@ -998,10 +1034,9 @@ pub unsafe extern "C" fn backlot_core_on_fiber_tick(instance: *mut c_void, _play
             return;
         }
         if st.session.is_none() {
-            let profile = crate::detect_target_profile(&meta.exe_name);
+            let profile = backlot_native::GameTargetProfile::rdr2_testbed();
             let paths = backlot_bridge::BacklotPaths::resolve(&meta.game_root, None);
-            let addr_lib = crate::load_optional_address_lib(&paths.backlot_root);
-            let crossmap = crate::load_optional_crossmap(&paths.backlot_root, &profile.game_id);
+            let (addr_lib, crossmap) = crate::load_runtime_tables(&meta.build);
             let image_base = crate::detect_live_module_base();
 
             let mut ops = backlot_native::Win32Rage9Ops::auto_connected();
@@ -1016,10 +1051,9 @@ pub unsafe extern "C" fn backlot_core_on_fiber_tick(instance: *mut c_void, _play
             let mut bridge = backlot_native::Rage9Bridge::new_strict(ops);
             bridge.bind_current_thread_as_script_fiber();
 
-            let mut session = crate::LiveBootstrapSession::start(
+            let mut session = crate::LiveBootstrapSession::start_approved(
                 bridge,
-                meta.game_root.clone(),
-                &meta.exe_name,
+                &meta.build,
                 backlot_bridge::DEFAULT_STUDIO_IPC_PORT,
                 None,
             );
@@ -1163,7 +1197,15 @@ pub unsafe extern "C" fn backlot_core_shutdown(instance: *mut c_void) {
 #[no_mangle]
 pub unsafe extern "C" fn backlot_core_headless_self_test(host: *const BacklotCoreHostV1) -> i32 {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if !host.is_null() && backlot_native::shim_host::register_shim_host(host).is_err() {
+        // The stub session below skips the executable check, so only a host
+        // that declares itself a headless test may reach it.
+        // SAFETY: a non-null host points at the caller's live host table.
+        if host.is_null()
+            || unsafe { (*host).flags } & backlot_bridge::HOST_FLAG_HEADLESS_TEST == 0
+        {
+            return -4;
+        }
+        if backlot_native::shim_host::register_shim_host(host).is_err() {
             return -1;
         }
         let report = crate::run_boot_selftest();
@@ -1184,18 +1226,14 @@ pub unsafe extern "C" fn backlot_core_headless_self_test(host: *const BacklotCor
         let mut bridge = backlot_native::Rage9Bridge::new_strict(ops);
         bridge.bind_current_thread_as_script_fiber();
 
-        let mut session = crate::LiveBootstrapSession::start(
-            bridge,
-            temp_root.clone(),
-            "RDR2.exe",
-            0,
-            None,
-        );
+        let mut session =
+            crate::LiveBootstrapSession::start_headless_self_test(bridge, temp_root.clone(), 0);
         session.bind_process_safety_gate(gate);
         session.set_core_metadata(1, Some("headless_test.dll".into()), 123, None);
         session.step_once();
 
-        let mut ipc_ok = true;
+        // An inert (refused) session has no IPC port; that is a failure here.
+        let mut ipc_ok = false;
         if let Some(port) = session.ipc_port() {
             let line = String::from_utf8(
                 backlot_bridge::encode_ipc_line(&StudioIpcRequest::Ping).unwrap_or_default(),

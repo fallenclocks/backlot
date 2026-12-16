@@ -14,6 +14,7 @@ pub mod command_queue;
 pub mod commands;
 pub mod core_abi;
 pub mod fs_util;
+pub mod game_build;
 pub mod intercept;
 pub mod ipc;
 #[cfg(feature = "mock")]

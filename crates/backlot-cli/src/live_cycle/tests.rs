@@ -4,6 +4,8 @@
 
 use super::*;
 
+use crate::live_cli::game_build_fixture;
+
 const LAUNCHER_PID: u32 = 1000;
 const GAME_PID: u32 = 4242;
 const GAME_IMAGE: &str = "Game.exe";
@@ -96,6 +98,12 @@ impl FakeEnv {
 }
 
 impl CycleEnv for FakeEnv {
+    fn approved_game(&mut self, plan: &CyclePlan) -> bool {
+        plan.process_name
+            .as_deref()
+            .is_none_or(|name| name == GAME_IMAGE)
+    }
+
     fn now_ms(&mut self) -> u64 {
         self.touches += 1;
         self.now
@@ -394,6 +402,35 @@ fn transition_table_ends_every_post_launch_path_in_quit() {
     }
     assert_eq!(next_step(CycleStep::Smoke, false), Some(CycleStep::Screenshot));
     assert_eq!(next_step(CycleStep::Quit, false), None);
+}
+
+#[test]
+fn unsupported_build_stops_before_deployment() {
+    let mut plan = test_plan();
+    plan.process_name = Some("renamed.exe".into());
+    let mut env = FakeEnv::healthy();
+    let outcome = run_cycles(&mut env, &plan);
+    assert!(!outcome.ok);
+    assert_eq!(
+        failure_kind(&outcome.cycles[0]),
+        Some(FailureKind::UnsupportedGameBuild)
+    );
+    assert!(env.side_effects().is_empty());
+    assert!(outcome.summary_path.is_none());
+    assert!(render_human(&outcome).contains(backlot_bridge::game_build::REFUSAL));
+
+    let root = std::env::temp_dir().join(format!("backlot_cycle_unknown_{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let exe = root.join("RDR2.exe");
+    std::fs::write(&exe, game_build_fixture::image()).unwrap();
+    plan.game_root = root.clone();
+    plan.process_name = None;
+    plan.launch.program = exe.display().to_string();
+    assert_eq!(
+        step_preflight(&mut RealEnv::new(), &plan).failure,
+        Some(FailureKind::UnsupportedGameBuild)
+    );
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

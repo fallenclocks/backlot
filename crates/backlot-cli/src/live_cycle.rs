@@ -765,6 +765,8 @@ pub(crate) struct DeployOutcome {
 /// Everything a cycle does to the outside world. The driver holds no other I/O, so a fake
 /// implementation can run a complete cycle (including every timeout) in memory.
 pub(crate) trait CycleEnv {
+    fn approved_game(&mut self, plan: &CyclePlan) -> bool;
+
     /// Monotonic milliseconds; only differences are used.
     fn now_ms(&mut self) -> u64;
     fn unix_ms(&mut self) -> u64;
@@ -917,6 +919,7 @@ impl StepStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum FailureKind {
+    UnsupportedGameBuild,
     /// A game process with the tracked image name was already running.
     GameAlreadyRunning,
     /// Something already answers on the Studio IPC port before the launch.
@@ -1159,6 +1162,12 @@ fn handoff_hint(plan: &CyclePlan) -> &'static str {
 }
 
 fn step_preflight(env: &mut dyn CycleEnv, plan: &CyclePlan) -> StepOutcome {
+    if !env.approved_game(plan) {
+        return StepOutcome::fail(
+            FailureKind::UnsupportedGameBuild,
+            backlot_bridge::game_build::REFUSAL.to_owned(),
+        );
+    }
     if let Some(name) = &plan.process_name {
         match env.pids_by_image(name) {
             Err(e) => {
@@ -1795,6 +1804,16 @@ pub(crate) fn run_cycles(env: &mut dyn CycleEnv, plan: &CyclePlan) -> RunOutcome
 
     for index in 1..=plan.repeat {
         let report = run_cycle(env, plan, index);
+        if report
+            .failure
+            .as_ref()
+            .is_some_and(|f| f.kind == FailureKind::UnsupportedGameBuild)
+        {
+            // Preserve the console/JSON verdict without touching the deployment or report tree.
+            out.ok = false;
+            out.cycles.push(report);
+            return out;
+        }
         let json = serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into());
         if let Err(e) = env.write_report(&report.paths.report, &json) {
             out.diagnostics
@@ -1858,6 +1877,8 @@ pub(crate) fn parse_tasklist_csv_pids(stdout: &str) -> Vec<u32> {
 /// The production [`CycleEnv`]: `cargo`, `tasklist` / `taskkill`, the filesystem and Studio IPC.
 #[derive(Debug)]
 struct RealEnv {
+    // Pin the validated executable through deployment and launch.
+    build_lease: Option<backlot_bridge::game_build::ApprovedBuild>,
     epoch: Instant,
     children: Vec<Child>,
 }
@@ -1865,6 +1886,7 @@ struct RealEnv {
 impl RealEnv {
     fn new() -> Self {
         Self {
+            build_lease: None,
             epoch: Instant::now(),
             children: Vec::new(),
         }
@@ -1890,6 +1912,41 @@ impl RealEnv {
 }
 
 impl CycleEnv for RealEnv {
+    fn approved_game(&mut self, plan: &CyclePlan) -> bool {
+        use backlot_bridge::game_build;
+        let launch = Path::new(&plan.launch.program);
+        let direct = launch
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case(game_build::IMAGE));
+        if !plan
+            .process_name
+            .as_deref()
+            .map_or(direct, |n| n.eq_ignore_ascii_case(game_build::IMAGE))
+        {
+            return false;
+        }
+        let expected = plan.game_root.join(game_build::IMAGE);
+        // External launchers require an explicit tracked image. Direct launches
+        // must resolve to the same installation that will receive the deployment.
+        if direct {
+            let actual = plan
+                .launch
+                .cwd
+                .as_deref()
+                .unwrap_or(Path::new("."))
+                .join(launch);
+            let (Ok(actual), Ok(expected)) = (actual.canonicalize(), expected.canonicalize())
+            else {
+                return false;
+            };
+            if actual != expected {
+                return false;
+            }
+        }
+        self.build_lease = game_build::check(game_build::PROFILE, &expected).ok();
+        self.build_lease.is_some()
+    }
+
     fn now_ms(&mut self) -> u64 {
         self.epoch.elapsed().as_millis() as u64
     }
@@ -2298,7 +2355,13 @@ fn render_human(outcome: &RunOutcome) -> String {
                 }
             }
         }
-        out.push_str(&format!("    report: {}\n", cycle.paths.report.display()));
+        if cycle
+            .failure
+            .as_ref()
+            .is_none_or(|f| f.kind != FailureKind::UnsupportedGameBuild)
+        {
+            out.push_str(&format!("    report: {}\n", cycle.paths.report.display()));
+        }
     }
     if let Some(reason) = &outcome.aborted {
         out.push_str(&format!("  aborted: {reason}\n"));

@@ -19,6 +19,40 @@ How to build and deploy Backlot into **RDR2 Story Mode (`RDR2.exe`)**, drive it 
 - **Disable competing overlays while diagnosing:** Temporarily turn off Discord, GeForce Experience, Steam Overlay, or RivaTuner if a build crashes on hook install.
 - **DirectRage vs. ScriptHookRDR2:** `Win32Rage9Ops` supports both `ScriptHookRDR2.dll` (classic script fiber) and `DirectRage` (no ScriptHook required; Backlot hooks its own fiber). `ProcessHooksGate` serializes graphics hook installation and teardown across threads on both backends, and `Backlot.asi` acts as a permanent pinned loader shim for the hot-reloadable `BacklotCore.dll` runtime (`#12`, **`live-verified`** `2026-12-07`).
 
+### Check the executable before deployment
+
+The build gate is **wired-but-unverified**. The project owner approved the refusal policy on 15 December 2026. The single bundled approval for `rdr2_testbed` was measured read-only on Steam. Record these fields again after any update.
+
+| Field | Bundled build |
+| --- | --- |
+| Executable | `RDR2.exe` |
+| File version | `1.0.1491.50` |
+| PE TimeDateStamp | `1710147886` |
+| PE SizeOfImage | `121206272` bytes |
+| SHA-256 | `B56C9548F670654A9B73BF25DEF3CD73AF12E269F6E47DBA28A34079ADAF465E` |
+
+```powershell
+$exe = 'C:\Program Files (x86)\Steam\steamapps\common\Red Dead Redemption 2\RDR2.exe'
+Get-FileHash -Algorithm SHA256 -LiteralPath $exe
+(Get-Item -LiteralPath $exe).VersionInfo.FileVersion
+```
+
+Matching version and PE fields alone cannot authorize a build. On “unsupported game build”, disable Backlot or restore the last approved installation. Check the logs if no display is available. The proxy, shim, core, runtime table loader and cycle preflight all require approval. Hot reload and rollback also require it. Approval leaves all Story Mode checks in force.
+
+The proxy, shim and core each check the executable. To avoid hashing about 90 MB three times per launch, the first check writes an advisory record to `<GAME_ROOT>\Backlot\build-digest.cache`. A later check reuses its digest only when the path, size, last-write time, PE timestamp and Windows volume and file ID all still match, and only while it holds the executable open read-only. Any mismatch or unreadable record forces a fresh hash. The reused digest must still appear in the bundled or local approvals, so the record alone grants nothing. Delete the file to force a full hash.
+
+For `live reload-core`, pass `--game-root` pointing to the installation containing the approved executable. For `live cycle` through an external launcher, set `--process-name RDR2.exe`. A direct launch must point to the executable in the deployment directory.
+
+#### Local approval after qualification
+
+Only after independently qualifying a new executable, create `<GAME_ROOT>\approved-builds.txt` beside `RDR2.exe`. Save it as UTF-8 without a BOM. Each line contains the exact profile ID, a space and a full 64-digit hexadecimal SHA-256. The following example repeats the bundled approval so it grants no additional access.
+
+```text
+rdr2_testbed B56C9548F670654A9B73BF25DEF3CD73AF12E269F6E47DBA28A34079ADAF465E
+```
+
+Use the qualified digest for the new entry. Never automatically approve the output of a hash command after a patch. Keep this file under local control, outside mod packs. To withdraw a local approval, close the game, remove its line and restart. No rebuild is required.
+
 ### Build and Copy Files (Game Must Be Closed for Initial Install)
 
 Use `--profile dev-fast` for fast local iteration, or `--release` for shipping/cycle runs:
