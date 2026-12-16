@@ -5,6 +5,10 @@
 #[cfg(target_os = "windows")]
 pub mod win32_proxy;
 
+// Share the leaf implementation without linking bridge/runtime code into the proxy.
+#[path = "../../backlot-bridge/src/game_build.rs"]
+pub mod game_build;
+
 use std::{
     fs,
     path::{Component, Path, PathBuf},
@@ -19,13 +23,6 @@ pub const DEFAULT_LOADER_MAX_LOG_BYTES: u64 = 1024 * 1024;
 pub const DEFAULT_LOADER_MAX_LOG_FILES: usize = 3;
 
 static LOADER_LOG_LOCK: Mutex<()> = Mutex::new(());
-
-#[cfg(any(target_os = "windows", test))]
-fn supports_asi_host(exe: &Path) -> bool {
-    exe.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.eq_ignore_ascii_case("RDR2.exe"))
-}
 
 #[derive(Debug, Error)]
 pub enum LoaderError {
@@ -378,10 +375,45 @@ mod tests {
 
     #[test]
     fn only_the_rdr2_host_can_load_asi_modules() {
-        assert!(supports_asi_host(Path::new("games/rDr2.Exe")));
-        for name in ["", "RDR2", "RDR2.exe.old", "renamed.exe", "GTA6.exe", "GTA5.exe"] {
-            assert!(!supports_asi_host(Path::new(name)));
+        for name in [
+            "",
+            "RDR2",
+            "RDR2.exe.old",
+            "renamed.exe",
+            "GTA6.exe",
+            "GTA5.exe",
+            "games/rDr2.Exe",
+        ] {
+            assert!(game_build::check(game_build::PROFILE, Path::new(name)).is_err());
         }
+    }
+
+    #[test]
+    fn a_real_rdr2_image_loads_asi_modules_only_once_approved() {
+        use sha2::{Digest, Sha256};
+        let root = std::env::temp_dir().join(format!("backlot-loader-build-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let exe = root.join("RDR2.exe");
+        let bytes = game_build::game_build_fixture::image();
+        std::fs::write(&exe, bytes).unwrap();
+        assert!(game_build::check(game_build::PROFILE, &exe).is_err());
+        let digest: String = Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        std::fs::write(
+            root.join("approved-builds.txt"),
+            format!("{} {digest}\n", game_build::PROFILE),
+        )
+        .unwrap();
+        let lease = game_build::check(game_build::PROFILE, &exe).unwrap();
+        assert_eq!(lease.path(), exe.as_path());
+        drop(lease);
+        let renamed = root.join("renamed.exe");
+        std::fs::copy(&exe, &renamed).unwrap();
+        assert!(game_build::check(game_build::PROFILE, &renamed).is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

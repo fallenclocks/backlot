@@ -421,6 +421,28 @@ unsafe fn resolve_export<T: Copy>(hmod: *mut c_void, sym: &[u8]) -> Result<T, St
     Ok(core::mem::transmute_copy::<*mut c_void, T>(&proc))
 }
 
+fn approved_host(
+    path: Option<&Path>,
+) -> Result<backlot_bridge::game_build::ApprovedBuild, &'static str> {
+    use backlot_bridge::game_build;
+    game_build::check(game_build::PROFILE, path.ok_or(game_build::REFUSAL)?)
+}
+
+#[cfg(test)]
+#[path = "../../game_build_fixture.rs"]
+mod game_build_fixture;
+
+#[test]
+fn bootstrap_and_reload_require_a_known_game_build() {
+    let root = std::env::temp_dir().join(format!("backlot_shim_unknown_{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let exe = root.join("RDR2.exe");
+    std::fs::write(&exe, game_build_fixture::image()).unwrap();
+    assert!(approved_host(Some(&exe)).is_err());
+    assert!(approved_host(None).is_err());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 fn load_and_init_core(
     temp_path: &Path,
     sup: &ShimSupervisorCtx,
@@ -429,6 +451,10 @@ fn load_and_init_core(
     generation: u32,
     last_error: Option<&str>,
 ) -> Result<LoadedCore, String> {
+    // Both the candidate and rollback paths pass here before LoadLibraryW.
+    let _build = approved_host(std::env::current_exe().ok().as_deref()).inspect_err(|_| {
+        trampolines::trip_shim_gate();
+    })?;
     let wide = to_wide_null(temp_path.as_os_str());
     let hmod = unsafe { LoadLibraryW(wide.as_ptr()) };
     if hmod.is_null() {
@@ -778,6 +804,18 @@ fn perform_reload(
         return;
     }
 
+    let Ok(_build) = approved_host(std::env::current_exe().ok().as_deref()) else {
+        trampolines::trip_shim_gate();
+        append_shim_log(
+            &sup.log_path,
+            "ERROR",
+            0,
+            "reload",
+            backlot_bridge::game_build::REFUSAL,
+            DEFAULT_SHIM_LOG_MAX_BYTES,
+        );
+        return;
+    };
     let fp: Option<FileFingerprint>;
     let stage_id: u32;
     let next_gen: u32;
@@ -948,11 +986,18 @@ unsafe extern "system" fn backlot_bootstrap_thread(hinst_dll: *mut c_void) -> u3
             .and_then(|n| n.to_str())
             .unwrap_or_default()
             .to_string();
-        if !backlot_native::GameTargetProfile::supports_host(&exe_name) {
-            return;
-        }
-
         let paths = backlot_bridge::BacklotPaths::resolve(&game_root, None);
+        let Ok(_build) = approved_host(exe_path.as_deref()) else {
+            append_shim_log(
+                &paths.logs_dir.join(SHIM_LOG_FILENAME),
+                "ERROR",
+                0,
+                "bootstrap",
+                backlot_bridge::game_build::REFUSAL,
+                DEFAULT_SHIM_LOG_MAX_BYTES,
+            );
+            return;
+        };
         let _ = paths.ensure_dirs();
         let tmp_dir = paths.user_dir.parent().unwrap_or(&paths.backlot_root).join("tmp");
         let _ = std::fs::create_dir_all(&tmp_dir);

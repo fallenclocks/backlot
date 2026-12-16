@@ -25,7 +25,7 @@ mod tests {
     fn core_crate_exports_lifecycle_and_abi_constants() {
         assert_eq!(LIFECYCLE.state(), AsiLifecycleState::Dormant);
         assert_eq!(backlot_bridge::BACKLOT_CORE_ABI_VERSION, 1);
-        assert_eq!(detect_target_profile("RDR2.exe").game_id, "rdr2_testbed");
+        assert_eq!(detect_target_profile("RDR2.exe").game_id, "unsupported");
         assert_eq!(detect_target_profile("GTA6.exe").game_id, "unsupported");
     }
 }

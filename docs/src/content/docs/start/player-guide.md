@@ -18,9 +18,15 @@ Backlot **`0.1.0-preview`** includes offline tools and an early **Red Dead Redem
 
 ### Prerequisites
 - **OS:** Windows 10 / 11 (64-bit).
-- **Game:** Red Dead Redemption 2 Story Mode only. The proxy skips all ASIs unless the executable is named `RDR2.exe`. The shim and core also refuse renamed executables and other games.
+- **Game:** Red Dead Redemption 2 Story Mode only. Backlot ships with approval for one Steam build of `RDR2.exe` (1.0.1491.50). The file must have its original name and match an approved SHA-256. Two installations showing the same version can have different file contents.
 - **Graphics API:** **DirectX 12** recommended (debug custom-body cutaway visuals only render on DX12 today, not Vulkan).
 - **Antivirus note:** Because mod loaders use a proxy `version.dll` to load `.asi` mods, Windows Defender or third-party antivirus software may flag it as a false positive. Download only from official [GitHub Releases](https://github.com/fallenclocks/backlot/releases) (verify `SHA256SUMS.txt`) and add an exclusion if needed.
+
+### If you see “unsupported game build”
+
+Disable Backlot or restore the last approved installation before launching again. If the game just updated, leave Backlot disabled until the new build has been qualified. The proxy skips all ASIs when it cannot read or approve the game executable. Check the logs if no message appears on screen.
+
+This check is **wired-but-unverified**. The project owner approved the refusal policy on 15 December 2026.
 
 ### Full `Backlot.asi` vs. Standalone `BacklotMenu.asi`
 

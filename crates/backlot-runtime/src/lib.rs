@@ -1564,7 +1564,7 @@ impl<B: GameBridge> RuntimeHost<B> {
             ui_registry: UiRegistry::default(),
             hotkeys: HotkeyRegistry::new(),
             address_table: Arc::new(AddressLookupTable::default()),
-            target_profile: GameTargetProfile::gta6_default(),
+            target_profile: GameTargetProfile::unsupported(),
             sniffer_log: RuntimeSnifferLog::default(),
             event_pipeline: EventInterceptionPipeline::default(),
             #[cfg(feature = "menu")]
@@ -12239,16 +12239,39 @@ impl<B: GameBridge> RuntimeHost<B> {
     }
 }
 
-/// Detect the active `GameTargetProfile` from the host executable name.
-/// Only the RDR2 testbed has an attachable host profile.
-pub fn detect_target_profile(exe_name: &str) -> GameTargetProfile {
-    if GameTargetProfile::supports_host(exe_name) {
+use backlot_bridge::game_build::{self, ApprovedBuild};
+
+#[cfg(test)]
+#[path = "../../game_build_fixture.rs"]
+mod game_build_fixture;
+
+fn checked_profile(root: &Path, name: &str) -> (GameTargetProfile, Option<ApprovedBuild>) {
+    if name.eq_ignore_ascii_case(game_build::IMAGE) {
+        if let Ok(build) = game_build::check(game_build::PROFILE, &root.join(name)) {
+            return (GameTargetProfile::rdr2_testbed(), Some(build));
+        }
+    }
+    eprintln!("{}", game_build::REFUSAL);
+    (GameTargetProfile::unsupported(), None)
+}
+
+/// Name and PE fields alone never select live tables.
+pub fn detect_target_profile(executable: &str) -> GameTargetProfile {
+    if game_build::check(game_build::PROFILE, Path::new(executable)).is_ok() {
         GameTargetProfile::rdr2_testbed()
     } else {
         GameTargetProfile::unsupported()
     }
 }
 
+/// Derive the table location and profile from the same approval as the live session.
+pub fn load_runtime_tables(build: &ApprovedBuild) -> (Option<AddressLib>, Option<NativeCrossmap>) {
+    let root = build.path().with_file_name("Backlot");
+    (
+        load_optional_address_lib(&root),
+        load_optional_crossmap(&root, game_build::PROFILE),
+    )
+}
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 pub fn detect_live_module_base() -> u64 {
@@ -12271,7 +12294,7 @@ fn write_json_dump(path: &Path, payload: &serde_json::Value) -> std::io::Result<
     write_file_atomic(path, &bytes)
 }
 
-pub fn load_optional_address_lib(backlot_root: &Path) -> Option<AddressLib> {
+fn load_optional_address_lib(backlot_root: &Path) -> Option<AddressLib> {
     let blal = backlot_root.join("addresslib.blal");
     if blal.is_file() {
         if let Ok(bytes) = std::fs::read(&blal) {
@@ -12291,7 +12314,7 @@ pub fn load_optional_address_lib(backlot_root: &Path) -> Option<AddressLib> {
     None
 }
 
-pub fn load_optional_crossmap(backlot_root: &Path, game_id: &str) -> Option<NativeCrossmap> {
+fn load_optional_crossmap(backlot_root: &Path, game_id: &str) -> Option<NativeCrossmap> {
     let blcm = backlot_root.join("crossmap.blcm");
     if blcm.is_file() {
         if let Ok(bytes) = std::fs::read(&blcm) {
@@ -12365,15 +12388,30 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
         ipc_port: u16,
         data_root_override: Option<std::path::PathBuf>,
     ) -> Self {
-        let audio = if !GameTargetProfile::supports_host(exe_name)
-            || std::any::type_name::<B>().ends_with("MockBridge")
-        {
-            // Keep headless/mock unit tests deterministic without opening host WASAPI devices.
-            AudioEngine::new(DEFAULT_OUTPUT_SAMPLE_RATE)
-        } else {
-            AudioEngine::new_live(DEFAULT_OUTPUT_SAMPLE_RATE)
-        };
-        Self::start_with_audio(bridge, game_root, exe_name, ipc_port, data_root_override, audio)
+        let root = game_root.into();
+        let (profile, _lease) = checked_profile(&root, exe_name);
+        Self::start_profile(bridge, root, profile, ipc_port, data_root_override, None)
+    }
+
+    /// Deferred startup uses the read lease acquired by core init off the fiber.
+    pub fn start_approved(
+        bridge: B,
+        build: &backlot_bridge::game_build::ApprovedBuild,
+        ipc_port: u16,
+        data_root_override: Option<std::path::PathBuf>,
+    ) -> Self {
+        let root = build
+            .path()
+            .parent()
+            .expect("approved executable has a parent");
+        Self::start_profile(
+            bridge,
+            root.into(),
+            GameTargetProfile::rdr2_testbed(),
+            ipc_port,
+            data_root_override,
+            None,
+        )
     }
 
     pub fn start_with_audio(
@@ -12384,9 +12422,91 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
         data_root_override: Option<std::path::PathBuf>,
         audio: AudioEngine,
     ) -> Self {
-        let profile = detect_target_profile(exe_name);
+        let root = game_root.into();
+        let (profile, _lease) = checked_profile(&root, exe_name);
+        Self::start_profile(
+            bridge,
+            root,
+            profile,
+            ipc_port,
+            data_root_override,
+            Some(audio),
+        )
+    }
+    /// Headless DLL self-test only: the core calls this solely when the shim
+    /// passes `HOST_FLAG_HEADLESS_TEST` with a stub bridge that makes no game
+    /// calls. It skips the executable check because no game process exists.
+    #[doc(hidden)]
+    pub fn start_headless_self_test(
+        bridge: B,
+        game_root: impl Into<std::path::PathBuf>,
+        ipc_port: u16,
+    ) -> Self {
+        Self::start_profile(
+            bridge,
+            game_root.into(),
+            GameTargetProfile::rdr2_testbed(),
+            ipc_port,
+            None,
+            None,
+        )
+    }
+    #[cfg(test)]
+    fn start_fixture(
+        bridge: B,
+        game_root: impl Into<std::path::PathBuf>,
+        exe_name: &str,
+        ipc_port: u16,
+        data_root_override: Option<std::path::PathBuf>,
+    ) -> Self {
+        assert!(GameTargetProfile::supports_host(exe_name));
+        Self::start_profile(
+            bridge,
+            game_root.into(),
+            GameTargetProfile::rdr2_testbed(),
+            ipc_port,
+            data_root_override,
+            None,
+        )
+    }
+    #[cfg(test)]
+    fn start_fixture_with_audio(
+        bridge: B,
+        game_root: impl Into<std::path::PathBuf>,
+        exe_name: &str,
+        ipc_port: u16,
+        data_root_override: Option<std::path::PathBuf>,
+        audio: AudioEngine,
+    ) -> Self {
+        assert!(GameTargetProfile::supports_host(exe_name));
+        Self::start_profile(
+            bridge,
+            game_root.into(),
+            GameTargetProfile::rdr2_testbed(),
+            ipc_port,
+            data_root_override,
+            Some(audio),
+        )
+    }
+
+    fn start_profile(
+        bridge: B,
+        game_root: std::path::PathBuf,
+        profile: GameTargetProfile,
+        ipc_port: u16,
+        data_root_override: Option<std::path::PathBuf>,
+        audio: Option<AudioEngine>,
+    ) -> Self {
+        let supported = profile.game_id == backlot_bridge::game_build::PROFILE;
+        let audio = audio.unwrap_or_else(|| {
+            if !supported || std::any::type_name::<B>().ends_with("MockBridge") {
+                AudioEngine::new(DEFAULT_OUTPUT_SAMPLE_RATE)
+            } else {
+                AudioEngine::new_live(DEFAULT_OUTPUT_SAMPLE_RATE)
+            }
+        });
         let paths = BacklotPaths::resolve(game_root, data_root_override);
-        if !GameTargetProfile::supports_host(exe_name) {
+        if !supported {
             // Direct Rust callers can bypass both Windows entry points. Keep
             // this session inert before filesystem, plugin or IPC bootstrap.
             let mut host = RuntimeHost::new_with_audio(bridge, &[], audio);
@@ -15700,7 +15820,7 @@ end
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let mut session =
-            LiveBootstrapSession::start(bridge, &game_root, "RDR2.exe", 0, Some(data_root.clone()));
+            LiveBootstrapSession::start_fixture(bridge, &game_root, "RDR2.exe", 0, Some(data_root.clone()));
         let ipc_safe = |s: &LiveBootstrapSession<MockBridge>| {
             s.ipc
                 .as_ref()
@@ -15796,13 +15916,29 @@ end
         session.shutdown();
         drop(session);
         assert!(!root.exists());
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("RDR2.exe"), crate::game_build_fixture::image()).unwrap();
+        let session = LiveBootstrapSession::start(
+            MockBridge::default(),
+            &root,
+            "RDR2.exe",
+            0,
+            Some(root.join("data")),
+        );
+        assert!(session.is_halted_by_safety_gate());
+        assert_eq!(session.profile.game_id, "unsupported");
+        assert!(session.ipc.is_none());
+        assert_eq!(session.host.loaded_plugin_count(), 0);
+        assert!(!root.join("data").exists());
+        drop(session);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn live_bootstrap_session_detects_profile_loads_packs_and_serves_ipc() {
-        assert_eq!(detect_target_profile("RDR2.exe").game_id, "rdr2_testbed");
-        assert_eq!(detect_target_profile("RDR2.exe").engine_gen, "rage8");
-        assert_eq!(detect_target_profile("games/rDr2.EXE").game_id, "rdr2_testbed");
+        assert_eq!(detect_target_profile("RDR2.exe").game_id, "unsupported");
+
+        assert_eq!(detect_target_profile("games/rDr2.EXE").game_id, "unsupported");
         for name in ["", "rdr2", "GTA6.exe", "renamed.exe", "RDR2.exe.bak", "RDR2.exe/"] {
             let profile = detect_target_profile(name);
             assert_eq!(profile.game_id, "unsupported");
@@ -15826,7 +15962,7 @@ end
         let _overlay_guard = OVERLAY_QUEUE_TEST_GUARD
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut session = LiveBootstrapSession::start(
+        let mut session = LiveBootstrapSession::start_fixture(
             backlot_native::Rage9Bridge::default(),
             &game_root,
             "RDR2.exe",
@@ -16157,7 +16293,7 @@ end
         let _overlay_guard = OVERLAY_QUEUE_TEST_GUARD
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut session = LiveBootstrapSession::start(
+        let mut session = LiveBootstrapSession::start_fixture(
             bridge,
             &game_root,
             "RDR2.exe",
@@ -16815,7 +16951,7 @@ exposes_flags = ["exposed_torso"]
             true,
         );
 
-        let mut session = LiveBootstrapSession::start(
+        let mut session = LiveBootstrapSession::start_fixture(
             bridge,
             &game_root,
             "RDR2.exe",
@@ -16983,7 +17119,7 @@ exposes_flags = ["exposed_torso"]
             false,
         );
 
-        let mut session = LiveBootstrapSession::start(
+        let mut session = LiveBootstrapSession::start_fixture(
             bridge,
             &game_root,
             "RDR2.exe",
@@ -17754,7 +17890,7 @@ host.register_hotkey("acme.beta.hk", "Colliding Key", 0x4C, {}, false)
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let mut session =
-            LiveBootstrapSession::start(bridge, &game_root, "RDR2.exe", 0, Some(data_root));
+            LiveBootstrapSession::start_fixture(bridge, &game_root, "RDR2.exe", 0, Some(data_root));
         assert_eq!(session.host.quarantined_packs.len(), 1);
         assert_eq!(session.host.plugin_load_failures().len(), 1);
         assert_eq!(session.host.hotkey_conflicts().len(), 1);
@@ -17957,7 +18093,7 @@ end
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let mut session =
-            LiveBootstrapSession::start(bridge, &game_root, "RDR2.exe", 0, Some(data_root));
+            LiveBootstrapSession::start_fixture(bridge, &game_root, "RDR2.exe", 0, Some(data_root));
         assert!(
             session.host.quarantined_packs.is_empty(),
             "quarantined: {:?}",
@@ -18440,7 +18576,7 @@ end
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let mut session =
-            LiveBootstrapSession::start(bridge, &game_root, "RDR2.exe", 0, Some(data_root.clone()));
+            LiveBootstrapSession::start_fixture(bridge, &game_root, "RDR2.exe", 0, Some(data_root.clone()));
         assert!(
             session.host.quarantined_packs.is_empty(),
             "quarantined: {:?}",
@@ -18573,7 +18709,7 @@ end
         let _overlay_guard = OVERLAY_QUEUE_TEST_GUARD
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut session = LiveBootstrapSession::start(
+        let mut session = LiveBootstrapSession::start_fixture(
             bridge,
             &game_root,
             "RDR2.exe",
@@ -18685,7 +18821,7 @@ end
         crash_state.unclean_boot_streak = DEFAULT_CRASH_LOOP_THRESHOLD - 1;
         save_safe_mode_state_atomic(&sm_path, &crash_state).unwrap();
 
-        let safe_session = LiveBootstrapSession::start(
+        let safe_session = LiveBootstrapSession::start_fixture(
             MockBridge::default(),
             &game_root,
             "RDR2.exe",
@@ -18773,7 +18909,7 @@ end
         let _overlay_guard = OVERLAY_QUEUE_TEST_GUARD
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut session = LiveBootstrapSession::start(
+        let mut session = LiveBootstrapSession::start_fixture(
             bridge,
             &game_root,
             "RDR2.exe",
@@ -19669,7 +19805,8 @@ bone_mask = "full"
         let _overlay_guard = OVERLAY_QUEUE_TEST_GUARD
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut session = LiveBootstrapSession::start(b2, &game_root, "RDR2.exe", 0, Some(data_root));
+        let mut session =
+            LiveBootstrapSession::start_fixture(b2, &game_root, "RDR2.exe", 0, Some(data_root));
         session.step_once(); // populate tick 1 snapshot so Snapshot #1 + #2 both execute
         let ipc_arc = Arc::clone(session.ipc.as_ref().expect("ipc bound").state());
         {
@@ -20004,7 +20141,8 @@ bone_mask = "full"
         let _overlay_guard = OVERLAY_QUEUE_TEST_GUARD
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut session = LiveBootstrapSession::start(bridge, &game_root, "RDR2.exe", 0, Some(data_root));
+        let mut session =
+            LiveBootstrapSession::start_fixture(bridge, &game_root, "RDR2.exe", 0, Some(data_root));
         session.step_once();
 
         // Press VK_F9 (0x78) -> opens Creator Overlay, auto-enables Body Proxy wireframe & pushes Toast.
@@ -20130,7 +20268,8 @@ bone_mask = "full"
         q.drain_pointers(128, &mut stale_p);
         q.set_viewport_size(2560, 1440);
 
-        let mut session = LiveBootstrapSession::start(bridge, &game_root, "RDR2.exe", 0, Some(data_root));
+        let mut session =
+            LiveBootstrapSession::start_fixture(bridge, &game_root, "RDR2.exe", 0, Some(data_root));
         session.step_once();
 
         let count_lines = |dl: &backlot_native::OverlayDrawList| -> usize {
@@ -20287,7 +20426,8 @@ bone_mask = "full"
         q.drain_pointers(128, &mut stale_p);
         q.set_viewport_size(2560, 1440);
 
-        let mut session = LiveBootstrapSession::start(bridge, &game_root, "RDR2.exe", 0, Some(data_root));
+        let mut session =
+            LiveBootstrapSession::start_fixture(bridge, &game_root, "RDR2.exe", 0, Some(data_root));
         session.step_once();
 
         // Open F9 with fresh press + repeated F9 (was_down = true) in the same batch:
@@ -20423,7 +20563,8 @@ bone_mask = "full"
         q.drain_pointers(128, &mut stale_p);
         q.set_viewport_size(2560, 1440);
 
-        let mut session = LiveBootstrapSession::start(bridge, &game_root, "RDR2.exe", 0, Some(data_root));
+        let mut session =
+            LiveBootstrapSession::start_fixture(bridge, &game_root, "RDR2.exe", 0, Some(data_root));
         session.step_once();
 
         // Open Creator Overlay with F9 so Body Proxy wireframe is active.
@@ -22222,7 +22363,7 @@ target_bone = "pelvis_corridor"
         // `%LOCALAPPDATA%\Backlot`, where every run counts as an unclean boot and eventually
         // auto-triggers Safe Mode for the installed game.
         let data_root = tmp.join("data");
-        let mut session = LiveBootstrapSession::start(
+        let mut session = LiveBootstrapSession::start_fixture(
             bridge,
             tmp.clone(),
             "RDR2.exe",
@@ -22263,7 +22404,7 @@ target_bone = "pelvis_corridor"
             false,
         );
         let mut session2 =
-            LiveBootstrapSession::start(bridge2, tmp.clone(), "RDR2.exe", 0, Some(data_root));
+            LiveBootstrapSession::start_fixture(bridge2, tmp.clone(), "RDR2.exe", 0, Some(data_root));
         session2.step_once();
         let mut roles2 = BTreeMap::new();
         roles2.insert("initiator".into(), a2);
@@ -22372,7 +22513,7 @@ target_bone = "pelvis_corridor"
             std::process::id(),
             now_unix_ms()
         ));
-        let mut session = LiveBootstrapSession::start_with_audio(
+        let mut session = LiveBootstrapSession::start_fixture_with_audio(
             MockBridge::default(),
             tmp.clone(),
             "RDR2.exe",
@@ -22432,7 +22573,7 @@ target_bone = "pelvis_corridor"
             SkeletonMetrics::preset_average(),
             false,
         );
-        let mut session = LiveBootstrapSession::start_with_audio(
+        let mut session = LiveBootstrapSession::start_fixture_with_audio(
             bridge,
             tmp.clone(),
             "RDR2.exe",

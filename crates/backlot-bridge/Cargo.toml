@@ -12,6 +12,7 @@ default = []
 mock = []
 
 [dependencies]
+sha2 = "=0.11.3"
 serde.workspace = true
 serde_json.workspace = true
 bitflags.workspace = true

@@ -1049,6 +1049,10 @@ fn emit_reload_core_outcome(outcome: &ReloadCoreOutcome, format: OutputFormat) -
     }
 }
 
+#[cfg(test)]
+#[path = "../../game_build_fixture.rs"]
+pub(crate) mod game_build_fixture;
+
 fn cmd_live_reload_core(port: u16, args: &[String], format: OutputFormat) -> ExitCode {
     let started = std::time::Instant::now();
     let mut game_root: Option<std::path::PathBuf> = None;
@@ -1117,6 +1121,27 @@ fn cmd_live_reload_core(port: u16, args: &[String], format: OutputFormat) -> Exi
             .unwrap_or_else(|| repo_root.clone()),
         data_root,
     );
+
+    use backlot_bridge::game_build;
+    let Ok(_build) = game_build::check(
+        game_build::PROFILE,
+        &paths.game_root.join(game_build::IMAGE),
+    ) else {
+        return emit_reload_core_outcome(
+            &ReloadCoreOutcome {
+                ok: false,
+                previous_generation: 0,
+                current_generation: 0,
+                rolled_back: false,
+                trigger_fallback_used: false,
+                core_dll_path: None,
+                error: Some(game_build::REFUSAL.into()),
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                shim_log_tail: Vec::new(),
+            },
+            format,
+        );
+    };
 
     if !no_build {
         let mut cmd = std::process::Command::new("cargo");
@@ -3575,6 +3600,43 @@ mod tests {
         assert!(fail_rep.violations.len() >= 3);
     }
 
+    fn install_test_build(root: &std::path::Path) {
+        std::fs::write(root.join("RDR2.exe"), super::game_build_fixture::image()).unwrap();
+        std::fs::write(
+            root.join("approved-builds.txt"),
+            "rdr2_testbed 228F47E1D41177FB11A95B237D5738131B6E44A586F217E8438B1A0B5FAE3AE4",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn live_reload_unknown_build_never_deploys_or_writes_trigger() {
+        let root =
+            std::env::temp_dir().join(format!("backlot_reload_unknown_{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        install_test_build(&root);
+        std::fs::remove_file(root.join("approved-builds.txt")).unwrap();
+        let src = root.join("candidate.dll");
+        std::fs::write(&src, b"MZ-fake").unwrap();
+        let args = vec![
+            "reload-core".into(),
+            "--no-build".into(),
+            "--game-root".into(),
+            root.display().to_string(),
+            "--data-root".into(),
+            root.display().to_string(),
+            "--core-dll".into(),
+            src.display().to_string(),
+        ];
+        assert_eq!(
+            cmd_live_reload_core(0, &args, OutputFormat::Json),
+            ExitCode::FAILURE
+        );
+        assert!(!root.join("Backlot/BacklotCore.dll").exists());
+        assert!(!root.join("tmp/reload_core.trigger").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn live_reload_core_deploys_and_succeeds_when_generation_increments() {
         use std::io::{BufRead, BufReader, Write};
@@ -3589,6 +3651,7 @@ mod tests {
         let game_root = dir.join("game");
         let data_root = dir.join("data");
         std::fs::create_dir_all(&game_root).unwrap();
+        install_test_build(&game_root);
         let src_dll = dir.join("backlot_core.dll");
         std::fs::write(&src_dll, b"MZ-fake-core-dll").unwrap();
 
@@ -3680,6 +3743,9 @@ mod tests {
         std::fs::create_dir_all(&data_root).unwrap();
 
         // 1. Rollback test
+        install_test_build(&dir);
+        let candidate = dir.join("candidate.dll");
+        std::fs::write(&candidate, b"MZ-fake").unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let stamped = Arc::new(AtomicU64::new(100));
@@ -3736,6 +3802,10 @@ mod tests {
         let args: Vec<String> = [
             "reload-core",
             "--no-build",
+            "--game-root",
+            dir.to_str().unwrap(),
+            "--core-dll",
+            candidate.to_str().unwrap(),
             "--data-root",
             data_root.to_str().unwrap(),
             "--timeout-sec",
@@ -3758,6 +3828,10 @@ mod tests {
         let args_dead: Vec<String> = [
             "reload-core",
             "--no-build",
+            "--game-root",
+            dir.to_str().unwrap(),
+            "--core-dll",
+            candidate.to_str().unwrap(),
             "--data-root",
             data_root.to_str().unwrap(),
             "--timeout-sec",
