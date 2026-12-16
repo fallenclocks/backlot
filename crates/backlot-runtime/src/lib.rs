@@ -13323,7 +13323,6 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                         vw,
                         vh,
                         director_cam.as_ref(),
-                        self.tick,
                     );
                 } else if !handled_by_creator && self.host.menu_host.is_open() {
                     match ptr.kind {
@@ -13382,7 +13381,7 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                 {
                     self.host.ui_ctrl.arbiter.on_focus_lost();
                     self.host.ui_ctrl.director.rmb_camera_held = false;
-                    self.host.ui_ctrl.director.preview_dragging = false;
+                    self.host.release_director_gizmo_drag();
                     self.host.ui_ctrl.director.pointer_pos = None;
                     self.last_creator_pointer_pos = None;
                 }

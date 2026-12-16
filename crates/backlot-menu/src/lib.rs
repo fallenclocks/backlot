@@ -33,8 +33,8 @@ pub use native_mcm::{
 };
 pub use stage_director::{
     DirectorActorIdentity, DirectorActorView, DirectorHitTarget, DirectorRect, DirectorRoleColor,
-    DirectorSceneView, DirectorTab, NearbyFilter, PartnersSubTab, QueuedSceneEntry,
-    SceneScopeFilter, StageDirectorAction, StageDirectorLayout, StageDirectorState,
+    DirectorSceneView, DirectorTab, NearbyFilter, PartnersSubTab, PreviewGizmoHandle,
+    QueuedSceneEntry, SceneScopeFilter, StageDirectorAction, StageDirectorLayout, StageDirectorState,
     STAGE_DIRECTOR_ALT_TOGGLE_VK, STAGE_DIRECTOR_DEFAULT_TOGGLE_VK, STAGE_DIRECTOR_MAX_CAST,
     STAGE_DIRECTOR_MAX_QUEUE, STAGE_DIRECTOR_MAX_SEARCH_LEN, STAGE_DIRECTOR_SUMMON_PRESETS,
 };

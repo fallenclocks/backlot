@@ -1524,6 +1524,11 @@ const fn posture_state_to_u8(p: PostureState) -> u8 {
 }
 
 pub mod outerwear;
+mod scene_preview;
+pub use scene_preview::{
+    preview_placed_pair_roots, preview_unplaced_pair_roots, scene_honors_stage_placement,
+    PreviewRole, ScenePreview, SharedOriginPreview,
+};
 
 impl ActiveScene {
     /// Only call for an explicitly approved preview pair in manifest role order.
@@ -14131,10 +14136,8 @@ impl SceneRunner {
             if !sep.is_finite() || sep < 0.05 || sep > dist {
                 return None;
             }
-            let common = Quat::from_rotation_z(uy.atan2(ux) - baseline.y.atan2(baseline.x));
-            let init_dest = targ_start_pos - common * baseline;
-            init_rot = (common * a.heading).normalize();
-            targ_rot = (common * b.heading).normalize();
+            let (init_dest, init_rot, targ_rot) =
+                scene_preview::shared_origin_layout([a, b], (ux, uy), targ_start_pos);
             let exit = SharedOriginExit {
                 poses: [(init_h, init_snap.root), (targ_h, targ_snap.root)],
             };
