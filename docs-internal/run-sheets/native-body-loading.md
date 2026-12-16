@@ -1,6 +1,6 @@
 # Run sheets: native body loading in retail RDR2
 
-**wired-but-unverified.** Nobody has run these sessions yet. Each sheet says what to launch, what to press, what to capture and what decides the result. A person runs them by hand. Nothing here deploys, launches or presses a key for you.
+**wired-but-unverified.** Session B has been run once. Sessions A and C have not. Each sheet says what to launch, what to press, what to capture and what decides the result. A person runs them by hand. Nothing here deploys, launches or presses a key for you.
 
 Background is in [native-body-lifecycle.md](../native-body-lifecycle.md) and [asset-loading-research.md](../asset-loading-research.md).
 
@@ -54,7 +54,7 @@ A pass moves "off switch and fallback" to **live-verified**. It says nothing abo
 
 ## Session B: file opens and the gate on one clock
 
-Ready to run. One launch, about 15 minutes. It is needed because the offline review on 2026-12-15 could not decide publication feasibility: the three recordings available carry neither Backlot's gate confirmation nor file opens (see [native-body-findings.md](../native-body-findings.md)).
+**Run on 2026-12-15.** Result: no route through the startup catalog (see the findings note). Kept here so it can be repeated after a game update. One launch, about 15 minutes. It was needed because the offline review on 2026-12-15 could not decide publication feasibility: the three recordings available carry neither Backlot's gate confirmation nor file opens (see [native-body-findings.md](../native-body-findings.md)).
 
 Purpose: learn whether the game still opens or discovers archive and catalog files after Backlot's gate confirms Story Mode, or whether all of that ends during startup.
 

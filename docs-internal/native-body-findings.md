@@ -1,19 +1,19 @@
 # Native body loading: findings
 
-Updated 2026-12-15. The offline verdict is due 2026-12-29. This note records the furthest step reached, the evidence for each step and the decision.
+Updated 2026-12-16. The offline verdict is due 2026-12-29. This note records the furthest step reached, the evidence for each step and the decision.
 
 ## Where it stands
 
 | Step | State | Evidence |
 | --- | --- | --- |
-| 1. Publication feasibility | **Undecided** | Offline review of three recordings, below |
+| 1. Publication feasibility | **Startup catalog route closed.** A route after confirmation is not evidenced | Offline review of three recordings and retail session B, below |
 | 2. Texture consumption | Not started; blocked on step 1 | |
 | 3. Drawable and metadata | Not started | |
 | 4. One actor | Not started. The witnessed same-model path stays **wired-but-unverified** | |
 | 5. Repeatability | Not started | |
 | 6. Decision | Open | |
 
-Furthest step reached: none passed. Go or no-go: not yet decided.
+Furthest step reached: none passed. Go or no-go: no-go through the startup catalog under the current rules. The final decision waits on whether a registration path that works after confirmation can be evidenced by 2026-12-29.
 
 The lifecycle, the off switch and the vanilla fallback exist and are tested offline ([native-body-lifecycle.md](native-body-lifecycle.md)). Until a step 1 route is named, every first-use request in RDR2 ends in the vanilla body with a logged reason.
 
@@ -41,13 +41,49 @@ What it cannot show:
 
 Verdict for step 1: **undecided.** No route is shown, and the path is not shown to stop either.
 
-## What would decide it
+## Step 1: retail session B on 2026-12-15
 
-Session B in the [run sheet](run-sheets/native-body-loading.md): one retail launch with the game's file opens and Backlot's confirmation on one clock.
+One retail Story Mode launch on build 1.0.1491.50, DirectX 12, spare save, no staged package, no Backlot file mount. Windows Performance Recorder captured file I/O for the whole launch from outside the game, and Backlot's own log supplied the gate times. The recording and the log stay on the developer machine. The figures below come from an analysis run there on the recording in place; this note's author did not re-derive them.
 
-- If archive and catalog discovery ends before confirmation, the startup catalog is closed to Backlot under the rule that nothing reaches the game before 30 clean probes. The verdict would then be no-go for first use, with the vanilla fallback, unless a registration interface that works after confirmation is evidenced on this build.
-- If discovery continues after confirmation, that window is the next thing to test with one original resource.
+The recording holds 11,485,524 events over 375.0 s with no lost events and no lost buffers. All times are seconds from the start of the game process.
+
+| Event | Time | Source |
+| --- | --- | --- |
+| First archive open | 12.2 | recording |
+| DirectRage foothold active | 16.5 | Backlot log |
+| Last successful archive open (a DLC archive) | 74.7 | recording |
+| Last loose catalog or metadata probe | 75.0 | recording |
+| **Gate confirmed at probe 30** | **80.4** | Backlot log |
+| Crash handler and graphics hooks armed | 81.6 | Backlot log |
+| Skeleton hook armed | 82.1 | Backlot log |
+| Clean exit | 306.0 | recording |
+
+| Group, for the game process | Before confirmation | In the 225.6 s after confirmation |
+| --- | --- | --- |
+| Archive opens | 22,466 attempts, 1,068 successful across 89 archives, from 12.2 to 74.7 | 0 new opens. 2 failed repeat probes at 89.0 of one archive name already probed 9 times before confirmation |
+| Loose catalog, manifest and metadata opens | 4,954 attempts, 14 successful, from 11.2 to 75.0 | 0 |
+| Folder listings of archive or catalog folders | 0 | 0 |
+| Reads from archives already open | ongoing | 4,539 reads across 46 archives, so the recorder was live throughout |
+
+Result by the run sheet's rule: **no route through the startup catalog.** Archive and catalog discovery ended 5.4 s before the gate confirmed, and nothing was discovered in the three minutes and 45 seconds after.
+
+The order looks structural and not a near miss, though that is an inference from one log and not a measurement. The gate counts probes on script ticks, script ticks appear to begin once the session has loaded, and the game discovers its archives and catalogs while loading the session. If so, confirmation cannot come before discovery ends. The gap from foothold to confirmation here was 63.9 s, in line with the 66 to 75 s seen in earlier launches.
+
+The game never lists a folder to find archives. It asks for names it already expects. A new file is found only if something the game already reads names it.
+
+One launch is one sample. It matches the order seen in all three earlier recordings.
+
+A side observation for the pack loader: Backlot's own watcher listed its packs and plugins folders 5,798 times during this launch, about 19 times a second. That is outside this note's scope and is worth a look against the research note's advice on polling.
+
+## What is left
+
+A new body can reach the game only in one of two ways.
+
+1. **Before confirmation**, by having Backlot answer the game's startup reads with extra content. This works mechanically for third-party loaders. It breaks the rule that nothing reaches the game before 30 clean probes, because Backlot would act before it knows the session is Story Mode. It needs an explicit decision to change that rule.
+2. **After confirmation**, through a registration path inside the running game. There is a public precedent in the same engine family: a multiplayer client documents that a resource, which may hold streaming assets, "can be started, stopped and restarted at any time" ([FiveM, introduction to resources](https://docs.fivem.net/docs/scripting-manual/introduction/introduction-to-resources/)). That is a different title and a different client. It is a lead for retail RDR2 and not evidence. Nothing recorded so far shows such a path on build 1.0.1491.50, and the recorded call graph shows no registered function reaching the catalog writers.
+
+Until one of those is settled, every first-use request ends in the vanilla body with a logged reason, and native loading stays off by default.
 
 ## If the verdict is no-go
 
-The earliest failed step would be step 1. The observation that reopens it is a game-side open or registration of a new resource after gate confirmation, on build 1.0.1491.50, with a stock control and an absent control behaving. Bodies then stay vanilla, and the off switch stays off by default.
+The earliest failed step is step 1. The observation that reopens it is a game-side open or registration of a new resource after gate confirmation, on build 1.0.1491.50, with a stock control and an absent control behaving. Bodies then stay vanilla, and the off switch stays off by default.
