@@ -5,6 +5,23 @@ description: "Master 4-layer Universal Game Bridge architecture, red-team guardr
 
 > **Implementation order** · Follow the [animation roadmap](https://github.com/fallenclocks/backlot/blob/main/ANIMATION_ROADMAP.md) and [first in-game milestone](https://github.com/fallenclocks/backlot/issues/38). RDR2 playback comes first. Vanilla fidelity varies by demonstrated capability. This page records the existing workspace and earlier epics.
 
+Playback admission · **wired-but-unverified**. The stricter pack or scene rating applies. Mature playback requires explicit opt-in and current adult human evidence for every participant. Creatures are SFW-only. Recheck queued and running playback, reject ambiguous restricted clips and block starts during unresolved restoration. Use BACKLOT_ADMISSION_MODE=strict for public builds. Offline QA uses synthetic participants.
+
+The IPC server checks the scene and rating before enqueueing. The runtime resolves player and NPC selectors against the current world at execution, including the nearest-NPC fallback. F4 checks both participants before acquiring leases or changing clothes. Deferred plugin actions use the same policy. Losing eligibility during playback stops the affected scene or direct clip.
+
+The runtime reads these process settings at startup. Cargo optimization and debug assertions have no effect on policy.
+
+| Setting | Meaning |
+| --- | --- |
+| `BACKLOT_ADMISSION_MODE` | `development` is the default, including in `dev-fast`. Select `strict` for public deployments. Strict refuses Mature playback until the bridge supplies authoritative adult evidence. |
+| `BACKLOT_MATURE_OPT_IN` | Mature playback is opted in by default in development while Backlot is unpublished. Set to `0` to disable it. |
+| `BACKLOT_ADULT_HUMAN_MODELS` | Comma-separated hexadecimal model hashes for confirmed adult human test actors. Only include models whose instances can all be trusted. |
+| `BACKLOT_CREATURE_MODELS` | Comma-separated hexadecimal creature model hashes. A creature classification vetoes an adult human entry. |
+
+Invalid settings disable Mature admission. To avoid allocating on the script fiber, the runtime reserves space for 128 evidence records per snapshot and 16 participants per Mature scene. Actors without a record and casts above the limit are refused.
+
+Development relies on the operator's model classifications. It cannot determine age from appearance. A model entry alone cannot authorize a stale or replaced actor. Playback also requires matching identity and incarnation in the current session. Offline audit, simulation and Studio use explicit synthetic human fixtures and do not enable runtime opt-in.
+
 Paired animation · **offline-only** tools generate and edit motion with `new pair` and `key-clip`, then check poses, drift and contact gaps with `audit --expect --review`. Runtime `paired_hands` correction is **wired-but-unverified**.
 
 [Skyrim preview in Story Mode](/start/skyrim-preview/) covers **offline-only** body and motion conversion and **wired-but-unverified** F4 proportion fitting and paired playback. Imported geometry stays offline.

@@ -51,6 +51,7 @@ pub struct SceneCatalogEntry {
 /// Immutable, `Arc`-shared generation of compiled scene definitions.
 #[derive(Debug)]
 pub struct ManifestSnapshot {
+    pub(crate) provenance: crate::admission::Provenance,
     pub generation: u64,
     /// Global scene hash (`<pack.id>:<scene.id>`) -> SceneSpec
     pub scenes: BTreeMap<InternedId, SceneSpec>,
@@ -238,6 +239,7 @@ impl ManifestSnapshot {
 
         Arc::new(Self {
             generation,
+            provenance: crate::admission::Provenance::compile(packs),
             scenes,
             scene_pack_ratings,
             scene_packs,
@@ -289,8 +291,9 @@ impl ManifestSnapshot {
             if query.excluded_tags.iter().any(|t| has_tag(t)) {
                 continue;
             }
+            let Some(content_rating) = self.effective_rating(scene_hash) else { continue };
             if let Some(rating) = query.content_rating {
-                if spec.content_rating != rating {
+                if content_rating != rating {
                     continue;
                 }
             }
@@ -320,7 +323,7 @@ impl ManifestSnapshot {
                 tags: combined_tags,
                 role_count,
                 allowed_anchors: spec.allowed_anchors.clone(),
-                content_rating: spec.content_rating,
+                content_rating,
                 categories: spec.categories.clone(),
             });
         }

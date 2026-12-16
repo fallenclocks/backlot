@@ -137,6 +137,7 @@ pub const IPC_CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Default)]
 pub struct LiveIpcState {
+    pub(crate) admission: Option<(Arc<backlot_stage::snapshot::ManifestSnapshot>, bool)>,
     pub(crate) pose_capture: Option<crate::pose_capture::CaptureWindow>,
     pub(crate) missed_capture_tick: Arc<AtomicU64>,
     pub status: LiveSessionStatus,
@@ -750,6 +751,17 @@ fn process_request(req: StudioIpcRequest, state: &Arc<Mutex<LiveIpcState>>) -> S
             scene_id,
             actor_handles,
         } => {
+            // Only the script fiber can resolve actor selectors against the current world.
+            let admitted = guard.admission.as_ref().is_some_and(|(snapshot, enabled)| {
+                snapshot.resolve_scene_id(&scene_id).and_then(|id| snapshot.effective_rating(id))
+                    .is_some_and(|rating| rating == backlot_stage::ContentRating::Sfw || *enabled)
+            });
+            if !admitted {
+                return StudioIpcResponse::ActionAck {
+                    ok: false,
+                    message: "Scene or participant eligibility not established".into(),
+                };
+            }
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
             guard
                 .pending_scene_starts
@@ -950,6 +962,41 @@ pub fn send_ipc_request(
 mod tests {
     use super::*;
     use backlot_bridge::ipc::{LiveCorridorTelemetryEntry, LiveLeaseEntry};
+
+    #[test]
+    fn admission_refuses_restricted_ipc_before_enqueue() {
+        let mut pack = backlot_stage::parse_manifest_toml(include_str!(
+            "../../../showcase/phase1-pocs/tonic-care/packs/backlot.poc.tonic-care/manifest.toml"
+        )).unwrap();
+        pack.pack.content_rating = backlot_stage::ContentRating::Mature;
+        let scene_id = pack.scenes[0].id.clone();
+        let state = Arc::new(Mutex::new(LiveIpcState::default()));
+        state.lock().unwrap().admission = Some((
+            backlot_stage::snapshot::ManifestSnapshot::compile(1, &[pack]),
+            false,
+        ));
+        let request = StudioIpcRequest::StartScene { scene_id: scene_id.clone(), actor_handles: vec![2, 3] };
+        assert!(matches!(process_request(request, &state), StudioIpcResponse::ActionAck { ok: false, .. }));
+        assert!(state.lock().unwrap().pending_scene_starts.is_empty());
+
+        // An empty summary must not reject automatic selectors before the fiber sees them.
+        state.lock().unwrap().admission.as_mut().unwrap().1 = true;
+        let server = Arc::clone(&state);
+        let request = StudioIpcRequest::StartScene { scene_id: scene_id.clone(), actor_handles: vec![] };
+        let worker = std::thread::spawn(move || process_request(request, &server));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some((name, actors, reply)) = state.lock().unwrap().pending_scene_starts.pop() {
+                assert_eq!(name, scene_id);
+                assert!(actors.is_empty());
+                reply.send(StudioIpcResponse::ActionAck { ok: true, message: String::new() }).unwrap();
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(matches!(worker.join().unwrap(), StudioIpcResponse::ActionAck { ok: true, .. }));
+    }
 
     #[test]
     fn ipc_devtools_requests_update_state_and_return_typed_responses() {

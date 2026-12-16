@@ -47,22 +47,8 @@ const ACTIONS: [&str; 7] = [
     "backlot.sys.preview.coats",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Member {
-    handle: EntityHandle,
-    seed: u64,
-    model: u64,
-}
-
-impl From<&ActorSnapshot> for Member {
-    fn from(a: &ActorSnapshot) -> Self {
-        Self {
-            handle: a.handle,
-            seed: a.actor_seed,
-            model: a.archetype_hash,
-        }
-    }
-}
+// Include the native owner in automatic picks as well as explicit body selections.
+type Member = bodies::Target;
 
 #[derive(Debug)]
 struct Playing {
@@ -146,7 +132,7 @@ impl<B: GameBridge> RuntimeHost<B> {
         self.main_snapshot
             .actors
             .iter()
-            .find(|a| Member::from(*a) == selected)
+            .find(|a| self.fit_target(a) == selected)
     }
 
     fn player_distance(&self, actor: &ActorSnapshot) -> Option<f32> {
@@ -213,7 +199,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                         .then_with(|| a.handle.cmp(&b.handle))
                 }
             })
-            .map(Member::from);
+            .map(|actor| self.fit_target(actor));
         self.preview.cast[slot] = next;
     }
 
@@ -283,7 +269,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                 .actors
                 .iter()
                 .find(|a| target.matches(a))
-                .map(Member::from)
+                .map(|actor| self.fit_target(actor))
         });
         if let Some(index) = self
             .menu_host
@@ -362,6 +348,7 @@ impl<B: GameBridge> RuntimeHost<B> {
         event: bodies::Event,
     ) -> Result<SceneInstanceId, &'static str> {
         let requested = std::mem::take(&mut self.preview.coats_requested);
+        self.playback_ready()?;
         if self.preview.recovery.is_some() {
             return Err("Retry outfit restoration before playing");
         }
@@ -374,7 +361,6 @@ impl<B: GameBridge> RuntimeHost<B> {
         if self.has_test_actor() && !matches!(self.preview.body_pair, Pair::Selected(_)) {
             return Err("Choose Use selected pair in Bodies");
         }
-        self.dress_before_scene()?;
         let snap = self.manifests.current();
         let (hash, generation) = self
             .preview
@@ -407,6 +393,8 @@ impl<B: GameBridge> RuntimeHost<B> {
             return Err("Wait for both full-body poses and reselect the pair");
         }
         let actors = [a.handle, b.handle];
+        self.runner.admission.scene(&snap, hash, actors)?;
+        self.dress_before_scene()?;
         let prepared = shared_origin.then(|| backlot_stage::runner::SharedPreview::prepare(
             &snap, hash, &self.bclip_library, &self.main_snapshot, actors,
         )).transpose()?;
@@ -611,7 +599,16 @@ impl<B: GameBridge> RuntimeHost<B> {
     }
 
     pub(super) fn coat_restore_pending(&self) -> bool {
-        self.preview.recovery.is_some()
+        self.preview.recovery.is_some() || self.preview.playing.as_ref().is_some_and(|playing| {
+            playing.coats.as_ref().is_some_and(|tx| {
+                playing.last_restore.is_some() || matches!(tx.status(), Status::Pending | Status::Failed)
+                    || self.runner.active_scene(playing.id).is_none()
+            })
+        })
+    }
+
+    pub(super) fn preview_recovery_pending(&self) -> bool {
+        self.preview.cleanup.pair.is_some() || self.preview_release_pending() || self.coat_restore_pending()
     }
 
     fn recover_coats(&mut self, retry: bool) {

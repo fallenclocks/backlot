@@ -74,7 +74,7 @@ Imported `shared_origin` scenes require **Bodies → Use selected pair** and a c
 3. Choose **Play**. Both actors share an open-ground placement and a synchronized timeline. Check where their hands and feet land.
 4. Let the scene end or choose **Cancel**. Both actors keep their fits either way. In **Bodies**, use **Restore player** and **Restore NPC** to clear them.
 
-Marking a take mature keeps clothing on by default. For an explicitly adult take, choose **Allow temporary removal of both coats** last before export (`--adult --temporary-coats`). Changing the take, source, rating or bake setting clears this option.
+For a Mature take, configure [development playback admission](/contributing/architecture/) before starting the game. Both participants must be opted-in adult humans. If either actor changes, reselect the pair before playing. Marking a take mature keeps clothing on by default. For an explicitly adult take, choose **Allow temporary removal of both coats** last before export (`--adult --temporary-coats`). Changing the take, source, rating or bake setting clears this option.
 
 In F4, choose **Temporary coats** for one play. **Cancel** clears the request even before playback starts. Changing the cast, scene or role order also clears it. Only coats are currently eligible for scene-driven changes. If Backlot cannot confirm exact outfit recovery for both actors, both stay dressed. **Retry outfits** means recovery is unresolved and another scene cannot start yet.
 

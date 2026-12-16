@@ -16,6 +16,7 @@ use std::{
 pub mod diagnostics;
 pub mod ipc_server;
 pub mod perf_hud;
+mod admission;
 mod pose_capture;
 #[cfg(feature = "menu")]
 mod preview;
@@ -1544,10 +1545,12 @@ impl<B: GameBridge> RuntimeHost<B> {
             run_cast_worker(worker_ref, snapshot_reader, cmd_producer);
         });
 
+        let mut runner = SceneRunner::default();
+        runner.admission = admission::configured();
         let mut host = Self {
             bridge,
             manifests,
-            runner: SceneRunner::default(),
+            runner,
             layer_runner: ConditionalLayerRunner::default(),
             leases: EntityLeaseRegistry::new(),
             consequences: ConsequenceRegistry::new(),
@@ -5340,6 +5343,9 @@ impl<B: GameBridge> RuntimeHost<B> {
         opts: DirectClipOptions,
         in_tick: bool,
     ) -> Result<u64, String> {
+        self.playback_ready()?;
+        let snapshot = self.manifests.current();
+        self.runner.admission.clip(&snapshot, &self.bclip_library, clip_ref, actor)?;
         let out_cmds = if in_tick {
             &mut self.cmd_scratch
         } else {
@@ -5362,7 +5368,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                 );
             }
         }
-        self.direct_clips.play_clip(
+        let hash = self.direct_clips.play_clip(
             actor,
             owner_id,
             clip_ref,
@@ -5370,7 +5376,9 @@ impl<B: GameBridge> RuntimeHost<B> {
             Some(&self.bclip_library),
             Some(&mut self.manifests.ledger),
             out_cmds,
-        )
+        )?;
+        self.direct_clips.pin_participant(actor, &self.runner.admission, &snapshot, &self.bclip_library);
+        Ok(hash)
     }
 
     pub fn stop_clip(&mut self, actor: EntityHandle, blend_out_sec: Option<f32>) -> bool {
@@ -6891,6 +6899,7 @@ impl<B: GameBridge> RuntimeHost<B> {
 
     /// Deterministically abort all active scenes and flush restoration commands before native save/load.
     pub fn prepare_for_save_or_load(&mut self, tick: TickId) -> usize {
+        self.runner.admission.reset_session();
         #[cfg(feature = "menu")]
         self.release_bodies();
         self.runner
@@ -6973,6 +6982,7 @@ impl<B: GameBridge> RuntimeHost<B> {
     /// actors through natives would itself be a write into a protected session. Plugin scene-end
     /// hooks are not dispatched for the same reason.
     pub fn halt_without_native_output(&mut self, tick: TickId) -> usize {
+        self.runner.admission.reset_session();
         #[cfg(feature = "menu")]
         self.forget_bodies();
         self.runner
@@ -7061,19 +7071,10 @@ impl<B: GameBridge> RuntimeHost<B> {
         }
         let resolved = {
             let snap = self.manifests.current();
-            let direct_hash = hash_canonical_str(trimmed);
-            snap.scenes
-                .get(&direct_hash)
-                .map(|s| (direct_hash, s.roles.iter().map(|r| r.slot.clone()).collect::<Vec<_>>()))
-                .or_else(|| {
-                    snap.scenes
-                        .iter()
-                        .find(|(_, s)| {
-                            s.id.eq_ignore_ascii_case(trimmed)
-                                || s.id.ends_with(&format!(":{trimmed}"))
-                        })
-                        .map(|(&h, s)| (h, s.roles.iter().map(|r| r.slot.clone()).collect::<Vec<_>>()))
-                })
+            snap.resolve_scene_id(trimmed).map(|id| {
+                let slots = snap.scenes[&id].roles.iter().map(|r| r.slot.clone()).collect::<Vec<_>>();
+                (id, slots)
+            })
         };
         let Some((scene_hash, role_slots)) = resolved else {
             return StudioIpcResponse::ActionAck {
@@ -7721,6 +7722,8 @@ impl<B: GameBridge> RuntimeHost<B> {
         role_bindings: BTreeMap<String, EntityHandle>,
         anchor_id: Option<u64>,
     ) -> Option<SceneInstanceId> {
+        self.playback_ready().ok()?;
+        self.runner.admission.scene(&self.manifests.current(), scene_hash, role_bindings.values().copied()).ok()?;
         #[cfg(feature = "menu")]
         self.dress_before_scene().ok()?;
         let sid = self.runner.start_scene(
@@ -9134,6 +9137,29 @@ impl<B: GameBridge> RuntimeHost<B> {
     ) {
         let mut custom_events = Vec::new();
         for action in actions {
+            if matches!(&action, DeferredPluginAction::TriggerScene { .. } | DeferredPluginAction::TriggerSceneMulti { .. })
+                && self.playback_ready().is_err()
+            {
+                continue;
+            }
+            // Recheck the current generation before any wardrobe work or start hooks.
+            let admitted = match &action {
+                DeferredPluginAction::TriggerScene { scene_hash, actor_handle } => {
+                    let (raw, gen) = unpack_opaque_handle(*actor_handle);
+                    self.runner.admission.scene(&self.manifests.current(), *scene_hash, [EntityHandle::new(raw, gen)])
+                }
+                DeferredPluginAction::TriggerSceneMulti { scene_hash, actor_handles, .. } => {
+                    let actors = actor_handles.iter().map(|handle| {
+                        let (raw, gen) = unpack_opaque_handle(*handle);
+                        EntityHandle::new(raw, gen)
+                    });
+                    self.runner.admission.scene(&self.manifests.current(), *scene_hash, actors)
+                }
+                _ => Ok(()),
+            };
+            if admitted.is_err() {
+                continue;
+            }
             #[cfg(feature = "menu")]
             if matches!(
                 &action,
@@ -10137,6 +10163,9 @@ impl<B: GameBridge> RuntimeHost<B> {
 
             let t_brg = std::time::Instant::now();
             self.bridge.capture_snapshot(tick, &mut self.main_snapshot);
+            self.runner.admission.observe(&self.main_snapshot, |actor| {
+                self.bridge.resolve_actor_native_binding(actor).map(|binding| binding.0)
+            });
             #[cfg(feature = "menu")]
             {
                 self.reconcile_bodies();
@@ -10742,6 +10771,10 @@ impl<B: GameBridge> RuntimeHost<B> {
             }
             {
                 let cur_snap = self.manifests.current();
+                self.direct_clips.revoke_ineligible(
+                    &self.runner.admission, &cur_snap, &self.bclip_library,
+                    &mut self.manifests.ledger, &mut self.cmd_scratch,
+                );
                 self.direct_clips.tick(
                     &self.main_snapshot,
                     &self.runner,
@@ -13554,6 +13587,7 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                 guard.status.tick = self.tick;
                 guard.status.active_scenes = active_scenes;
                 guard.status.loaded_packs = loaded_packs;
+                guard.admission = Some((self.host.manifests.current(), self.host.runner.admission.permits_mature()));
                 guard.status.loaded_plugins = loaded_plugins;
                 guard.snapshot = summary;
                 guard.native_traces = traces;

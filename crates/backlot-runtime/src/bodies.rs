@@ -184,7 +184,7 @@ impl<B: GameBridge> RuntimeHost<B> {
             .and_then(|(entity, _)| (entity != 0).then_some(Binding(entity)))
     }
 
-    fn fit_target(&self, a: &ActorSnapshot) -> Target {
+    pub(super) fn fit_target(&self, a: &ActorSnapshot) -> Target {
         Target {
             handle: a.handle,
             seed: a.actor_seed,
@@ -544,6 +544,15 @@ impl<B: GameBridge> RuntimeHost<B> {
         }
         self.bodies.npc = None;
         self.invalidate_body_pair();
+    }
+
+    pub(super) fn playback_recovery_pending(&self) -> bool {
+        self.preview_recovery_pending()
+            || self.bodies.native.iter().any(native_mesh::Slot::transitioning)
+            || self.bodies.clothing.iter().any(fitting::Clothing::restoring)
+            || self.bodies.fits.iter().flatten().any(|fit| {
+                matches!(fit.state, FitState::RestorePending | FitState::RestoreFailed)
+            })
     }
 
     pub(super) fn body_restore_pending(&self) -> bool {
@@ -1444,6 +1453,7 @@ mod tests {
         pack: &PackManifest,
     ) -> (RuntimeHost<MockBridge>, EntityHandle, EntityHandle) {
         let (mut host, player, npc) = fixture_with_packs(std::slice::from_ref(pack));
+        host.runner.admission = backlot_stage::admission::Admission::development(true, vec![0x1000], vec![]);
         host.ui_ctrl.drawer.search_query = "selected pair".to_owned();
         let loaded = host
             .bclip_library_mut()
@@ -1883,6 +1893,178 @@ mod tests {
         }
     }
 
+    #[test]
+    fn admission_preserves_scoped_clip_provenance_and_rejects_ambiguous_stems() {
+        use backlot_stage::admission::Admission;
+        let (mut host, actor, _) = configured_preview(false, true, false);
+        let snapshot = host.manifests.current();
+        let strict = Admission::strict();
+        let library = &mut host.bclip_library;
+        let (key, clip) = library.iter().next().map(|(k, c)| (k.to_owned(), c.clone())).unwrap();
+        let (pack, _) = key.split_once(':').unwrap();
+        library.insert_for_pack(pack, "clips/extra.bclip", clip.clone());
+        assert!(strict.clip(&snapshot, library, "extra", actor).is_err());
+        assert!(strict.clip(&snapshot, library, &format!(r".\{pack}:clips\extra.bclip"), actor).is_err());
+        library.insert("clips/extra.bclip", clip);
+        assert!(host.runner.admission.clip(&snapshot, library, "extra", actor).is_err());
+        assert!(host.runner.admission.clip(&snapshot, library, &format!("{pack}:clips/extra.bclip"), actor).is_ok());
+        assert!(strict.clip(&snapshot, library, "clips/extra.bclip", actor).is_ok());
+    }
+
+    #[test]
+    fn admission_rechecks_preview_ipc_deferred_and_direct_before_mutation() {
+        use backlot_stage::admission::Admission;
+        let (mut host, a, b) = configured_preview(true, true, false);
+        let snapshot = host.manifests.current();
+        let (&id, name) = snapshot.scene_full_ids.iter().next().unwrap();
+        let clip = host.bclip_library.keys().next().unwrap().to_owned();
+        let handles = [a, b].map(|h| pack_opaque_handle(h.raw, h.gen));
+        assert!(host.runner.admission.scene(&snapshot, id, [a, b]).is_ok());
+        host.runner.admission = Admission::strict();
+        let pending = host.pending_init_cmds.len();
+        preview_action(&mut host, "play");
+        assert!(host.preview_instance().is_none());
+        assert!(matches!(
+            host.apply_start_scene_ipc(name, &[a.raw, b.raw]),
+            StudioIpcResponse::ActionAck { ok: false, .. }
+        ));
+        host.apply_deferred_actions_into(vec![
+            DeferredPluginAction::TriggerScene { scene_hash: id, actor_handle: handles[0] },
+            DeferredPluginAction::TriggerSceneMulti {
+                scene_hash: id, actor_handles: handles.to_vec(), anchor_hash: 0,
+            },
+        ], 3, false);
+        assert!(host.play_clip(a, &clip, DirectClipOptions::default()).is_err());
+        assert_eq!(host.runner.active_count(), 0);
+        assert_eq!(host.pending_init_cmds.len(), pending);
+    }
+
+    #[test]
+    fn admission_positive_routes_and_live_invalidation() {
+        use backlot_stage::admission::Admission;
+        for route in ["preview", "ipc", "multi", "single", "direct"] {
+            let (mut host, a, b) = configured_preview(false, true, false);
+            let mut pack = backlot_stage::parse_manifest_toml(include_str!(
+                "../../../showcase/phase1-pocs/tonic-care/packs/backlot.poc.tonic-care/manifest.toml"
+            )).unwrap();
+            pack.pack.content_rating = backlot_stage::ContentRating::Mature;
+            if route == "single" {
+                let scene = &mut pack.scenes[0];
+                scene.roles.truncate(1);
+                let node = &mut scene.nodes[0];
+                node.clips.truncate(1);
+                node.contacts.clear();
+                node.keyframes.clear();
+                node.postures.remove("target");
+                host.swap_packs(&[pack], 2);
+            }
+            let snapshot = host.manifests.current();
+            let (&id, name) = snapshot.scene_full_ids.iter().next().unwrap();
+            let handles = [a, b].map(|h| pack_opaque_handle(h.raw, h.gen));
+            match route {
+                "preview" => {
+                    preview_action(&mut host, "swap");
+                    preview_action(&mut host, "play");
+                    let scene = host.runner.active_scene(host.preview_instance().unwrap()).unwrap();
+                    assert_eq!(scene.role_bindings["initiator"], b);
+                    assert_eq!(scene.role_bindings["target"], a);
+                }
+                "ipc" => {
+                    assert!(matches!(host.apply_start_scene_ipc(name, &[]),
+                        StudioIpcResponse::ActionAck { ok: true, .. }));
+                }
+                "single" => {
+                    let action = || DeferredPluginAction::TriggerScene { scene_hash: id, actor_handle: handles[0] };
+                    let approved = std::mem::replace(&mut host.runner.admission, Admission::strict());
+                    host.apply_deferred_actions_into(vec![action()], 2, false);
+                    assert_eq!(host.runner.active_count(), 0);
+                    host.runner.admission = approved;
+                    host.apply_deferred_actions_into(vec![action()], 2, false);
+                }
+                "multi" => host.apply_deferred_actions_into(vec![DeferredPluginAction::TriggerSceneMulti {
+                    scene_hash: id, actor_handles: handles.to_vec(), anchor_hash: 0,
+                }], 2, false),
+                "direct" => {
+                    let clip = host.bclip_library.keys().next().unwrap().to_owned();
+                    host.play_clip(a, &clip, DirectClipOptions::default()).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(host.runner.active_count() + host.direct_clips.active_count(), 1, "{route}");
+            assert!(host.guarded_tick(3));
+            assert_eq!(host.runner.active_count() + host.direct_clips.active_count(), 1, "{route}");
+            if matches!(route, "direct" | "multi") {
+                // Even an otherwise eligible replacement cannot inherit the old playback.
+                host.bridge.set_actor_native_binding(a, 9999, 1);
+            } else {
+                host.runner.admission = Admission::strict();
+            }
+            assert!(host.guarded_tick(4));
+            assert_eq!(host.runner.active_count() + host.direct_clips.active_count(), 0, "{route}");
+        }
+    }
+
+    #[test]
+    fn admission_fails_closed_without_current_unambiguous_adult_evidence() {
+        use backlot_stage::admission::Admission;
+        let (mut host, a, b) = configured_preview(true, true, true);
+        host.bridge.set_exact_outfit(a, Some(mock_outfit(1)), 0);
+        host.bridge.set_exact_outfit(b, Some(mock_outfit(2)), 0);
+        let snapshot = host.manifests.current();
+        let (&id, name) = snapshot.scene_full_ids.iter().next().unwrap();
+        let clip = host.bclip_library.keys().next().unwrap().to_owned();
+        for policy in [
+            Admission::development(false, vec![0x1000], vec![]),
+            Admission::development(true, vec![], vec![0x1000]),
+            Admission::development(true, vec![0x1000, 0x2000], vec![0x1000]),
+            Admission::strict(),
+        ] {
+            host.runner.admission = policy;
+            assert!(host.guarded_tick(host.last_tick + 1));
+            assert!(host.runner.admission.scene(&snapshot, id, [a, b]).is_err());
+            preview_action(&mut host, "swap");
+            preview_action(&mut host, "coats");
+            preview_action(&mut host, "play");
+            assert!(host.preview_instance().is_none());
+            assert_eq!(host.leases.active_count(), 0);
+            assert_eq!(host.bridge.capture_exact_outfit(a), Some(mock_outfit(1)));
+            assert_eq!(host.bridge.capture_exact_outfit(b), Some(mock_outfit(2)));
+            assert!(matches!(host.apply_start_scene_ipc(name, &[a.raw, b.raw]),
+                StudioIpcResponse::ActionAck { ok: false, .. }));
+            assert!(host.play_clip(a, &clip, DirectClipOptions::default()).is_err());
+        }
+        host.runner.admission = Admission::development(true, vec![0x1000], vec![]);
+        assert!(host.guarded_tick(host.last_tick + 1));
+        assert!(host.runner.admission.scene(&snapshot, id, [a, b]).is_ok());
+        host.bridge.set_actor_native_binding(b, 9999, 1);
+        preview_action(&mut host, "play");
+        assert!(host.preview_instance().is_none());
+        assert!(host.play_clip(b, &clip, DirectClipOptions::default()).is_err());
+        assert_eq!(host.leases.active_count(), 0);
+        host.runner.admission.reset_session();
+        assert!(host.runner.admission.scene(&snapshot, id, [a]).is_err());
+    }
+
+    #[test]
+    fn admission_reload_raises_rating_and_stops_scene_and_direct_clip() {
+        let (mut host, a, b) = configured_preview(false, false, false);
+        let snapshot = host.manifests.current();
+        let name = snapshot.scene_full_ids.values().next().unwrap();
+        let clip = host.bclip_library.keys().next().unwrap().to_owned();
+        assert!(matches!(host.apply_start_scene_ipc(name, &[a.raw, b.raw]),
+            StudioIpcResponse::ActionAck { ok: true, .. }));
+        let other = host.main_snapshot.actors.iter().find(|s| s.handle != a && s.handle != b).unwrap().handle;
+        host.play_clip(other, &clip, DirectClipOptions::default()).unwrap();
+        let mut pack = backlot_stage::parse_manifest_toml(include_str!(
+            "../../../showcase/phase1-pocs/tonic-care/packs/backlot.poc.tonic-care/manifest.toml"
+        )).unwrap();
+        pack.pack.content_rating = backlot_stage::ContentRating::Mature;
+        host.swap_packs(&[pack], 2);
+        assert!(host.guarded_tick(3));
+        assert_eq!(host.runner.active_count(), 0);
+        assert_eq!(host.direct_clips.active_count(), 0);
+    }
+
     fn preview_action(host: &mut RuntimeHost<MockBridge>, name: &str) {
         let key = hash_canonical_str(&format!("backlot.sys.preview.{name}"));
         host.handle_builtin_system_action(key);
@@ -2150,7 +2332,18 @@ mod tests {
         for action in ["coats", "play", "cancel"] {
             preview_action(&mut h, action);
         }
+        let snapshot = h.manifests.current();
+        let (&id, name) = snapshot.scene_full_ids.iter().next().unwrap();
         for tick in 3..=6 {
+            assert!(h.playback_recovery_pending());
+            assert!(h.play_clip(a, "idle|wait", DirectClipOptions::default()).is_err());
+            assert!(matches!(h.apply_start_scene_ipc(name, &[a.raw, b.raw]),
+                StudioIpcResponse::ActionAck { ok: false, .. }));
+            h.apply_deferred_actions_into(vec![DeferredPluginAction::TriggerSceneMulti {
+                scene_hash: id, actor_handles: [a, b].map(|v| pack_opaque_handle(v.raw, v.gen)).to_vec(),
+                anchor_hash: 0,
+            }], tick, false);
+            assert_eq!(h.runner.active_count(), 0);
             assert!(h.guarded_tick(tick));
         }
         assert_eq!(h.leases.active_count(), 0);

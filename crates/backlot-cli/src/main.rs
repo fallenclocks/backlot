@@ -736,6 +736,7 @@ fn cmd_sim(args: &[String], format: OutputFormat) -> ExitCode {
             let mut roles = BTreeMap::new();
             roles.insert("initiator".into(), initiator);
             roles.insert("target".into(), target);
+            runner.admission = backlot_stage::admission::Admission::offline_humans(&snap);
             active_scene_id = runner.start_scene(&mut manager, scene_hash, roles, None, &mut tick_cmds);
         }
 

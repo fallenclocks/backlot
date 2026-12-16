@@ -5,6 +5,8 @@
 ## Summary
 **Current direction** · Follow the [animation roadmap](ANIMATION_ROADMAP.md) and [#38](https://github.com/fallenclocks/backlot/issues/38) for implementation order. Prioritize RDR2 Story Mode playback and the shared headless solver. Keep Backlot builds independent of private host code. The existing workspace describes today's integration. GTA VI and Fable are unverified targets.
 
+Playback admission · **wired-but-unverified**. The stricter pack or scene rating applies. Mature playback requires explicit opt-in and current adult human evidence for every participant. Creatures are SFW-only. Recheck queued and running playback, reject ambiguous restricted clips and block starts during unresolved restoration. Use BACKLOT_ADMISSION_MODE=strict for public builds. Offline QA uses synthetic participants.
+
 Paired animation · **offline-only** tools generate and edit motion with `new pair` and `key-clip`, then check poses, drift and contact gaps with `audit --expect --review`. Runtime `paired_hands` correction is **wired-but-unverified**.
 
 [Skyrim preview in Story Mode](docs/src/content/docs/start/skyrim-preview.md) covers **offline-only** body and motion conversion and **wired-but-unverified** F4 proportion fitting and paired playback. Imported geometry stays offline.

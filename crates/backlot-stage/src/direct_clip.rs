@@ -197,6 +197,7 @@ enum DirectClipSource {
 
 #[derive(Debug, Clone)]
 struct ActiveDirectClip {
+    participant: Option<crate::admission::Identity>,
     owner_id: u64,
     clip_ref: String,
     source: DirectClipSource,
@@ -331,6 +332,7 @@ impl DirectClipPlayer {
             self.active.insert(
                 actor,
                 ActiveDirectClip {
+                    participant: None,
                     owner_id,
                     clip_ref: trimmed.to_string(),
                     source: DirectClipSource::Bclip {
@@ -366,6 +368,7 @@ impl DirectClipPlayer {
             self.active.insert(
                 actor,
                 ActiveDirectClip {
+                    participant: None,
                     owner_id,
                     clip_ref: trimmed.to_string(),
                     source: DirectClipSource::NativeLayered {
@@ -384,6 +387,50 @@ impl DirectClipPlayer {
         }
 
         Err(format!("unknown bclip or native dict:clip `{trimmed}`"))
+    }
+
+    /// Called after successful host admission, before the first playback tick.
+    pub fn pin_participant(
+        &mut self,
+        actor: EntityHandle,
+        admission: &crate::admission::Admission,
+        snapshot: &crate::snapshot::ManifestSnapshot,
+        library: &BclipLibrary,
+    ) {
+        if let Some(entry) = self.active.get_mut(&actor) {
+            if snapshot.provenance.clip_rating(library, &entry.clip_ref) == Ok(crate::ContentRating::Mature) {
+                entry.participant = admission.identity(actor);
+            }
+        }
+    }
+
+    /// Re-evaluate before emitting motion. A reload cannot silently upgrade an unrestricted start.
+    pub fn revoke_ineligible(
+        &mut self,
+        admission: &crate::admission::Admission,
+        snapshot: &crate::snapshot::ManifestSnapshot,
+        library: &BclipLibrary,
+        ledger: &mut AnimStreamLedger,
+        out_cmds: &mut Vec<SceneCommand>,
+    ) {
+        while let Some(actor) = self.active.iter().find_map(|(&actor, entry)| {
+            // The active source stays pinned even if the original alias now resolves differently.
+            let pinned_restricted = match &entry.source {
+                DirectClipSource::Bclip { resolved_key, .. } => snapshot.provenance.restricted_key(resolved_key),
+                DirectClipSource::NativeLayered { dict_hash, clip_hash, .. } => {
+                    snapshot.provenance.restricted_native(*dict_hash, *clip_hash)
+                }
+            };
+            let current = snapshot.provenance.clip_rating(library, &entry.clip_ref);
+            let valid = match (entry.participant, current) {
+                (_, Err(_)) => false,
+                (Some(pin), _) => admission.identity(actor) == Some(pin),
+                (None, Ok(rating)) => !pinned_restricted && rating == crate::ContentRating::Sfw,
+            };
+            (!valid).then_some(actor)
+        }) {
+            self.stop_clip(actor, Some(0.0), Some(ledger), out_cmds);
+        }
     }
 
     pub fn stop_clip(

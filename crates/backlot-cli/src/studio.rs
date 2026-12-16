@@ -2484,6 +2484,7 @@ pub fn handle_sim_api(pack_path: &Path, req: SimRequest) -> Result<SimResponse, 
         }
 
         if tick == 5 {
+            runner.admission = backlot_stage::admission::Admission::offline_humans(&snap);
             active_scene_id = runner.start_scene(
                 &mut manager,
                 scene_hash,

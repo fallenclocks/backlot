@@ -1280,6 +1280,7 @@ struct SceneArmDiagnostics {
 
 #[derive(Debug)]
 pub struct ActiveScene {
+    admitted_cast: crate::admission::Cast,
     // Pinned at start so reloads cannot change ownership at teardown.
     preserve_appearance: bool,
     pub instance_id: SceneInstanceId,
@@ -1532,6 +1533,7 @@ struct FirstPersonRunnerState {
 /// Synchronous main-tick runner managing 1–10 high-fidelity concurrent N-actor scenes.
 #[derive(Debug)]
 pub struct SceneRunner {
+    pub admission: crate::admission::Admission,
     canonical_pelvis: bool,
     next_instance_id: SceneInstanceId,
     max_concurrent: usize,
@@ -2376,6 +2378,7 @@ impl SceneRunner {
 
     pub fn new(max_concurrent: usize) -> Self {
         Self {
+            admission: Default::default(),
             canonical_pelvis: false,
             next_instance_id: 1,
             max_concurrent,
@@ -3583,6 +3586,8 @@ impl SceneRunner {
         }
         let snapshot = manager.current();
         let spec = snapshot.scenes.get(&scene_hash)?;
+        self.admission.scene(&snapshot, scene_hash, role_bindings.values().copied()).ok()?;
+        let admitted_cast = self.admission.pin(&snapshot, scene_hash, role_bindings.values().copied())?;
         let _entry = spec.nodes.iter().find(|n| n.id == spec.entry_node)?;
 
         if spec.shared_origin()
@@ -3682,6 +3687,7 @@ impl SceneRunner {
         self.active.insert(
             instance_id,
             ActiveScene {
+                admitted_cast,
                 preserve_appearance,
                 instance_id,
                 scene_hash,
@@ -4242,6 +4248,7 @@ impl SceneRunner {
         let mut finished: Vec<(SceneInstanceId, bool)> = Vec::new();
         let mut approach_failures: Vec<(SceneInstanceId, EntityHandle, u64)> = Vec::new();
 
+        let current = manager.current();
         let active = &mut self.active;
         let body_profiles = &mut self.body_profiles;
         let synced_profile_gen = &mut self.synced_profile_gen;
@@ -4256,7 +4263,9 @@ impl SceneRunner {
             scene.paired_fit = None;
             scene.player_arm_solve = None;
             scene.arm_diagnostics.clear();
-            if manager.is_generation_expired(scene.snapshot.generation) {
+            if manager.is_generation_expired(scene.snapshot.generation)
+                || !scene.admitted_cast.valid(&self.admission, &current, scene.scene_hash, world)
+            {
                 finished.push((id, true));
                 continue;
             }
@@ -16017,6 +16026,43 @@ posture_out = "standing"
             .collect()
     }
 
+    #[test]
+    fn admission_uses_stricter_rating_and_rejects_before_runner_mutation() {
+        use crate::admission::Admission;
+        use crate::manifest::ContentRating::{Mature, Sfw};
+        let id = hash_canonical_str("acme.ik-reach:reach");
+        let actor = EntityHandle::new(4, 1);
+        for (pack_rating, scene_rating) in [(Sfw, Mature), (Mature, Sfw), (Mature, Mature), (Sfw, Sfw)] {
+            let mut pack = ik_reach_pack(true, 1.0);
+            pack.pack.content_rating = pack_rating;
+            pack.scenes[0].content_rating = scene_rating;
+            let clip = &mut pack.scenes[0].nodes[0].clips[0];
+            clip.bclip_path = None;
+            clip.anim_dict = "dict".into();
+            clip.anim_clip = "gesture".into();
+            let mut cmds = Vec::new();
+            let mut manager = ManifestManager::new(&[pack], &mut cmds);
+            cmds.clear();
+            let mut runner = SceneRunner::new(1);
+            runner.admission = Admission::strict();
+            let snapshot = manager.current();
+            let open = pack_rating == Sfw && scene_rating == Sfw;
+            for reference in ["dict|gesture", " DICT : GESTURE "] {
+                assert_eq!(runner.admission.clip(&snapshot, &BclipLibrary::new(), reference, actor).is_ok(), open);
+            }
+            let bindings = BTreeMap::from([("initiator".into(), actor)]);
+            assert_eq!(runner.start_scene(&mut manager, id, bindings.clone(), None, &mut cmds).is_some(), open);
+            if !open {
+                assert!(cmds.is_empty());
+                assert_eq!(runner.active_count(), 0);
+                runner.admission = Admission::fixtures(&[actor]);
+                assert!(runner.admission.scene(&snapshot, id, []).is_err());
+                assert!(runner.admission.scene(&snapshot, id, [actor, EntityHandle::INVALID]).is_err());
+                assert!(runner.start_scene(&mut manager, id, bindings, None, &mut cmds).is_some());
+            }
+        }
+    }
+
     /// Single-actor scene: a static full-body `.bclip` (`blend_out_sec = 0.30`) plus a constant
     /// right-hand 6-DoF effector, so every `Playing` tick emits one `PRE_EXPR_IK` layer.
     fn ik_reach_pack(looping: bool, duration_sec: f32) -> crate::manifest::PackManifest {
@@ -16086,6 +16132,7 @@ posture_out = "standing"
             let mut runner = SceneRunner::new(1);
             let a = EntityHandle::new(1, 1);
             let b = EntityHandle::new(2, 1);
+            runner.admission = crate::admission::Admission::fixtures(&[a, b]);
             let sid = runner
                 .start_scene(
                     &mut manager,

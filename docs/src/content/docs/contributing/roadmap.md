@@ -5,6 +5,8 @@ description: "Status label definitions, Vertical Slice epics (VS1-VS4), Next-Gen
 
 > **Implementation order** · Follow the [animation roadmap](https://github.com/fallenclocks/backlot/blob/main/ANIMATION_ROADMAP.md) and [first in-game milestone](https://github.com/fallenclocks/backlot/issues/38). RDR2 playback comes first. Vanilla fidelity varies by demonstrated capability. This page records the existing workspace and earlier epics.
 
+Playback admission · **wired-but-unverified**. The stricter pack or scene rating applies. Mature playback requires explicit opt-in and current adult human evidence for every participant. Creatures are SFW-only. Recheck queued and running playback, reject ambiguous restricted clips and block starts during unresolved restoration. Use BACKLOT_ADMISSION_MODE=strict for public builds. Offline QA uses synthetic participants.
+
 Paired animation · **offline-only** tools generate and edit motion with `new pair` and `key-clip`, then check poses, drift and contact gaps with `audit --expect --review`. Runtime `paired_hands` correction is **wired-but-unverified**.
 
 [Skyrim preview in Story Mode](/start/skyrim-preview/) covers **offline-only** body and motion conversion and **wired-but-unverified** F4 proportion fitting and paired playback. Imported geometry stays offline.

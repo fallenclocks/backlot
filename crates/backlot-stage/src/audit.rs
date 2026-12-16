@@ -1220,6 +1220,9 @@ fn audit_single_pair(
     let mut manager = ManifestManager::new(packs, &mut init_cmds);
     let snapshot = manager.current();
     let mut runner = SceneRunner::default();
+    let mut cast = WorldSnapshot::with_capacity(role_handles.len(), 128, 4, 4);
+    bridge.capture_snapshot(0, &mut cast);
+    runner.admission = crate::admission::Admission::offline_humans(&cast);
     runner.set_canonical_pelvis(config.stage1_ik_layer && config.canonical_pelvis);
     let ctx = AuditActorContext;
 

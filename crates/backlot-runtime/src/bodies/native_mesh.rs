@@ -353,6 +353,8 @@ impl<B: GameBridge> RuntimeHost<B> {
             return Err("Actor busy");
         }
         tx.restoring = true;
+        // A failed dispatch must keep recovery latched until a verified restore or owner change.
+        self.bodies.native[slot].current = Some(tx);
         self.native_command(slot, tx, Command::Restore)?;
         if self.bodies.native[slot].active() {
             return Err("Restore pending");

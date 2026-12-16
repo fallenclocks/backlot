@@ -213,6 +213,7 @@ mod tests {
         let mut manager = ManifestManager::new(&[pack], &mut cmds);
         let mut runner = SceneRunner::new(1);
         let pair = [EntityHandle::new(1, 1), EntityHandle::new(2, 1)];
+        runner.admission = crate::admission::Admission::fixtures(&pair);
         let sid = runner
             .start_scene(
                 &mut manager,

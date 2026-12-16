@@ -6,6 +6,7 @@ pub mod anim_layer;
 #[cfg(any(test, feature = "mock"))]
 pub mod audit;
 pub mod auto_transition;
+pub mod admission;
 pub mod bclip;
 #[cfg(any(test, feature = "mock"))]
 pub mod blend_clearance;

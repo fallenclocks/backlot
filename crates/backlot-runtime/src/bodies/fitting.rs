@@ -35,6 +35,10 @@ impl Clothing {
         self.pending.is_some() || self.has_snapshot()
     }
 
+    pub(super) fn restoring(&self) -> bool {
+        self.saved.as_ref().is_some_and(|saved| saved.retry)
+    }
+
     pub(super) fn has_snapshot(&self) -> bool {
         self.saved.is_some()
     }

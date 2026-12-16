@@ -1286,7 +1286,7 @@ impl BclipLibrary {
     }
 }
 
-fn normalize_clip_key(key: &str) -> String {
+pub(crate) fn normalize_clip_key(key: &str) -> String {
     key.trim().replace('\\', "/").trim_start_matches("./").to_string()
 }
 
