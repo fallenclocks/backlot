@@ -9,10 +9,11 @@
 use std::collections::BTreeMap;
 
 use backlot_bridge::bones::{
-    solve_fk_world_bones, SKEL_HEAD, SKEL_L_CALF, SKEL_L_CLAVICLE, SKEL_L_FOOT, SKEL_L_FOREARM,
-    SKEL_L_HAND, SKEL_L_THIGH, SKEL_L_UPPER_ARM, SKEL_NECK_1, SKEL_PELVIS, SKEL_R_CALF,
-    SKEL_R_CLAVICLE, SKEL_R_FOOT, SKEL_R_FOREARM, SKEL_R_HAND, SKEL_R_THIGH, SKEL_R_UPPER_ARM,
-    SKEL_SPINE0, SKEL_SPINE1, SKEL_SPINE2, SKEL_SPINE3,
+    retarget_tpose_overrides_to_default_biped, solve_fk_world_bones, SKEL_HEAD, SKEL_L_CALF,
+    SKEL_L_CLAVICLE, SKEL_L_FOOT, SKEL_L_FOREARM, SKEL_L_HAND, SKEL_L_THIGH, SKEL_L_UPPER_ARM,
+    SKEL_NECK_1, SKEL_PELVIS, SKEL_R_CALF, SKEL_R_CLAVICLE, SKEL_R_FOOT, SKEL_R_FOREARM,
+    SKEL_R_HAND, SKEL_R_THIGH, SKEL_R_UPPER_ARM, SKEL_SPINE0, SKEL_SPINE1, SKEL_SPINE2,
+    SKEL_SPINE3,
 };
 use backlot_bridge::bridge::{TestActorCommand, TestActorPreset, TestActorStatus};
 use backlot_bridge::types::{
@@ -29,6 +30,10 @@ use backlot_native::{
     CameraProjection, OverlayColor, OverlayDrawList,
 };
 use backlot_stage::manifest::{ContentRating, SceneSpec};
+use backlot_stage::{
+    preview_pair_separation_m, scale_pelvis_translation_for_metrics, BclipFlags,
+    StagePlacementOverride,
+};
 
 use crate::{Capability, EmergencyReleaseMask, GameBridge, LeaseScope, RuntimeHost};
 
@@ -589,6 +594,15 @@ impl<B: GameBridge> RuntimeHost<B> {
 
         match self.start_scene(scene_hash, role_bindings, None) {
             Some(instance_id) => {
+                self.ui_ctrl.director.preview_dragging = false;
+                let has_custom_placement = self.ui_ctrl.director.preview_anchor.is_some()
+                    || self.ui_ctrl.director.preview_yaw_offset_deg.abs() > 0.1;
+                if has_custom_placement {
+                    let (center, yaw_rad) = self.director_preview_base_pose();
+                    let _ = self
+                        .runner
+                        .set_stage_placement(instance_id, StagePlacementOverride { center, yaw_rad });
+                }
                 self.director_state.active_scene = Some(DirectorActiveScene {
                     instance_id,
                     leases,
@@ -1716,10 +1730,46 @@ impl<B: GameBridge> RuntimeHost<B> {
         }
     }
 
+    /// Resolve the Stage Director preview center & initiator yaw (`z_up_rh`, `-Y` forward).
+    /// Shared by both the 3D hologram preview and `director_start_scene` so placed scenes play
+    /// at the exact position and facing shown in the preview.
+    pub(crate) fn director_preview_base_pose(&self) -> ([f32; 3], f32) {
+        let player = self
+            .main_snapshot
+            .actors
+            .iter()
+            .find(|a| a.handle == self.main_snapshot.player_handle);
+        let (default_pos, default_yaw) = match player {
+            Some(p) => {
+                let pos = p.root.position;
+                let [qx, qy, qz, qw] = p.root.rotation;
+                // Forward -Y rotated by player root quaternion in z_up_rh:
+                // Quat::from_rotation_z(yaw) * (0, -1, 0) = (+sin(yaw), -cos(yaw), 0).
+                let fx = -2.0 * (qx * qy - qw * qz);
+                let fy = -(1.0 - 2.0 * (qx * qx + qz * qz));
+                let len = fx.hypot(fy);
+                let (dx, dy) = if len > 0.01 {
+                    (fx / len, fy / len)
+                } else {
+                    (0.0, -1.0)
+                };
+                let yaw = dx.atan2(-dy);
+                ([pos[0] + dx * 2.2, pos[1] + dy * 2.2, pos[2]], yaw)
+            }
+            None => ([0.0, -2.2, 0.0], 0.0),
+        };
+        let base_pos = self.ui_ctrl.director.preview_anchor.unwrap_or(default_pos);
+        let base_yaw = default_yaw + self.ui_ctrl.director.preview_yaw_offset_deg.to_radians();
+        (base_pos, base_yaw)
+    }
+
     /// Render a zero-entity-churn 3D animated volumetric point-cloud hologram preview of the
-    /// hovered/selected scene in front of the player, retargeted to each picked actor's real
-    /// `SkeletonMetrics` (works for both vanilla and custom body profiles).
+    /// hovered/selected scene, retargeted to each picked actor's real `SkeletonMetrics`.
+    /// Hidden automatically while any scene is actively playing.
     fn draw_director_scene_preview_3d(&self, dl: &mut OverlayDrawList, proj: &CameraProjection) {
+        if self.director_state.has_active_scene() || self.runner.active_count() > 0 {
+            return;
+        }
         let Some(scene_view) = self.ui_ctrl.director.preview_target_scene() else {
             return;
         };
@@ -1736,37 +1786,27 @@ impl<B: GameBridge> RuntimeHost<B> {
             return;
         };
 
-        let player = self
-            .main_snapshot
-            .actors
-            .iter()
-            .find(|a| a.handle == self.main_snapshot.player_handle);
-        let (default_pos, default_yaw) = match player {
-            Some(p) => {
-                let pos = p.root.position;
-                let [qx, qy, qz, qw] = p.root.rotation;
-                // Forward -Y rotated by player root quaternion in z_up_rh.
-                let fx = -2.0 * (qx * qy - qw * qz);
-                let fy = -(1.0 - 2.0 * (qx * qx + qz * qz));
-                let len = fx.hypot(fy);
-                let (dx, dy) = if len > 0.01 {
-                    (fx / len, fy / len)
-                } else {
-                    (0.0, 1.0)
-                };
-                let yaw = (-dx).atan2(dy);
-                ([pos[0] + dx * 2.2, pos[1] + dy * 2.2, pos[2]], yaw)
-            }
-            None => ([0.0, 2.2, 0.0], 0.0),
-        };
-        let base_pos = self.ui_ctrl.director.preview_anchor.unwrap_or(default_pos);
-        let base_yaw = default_yaw + self.ui_ctrl.director.preview_yaw_offset_deg.to_radians();
-
+        let (base_pos, base_yaw) = self.director_preview_base_pose();
         let cast = self.ui_ctrl.director.effective_cast();
         let role_count = spec.roles.len().clamp(1, 4);
-        let sep = spec.approach.pair_separation_m.unwrap_or(0.85).clamp(0.45, 1.8);
+        let resolve_role_skel = |idx: usize| -> SkeletonMetrics {
+            cast.get(idx)
+                .and_then(|id| {
+                    self.main_snapshot
+                        .actors
+                        .iter()
+                        .find(|a| identity_from_actor(a) == *id)
+                })
+                .map_or_else(SkeletonMetrics::preset_average, |a| a.skeleton)
+        };
+        let init_skel = resolve_role_skel(0);
+        let targ_skel = resolve_role_skel(1);
+        let sep = preview_pair_separation_m(spec, &snap, &scene_view.pack_id, init_skel, targ_skel);
         let preview_t = self.ui_ctrl.director.preview_time_sec;
+        // Canonical `-Y` forward direction in `z_up_rh`: `R_z(yaw) * (0, -1, 0) = (+sin, -cos, 0)`.
         let (base_sin, base_cos) = base_yaw.sin_cos();
+        let fwd_x = base_sin;
+        let fwd_y = -base_cos;
         let ui_scale = (proj.viewport_h / 1080.0).clamp(0.85, 2.0);
         let dot_size = (2.8 * ui_scale).clamp(2.2, 4.6);
 
@@ -1801,17 +1841,10 @@ impl<B: GameBridge> RuntimeHost<B> {
         }
 
         for (role_idx, role_spec) in spec.roles.iter().enumerate().take(role_count) {
-            let skel = cast
-                .get(role_idx)
-                .and_then(|id| {
-                    self.main_snapshot
-                        .actors
-                        .iter()
-                        .find(|a| identity_from_actor(a) == *id)
-                })
-                .map_or_else(SkeletonMetrics::preset_average, |a| a.skeleton);
+            let skel = resolve_role_skel(role_idx);
 
-            // Position each role facing its partner around the preview anchor.
+            // Place Role 0 at `center - 0.5*sep * fwd` facing `+fwd` and Role 1 at
+            // `center + 0.5*sep * fwd` facing `-fwd`, matching `SceneRunner::plan_pair_align`.
             let offset_along = if role_count == 1 {
                 0.0
             } else if role_idx == 0 {
@@ -1827,8 +1860,8 @@ impl<B: GameBridge> RuntimeHost<B> {
                 base_yaw + std::f32::consts::PI
             };
             let role_pos = [
-                base_pos[0] - offset_along * base_sin,
-                base_pos[1] + offset_along * base_cos,
+                base_pos[0] + offset_along * fwd_x,
+                base_pos[1] + offset_along * fwd_y,
                 base_pos[2],
             ];
             let (half_s, half_c) = (role_yaw * 0.5).sin_cos();
@@ -1837,16 +1870,58 @@ impl<B: GameBridge> RuntimeHost<B> {
                 rotation: [0.0, 0.0, half_s, half_c],
             };
 
-            // Sample matching entry-node clip if available in bclip_library.
+            // Resolve matching entry-node `.bclip` via `bclip_path` first (same as SceneRunner),
+            // falling back to `anim_clip`, then scale pelvis height and retarget T-pose arms.
             let clip_spec = node.clips.iter().find(|c| c.role == role_spec.slot);
-            let overrides = clip_spec
-                .and_then(|c| {
-                    self.bclip_library
-                        .get_for_pack(Some(&scene_view.pack_id), &c.anim_clip)
-                        .or_else(|| self.bclip_library.resolve(&c.anim_clip).map(|(_, clip)| clip))
-                })
-                .map(|clip| clip.sample_with_looping(preview_t, true).bone_poses)
-                .unwrap_or_default();
+            let clip_rate = clip_spec.map_or(1.0, |c| {
+                if c.rate.is_finite() && c.rate > 0.05 {
+                    c.rate
+                } else {
+                    1.0
+                }
+            });
+            let bclip = clip_spec.and_then(|c| {
+                c.bclip_path
+                    .as_deref()
+                    .and_then(|path| {
+                        self.bclip_library
+                            .get_for_pack(Some(&scene_view.pack_id), path)
+                            .or_else(|| self.bclip_library.resolve(path).map(|(_, clip)| clip))
+                    })
+                    .or_else(|| {
+                        self.bclip_library
+                            .get_for_pack(Some(&scene_view.pack_id), &c.anim_clip)
+                    })
+                    .or_else(|| {
+                        self.bclip_library
+                            .resolve(&c.anim_clip)
+                            .map(|(_, clip)| clip)
+                    })
+            });
+            let overrides = if let Some(clip) = bclip {
+                let mut poses = clip
+                    .sample_with_looping(preview_t * clip_rate, true)
+                    .bone_poses;
+                if let Some(src_mm) = clip.header.source_pelvis_height_mm() {
+                    for ov in &mut poses {
+                        if ov.bone_id == SKEL_PELVIS {
+                            if let Some(t) = ov.local_translation.as_mut() {
+                                *t = scale_pelvis_translation_for_metrics(
+                                    *t,
+                                    Some(src_mm),
+                                    skel.pelvis_height_mm,
+                                );
+                            }
+                        }
+                    }
+                }
+                if clip.header.flags.contains(BclipFlags::TPOSE_REFERENCE) {
+                    retarget_tpose_overrides_to_default_biped(skel, &mut poses);
+                }
+                poses
+            } else {
+                Vec::new()
+            };
 
             let bones = solve_fk_world_bones(root_tf, skel, &overrides);
             let rc = DirectorRoleColor::for_slot(role_idx);
@@ -2645,5 +2720,119 @@ bone_mask = "full_body"
         assert!(host.handle_director_key(0x52, true, 1920, 1080, Some(&cam)));
         assert_eq!(host.ui_ctrl.director.preview_anchor, None);
         assert!((host.ui_ctrl.director.preview_yaw_offset_deg).abs() < 1e-6);
+    }
+
+    #[test]
+    fn director_preview_hides_on_play_and_start_scene_honors_placed_anchor_and_facing() {
+        let (mut host, player, npc, cam) = setup_host_with_actors();
+        assert!(host.toggle_stage_director());
+        assert!(host.guarded_tick(2));
+
+        // Pick NPC and switch to SCENE tab.
+        assert!(host.handle_director_key(0x0D, true, 1920, 1080, Some(&cam)));
+        assert!(host.handle_director_key(0x45, true, 1920, 1080, Some(&cam)));
+        assert!(host.guarded_tick(3));
+
+        // Verify canonical z_up_rh facing: player has identity rotation (facing -Y -> yaw = 0).
+        // With preview placed at (4.0, 6.0, 0.0) and yaw offset +90 deg (+PI/2 -> facing +X),
+        // Role 0 stands at center - 0.5*sep * (+X) facing +X, and Role 1 at center + 0.5*sep * (+X) facing -X.
+        host.ui_ctrl.director.preview_anchor = Some([4.0, 6.0, 0.0]);
+        host.ui_ctrl.director.preview_yaw_offset_deg = 90.0;
+        let (base_pos, base_yaw) = host.director_preview_base_pose();
+        assert!((base_pos[0] - 4.0).abs() < 1e-4 && (base_pos[1] - 6.0).abs() < 1e-4);
+        assert!((base_yaw - std::f32::consts::FRAC_PI_2).abs() < 1e-4);
+        let fwd = [base_yaw.sin(), -base_yaw.cos()];
+        let r0_pos = [base_pos[0] - 0.4 * fwd[0], base_pos[1] - 0.4 * fwd[1]];
+        let r1_pos = [base_pos[0] + 0.4 * fwd[0], base_pos[1] + 0.4 * fwd[1]];
+        let to_r1 = [r1_pos[0] - r0_pos[0], r1_pos[1] - r0_pos[1]];
+        assert!(
+            fwd[0] * to_r1[0] + fwd[1] * to_r1[1] > 0.79,
+            "Role 0 must face toward Role 1, not away"
+        );
+
+        // Before starting, preview renders volumetric hologram dots.
+        let r0 = DirectorRoleColor::for_slot(0);
+        let pink_bright = OverlayColor::rgba(r0.r, r0.g, r0.b, 235);
+        let dl_before = host.build_overlay_draw_list(3, Some(&cam), 1920, 1080);
+        let dots_before = dl_before
+            .commands
+            .iter()
+            .filter(|cmd| matches!(cmd, OverlayCommand::FilledRect { color, .. } if *color == pink_bright))
+            .count();
+        assert!(dots_before >= 150, "expected preview hologram before play, got {dots_before}");
+
+        // Start the scene -> preview must immediately hide AND SceneRunner must navigate both
+        // actors toward the placed (4.0, 6.0, 0.0) center with the placed +90 deg yaw.
+        let sfw_hash = host
+            .ui_ctrl
+            .director
+            .filtered_scenes()
+            .first()
+            .expect("playable scene")
+            .scene_hash;
+        assert!(host.director_start_scene(sfw_hash).is_ok());
+        assert!(host.guarded_tick(4));
+
+        // Preview hologram must disappear while the scene is playing.
+        let dl_playing = host.build_overlay_draw_list(4, Some(&cam), 1920, 1080);
+        let dots_playing = dl_playing
+            .commands
+            .iter()
+            .filter(|cmd| matches!(cmd, OverlayCommand::FilledRect { color, .. } if *color == pink_bright))
+            .count();
+        assert_eq!(dots_playing, 0, "preview hologram must hide while scene is active");
+
+        // Tick through Stage-1 walk + Stage-2 PairAlignBlend and verify both actors actually
+        // arrived at the placed (4.0, 6.0) center facing each other along +X / -X!
+        for t in 5..=320 {
+            assert!(host.guarded_tick(t));
+            if host.runner.active_count() == 0 {
+                break;
+            }
+        }
+        let p_snap = host
+            .main_snapshot
+            .actors
+            .iter()
+            .find(|a| a.handle == player)
+            .expect("player snapshot");
+        let n_snap = host
+            .main_snapshot
+            .actors
+            .iter()
+            .find(|a| a.handle == npc)
+            .expect("npc snapshot");
+        let mid_x = 0.5 * (p_snap.root.position[0] + n_snap.root.position[0]);
+        let mid_y = 0.5 * (p_snap.root.position[1] + n_snap.root.position[1]);
+        assert!(
+            (mid_x - 4.0).abs() < 0.15 && (mid_y - 6.0).abs() < 0.15,
+            "expected actors staged near placed (4.0, 6.0), got midpoint ({mid_x}, {mid_y}), init={:?}, targ={:?}",
+            p_snap.root.position,
+            n_snap.root.position
+        );
+        assert!(
+            p_snap.root.position[0] < n_snap.root.position[0],
+            "initiator facing +X must stand on -X side of target: init={:?}, targ={:?}",
+            p_snap.root.position,
+            n_snap.root.position
+        );
+        // Verify canonical -Y forward vector rotated by player's root quaternion points along +X.
+        let p_fwd = quat_rotate(p_snap.root.rotation, [0.0, -1.0, 0.0]);
+        let n_fwd = quat_rotate(n_snap.root.rotation, [0.0, -1.0, 0.0]);
+        assert!(
+            p_fwd[0] > 0.90 && n_fwd[0] < -0.90,
+            "expected player facing +X and target facing -X, got p_fwd={p_fwd:?}, n_fwd={n_fwd:?}"
+        );
+
+        // Stop scene -> preview hologram returns cleanly.
+        host.director_stop_scene();
+        assert!(host.guarded_tick(321));
+        let dl_after = host.build_overlay_draw_list(321, Some(&cam), 1920, 1080);
+        let dots_after = dl_after
+            .commands
+            .iter()
+            .filter(|cmd| matches!(cmd, OverlayCommand::FilledRect { color, .. } if *color == pink_bright))
+            .count();
+        assert!(dots_after >= 150, "preview hologram should reappear after stop");
     }
 }

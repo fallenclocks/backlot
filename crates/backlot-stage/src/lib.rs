@@ -299,11 +299,12 @@ pub use pose_match::{
 pub use rig_profile::{solve_fk_with_profile, RigProfile};
 pub use runner::{
     classify_corridor_body_region, compute_capture_radius_m, compute_pair_capture_radius_m,
-    eval_conditions, find_posture_transition_path, resolve_active_override,
-    resolve_actor_bone_or_socket, resolve_actor_bone_or_socket_for_actor, resolve_camera_preset,
-    sample_weight_curve, ActiveScene, ActiveSceneInfo, ActiveWindow, CorridorBodyRegion,
-    MicroSolveHooks, MicroSolveIntent, MicroSolvePreIkHint, MicroSolveSocketPose, ScenePhase,
-    SceneRunner, MICRO_INTERACT_CONTACT_ANAL, MICRO_INTERACT_CONTACT_CHEST,
+    eval_conditions, find_posture_transition_path, preview_pair_separation_m,
+    resolve_active_override, resolve_actor_bone_or_socket,
+    resolve_actor_bone_or_socket_for_actor, resolve_camera_preset, sample_weight_curve,
+    ActiveScene, ActiveSceneInfo, ActiveWindow, CorridorBodyRegion, MicroSolveHooks,
+    MicroSolveIntent, MicroSolvePreIkHint, MicroSolveSocketPose, ScenePhase, SceneRunner,
+    StagePlacementOverride, MICRO_INTERACT_CONTACT_ANAL, MICRO_INTERACT_CONTACT_CHEST,
     MICRO_INTERACT_CONTACT_ORAL, MICRO_INTERACT_CONTACT_VAGINAL, MICRO_INTERACT_FOREPLAY_ONLY,
     MICRO_INTERACT_OVERRIDE_MICRO, MICRO_INTERACT_STRIP_LOWER, MICRO_INTERACT_STRIP_UPPER,
     MICRO_PHASE_GARMENT_CHANGE, MICRO_PHASE_SCENE_EXIT, MICRO_PHASE_STAGE_CHANGE,
