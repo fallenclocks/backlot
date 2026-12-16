@@ -572,6 +572,7 @@ pub struct StageDirectorState {
     pub scroll_offset: usize,
     pub hovered_list_row: Option<usize>,
     pub hovered_world_actor: Option<DirectorActorIdentity>,
+    pub pointer_pos: Option<[f32; 2]>,
     pub rmb_camera_held: bool,
     /// Verified identities of explicitly picked actors (excluding implicit Role 0 player when `!watch_only`).
     pub picked_partners: Vec<DirectorActorIdentity>,
@@ -610,6 +611,7 @@ impl StageDirectorState {
             scroll_offset: 0,
             hovered_list_row: None,
             hovered_world_actor: None,
+            pointer_pos: None,
             rmb_camera_held: false,
             picked_partners: Vec::new(),
             player_identity: None,
@@ -635,6 +637,7 @@ impl StageDirectorState {
         self.rmb_camera_held = false;
         self.hovered_list_row = None;
         self.hovered_world_actor = None;
+        self.pointer_pos = None;
     }
 
     pub fn toggle(&mut self) -> bool {

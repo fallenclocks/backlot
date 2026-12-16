@@ -13382,6 +13382,7 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                 {
                     self.host.ui_ctrl.arbiter.on_focus_lost();
                     self.host.ui_ctrl.director.rmb_camera_held = false;
+                    self.host.ui_ctrl.director.pointer_pos = None;
                     self.last_creator_pointer_pos = None;
                 }
                 continue;
@@ -13428,6 +13429,19 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                 if is_fresh_press && ev.vk == 0x79 {
                     // VK_F10: toggle live resmon Perf HUD
                     self.host.toggle_perf_hud();
+                    continue;
+                }
+                #[cfg(feature = "menu")]
+                if is_fresh_press
+                    && ev.vk == 0x58
+                    && !self.host.ui_ctrl.director.visible
+                    && !self.host.menu_host.is_open()
+                    && !self.host.ui_ctrl.creator.visible
+                    && self.host.has_active_director_scene()
+                {
+                    // 'X': stop active Stage Director scene even after the dock is closed.
+                    self.host.ui_ctrl.director.queue_running = false;
+                    self.host.director_stop_scene();
                     continue;
                 }
                 if is_fresh_press && self.host.is_live_camera_unlocked() {

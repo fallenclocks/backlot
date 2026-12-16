@@ -8,12 +8,17 @@
 
 use std::collections::BTreeMap;
 
-use backlot_bridge::bones::{solve_fk_world_bones, BIPED_V1_PARENTS};
+use backlot_bridge::bones::{
+    solve_fk_world_bones, SKEL_HEAD, SKEL_L_CALF, SKEL_L_CLAVICLE, SKEL_L_FOOT, SKEL_L_FOREARM,
+    SKEL_L_HAND, SKEL_L_THIGH, SKEL_L_UPPER_ARM, SKEL_NECK_1, SKEL_PELVIS, SKEL_R_CALF,
+    SKEL_R_CLAVICLE, SKEL_R_FOOT, SKEL_R_FOREARM, SKEL_R_HAND, SKEL_R_THIGH, SKEL_R_UPPER_ARM,
+    SKEL_SPINE0, SKEL_SPINE1, SKEL_SPINE2, SKEL_SPINE3,
+};
 use backlot_bridge::bridge::{TestActorCommand, TestActorPreset, TestActorStatus};
 use backlot_bridge::types::{
     ActorSnapshot, ActorStateFlags, EntityHandle, SkeletonMetrics, TransformPod,
 };
-use backlot_bridge::{hash_canonical_str, InternedId, SceneInstanceId, TickId};
+use backlot_bridge::{hash_canonical_str, InternedId, SceneCommand, SceneInstanceId, TickId};
 use backlot_menu::{
     DirectorActorIdentity, DirectorActorView, DirectorHitTarget, DirectorRect, DirectorRoleColor,
     DirectorSceneView, DirectorTab, PartnersSubTab, StageDirectorAction, StageDirectorLayout,
@@ -30,11 +35,15 @@ const DIRECTOR_LEASE_OWNER: &str = "backlot.sys.stage_director";
 const MAX_NEARBY_ACTORS: usize = 32;
 const MAX_NEARBY_RADIUS_M: f32 = 25.0;
 const DOUBLE_CLICK_WINDOW_TICKS: u64 = 25;
+/// Maximum vertical separation (m) allowed between paired actors on an open-ground scene
+/// (guards against mounted horseback riders even if engine attachment flags lag).
+const MAX_OPEN_GROUND_Z_DELTA_M: f32 = 0.85;
 
 #[derive(Debug, Clone)]
 struct DirectorActiveScene {
     instance_id: SceneInstanceId,
     leases: Vec<u64>,
+    actors: Vec<EntityHandle>,
 }
 
 #[derive(Debug, Default)]
@@ -65,12 +74,24 @@ fn role_overlay_color(slot: usize) -> OverlayColor {
     OverlayColor::rgba(c.r, c.g, c.b, c.a)
 }
 
+fn actor_mounted_or_attached(a: &ActorSnapshot) -> bool {
+    a.vehicle_handle.is_some()
+        || a.flags.intersects(
+            ActorStateFlags::IN_VEHICLE
+                | ActorStateFlags::ATTACHED_TO_PROP
+                | ActorStateFlags::USING_SCENARIO,
+        )
+}
+
 fn actor_available_for_director(a: &ActorSnapshot) -> bool {
     let blocked = ActorStateFlags::DEAD
         | ActorStateFlags::DOWNED
+        | ActorStateFlags::IN_COMBAT
         | ActorStateFlags::IN_VEHICLE
         | ActorStateFlags::RAGDOLL
-        | ActorStateFlags::LETHAL_PENDING;
+        | ActorStateFlags::LETHAL_PENDING
+        | ActorStateFlags::ATTACHED_TO_PROP
+        | ActorStateFlags::USING_SCENARIO;
     a.handle.is_valid()
         && a.handle.gen != 0
         && a.health_norm.is_finite()
@@ -186,14 +207,47 @@ impl<B: GameBridge> RuntimeHost<B> {
         self.ui_ctrl.director.toggle_vk
     }
 
+    pub(crate) fn has_active_director_scene(&self) -> bool {
+        self.director_state.has_active_scene()
+    }
+
     /// Reconcile active director scenes, advance sequential queues, poll pending summons,
     /// refresh UI catalog views when open, and execute queued Stage Director actions.
     pub(crate) fn sync_stage_director(&mut self, tick: TickId, delta_sec: f32) {
         // 1. Reconcile active director-started scene & auto-advance queue on natural completion.
         if let Some(active) = self.director_state.active_scene.clone() {
-            if self.runner.active_scene(active.instance_id).is_none() {
+            let participant_emergency = active.actors.iter().any(|&h| {
+                self.main_snapshot
+                    .actors
+                    .iter()
+                    .find(|a| a.handle == h)
+                    .is_none_or(|a| {
+                        a.flags.intersects(
+                            ActorStateFlags::DEAD
+                                | ActorStateFlags::DOWNED
+                                | ActorStateFlags::RAGDOLL
+                                | ActorStateFlags::IN_VEHICLE
+                                | ActorStateFlags::ATTACHED_TO_PROP,
+                        ) || a.vehicle_handle.is_some()
+                    })
+            });
+            if participant_emergency {
+                self.ui_ctrl.director.queue_running = false;
+                self.director_stop_scene();
+            } else if self.runner.active_scene(active.instance_id).is_none() {
                 for lease_id in active.leases {
                     self.leases.release(lease_id, &mut self.pending_init_cmds);
+                }
+                for actor in active.actors {
+                    self.pending_init_cmds.push(SceneCommand::SetKinematicSceneShell {
+                        actor,
+                        enabled: false,
+                        disable_native_ik: false,
+                    });
+                    self.pending_init_cmds.push(SceneCommand::SetAmbientAiLock {
+                        actor,
+                        locked: false,
+                    });
                 }
                 self.director_state.active_scene = None;
                 if self.ui_ctrl.director.queue_running {
@@ -455,6 +509,13 @@ impl<B: GameBridge> RuntimeHost<B> {
                 self.push_toast_warning("Stage Director", msg.clone());
                 return Err(msg);
             };
+            if actor_mounted_or_attached(&actor) {
+                let msg = "Dismount horse or exit vehicle/scenario before starting a ground scene"
+                    .to_string();
+                self.ui_ctrl.director.status_banner = msg.clone();
+                self.push_toast_warning("Stage Director", msg.clone());
+                return Err(msg);
+            }
             if spec.content_rating == ContentRating::Mature && !actor_adult_eligible(&actor) {
                 let msg = "Adult scene refused: participant eligibility unverified".to_string();
                 self.ui_ctrl.director.status_banner = msg.clone();
@@ -464,9 +525,27 @@ impl<B: GameBridge> RuntimeHost<B> {
             if !actor_available_for_director(&actor) {
                 let msg = format!("Actor #{} is unavailable", actor.handle.raw);
                 self.ui_ctrl.director.status_banner = msg.clone();
+                self.push_toast_warning("Stage Director", msg.clone());
                 return Err(msg);
             }
             bound_actors.push(actor);
+        }
+
+        // Guard against starting open-ground scenes while one actor is elevated (e.g. seated on
+        // horseback) relative to their partner, even if native attachment flags lag.
+        if bound_actors.len() >= 2
+            && spec.allowed_anchors.iter().any(|a| a == "open_ground")
+        {
+            let z0 = bound_actors[0].root.position[2];
+            if bound_actors[1..]
+                .iter()
+                .any(|other| (other.root.position[2] - z0).abs() > MAX_OPEN_GROUND_Z_DELTA_M)
+            {
+                let msg = "Stand on level ground with partner (dismount first)".to_string();
+                self.ui_ctrl.director.status_banner = msg.clone();
+                self.push_toast_warning("Stage Director", msg.clone());
+                return Err(msg);
+            }
         }
 
         // Acquire leases atomically (roll back on any conflict).
@@ -493,6 +572,7 @@ impl<B: GameBridge> RuntimeHost<B> {
         }
 
         let mut role_bindings = BTreeMap::new();
+        let bound_handles: Vec<EntityHandle> = bound_actors.iter().map(|a| a.handle).collect();
         for (idx, actor) in bound_actors.iter().enumerate() {
             let slot_name = spec
                 .roles
@@ -507,8 +587,9 @@ impl<B: GameBridge> RuntimeHost<B> {
                 self.director_state.active_scene = Some(DirectorActiveScene {
                     instance_id,
                     leases,
+                    actors: bound_handles,
                 });
-                let msg = format!("Playing '{}'", spec.display_name);
+                let msg = format!("Playing '{}' (press X to stop)", spec.display_name);
                 self.ui_ctrl.director.status_banner = msg.clone();
                 self.push_toast_info("Stage Director", msg);
                 Ok(instance_id)
@@ -516,6 +597,12 @@ impl<B: GameBridge> RuntimeHost<B> {
             None => {
                 for held in leases {
                     self.leases.release(held, &mut self.pending_init_cmds);
+                }
+                for actor in bound_handles {
+                    self.pending_init_cmds.push(SceneCommand::SetAmbientAiLock {
+                        actor,
+                        locked: false,
+                    });
                 }
                 let msg = format!("Failed to start '{}'", spec.display_name);
                 self.ui_ctrl.director.status_banner = msg.clone();
@@ -531,7 +618,21 @@ impl<B: GameBridge> RuntimeHost<B> {
             for lease_id in active.leases {
                 self.leases.release(lease_id, &mut self.pending_init_cmds);
             }
+            // Guarantee every bound actor is released from kinematic shells and ambient AI locks
+            // even if aborted during Stage-1 approach so ambient NPCs never remain stuck standing.
+            for actor in active.actors {
+                self.pending_init_cmds.push(SceneCommand::SetKinematicSceneShell {
+                    actor,
+                    enabled: false,
+                    disable_native_ik: false,
+                });
+                self.pending_init_cmds.push(SceneCommand::SetAmbientAiLock {
+                    actor,
+                    locked: false,
+                });
+            }
             self.ui_ctrl.director.status_banner = "Scene stopped".into();
+            self.push_toast_info("Stage Director", "Scene stopped");
         }
     }
 
@@ -685,8 +786,9 @@ impl<B: GameBridge> RuntimeHost<B> {
         if !self.ui_ctrl.director.visible {
             return false;
         }
-        let px = ptr.x as f32;
-        let py = ptr.y as f32;
+        let px = (ptr.x as f32).clamp(0.0, vw.max(1) as f32);
+        let py = (ptr.y as f32).clamp(0.0, vh.max(1) as f32);
+        self.ui_ctrl.director.pointer_pos = Some([px, py]);
         let lay = StageDirectorLayout::compute(vw, vh, self.ui_ctrl.director.queue.len());
         let list_len = self.ui_ctrl.director.active_list_len();
         let queue_len = self.ui_ctrl.director.queue.len();
@@ -1409,6 +1511,18 @@ impl<B: GameBridge> RuntimeHost<B> {
                 dl.push_text(right - icon_w + 4.0, ry + 4.0, lay.small_text_scale, OverlayColor::RED, "x");
             }
         }
+
+        // 5. High-contrast software mouse cursor rendered on top (RDR2 hides the OS cursor in-game).
+        let cursor_pos = dir
+            .pointer_pos
+            .unwrap_or([(viewport_w as f32) * 0.5, (viewport_h as f32) * 0.5]);
+        draw_director_cursor(
+            dl,
+            cursor_pos[0],
+            cursor_pos[1],
+            lay.ui_scale,
+            dir.hovered_world_actor.is_some(),
+        );
     }
 
     fn draw_director_world_markers(
@@ -1465,9 +1579,9 @@ impl<B: GameBridge> RuntimeHost<B> {
         }
     }
 
-    /// Render a lightweight, zero-entity-churn 3D animated role-colored wireframe skeleton preview
-    /// of the hovered/selected scene in front of the player, retargeted to the picked cast's real
-    /// `SkeletonMetrics`.
+    /// Render a zero-entity-churn 3D animated volumetric point-cloud hologram preview of the
+    /// hovered/selected scene in front of the player, retargeted to each picked actor's real
+    /// `SkeletonMetrics` (works for both vanilla and custom body profiles).
     fn draw_director_scene_preview_3d(&self, dl: &mut OverlayDrawList, proj: &CameraProjection) {
         let Some(scene_view) = self.ui_ctrl.director.preview_target_scene() else {
             return;
@@ -1514,6 +1628,8 @@ impl<B: GameBridge> RuntimeHost<B> {
         let sep = spec.approach.pair_separation_m.unwrap_or(0.85).clamp(0.45, 1.8);
         let preview_t = self.ui_ctrl.director.preview_time_sec;
         let (base_sin, base_cos) = base_yaw.sin_cos();
+        let ui_scale = (proj.viewport_h / 1080.0).clamp(0.85, 2.0);
+        let dot_size = (2.8 * ui_scale).clamp(2.2, 4.6);
 
         for (role_idx, role_spec) in spec.roles.iter().enumerate().take(role_count) {
             let skel = cast
@@ -1564,19 +1680,366 @@ impl<B: GameBridge> RuntimeHost<B> {
                 .unwrap_or_default();
 
             let bones = solve_fk_world_bones(root_tf, skel, &overrides);
-            let color = role_overlay_color(role_idx);
-            for (bone_id, parent_opt) in BIPED_V1_PARENTS {
-                let Some(parent_id) = parent_opt else {
-                    continue;
-                };
-                let Some((_, child_tf)) = bones.iter().find(|(id, _)| *id == bone_id) else {
-                    continue;
-                };
-                let Some((_, parent_tf)) = bones.iter().find(|(id, _)| *id == parent_id) else {
-                    continue;
-                };
-                let _ = push_world_line_3d(dl, proj, parent_tf.position, child_tf.position, 2.0, color);
+            let rc = DirectorRoleColor::for_slot(role_idx);
+            let bright = OverlayColor::rgba(rc.r, rc.g, rc.b, 235);
+            let soft = OverlayColor::rgba(
+                ((u16::from(rc.r) * 3) / 4) as u8,
+                ((u16::from(rc.g) * 3) / 4) as u8,
+                ((u16::from(rc.b) * 3) / 4) as u8,
+                165,
+            );
+            let halo = OverlayColor::rgba(rc.r, rc.g, rc.b, 145);
+
+            // Subtle ground halo beneath each hologram's placement origin.
+            emit_ground_halo(dl, proj, role_pos, 0.36, halo);
+            emit_volumetric_hologram_actor(dl, proj, &bones, skel, dot_size, bright, soft);
+        }
+    }
+}
+
+fn draw_director_cursor(
+    dl: &mut OverlayDrawList,
+    x: f32,
+    y: f32,
+    ui_scale: f32,
+    hovering_world_actor: bool,
+) {
+    let s = ui_scale.clamp(0.85, 2.0);
+    let outline = OverlayColor::rgba(10, 12, 18, 245);
+    let fill = if hovering_world_actor {
+        OverlayColor::CYAN
+    } else {
+        OverlayColor::WHITE
+    };
+
+    // Optional target reticle ring when pointing at a pickable 3D actor.
+    if hovering_world_actor {
+        draw_diamond_2d(dl, x, y, (10.0 * s).round(), 1.6, OverlayColor::CYAN);
+    }
+
+    // Crisp classic pointer arrow built from lines + tip pip so it stays razor sharp at any HiDPI.
+    let tip = (x, y);
+    let left_wing = (x, y + 17.0 * s);
+    let notch = (x + 5.0 * s, y + 13.0 * s);
+    let right_wing = (x + 12.0 * s, y + 12.0 * s);
+    let tail_end = (x + 8.5 * s, y + 20.5 * s);
+
+    // Dark shadow outline pass
+    let o_th = (3.4 * s).max(2.5);
+    dl.push_line_2d(tip.0, tip.1, left_wing.0, left_wing.1, o_th, outline);
+    dl.push_line_2d(tip.0, tip.1, right_wing.0, right_wing.1, o_th, outline);
+    dl.push_line_2d(left_wing.0, left_wing.1, notch.0, notch.1, o_th, outline);
+    dl.push_line_2d(notch.0, notch.1, right_wing.0, right_wing.1, o_th, outline);
+    dl.push_line_2d(notch.0, notch.1, tail_end.0, tail_end.1, o_th, outline);
+
+    // Bright interior pass
+    let f_th = (1.8 * s).max(1.4);
+    dl.push_line_2d(tip.0, tip.1, left_wing.0, left_wing.1, f_th, fill);
+    dl.push_line_2d(tip.0, tip.1, right_wing.0, right_wing.1, f_th, fill);
+    dl.push_line_2d(left_wing.0, left_wing.1, notch.0, notch.1, f_th, fill);
+    dl.push_line_2d(notch.0, notch.1, right_wing.0, right_wing.1, f_th, fill);
+    dl.push_line_2d(notch.0, notch.1, tail_end.0, tail_end.1, f_th, fill);
+    dl.push_line_2d(tip.0 + 1.5 * s, tip.1 + 3.0 * s, notch.0, notch.1, f_th * 1.4, fill);
+    dl.push_filled_rect(x - 1.5, y - 1.5, 3.0, 3.0, fill);
+}
+
+fn quat_rotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let [qx, qy, qz, qw] = q;
+    let tx = 2.0 * (qy * v[2] - qz * v[1]);
+    let ty = 2.0 * (qz * v[0] - qx * v[2]);
+    let tz = 2.0 * (qx * v[1] - qy * v[0]);
+    [
+        v[0] + qw * tx + (qy * tz - qz * ty),
+        v[1] + qw * ty + (qz * tx - qx * tz),
+        v[2] + qw * tz + (qx * ty - qy * tx),
+    ]
+}
+
+fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
+fn emit_hologram_dot(
+    dl: &mut OverlayDrawList,
+    proj: &CameraProjection,
+    world_pt: [f32; 3],
+    size: f32,
+    color: OverlayColor,
+) {
+    if let Some([sx, sy]) = project_world_to_screen(proj, world_pt) {
+        let half = size * 0.5;
+        dl.push_filled_rect(sx - half, sy - half, size, size, color);
+    }
+}
+
+fn emit_ground_halo(
+    dl: &mut OverlayDrawList,
+    proj: &CameraProjection,
+    origin: [f32; 3],
+    radius: f32,
+    color: OverlayColor,
+) {
+    const SEGMENTS: usize = 16;
+    let z = origin[2] + 0.02;
+    let mut prev: Option<[f32; 3]> = None;
+    let mut first: Option<[f32; 3]> = None;
+    for i in 0..SEGMENTS {
+        let angle = (i as f32 / SEGMENTS as f32) * std::f32::consts::TAU;
+        let (s, c) = angle.sin_cos();
+        let pt = [origin[0] + radius * c, origin[1] + radius * s, z];
+        if let Some(p) = prev {
+            let _ = push_world_line_3d(dl, proj, p, pt, 1.4, color);
+        } else {
+            first = Some(pt);
+        }
+        prev = Some(pt);
+    }
+    if let (Some(p), Some(f)) = (prev, first) {
+        let _ = push_world_line_3d(dl, proj, p, f, 1.4, color);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_asymmetric_ring(
+    dl: &mut OverlayDrawList,
+    proj: &CameraProjection,
+    center: [f32; 3],
+    rot: [f32; 4],
+    rx: f32,
+    ry_front: f32,
+    ry_back: f32,
+    pts: usize,
+    dot_size: f32,
+    bright: OverlayColor,
+    soft: OverlayColor,
+) {
+    for i in 0..pts {
+        let theta = (i as f32 / pts as f32) * std::f32::consts::TAU;
+        let (sin_t, cos_t) = theta.sin_cos();
+        // Local -Y is anterior (front), +Y is posterior (back), +X is left.
+        let ly = if sin_t < 0.0 {
+            ry_front * sin_t
+        } else {
+            ry_back * sin_t
+        };
+        let local = [rx * cos_t, ly, 0.0];
+        let world = add3(center, quat_rotate(rot, local));
+        let col = if sin_t <= 0.0 { bright } else { soft };
+        emit_hologram_dot(dl, proj, world, dot_size, col);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_tapered_limb_dots(
+    dl: &mut OverlayDrawList,
+    proj: &CameraProjection,
+    a: [f32; 3],
+    b: [f32; 3],
+    r0: f32,
+    r1: f32,
+    rings: usize,
+    pts_per_ring: usize,
+    dot_size: f32,
+    bright: OverlayColor,
+    soft: OverlayColor,
+) {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let dz = b[2] - a[2];
+    let len = (dx * dx + dy * dy + dz * dz).sqrt();
+    if len < 1e-3 {
+        return;
+    }
+    let ax = [dx / len, dy / len, dz / len];
+    // Orthonormal basis (u, v) perpendicular to limb axis.
+    let ref_v = if ax[2].abs() < 0.9 {
+        [0.0, 0.0, 1.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let ux = ax[1] * ref_v[2] - ax[2] * ref_v[1];
+    let uy = ax[2] * ref_v[0] - ax[0] * ref_v[2];
+    let uz = ax[0] * ref_v[1] - ax[1] * ref_v[0];
+    let u_len = (ux * ux + uy * uy + uz * uz).sqrt().max(1e-5);
+    let u = [ux / u_len, uy / u_len, uz / u_len];
+    let v = [
+        ax[1] * u[2] - ax[2] * u[1],
+        ax[2] * u[0] - ax[0] * u[2],
+        ax[0] * u[1] - ax[1] * u[0],
+    ];
+
+    for ri in 0..rings {
+        let t = (ri as f32 + 0.5) / (rings as f32);
+        let c = lerp3(a, b, t);
+        let r = r0 + (r1 - r0) * t;
+        for pi in 0..pts_per_ring {
+            let theta = (pi as f32 / pts_per_ring as f32) * std::f32::consts::TAU;
+            let (s, co) = theta.sin_cos();
+            let pt = [
+                c[0] + r * (u[0] * co + v[0] * s),
+                c[1] + r * (u[1] * co + v[1] * s),
+                c[2] + r * (u[2] * co + v[2] * s),
+            ];
+            let col = if pi % 2 == 0 { bright } else { soft };
+            emit_hologram_dot(dl, proj, pt, dot_size, col);
+        }
+    }
+}
+
+fn emit_volumetric_hologram_actor(
+    dl: &mut OverlayDrawList,
+    proj: &CameraProjection,
+    bones: &[(u16, TransformPod)],
+    skel: SkeletonMetrics,
+    dot_size: f32,
+    bright: OverlayColor,
+    soft: OverlayColor,
+) {
+    let bone_tf = |id: u16| -> Option<TransformPod> {
+        bones.iter().find(|(b, _)| *b == id).map(|(_, tf)| *tf)
+    };
+
+    // Derive anatomical radii in meters from real SkeletonMetrics (with sane fallbacks).
+    let mm_or = |v: u16, fallback: f32| -> f32 {
+        if v > 0 {
+            f32::from(v) / 1000.0
+        } else {
+            fallback
+        }
+    };
+    let hip_rx = (mm_or(skel.hip_width_mm, 0.34) * 0.52).clamp(0.11, 0.28);
+    let waist_rx = (mm_or(skel.waist_width_mm, 0.28) * 0.50).clamp(0.10, 0.26);
+    let chest_rx = (mm_or(skel.chest_width_mm, 0.36) * 0.52).clamp(0.12, 0.28);
+    let shoulder_rx = (mm_or(skel.shoulder_width_mm, 0.40) * 0.50).clamp(0.14, 0.30);
+
+    let pelvis_ant = mm_or(skel.pelvis_anterior_mm, 0.11).clamp(0.07, 0.22);
+    let pelvis_post = mm_or(skel.pelvis_posterior_mm, 0.13).clamp(0.08, 0.24);
+    let belly_ant = mm_or(skel.belly_anterior_mm, 0.11).clamp(0.07, 0.24);
+    let belly_post = mm_or(skel.belly_posterior_mm, 0.11).clamp(0.07, 0.22);
+    let chest_ant = mm_or(skel.chest_anterior_mm, 0.13).clamp(0.08, 0.24);
+    let chest_post = mm_or(skel.chest_posterior_mm, 0.12).clamp(0.08, 0.22);
+
+    let arm_r = mm_or(skel.arm_radius_mm, 0.052).clamp(0.032, 0.095);
+    let thigh_r = mm_or(skel.thigh_radius_mm, 0.088).clamp(0.055, 0.145);
+
+    // 1. Torso & pelvis asymmetric contour rings along the spine chain.
+    let spine_specs: [(u16, f32, f32, f32, usize); 6] = [
+        (SKEL_PELVIS, hip_rx, pelvis_ant, pelvis_post, 14),
+        (SKEL_SPINE0, (hip_rx + waist_rx) * 0.5, (pelvis_ant + belly_ant) * 0.5, (pelvis_post + belly_post) * 0.5, 14),
+        (SKEL_SPINE1, waist_rx, belly_ant, belly_post, 14),
+        (SKEL_SPINE2, chest_rx, chest_ant, chest_post, 16),
+        (SKEL_SPINE3, shoulder_rx, chest_ant * 0.92, chest_post * 0.92, 16),
+        (SKEL_NECK_1, 0.058, 0.058, 0.062, 8),
+    ];
+    let mut prev_ring: Option<(TransformPod, f32, f32, f32)> = None;
+    for (bone_id, rx, ry_f, ry_b, pts) in spine_specs {
+        if let Some(tf) = bone_tf(bone_id) {
+            // Mid-segment interpolated ring for smooth continuous volumetric body silhouette.
+            if let Some((ptf, prx, prf, prb)) = prev_ring {
+                let mid = lerp3(ptf.position, tf.position, 0.5);
+                emit_asymmetric_ring(
+                    dl,
+                    proj,
+                    mid,
+                    tf.rotation,
+                    (prx + rx) * 0.5,
+                    (prf + ry_f) * 0.5,
+                    (prb + ry_b) * 0.5,
+                    pts.saturating_sub(2).max(8),
+                    dot_size,
+                    bright,
+                    soft,
+                );
             }
+            emit_asymmetric_ring(dl, proj, tf.position, tf.rotation, rx, ry_f, ry_b, pts, dot_size, bright, soft);
+            prev_ring = Some((tf, rx, ry_f, ry_b));
+        }
+    }
+
+    // 2. Sculpted 3D head ellipsoid rings.
+    if let Some(head) = bone_tf(SKEL_HEAD) {
+        let head_center = add3(head.position, quat_rotate(head.rotation, [0.0, -0.01, 0.085]));
+        let latitudes: [(f32, usize); 5] = [
+            (-0.95, 6),
+            (-0.45, 10),
+            (0.0, 12),
+            (0.50, 10),
+            (1.00, 6),
+        ];
+        for (phi, pts) in latitudes {
+            let (s_phi, c_phi) = phi.sin_cos();
+            let ring_center = add3(
+                head_center,
+                quat_rotate(head.rotation, [0.0, 0.0, 0.112 * s_phi]),
+            );
+            emit_asymmetric_ring(
+                dl,
+                proj,
+                ring_center,
+                head.rotation,
+                0.082 * c_phi,
+                0.102 * c_phi,
+                0.098 * c_phi,
+                pts,
+                dot_size,
+                bright,
+                soft,
+            );
+        }
+        // Crown dot
+        let crown = add3(head_center, quat_rotate(head.rotation, [0.0, 0.0, 0.115]));
+        emit_hologram_dot(dl, proj, crown, dot_size, bright);
+    }
+
+    // 3. Tapered volumetric limb rings (clavicles, arms, hands, thighs, calves, feet).
+    let limb_segments: [(u16, u16, f32, f32, usize, usize); 10] = [
+        (SKEL_L_CLAVICLE, SKEL_L_UPPER_ARM, arm_r * 1.15, arm_r * 1.10, 2, 6),
+        (SKEL_L_UPPER_ARM, SKEL_L_FOREARM, arm_r * 1.08, arm_r * 0.85, 4, 7),
+        (SKEL_L_FOREARM, SKEL_L_HAND, arm_r * 0.82, arm_r * 0.56, 4, 6),
+        (SKEL_R_CLAVICLE, SKEL_R_UPPER_ARM, arm_r * 1.15, arm_r * 1.10, 2, 6),
+        (SKEL_R_UPPER_ARM, SKEL_R_FOREARM, arm_r * 1.08, arm_r * 0.85, 4, 7),
+        (SKEL_R_FOREARM, SKEL_R_HAND, arm_r * 0.82, arm_r * 0.56, 4, 6),
+        (SKEL_L_THIGH, SKEL_L_CALF, thigh_r * 1.05, thigh_r * 0.74, 5, 8),
+        (SKEL_L_CALF, SKEL_L_FOOT, thigh_r * 0.72, thigh_r * 0.44, 5, 7),
+        (SKEL_R_THIGH, SKEL_R_CALF, thigh_r * 1.05, thigh_r * 0.74, 5, 8),
+        (SKEL_R_CALF, SKEL_R_FOOT, thigh_r * 0.72, thigh_r * 0.44, 5, 7),
+    ];
+    for (a_id, b_id, r0, r1, rings, pts) in limb_segments {
+        if let (Some(a), Some(b)) = (bone_tf(a_id), bone_tf(b_id)) {
+            emit_tapered_limb_dots(
+                dl,
+                proj,
+                a.position,
+                b.position,
+                r0,
+                r1,
+                rings,
+                pts,
+                dot_size,
+                bright,
+                soft,
+            );
+        }
+    }
+
+    // 4. Hand & foot caps so extremities read clearly in silhouette.
+    for hand_id in [SKEL_L_HAND, SKEL_R_HAND] {
+        if let Some(h) = bone_tf(hand_id) {
+            emit_asymmetric_ring(dl, proj, h.position, h.rotation, 0.036, 0.048, 0.024, 6, dot_size, bright, soft);
+        }
+    }
+    for foot_id in [SKEL_L_FOOT, SKEL_R_FOOT] {
+        if let Some(f) = bone_tf(foot_id) {
+            let toe = add3(f.position, quat_rotate(f.rotation, [0.0, -0.14, -0.02]));
+            emit_tapered_limb_dots(dl, proj, f.position, toe, 0.046, 0.034, 2, 6, dot_size, bright, soft);
         }
     }
 }
@@ -1771,22 +2234,24 @@ bone_mask = "full_body"
         assert_eq!(host.ui_ctrl.director.tab, DirectorTab::Scene);
         assert!(host.guarded_tick(3));
 
-        // 3D wireframe hologram preview renders in role colors with zero active scenes or leases.
+        // Volumetric point-cloud hologram renders dense role-colored dots with zero active scenes.
         let dl = host.build_overlay_draw_list(3, Some(&cam), 1920, 1080);
-        let pink = role_overlay_color(0);
-        let blue = role_overlay_color(1);
-        let pink_lines = dl
+        let r0 = DirectorRoleColor::for_slot(0);
+        let r1 = DirectorRoleColor::for_slot(1);
+        let pink_bright = OverlayColor::rgba(r0.r, r0.g, r0.b, 235);
+        let blue_bright = OverlayColor::rgba(r1.r, r1.g, r1.b, 235);
+        let pink_dots = dl
             .commands
             .iter()
-            .filter(|cmd| matches!(cmd, OverlayCommand::Line2D { color, .. } if *color == pink))
+            .filter(|cmd| matches!(cmd, OverlayCommand::FilledRect { color, .. } if *color == pink_bright))
             .count();
-        let blue_lines = dl
+        let blue_dots = dl
             .commands
             .iter()
-            .filter(|cmd| matches!(cmd, OverlayCommand::Line2D { color, .. } if *color == blue))
+            .filter(|cmd| matches!(cmd, OverlayCommand::FilledRect { color, .. } if *color == blue_bright))
             .count();
-        assert!(pink_lines >= 15, "expected role 0 skeleton preview lines, got {pink_lines}");
-        assert!(blue_lines >= 15, "expected role 1 skeleton preview lines, got {blue_lines}");
+        assert!(pink_dots >= 150, "expected dense volumetric role 0 hologram dots, got {pink_dots}");
+        assert!(blue_dots >= 150, "expected dense volumetric role 1 hologram dots, got {blue_dots}");
         assert_eq!(host.runner.active_count(), 0);
 
         // Enqueue both SFW scenes and start the queue.
@@ -1856,5 +2321,74 @@ bone_mask = "full_body"
         assert_eq!(host.runner.active_count(), 0);
         assert_eq!(host.leases.active_count(), 0);
         let _ = unverified;
+    }
+
+    #[test]
+    fn director_refuses_mounted_or_elevated_player_without_locking_npc_and_renders_cursor() {
+        let (mut host, _player, npc, cam) = setup_host_with_actors();
+        assert!(host.toggle_stage_director());
+        assert!(host.guarded_tick(2));
+
+        // Move pointer to (900, 420) and confirm software cursor renders at that coordinate.
+        assert!(host.handle_director_pointer(
+            OverlayPointerEvent::new(OverlayPointerKind::Move, 900, 420, 0),
+            1920,
+            1080,
+            Some(&cam),
+            2
+        ));
+        assert_eq!(host.ui_ctrl.director.pointer_pos, Some([900.0, 420.0]));
+        let dl = host.build_overlay_draw_list(2, Some(&cam), 1920, 1080);
+        assert!(
+            dl.commands.iter().any(|cmd| matches!(
+                cmd,
+                OverlayCommand::Line2D { x0, y0, .. }
+                    if (*x0 - 900.0).abs() < 1.0 && (*y0 - 420.0).abs() < 1.0
+            )),
+            "expected software cursor lines anchored at pointer_pos"
+        );
+
+        // Pick NPC, then mark player as mounted (ATTACHED_TO_PROP) -> must refuse before locking NPC.
+        let npc_id = identity_from_actor(&host.main_snapshot.actors[1]);
+        assert!(host.ui_ctrl.director.pick_partner(npc_id));
+        let sfw_hash = host
+            .ui_ctrl
+            .director
+            .scenes
+            .iter()
+            .find(|s| !s.is_mature)
+            .unwrap()
+            .scene_hash;
+        host.main_snapshot.actors[0]
+            .flags
+            .insert(ActorStateFlags::ATTACHED_TO_PROP);
+        let err = host.director_start_scene(sfw_hash).unwrap_err();
+        assert!(err.contains("Dismount"), "expected clear dismount message, got: {err}");
+        assert_eq!(host.runner.active_count(), 0);
+        assert_eq!(host.leases.active_count(), 0);
+
+        // Even if attachment flag is cleared, horseback elevation (> 0.85 m above NPC) is refused.
+        host.main_snapshot.actors[0]
+            .flags
+            .remove(ActorStateFlags::ATTACHED_TO_PROP);
+        host.main_snapshot.actors[0].root.position[2] = 1.15;
+        let err2 = host.director_start_scene(sfw_hash).unwrap_err();
+        assert!(err2.contains("dismount"), "expected elevation dismount message, got: {err2}");
+        assert_eq!(host.leases.active_count(), 0);
+
+        // Standing on level ground starts cleanly; stopping explicitly unlocks ambient AI on NPC.
+        host.main_snapshot.actors[0].root.position[2] = 0.0;
+        assert!(host.director_start_scene(sfw_hash).is_ok());
+        host.pending_init_cmds.clear();
+        host.director_stop_scene();
+        assert_eq!(host.runner.active_count(), 0);
+        assert_eq!(host.leases.active_count(), 0);
+        assert!(
+            host.pending_init_cmds.iter().any(|cmd| matches!(
+                cmd,
+                SceneCommand::SetAmbientAiLock { actor, locked: false } if *actor == npc
+            )),
+            "director_stop_scene must explicitly unlock ambient AI on target NPC"
+        );
     }
 }
