@@ -15135,6 +15135,9 @@ impl<O: Rage9NativeOps> GameBridge for Rage9Bridge<O> {
 }
 
 #[cfg(test)]
+mod rage_ext_parity;
+
+#[cfg(test)]
 mod tests {
     use backlot_bridge::{hash_canonical_str, LimbSlot, SkeletonMetrics, TransformPod};
 
