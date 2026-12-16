@@ -1,0 +1,207 @@
+# Sign-off policy, schema 1.
+#
+# [surface_budgets] holds the body-surface budgets the project owner approved on
+# 2026-12-15. They apply to measured body surfaces (Tier 0 step 4); the proxy
+# metrics below cannot measure them yet, so contact_signoff.py validates and
+# reports them but has nothing to evaluate until surface measurement lands.
+[surface_budgets]
+status = "approved"
+approved_on = "2026-12-15"
+non_contact_min_clearance_mm = 2.0
+vanilla_contact_gap_mm = [0.0, 2.0]
+custom_contact_gap_mm = [0.0, 2.0]
+custom_compression_mm = [1.0, 6.0]
+custom_max_residual_area_mm2 = 10.0
+cpu_ms_per_scene_p95 = 1.4
+review_sample_cases = 6
+
+# Exploratory proxy limits per scene window, not owner-approved.
+# Inclusive seconds from first playback sample.
+
+[[band]]
+pack = "backlot.poc.tonic-care"
+scene = "tonic_care_feed"
+node = "tonic_feed_loop"
+role = "initiator"
+region = "right_hand"
+channel = "effector"
+bone = 57005
+start_sec = 1.0
+end_sec = 2.0
+max_mm = 20.0
+status = "proposed"
+
+[[band]]
+pack = "backlot.poc.tonic-care"
+scene = "tonic_care_feed"
+node = "tonic_feed_loop"
+role = "target"
+region = "pelvis_offset"
+start_sec = 1.0
+end_sec = 2.0
+max_mm = 100.0
+status = "proposed"
+
+[[band]]
+pack = "backlot.poc.corridor-qa"
+scene = "pelvis_corridor_qa"
+node = "pelvis_corridor_loop"
+role = "initiator"
+region = "pelvis_offset"
+start_sec = 1.0
+end_sec = 2.0
+max_mm = 20.0
+status = "proposed"
+
+[[band]]
+pack = "backlot.poc.corridor-qa"
+scene = "pelvis_corridor_qa"
+node = "pelvis_corridor_loop"
+role = "target"
+region = "pelvis_offset"
+start_sec = 1.0
+end_sec = 2.0
+max_mm = 100.0
+status = "proposed"
+
+[[band]]
+pack = "backlot.poc.custom-body-qa"
+scene = "oral_insertion_qa"
+node = "loop"
+role = "initiator"
+region = "pelvis_offset"
+start_sec = 1.0
+end_sec = 2.0
+max_mm = 20.0
+status = "proposed"
+
+[[band]]
+pack = "backlot.poc.custom-body-qa"
+scene = "oral_insertion_qa"
+node = "loop"
+role = "target"
+region = "pelvis_offset"
+start_sec = 1.0
+end_sec = 2.0
+max_mm = 100.0
+status = "proposed"
+
+[[band]]
+pack = "backlot.poc.custom-body-qa"
+scene = "vaginal_insertion_qa"
+node = "loop"
+role = "initiator"
+region = "pelvis_offset"
+start_sec = 1.0
+end_sec = 2.0
+max_mm = 20.0
+status = "proposed"
+
+[[band]]
+pack = "backlot.poc.custom-body-qa"
+scene = "vaginal_insertion_qa"
+node = "loop"
+role = "target"
+region = "pelvis_offset"
+start_sec = 1.0
+end_sec = 2.0
+max_mm = 100.0
+status = "proposed"
+
+[[band]]
+pack = "backlot.poc.custom-body-qa"
+scene = "anal_insertion_qa"
+node = "loop"
+role = "initiator"
+region = "pelvis_offset"
+start_sec = 1.0
+end_sec = 2.0
+max_mm = 20.0
+status = "proposed"
+
+[[band]]
+pack = "backlot.poc.custom-body-qa"
+scene = "anal_insertion_qa"
+node = "loop"
+role = "target"
+region = "pelvis_offset"
+start_sec = 1.0
+end_sec = 2.0
+max_mm = 100.0
+status = "proposed"
+
+[[band]]
+pack = "backlot.poc.floss"
+scene = "floss_dance"
+node = "floss_loop"
+role = "initiator"
+region = "pelvis_offset"
+start_sec = 1.0
+end_sec = 2.0
+max_mm = 100.0
+status = "proposed"
+
+[[band]]
+pack = "backlot.poc.corridor-qa"
+scene = "pelvis_corridor_qa"
+node = "pelvis_corridor_loop"
+role = "initiator"
+region = "left_foot"
+channel = "pin"
+bone = 14201
+start_sec = 2.0
+end_sec = 2.5
+max_mm = 20.0
+status = "proposed"
+
+[[band]]
+pack = "backlot.poc.custom-body-qa"
+scene = "oral_insertion_qa"
+node = "loop"
+role = "initiator"
+region = "left_foot"
+channel = "pin"
+bone = 14201
+start_sec = 2.0
+end_sec = 2.5
+max_mm = 20.0
+status = "proposed"
+
+[[band]]
+pack = "backlot.poc.custom-body-qa"
+scene = "vaginal_insertion_qa"
+node = "loop"
+role = "initiator"
+region = "left_foot"
+channel = "pin"
+bone = 14201
+start_sec = 2.0
+end_sec = 2.5
+max_mm = 20.0
+status = "proposed"
+
+[[band]]
+pack = "backlot.poc.custom-body-qa"
+scene = "anal_insertion_qa"
+node = "loop"
+role = "initiator"
+region = "left_foot"
+channel = "pin"
+bone = 14201
+start_sec = 2.0
+end_sec = 2.5
+max_mm = 20.0
+status = "proposed"
+
+[[band]]
+pack = "backlot.poc.floss"
+scene = "floss_dance"
+node = "floss_loop"
+role = "initiator"
+region = "left_foot"
+channel = "pin"
+bone = 14201
+start_sec = 2.0
+end_sec = 2.5
+max_mm = 20.0
+status = "proposed"
