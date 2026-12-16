@@ -172,7 +172,21 @@ pub struct DirectorActorView {
     pub is_player: bool,
     pub is_summoned: bool,
     pub available: bool,
+    /// Short reason the actor cannot be cast right now (`"MOUNTED"`, `"IN SCENE"`); empty when
+    /// available.
+    pub status_hint: String,
     pub compatible_scene_count: u16,
+}
+
+/// Part of the ground placement gizmo under the cursor or being dragged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PreviewGizmoHandle {
+    #[default]
+    None,
+    /// Inside the ring: drag slides the scene across the ground.
+    Move,
+    /// On the ring: drag turns the scene about its center.
+    Rotate,
 }
 
 /// Snapshot view of a loaded manifest scene shown in the `SCENE` tab.
@@ -583,13 +597,31 @@ pub struct StageDirectorState {
     pub queue_running: bool,
     pub status_banner: String,
     pub preview_time_sec: f32,
-    /// Optional user-placed ground world position `[x, y, z]` for the 3D scene preview hologram.
+    /// User-placed ground world position `[x, y, z]` of the scene center. `None` leaves the scene
+    /// where it would stage by itself.
     pub preview_anchor: Option<[f32; 3]>,
-    /// User yaw rotation offset (degrees, wrapped to `(-180, 180]`) applied to the 3D scene preview.
-    pub preview_yaw_offset_deg: f32,
-    /// True while dragging the 3D scene preview across the ground plane with LMB.
+    /// User-placed world yaw of the initiator (degrees, `z_up_rh`, `-Y` forward, wrapped to
+    /// `(-180, 180]`). `None` keeps the facing the scene would stage with by itself. Placement is
+    /// absolute so it does not drift when the cast moves after it was set.
+    pub preview_yaw_deg: Option<f32>,
+    /// True while sliding the 3D scene preview across the ground with LMB.
     pub preview_dragging: bool,
+    /// True while turning the 3D scene preview by its ring with LMB.
+    pub preview_rotating: bool,
+    /// Gizmo part under the cursor, for hover feedback.
+    pub preview_gizmo_hover: PreviewGizmoHandle,
     pending_actions: Vec<StageDirectorAction>,
+}
+
+/// Wrap a yaw in degrees to `(-180, 180]`.
+fn wrap_yaw_deg(deg: f32) -> f32 {
+    let mut next = deg % 360.0;
+    if next > 180.0 {
+        next -= 360.0;
+    } else if next <= -180.0 {
+        next += 360.0;
+    }
+    next
 }
 
 impl Default for StageDirectorState {
@@ -628,8 +660,10 @@ impl StageDirectorState {
             status_banner: String::new(),
             preview_time_sec: 0.0,
             preview_anchor: None,
-            preview_yaw_offset_deg: 0.0,
+            preview_yaw_deg: None,
             preview_dragging: false,
+            preview_rotating: false,
+            preview_gizmo_hover: PreviewGizmoHandle::None,
             pending_actions: Vec::new(),
         }
     }
@@ -638,38 +672,55 @@ impl StageDirectorState {
         self.visible = true;
         self.search_active = false;
         self.rmb_camera_held = false;
-        self.preview_dragging = false;
+        self.end_preview_drag();
     }
 
     pub fn close(&mut self) {
         self.visible = false;
         self.search_active = false;
         self.rmb_camera_held = false;
-        self.preview_dragging = false;
+        self.end_preview_drag();
         self.hovered_list_row = None;
         self.hovered_world_actor = None;
         self.pointer_pos = None;
     }
 
-    /// Reset the 3D scene preview back to its default position/facing ahead of the player.
-    pub fn reset_preview_placement(&mut self) {
-        self.preview_anchor = None;
-        self.preview_yaw_offset_deg = 0.0;
+    /// Release any gizmo drag and hover (mouse up, focus loss, tab switch, close).
+    pub fn end_preview_drag(&mut self) {
         self.preview_dragging = false;
+        self.preview_rotating = false;
+        self.preview_gizmo_hover = PreviewGizmoHandle::None;
     }
 
-    /// Rotate the 3D scene preview yaw offset by `delta_deg`, wrapped to `(-180, 180]`.
+    /// True once the user has moved or turned the scene away from where it stages by itself.
+    pub fn has_preview_placement(&self) -> bool {
+        self.preview_anchor.is_some() || self.preview_yaw_deg.is_some()
+    }
+
+    /// Pin the scene to an absolute ground position and initiator yaw (degrees).
+    pub fn place_preview(&mut self, anchor: [f32; 3], yaw_deg: f32) {
+        if anchor.iter().all(|v| v.is_finite()) && yaw_deg.is_finite() {
+            self.preview_anchor = Some(anchor);
+            self.preview_yaw_deg = Some(wrap_yaw_deg(yaw_deg));
+        }
+    }
+
+    /// Hand the scene back to where it stages by itself.
+    pub fn reset_preview_placement(&mut self) {
+        self.preview_anchor = None;
+        self.preview_yaw_deg = None;
+        self.end_preview_drag();
+    }
+
+    /// Turn a placed scene by `delta_deg`, wrapped to `(-180, 180]`. A scene that has no placed
+    /// yaw yet is left alone: the caller pins it with [`Self::place_preview`] first.
     pub fn rotate_preview_yaw(&mut self, delta_deg: f32) {
         if !delta_deg.is_finite() {
             return;
         }
-        let mut next = (self.preview_yaw_offset_deg + delta_deg) % 360.0;
-        if next > 180.0 {
-            next -= 360.0;
-        } else if next <= -180.0 {
-            next += 360.0;
+        if let Some(yaw) = self.preview_yaw_deg.as_mut() {
+            *yaw = wrap_yaw_deg(*yaw + delta_deg);
         }
-        self.preview_yaw_offset_deg = next;
     }
 
     pub fn toggle(&mut self) -> bool {
@@ -688,7 +739,7 @@ impl StageDirectorState {
             self.scroll_offset = 0;
             self.hovered_list_row = None;
             self.search_active = false;
-            self.preview_dragging = false;
+            self.end_preview_drag();
         }
     }
 
@@ -1305,22 +1356,35 @@ mod tests {
     #[test]
     fn preview_placement_rotate_and_reset_wraps_cleanly() {
         let mut dir = StageDirectorState::new();
-        dir.preview_anchor = Some([1.2, 3.4, 0.0]);
-        dir.preview_dragging = true;
-        dir.rotate_preview_yaw(195.0);
-        assert!((dir.preview_yaw_offset_deg - (-165.0)).abs() < 1e-4);
-        dir.rotate_preview_yaw(-30.0);
-        assert!((dir.preview_yaw_offset_deg - 165.0).abs() < 1e-4);
-        dir.rotate_preview_yaw(f32::NAN);
-        assert!((dir.preview_yaw_offset_deg - 165.0).abs() < 1e-4);
+        assert!(!dir.has_preview_placement());
+        // An unplaced scene has no yaw of its own to turn.
+        dir.rotate_preview_yaw(30.0);
+        assert_eq!(dir.preview_yaw_deg, None);
 
-        dir.close();
-        assert!(!dir.preview_dragging);
+        dir.place_preview([1.2, 3.4, 0.0], 0.0);
+        assert!(dir.has_preview_placement());
+        dir.preview_dragging = true;
+        dir.preview_rotating = true;
+        dir.preview_gizmo_hover = PreviewGizmoHandle::Rotate;
+        dir.rotate_preview_yaw(195.0);
+        assert!((dir.preview_yaw_deg.unwrap() - (-165.0)).abs() < 1e-4);
+        dir.rotate_preview_yaw(-30.0);
+        assert!((dir.preview_yaw_deg.unwrap() - 165.0).abs() < 1e-4);
+        dir.rotate_preview_yaw(f32::NAN);
+        assert!((dir.preview_yaw_deg.unwrap() - 165.0).abs() < 1e-4);
+        dir.place_preview([f32::NAN, 0.0, 0.0], 10.0);
         assert_eq!(dir.preview_anchor, Some([1.2, 3.4, 0.0]));
+        dir.place_preview([2.0, 2.0, 0.5], 540.0);
+        assert!((dir.preview_yaw_deg.unwrap() - 180.0).abs() < 1e-4);
+
+        // Closing the dock drops the drag but keeps the placement for the next open.
+        dir.close();
+        assert!(!dir.preview_dragging && !dir.preview_rotating);
+        assert_eq!(dir.preview_gizmo_hover, PreviewGizmoHandle::None);
+        assert_eq!(dir.preview_anchor, Some([2.0, 2.0, 0.5]));
 
         dir.reset_preview_placement();
-        assert_eq!(dir.preview_anchor, None);
-        assert!((dir.preview_yaw_offset_deg).abs() < 1e-6);
+        assert!(!dir.has_preview_placement());
         assert!(!dir.preview_dragging);
     }
 }

@@ -1,7 +1,9 @@
 //! In-game Stage Director runtime orchestration:
 //! - Verified world-to-screen cast picking (`LMB` pick, `RMB` unpick/orbit)
 //! - Role-colored overhead diamond markers & hover tooltip
-//! - Zero-entity-churn 3D animated wireframe scene preview retargeted to picked `SkeletonMetrics`
+//! - Zero-entity-churn 3D animated scene preview, posed by the offline pose stack for each picked
+//!   actor's `SkeletonMetrics` and drawn where `SceneRunner` will stage the scene
+//! - Ground placement gizmo (move inside the ring, turn by the ring) with a probed ground height
 //! - Manifest-driven scene filtering, sequential `SceneQueue` playback, and safe preset summoning
 //!
 //! All live capabilities remain `wired-but-unverified` until verified in a dated retail session.
@@ -9,29 +11,30 @@
 use std::collections::BTreeMap;
 
 use backlot_bridge::bones::{
-    retarget_tpose_overrides_to_default_biped, solve_fk_world_bones, SKEL_HEAD, SKEL_L_CALF,
-    SKEL_L_CLAVICLE, SKEL_L_FOOT, SKEL_L_FOREARM, SKEL_L_HAND, SKEL_L_THIGH, SKEL_L_UPPER_ARM,
-    SKEL_NECK_1, SKEL_PELVIS, SKEL_R_CALF, SKEL_R_CLAVICLE, SKEL_R_FOOT, SKEL_R_FOREARM,
-    SKEL_R_HAND, SKEL_R_THIGH, SKEL_R_UPPER_ARM, SKEL_SPINE0, SKEL_SPINE1, SKEL_SPINE2,
-    SKEL_SPINE3,
+    SKEL_HEAD, SKEL_L_CALF, SKEL_L_CLAVICLE, SKEL_L_FOOT, SKEL_L_FOREARM, SKEL_L_HAND,
+    SKEL_L_THIGH, SKEL_L_UPPER_ARM, SKEL_NECK_1, SKEL_PELVIS, SKEL_R_CALF, SKEL_R_CLAVICLE,
+    SKEL_R_FOOT, SKEL_R_FOREARM, SKEL_R_HAND, SKEL_R_THIGH, SKEL_R_UPPER_ARM, SKEL_SPINE0,
+    SKEL_SPINE1, SKEL_SPINE2, SKEL_SPINE3,
 };
 use backlot_bridge::bridge::{TestActorCommand, TestActorPreset, TestActorStatus};
 use backlot_bridge::types::{
-    ActorSnapshot, ActorStateFlags, EntityHandle, SkeletonMetrics, TransformPod,
+    ActorSnapshot, ActorStateFlags, EntityHandle, SkeletonMetrics, TransformPod, WorldProbeMask,
+    WorldProbeRequest,
 };
 use backlot_bridge::{hash_canonical_str, InternedId, SceneCommand, SceneInstanceId, TickId};
 use backlot_menu::{
     DirectorActorIdentity, DirectorActorView, DirectorHitTarget, DirectorRect, DirectorRoleColor,
-    DirectorSceneView, DirectorTab, PartnersSubTab, StageDirectorAction, StageDirectorLayout,
-    STAGE_DIRECTOR_SUMMON_PRESETS,
+    DirectorSceneView, DirectorTab, PartnersSubTab, PreviewGizmoHandle, StageDirectorAction,
+    StageDirectorLayout, STAGE_DIRECTOR_SUMMON_PRESETS,
 };
 use backlot_native::{
-    project_world_to_screen, push_world_axes_3d, push_world_line_3d, unproject_screen_to_plane_z,
-    CameraProjection, OverlayColor, OverlayDrawList,
+    project_world_to_screen, push_world_line_3d, unproject_screen_to_plane_z, CameraProjection,
+    OverlayColor, OverlayDrawList,
 };
 use backlot_stage::manifest::{ContentRating, SceneSpec};
 use backlot_stage::{
-    preview_pair_separation_m, scale_pelvis_translation_for_metrics, BclipFlags,
+    preview_pair_separation_m, preview_placed_pair_roots, preview_unplaced_pair_roots,
+    scene_honors_stage_placement, PreviewRole, ScenePreview, SharedOriginPreview,
     StagePlacementOverride,
 };
 
@@ -40,7 +43,9 @@ use crate::{Capability, EmergencyReleaseMask, GameBridge, LeaseScope, RuntimeHos
 const DIRECTOR_LEASE_OWNER: &str = "backlot.sys.stage_director";
 const MAX_NEARBY_ACTORS: usize = 32;
 const MAX_NEARBY_RADIUS_M: f32 = 25.0;
-const DOUBLE_CLICK_WINDOW_TICKS: u64 = 25;
+/// Two clicks on the same scene row within this many seconds of sim time start it. Sim time, not
+/// ticks: a tick count is a third of the window at 30 FPS and twice it at 120 FPS.
+const DOUBLE_CLICK_WINDOW_SEC: f64 = 0.40;
 /// Maximum vertical separation (m) allowed between paired actors on an open-ground scene
 /// (guards against mounted horseback riders even if engine attachment flags lag).
 const MAX_OPEN_GROUND_Z_DELTA_M: f32 = 0.85;
@@ -48,6 +53,23 @@ const MAX_OPEN_GROUND_Z_DELTA_M: f32 = 0.85;
 const MAX_PREVIEW_PLACE_RADIUS_M: f32 = 12.0;
 /// Yaw step (degrees) per wheel notch or `[` / `]` key press when rotating the 3D scene preview.
 const PREVIEW_YAW_STEP_DEG: f32 = 15.0;
+/// Distance ahead of the player (m) of a browse preview when no camera spot is available.
+const BROWSE_PREVIEW_AHEAD_M: f32 = 2.2;
+/// A placed anchor's ground height is probed this far above and below its current height (m).
+const PLACEMENT_PROBE_UP_M: f32 = 1.2;
+const PLACEMENT_PROBE_DOWN_M: f32 = 2.5;
+/// Probe again only once the placed anchor has moved this far (m): one ray per moved tick at
+/// most, and none while the preview rests.
+const PLACEMENT_REPROBE_M: f32 = 0.02;
+/// Screen-space grab tolerance (px at 1080p) around the gizmo's yaw ring.
+const GIZMO_RING_GRAB_PX: f32 = 10.0;
+/// Shown when a move or turn is tried on a scene the runner never relocates.
+const LOCKED_PLACEMENT_BANNER: &str = "Imported pair plays where your partner stands";
+/// Cursor travel (px at 1080p) before a grab on an unplaced scene counts as a drag.
+const GIZMO_DRAG_START_PX: f32 = 4.0;
+/// Floor (px) for the ring's grab tolerance when a low camera flattens the ring.
+const GIZMO_RING_MIN_GRAB_PX: f32 = 3.0;
+const GIZMO_RING_SEGMENTS: usize = 32;
 
 #[derive(Debug, Clone)]
 struct DirectorActiveScene {
@@ -56,12 +78,65 @@ struct DirectorActiveScene {
     actors: Vec<EntityHandle>,
 }
 
+/// An LMB drag in progress on the placement gizmo.
+#[derive(Debug, Clone, Copy)]
+struct GizmoDrag {
+    /// Cursor position at grab time. An unplaced scene is only pinned once the cursor leaves
+    /// [`GIZMO_DRAG_START_PX`] around it, so a plain click on the gizmo never places anything.
+    grab_px: [f32; 2],
+    /// Center and yaw (radians) the scene was shown at when grabbed.
+    shown_center: [f32; 3],
+    shown_yaw_rad: f32,
+    kind: GizmoDragKind,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum GizmoDragKind {
+    /// Center minus the cursor's ground point at grab time, so the scene does not jump to it.
+    Move { grab_offset: [f32; 2] },
+    /// Shown yaw minus the cursor's bearing from the center at grab time.
+    Rotate { yaw_minus_cursor_rad: f32 },
+}
+
+/// What the previewed position means for the scene about to play.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreviewPlacement {
+    /// The cast is incomplete: a floating look at the scene, nothing plays here.
+    Browse,
+    /// Not placed: where `SceneRunner` stages the scene by itself.
+    Predicted,
+    /// Placed by the user and handed to the runner as a `StagePlacementOverride`.
+    Placed,
+    /// The scene ignores placement (an imported pair plays where the partner stands).
+    Locked,
+}
+
+/// Where the previewed scene is drawn, shared by the hologram, the gizmo and its hit test.
+#[derive(Debug, Clone)]
+struct DirectorPreviewLayout {
+    scene_hash: InternedId,
+    placement: PreviewPlacement,
+    /// Gizmo center on the ground.
+    center: [f32; 3],
+    /// Initiator facing (`z_up_rh`, `-Y` forward).
+    yaw_rad: f32,
+    ring_radius_m: f32,
+    /// Roots and bodies in role order.
+    roles: Vec<PreviewRole>,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct DirectorRuntimeState {
     active_scene: Option<DirectorActiveScene>,
     pending_summon_preset: Option<String>,
     summoned_handle: Option<EntityHandle>,
-    last_scene_click: Option<(u64, TickId)>,
+    /// Scene row last clicked and the sim time of that click (seconds).
+    last_scene_click: Option<(u64, f64)>,
+    gizmo_drag: Option<GizmoDrag>,
+    /// Ground XY under which the placed anchor's height was last probed.
+    probed_anchor_xy: Option<[f32; 2]>,
+    /// Prepared takes of the previewed imported pair, refreshed once per tick.
+    shared_preview: Option<(InternedId, SharedOriginPreview)>,
 }
 
 impl DirectorRuntimeState {
@@ -116,6 +191,54 @@ fn actor_adult_eligible(a: &ActorSnapshot) -> bool {
         && a.archetype_hash != 0
         && a.skeleton.pelvis_height_mm > 0
         && a.skeleton.arm_span_mm > 0
+}
+
+/// Short reason an actor cannot be cast, most specific first; empty when nothing blocks it.
+fn actor_block_hint(a: &ActorSnapshot, in_scene: bool, leased: bool) -> &'static str {
+    let f = a.flags;
+    if f.contains(ActorStateFlags::DEAD) || !(a.health_norm.is_finite() && a.health_norm > 0.0) {
+        "DEAD"
+    } else if f.contains(ActorStateFlags::DOWNED) {
+        "DOWNED"
+    } else if f.contains(ActorStateFlags::RAGDOLL) {
+        "RAGDOLL"
+    } else if f.contains(ActorStateFlags::IN_COMBAT) {
+        "COMBAT"
+    } else if f.contains(ActorStateFlags::IN_VEHICLE) || a.vehicle_handle.is_some() {
+        "MOUNTED"
+    } else if f.contains(ActorStateFlags::USING_SCENARIO) {
+        "BUSY"
+    } else if f.contains(ActorStateFlags::ATTACHED_TO_PROP) {
+        "ATTACHED"
+    } else if f.contains(ActorStateFlags::LETHAL_PENDING) {
+        "HURT"
+    } else if in_scene {
+        "IN SCENE"
+    } else if leased {
+        "IN USE"
+    } else if !actor_available_for_director(a) {
+        "UNAVAILABLE"
+    } else {
+        ""
+    }
+}
+
+/// Heading (`z_up_rh`, `-Y` forward) of a root rotation projected onto the ground.
+fn root_yaw_rad(rotation: [f32; 4]) -> f32 {
+    let fwd = quat_rotate(rotation, [0.0, -1.0, 0.0]);
+    if fwd[0].hypot(fwd[1]) > 1e-4 {
+        fwd[0].atan2(-fwd[1])
+    } else {
+        0.0
+    }
+}
+
+fn yaw_root(position: [f32; 3], yaw_rad: f32) -> TransformPod {
+    let (half_s, half_c) = (yaw_rad * 0.5).sin_cos();
+    TransformPod {
+        position,
+        rotation: [0.0, 0.0, half_s, half_c],
+    }
 }
 
 fn scene_duration_sec(spec: &SceneSpec) -> f32 {
@@ -195,6 +318,7 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 impl<B: GameBridge> RuntimeHost<B> {
     /// Toggle the Stage Director overlay (`F8` / `F3`), ensuring it never overlaps F4 or F9 awkwardly.
     pub fn toggle_stage_director(&mut self) -> bool {
+        self.director_state.gizmo_drag = None;
         let now_open = self.ui_ctrl.director.toggle();
         if now_open {
             if self.menu_host.is_open() {
@@ -210,7 +334,14 @@ impl<B: GameBridge> RuntimeHost<B> {
     }
 
     pub fn close_stage_director(&mut self) {
+        self.director_state.gizmo_drag = None;
         self.ui_ctrl.director.close();
+    }
+
+    /// Drop a gizmo drag whose mouse-up will never arrive (focus loss).
+    pub(crate) fn release_director_gizmo_drag(&mut self) {
+        self.director_state.gizmo_drag = None;
+        self.ui_ctrl.director.end_preview_drag();
     }
 
     pub fn stage_director_toggle_vk(&self) -> u32 {
@@ -281,6 +412,8 @@ impl<B: GameBridge> RuntimeHost<B> {
 
         // Refresh live nearby actors & scene compatibility views.
         self.refresh_stage_director_views();
+        self.refresh_director_shared_preview();
+        self.probe_director_placement_ground();
 
         // Drain and execute user actions emitted by mouse/keyboard interaction.
         let actions = self.ui_ctrl.director.drain_actions();
@@ -399,13 +532,8 @@ impl<B: GameBridge> RuntimeHost<B> {
                 continue;
             }
             let is_summoned = self.director_state.summoned_handle == Some(a.handle);
-            let available = actor_available_for_director(a)
-                && !self.runner.is_actor_in_scene(a.handle)
-                && !self
-                    .leases
-                    .leases_for(a.handle)
-                    .iter()
-                    .any(|l| l.scope.conflicts_with(LeaseScope::FullBodyScene));
+            let status_hint = self.director_actor_block_hint(a);
+            let available = status_hint.is_empty();
             let height_cm = if a.skeleton.pelvis_height_mm > 0 {
                 ((f32::from(a.skeleton.pelvis_height_mm) * 1.92) / 10.0).round() as u16
             } else {
@@ -438,6 +566,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                 is_player,
                 is_summoned,
                 available,
+                status_hint: status_hint.into(),
                 compatible_scene_count,
             });
         }
@@ -450,6 +579,87 @@ impl<B: GameBridge> RuntimeHost<B> {
 
         self.ui_ctrl.director.nearby_actors = nearby;
         self.ui_ctrl.director.scenes = scene_views;
+    }
+
+    /// Why `a` cannot join a director scene right now (`""` when it can).
+    fn director_actor_block_hint(&self, a: &ActorSnapshot) -> &'static str {
+        actor_block_hint(
+            a,
+            self.runner.is_actor_in_scene(a.handle),
+            self.leases
+                .leases_for(a.handle)
+                .iter()
+                .any(|l| l.scope.conflicts_with(LeaseScope::FullBodyScene)),
+        )
+    }
+
+    /// Pin both takes of the previewed scene when it is an imported shared-origin pair, so the
+    /// hologram, the gizmo and pointer hit tests read one consistent pair for the whole tick.
+    fn refresh_director_shared_preview(&mut self) {
+        let target = self
+            .ui_ctrl
+            .director
+            .preview_target_scene()
+            .map(|s| (s.scene_hash, s.pack_id.clone()));
+        self.director_state.shared_preview = target.and_then(|(hash, pack_id)| {
+            let snap = self.manifests.current();
+            let spec = snap.scenes.get(&hash)?;
+            SharedOriginPreview::prepare(&self.bclip_library, &pack_id, spec).map(|p| (hash, p))
+        });
+    }
+
+    fn director_shared_preview(&self, scene_hash: InternedId) -> Option<&SharedOriginPreview> {
+        self.director_state
+            .shared_preview
+            .as_ref()
+            .filter(|(hash, _)| *hash == scene_hash)
+            .map(|(_, pair)| pair)
+    }
+
+    /// Follow the terrain under a placed scene. The cursor is unprojected onto a flat plane, so
+    /// on a slope, a step or a porch the anchor would keep the height it was dragged from and the
+    /// runner would be handed a center above or below the ground. One world ray straight down
+    /// corrects it, and only on a tick where the anchor actually moved.
+    fn probe_director_placement_ground(&mut self) {
+        let Some(anchor) = self.ui_ctrl.director.preview_anchor else {
+            self.director_state.probed_anchor_xy = None;
+            return;
+        };
+        if self.safe_mode_active {
+            return;
+        }
+        if self.director_state.probed_anchor_xy.is_some_and(|xy| {
+            (xy[0] - anchor[0]).hypot(xy[1] - anchor[1]) < PLACEMENT_REPROBE_M
+        }) {
+            return;
+        }
+        let request = WorldProbeRequest {
+            start: [anchor[0], anchor[1], anchor[2] + PLACEMENT_PROBE_UP_M],
+            end: [anchor[0], anchor[1], anchor[2] - PLACEMENT_PROBE_DOWN_M],
+            shape: Default::default(),
+            // Static world only: a crate, a wagon or a bystander is not ground to stand on.
+            mask: WorldProbeMask::WORLD,
+            ignore: Vec::new(),
+        };
+        let hit = self
+            .bridge
+            .probe_world_batch(std::slice::from_ref(&request))
+            .into_iter()
+            .next()
+            .flatten();
+        if let Some(z) = hit.map(|h| h.position[2]).filter(|z| z.is_finite()) {
+            self.ui_ctrl.director.preview_anchor = Some([anchor[0], anchor[1], z]);
+        }
+        self.director_state.probed_anchor_xy = Some([anchor[0], anchor[1]]);
+    }
+
+    /// The placement handed to `SceneRunner` for the next scene, once the user has set one.
+    pub(crate) fn director_stage_placement(&self) -> Option<StagePlacementOverride> {
+        let dir = &self.ui_ctrl.director;
+        Some(StagePlacementOverride {
+            center: dir.preview_anchor?,
+            yaw_rad: dir.preview_yaw_deg?.to_radians(),
+        })
     }
 
     fn is_scene_playable_with_cast(&self, spec: &SceneSpec, cast: &[&ActorSnapshot]) -> bool {
@@ -533,7 +743,11 @@ impl<B: GameBridge> RuntimeHost<B> {
                 return Err(msg);
             }
             if !actor_available_for_director(&actor) {
-                let msg = format!("Actor #{} is unavailable", actor.handle.raw);
+                let msg = format!(
+                    "Actor #{} is unavailable ({})",
+                    actor.handle.raw,
+                    actor_block_hint(&actor, false, false).to_ascii_lowercase()
+                );
                 self.ui_ctrl.director.status_banner = msg.clone();
                 self.push_toast_warning("Stage Director", msg.clone());
                 return Err(msg);
@@ -594,14 +808,15 @@ impl<B: GameBridge> RuntimeHost<B> {
 
         match self.start_scene(scene_hash, role_bindings, None) {
             Some(instance_id) => {
-                self.ui_ctrl.director.preview_dragging = false;
-                let has_custom_placement = self.ui_ctrl.director.preview_anchor.is_some()
-                    || self.ui_ctrl.director.preview_yaw_offset_deg.abs() > 0.1;
-                if has_custom_placement {
-                    let (center, yaw_rad) = self.director_preview_base_pose();
-                    let _ = self
-                        .runner
-                        .set_stage_placement(instance_id, StagePlacementOverride { center, yaw_rad });
+                self.director_state.gizmo_drag = None;
+                self.ui_ctrl.director.end_preview_drag();
+                // An imported pair plays where the partner stands whatever was placed; the
+                // preview shows it there, so nothing is handed over that the runner would drop.
+                if let Some(placement) = self
+                    .director_stage_placement()
+                    .filter(|_| scene_honors_stage_placement(&spec))
+                {
+                    let _ = self.runner.set_stage_placement(instance_id, placement);
                 }
                 self.director_state.active_scene = Some(DirectorActiveScene {
                     instance_id,
@@ -650,7 +865,11 @@ impl<B: GameBridge> RuntimeHost<B> {
                     locked: false,
                 });
             }
-            self.ui_ctrl.director.status_banner = "Scene stopped".into();
+            self.ui_ctrl.director.status_banner = if self.ui_ctrl.director.has_preview_placement() {
+                "Scene stopped (placement kept, R resets)".into()
+            } else {
+                "Scene stopped".into()
+            };
             self.push_toast_info("Stage Director", "Scene stopped");
         }
     }
@@ -793,36 +1012,190 @@ impl<B: GameBridge> RuntimeHost<B> {
         best.map(|(_, id)| id)
     }
 
-    /// Unproject screen coordinates `(px, py)` onto the player's ground plane, clamped to
-    /// [`MAX_PREVIEW_PLACE_RADIUS_M`] horizontally so horizon rays never fling the preview away.
-    pub(crate) fn director_unproject_preview_ground(
-        &self,
-        camera: &CameraProjection,
-        px: f32,
-        py: f32,
-    ) -> Option<[f32; 3]> {
+    /// Clamp a ground point to within [`MAX_PREVIEW_PLACE_RADIUS_M`] of the player so a ray
+    /// toward the horizon never flings the preview away.
+    fn director_clamp_to_player_radius(&self, pt: [f32; 3]) -> Option<[f32; 3]> {
         let player_pos = self
             .main_snapshot
             .actors
             .iter()
             .find(|a| a.handle == self.main_snapshot.player_handle)
             .map_or([0.0f32; 3], |p| p.root.position);
-        let hit = unproject_screen_to_plane_z(camera, px, py, player_pos[2])?;
-        let dx = hit[0] - player_pos[0];
-        let dy = hit[1] - player_pos[1];
+        let dx = pt[0] - player_pos[0];
+        let dy = pt[1] - player_pos[1];
         let dist = dx.hypot(dy);
         if !dist.is_finite() {
             return None;
         }
         if dist > MAX_PREVIEW_PLACE_RADIUS_M {
             let scale = MAX_PREVIEW_PLACE_RADIUS_M / dist;
-            Some([
-                player_pos[0] + dx * scale,
-                player_pos[1] + dy * scale,
-                player_pos[2],
-            ])
+            Some([player_pos[0] + dx * scale, player_pos[1] + dy * scale, pt[2]])
         } else {
-            Some(hit)
+            Some(pt)
+        }
+    }
+
+    /// Unproject screen coordinates `(px, py)` onto the horizontal plane at `plane_z` (the ground
+    /// height the preview currently rests on), clamped around the player.
+    pub(crate) fn director_unproject_preview_ground(
+        &self,
+        camera: &CameraProjection,
+        px: f32,
+        py: f32,
+        plane_z: f32,
+    ) -> Option<[f32; 3]> {
+        let hit = unproject_screen_to_plane_z(camera, px, py, plane_z)?;
+        self.director_clamp_to_player_radius(hit)
+    }
+
+    /// Which part of the placement gizmo the cursor is over, with the layout it was tested
+    /// against. The ring wins over the disc inside it so turning stays reachable up close.
+    fn director_gizmo_hit(
+        &self,
+        camera: Option<&CameraProjection>,
+        px: f32,
+        py: f32,
+    ) -> (PreviewGizmoHandle, Option<DirectorPreviewLayout>) {
+        let Some(layout) = self.director_preview_layout(camera) else {
+            return (PreviewGizmoHandle::None, None);
+        };
+        let Some(cam) = camera.filter(|_| layout.placement != PreviewPlacement::Locked) else {
+            return (PreviewGizmoHandle::None, Some(layout));
+        };
+        let ui_scale = (cam.viewport_h / 1080.0).clamp(0.85, 2.0);
+        let ring_z = layout.center[2] + 0.02;
+        let ring_point = |i: usize| {
+            let angle = (i as f32 / GIZMO_RING_SEGMENTS as f32) * std::f32::consts::TAU;
+            let (s, c) = angle.sin_cos();
+            project_world_to_screen(
+                cam,
+                [
+                    layout.center[0] + layout.ring_radius_m * c,
+                    layout.center[1] + layout.ring_radius_m * s,
+                    ring_z,
+                ],
+            )
+        };
+        let mut ring_dist = f32::INFINITY;
+        let (mut top, mut bottom) = (f32::INFINITY, f32::NEG_INFINITY);
+        let mut prev = ring_point(0);
+        for i in 1..=GIZMO_RING_SEGMENTS {
+            let next = ring_point(i % GIZMO_RING_SEGMENTS);
+            if let (Some(a), Some(b)) = (prev, next) {
+                ring_dist = ring_dist.min(point_segment_distance([px, py], a, b));
+                top = top.min(a[1]).min(b[1]);
+                bottom = bottom.max(a[1]).max(b[1]);
+            }
+            prev = next;
+        }
+        // Seen from a low camera the ring is a thin ellipse. Narrow the grab band with it so
+        // the band never swallows the move disc inside.
+        let grab_px = (GIZMO_RING_GRAB_PX * ui_scale)
+            .min(0.35 * 0.5 * (bottom - top))
+            .max(GIZMO_RING_MIN_GRAB_PX);
+        if ring_dist <= grab_px {
+            return (PreviewGizmoHandle::Rotate, Some(layout));
+        }
+        let inside = unproject_screen_to_plane_z(cam, px, py, layout.center[2]).is_some_and(|pt| {
+            (pt[0] - layout.center[0]).hypot(pt[1] - layout.center[1]) < layout.ring_radius_m
+        });
+        if inside {
+            (PreviewGizmoHandle::Move, Some(layout))
+        } else {
+            (PreviewGizmoHandle::None, Some(layout))
+        }
+    }
+
+    /// Pin the scene where the preview currently shows it, so moving or turning it starts from
+    /// what is on screen. Returns `false` (with a banner) for a scene that ignores placement.
+    fn director_pin_preview(&mut self, layout: &DirectorPreviewLayout) -> bool {
+        if layout.placement == PreviewPlacement::Locked {
+            self.ui_ctrl.director.status_banner = LOCKED_PLACEMENT_BANNER.into();
+            return false;
+        }
+        if self.director_stage_placement().is_none() {
+            self.ui_ctrl
+                .director
+                .place_preview(layout.center, layout.yaw_rad.to_degrees());
+        }
+        true
+    }
+
+    /// Turn the previewed scene by `step_deg` (wheel notch or `[` / `]`).
+    fn director_turn_preview(&mut self, camera: Option<&CameraProjection>, step_deg: f32) {
+        let Some(layout) = self.director_preview_layout(camera) else {
+            return;
+        };
+        if !self.director_pin_preview(&layout) {
+            return;
+        }
+        self.ui_ctrl.director.rotate_preview_yaw(step_deg);
+        self.ui_ctrl.director.status_banner = format!(
+            "Scene yaw {:.0} deg (drag ring to turn, R resets)",
+            self.ui_ctrl.director.preview_yaw_deg.unwrap_or(0.0)
+        );
+    }
+
+    /// What a world click at `(px, py)` on the `SCENE` tab would act on: a gizmo handle (with
+    /// the layout it was tested against) or the actor under the cursor. The gizmo takes the
+    /// click first, except that an actor who is not in the cast yet stays pickable through the
+    /// move disc, which often has the partner standing in it.
+    fn director_world_target(
+        &self,
+        camera: Option<&CameraProjection>,
+        px: f32,
+        py: f32,
+    ) -> (PreviewGizmoHandle, Option<DirectorPreviewLayout>, Option<DirectorActorIdentity>) {
+        let actor = camera.and_then(|cam| self.director_hit_test_world_actor(cam, px, py));
+        if self.ui_ctrl.director.tab != DirectorTab::Scene {
+            return (PreviewGizmoHandle::None, None, actor);
+        }
+        let (handle, layout) = self.director_gizmo_hit(camera, px, py);
+        let unpicked =
+            actor.is_some_and(|id| !self.ui_ctrl.director.effective_cast().contains(&id));
+        match handle {
+            PreviewGizmoHandle::Move if unpicked => (PreviewGizmoHandle::None, layout, actor),
+            PreviewGizmoHandle::None => (handle, layout, actor),
+            _ => (handle, layout, None),
+        }
+    }
+
+    /// Continue an LMB drag on the gizmo with the cursor at `(px, py)`.
+    fn director_drag_gizmo(&mut self, drag: GizmoDrag, camera: Option<&CameraProjection>, px: f32, py: f32) {
+        let Some(cam) = camera else {
+            return;
+        };
+        if self.director_stage_placement().is_none() {
+            let start_px = GIZMO_DRAG_START_PX * (cam.viewport_h / 1080.0).clamp(0.85, 2.0);
+            if (px - drag.grab_px[0]).hypot(py - drag.grab_px[1]) < start_px {
+                return;
+            }
+            // The drag starts from what is on screen.
+            self.ui_ctrl
+                .director
+                .place_preview(drag.shown_center, drag.shown_yaw_rad.to_degrees());
+        }
+        let Some(anchor) = self.ui_ctrl.director.preview_anchor else {
+            return;
+        };
+        let Some(pt) = unproject_screen_to_plane_z(cam, px, py, anchor[2]) else {
+            return;
+        };
+        match drag.kind {
+            GizmoDragKind::Move { grab_offset } => {
+                let moved = [pt[0] + grab_offset[0], pt[1] + grab_offset[1], anchor[2]];
+                if let Some(clamped) = self.director_clamp_to_player_radius(moved) {
+                    self.ui_ctrl.director.preview_anchor = Some(clamped);
+                }
+            }
+            GizmoDragKind::Rotate { yaw_minus_cursor_rad } => {
+                let (vx, vy) = (pt[0] - anchor[0], pt[1] - anchor[1]);
+                // Too close to the center the bearing is noise; hold the yaw until it reads.
+                if vx.hypot(vy) > 0.10 {
+                    let yaw = vx.atan2(-vy) + yaw_minus_cursor_rad;
+                    self.ui_ctrl.director.place_preview(anchor, yaw.to_degrees());
+                }
+            }
         }
     }
 
@@ -833,7 +1206,6 @@ impl<B: GameBridge> RuntimeHost<B> {
         vw: u32,
         vh: u32,
         camera: Option<&CameraProjection>,
-        tick: TickId,
     ) -> bool {
         if !self.ui_ctrl.director.visible {
             return false;
@@ -845,24 +1217,23 @@ impl<B: GameBridge> RuntimeHost<B> {
         let list_len = self.ui_ctrl.director.active_list_len();
         let queue_len = self.ui_ctrl.director.queue.len();
         let over_ui = lay.contains_point(px, py, queue_len > 0);
+        let on_scene_tab = self.ui_ctrl.director.tab == DirectorTab::Scene;
 
         match ptr.kind {
             backlot_native::OverlayPointerKind::Move => {
-                if self.ui_ctrl.director.preview_dragging {
-                    if self.ui_ctrl.director.tab == DirectorTab::Scene {
-                        if let Some(pt) =
-                            camera.and_then(|cam| self.director_unproject_preview_ground(cam, px, py))
-                        {
-                            self.ui_ctrl.director.preview_anchor = Some(pt);
-                        }
+                if let Some(drag) = self.director_state.gizmo_drag {
+                    if on_scene_tab {
+                        self.director_drag_gizmo(drag, camera, px, py);
                         self.ui_ctrl.director.hovered_list_row = None;
                         self.ui_ctrl.director.hovered_world_actor = None;
                         return true;
                     }
-                    self.ui_ctrl.director.preview_dragging = false;
+                    self.director_state.gizmo_drag = None;
+                    self.ui_ctrl.director.end_preview_drag();
                 }
                 if over_ui {
                     self.ui_ctrl.director.hovered_world_actor = None;
+                    self.ui_ctrl.director.preview_gizmo_hover = PreviewGizmoHandle::None;
                     if let Some(DirectorHitTarget::ListRow(r) | DirectorHitTarget::ListRowQueueAdd(r)) =
                         lay.hit_test(
                             px,
@@ -879,8 +1250,10 @@ impl<B: GameBridge> RuntimeHost<B> {
                     }
                 } else {
                     self.ui_ctrl.director.hovered_list_row = None;
-                    self.ui_ctrl.director.hovered_world_actor =
-                        camera.and_then(|cam| self.director_hit_test_world_actor(cam, px, py));
+                    // Whatever a click would act on also takes the hover.
+                    let (handle, _, actor) = self.director_world_target(camera, px, py);
+                    self.ui_ctrl.director.preview_gizmo_hover = handle;
+                    self.ui_ctrl.director.hovered_world_actor = actor;
                 }
                 true
             }
@@ -896,18 +1269,21 @@ impl<B: GameBridge> RuntimeHost<B> {
                     ) {
                         // On the SCENE tab, first click selects & previews; second click plays immediately.
                         if let DirectorHitTarget::ListRow(vis_row) = target {
-                            if self.ui_ctrl.director.tab == DirectorTab::Scene {
+                            if on_scene_tab {
                                 let abs_idx = self.ui_ctrl.director.scroll_offset + vis_row;
                                 if let Some(scene) = self.ui_ctrl.director.filtered_scenes().get(abs_idx) {
                                     let hash = scene.scene_hash;
+                                    let now = self.main_snapshot.sim_time_sec;
                                     let is_double = self
                                         .director_state
                                         .last_scene_click
                                         .is_some_and(|(h, t)| {
-                                            h == hash && tick.saturating_sub(t) <= DOUBLE_CLICK_WINDOW_TICKS
+                                            h == hash && (0.0..=DOUBLE_CLICK_WINDOW_SEC).contains(&(now - t))
                                         });
                                     self.ui_ctrl.director.selected_index = abs_idx;
-                                    self.director_state.last_scene_click = Some((hash, tick));
+                                    // A started scene consumes the pair: a third click selects again.
+                                    self.director_state.last_scene_click =
+                                        (!is_double).then_some((hash, now));
                                     if is_double {
                                         self.ui_ctrl
                                             .director
@@ -921,31 +1297,53 @@ impl<B: GameBridge> RuntimeHost<B> {
                     }
                     return true;
                 }
-                // On SCENE tab, LMB in open 3D world places & drags the preview hologram across the ground.
-                if self.ui_ctrl.director.tab == DirectorTab::Scene
-                    && self.ui_ctrl.director.preview_target_scene().is_some()
-                {
-                    if let Some(pt) =
-                        camera.and_then(|cam| self.director_unproject_preview_ground(cam, px, py))
-                    {
-                        self.ui_ctrl.director.preview_anchor = Some(pt);
-                        self.ui_ctrl.director.preview_dragging = true;
-                        self.ui_ctrl.director.status_banner =
-                            "Preview placed (drag LMB, Wheel/[/] turn, R reset)".into();
-                    } else {
-                        self.ui_ctrl.director.status_banner =
-                            "Aim at ground to place preview".into();
+                // On the SCENE tab the world click belongs to the gizmo first: inside the ring
+                // slides the scene, on the ring turns it. A click anywhere else never moves a
+                // placed scene (`G` does that on purpose).
+                let (handle, layout, actor) = self.director_world_target(camera, px, py);
+                if let (Some(layout), Some(cam)) = (layout.as_ref(), camera) {
+                    let grab = unproject_screen_to_plane_z(cam, px, py, layout.center[2]);
+                    let (c, yaw) = (layout.center, layout.yaw_rad);
+                    let kind = match (handle, grab) {
+                        (PreviewGizmoHandle::Move, Some(pt)) => Some(GizmoDragKind::Move {
+                            grab_offset: [c[0] - pt[0], c[1] - pt[1]],
+                        }),
+                        (PreviewGizmoHandle::Rotate, Some(pt)) => Some(GizmoDragKind::Rotate {
+                            yaw_minus_cursor_rad: yaw - (pt[0] - c[0]).atan2(-(pt[1] - c[1])),
+                        }),
+                        _ => None,
+                    };
+                    if let Some(kind) = kind {
+                        self.director_state.gizmo_drag = Some(GizmoDrag {
+                            grab_px: [px, py],
+                            shown_center: c,
+                            shown_yaw_rad: yaw,
+                            kind,
+                        });
+                        let turning = matches!(kind, GizmoDragKind::Rotate { .. });
+                        self.ui_ctrl.director.preview_rotating = turning;
+                        self.ui_ctrl.director.preview_dragging = !turning;
+                        self.ui_ctrl.director.status_banner = if turning {
+                            "Turning scene (release to set, R resets)".into()
+                        } else {
+                            "Moving scene (release to drop, R resets)".into()
+                        };
+                        return true;
                     }
-                    return true;
                 }
-                // On PARTNERS tab (world click outside dock): pick hovered 3D actor directly.
-                if let Some(actor_id) =
-                    camera.and_then(|cam| self.director_hit_test_world_actor(cam, px, py))
-                {
+                // Anywhere else in the world: pick the hovered 3D actor directly.
+                if let Some(actor_id) = actor {
                     if self.ui_ctrl.director.pick_partner(actor_id) {
                         self.ui_ctrl.director.status_banner =
                             format!("Picked actor #{}", actor_id.handle_raw);
                     }
+                } else if let Some(layout) = layout {
+                    self.ui_ctrl.director.status_banner =
+                        if layout.placement == PreviewPlacement::Locked {
+                            LOCKED_PLACEMENT_BANNER.into()
+                        } else {
+                            "Press G to move the scene here, or drag its ring".into()
+                        };
                 }
                 true
             }
@@ -981,7 +1379,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                     if delta != 0 {
                         self.ui_ctrl.director.scroll_by(delta, lay.visible_rows);
                     }
-                } else if self.ui_ctrl.director.tab == DirectorTab::Scene
+                } else if on_scene_tab
                     && self.ui_ctrl.director.preview_target_scene().is_some()
                     && !self.ui_ctrl.director.rmb_camera_held
                 {
@@ -993,11 +1391,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                         0.0
                     };
                     if step != 0.0 {
-                        self.ui_ctrl.director.rotate_preview_yaw(step);
-                        self.ui_ctrl.director.status_banner = format!(
-                            "Preview yaw {:+.0} deg (G/Drag place, R reset)",
-                            self.ui_ctrl.director.preview_yaw_offset_deg
-                        );
+                        self.director_turn_preview(camera, step);
                     }
                 } else if self.is_live_camera_unlocked() {
                     self.push_live_camera_wheel_delta(i32::from(ptr.wheel_delta));
@@ -1005,7 +1399,17 @@ impl<B: GameBridge> RuntimeHost<B> {
                 true
             }
             backlot_native::OverlayPointerKind::LeftUp => {
+                let was_dragging = self.director_state.gizmo_drag.take().is_some();
                 self.ui_ctrl.director.preview_dragging = false;
+                self.ui_ctrl.director.preview_rotating = false;
+                if was_dragging {
+                    // A grab that never moved placed nothing.
+                    self.ui_ctrl.director.status_banner =
+                        match self.ui_ctrl.director.preview_yaw_deg {
+                            Some(yaw) => format!("Scene placed (yaw {yaw:.0} deg, R resets)"),
+                            None => String::new(),
+                        };
+                }
                 true
             }
         }
@@ -1089,50 +1493,56 @@ impl<B: GameBridge> RuntimeHost<B> {
                 true
             }
             0x47 if is_fresh_press && self.ui_ctrl.director.tab == DirectorTab::Scene => {
-                // G: place 3D scene preview at cursor on ground plane
+                // G: move the scene to the ground under the cursor, keeping its facing.
                 let cursor = self
                     .ui_ctrl
                     .director
                     .pointer_pos
                     .unwrap_or([(vw.max(1) as f32) * 0.5, (vh.max(1) as f32) * 0.5]);
-                if let Some(pt) = camera.and_then(|cam| {
-                    self.director_unproject_preview_ground(cam, cursor[0], cursor[1])
-                }) {
-                    self.ui_ctrl.director.preview_anchor = Some(pt);
-                    self.ui_ctrl.director.status_banner =
-                        "Preview placed (drag LMB, Wheel/[/] turn, R reset)".into();
-                } else {
-                    self.ui_ctrl.director.status_banner =
-                        "Aim at ground to place preview".into();
+                if let Some(layout) = self.director_preview_layout(camera) {
+                    let target = camera.and_then(|cam| {
+                        self.director_unproject_preview_ground(
+                            cam,
+                            cursor[0],
+                            cursor[1],
+                            layout.center[2],
+                        )
+                    });
+                    match target {
+                        Some(pt) if self.director_pin_preview(&layout) => {
+                            let yaw_deg = self
+                                .ui_ctrl
+                                .director
+                                .preview_yaw_deg
+                                .unwrap_or_else(|| layout.yaw_rad.to_degrees());
+                            self.ui_ctrl.director.place_preview(pt, yaw_deg);
+                            self.ui_ctrl.director.status_banner =
+                                "Scene placed (drag to move, ring/wheel to turn, R resets)".into();
+                        }
+                        Some(_) => {}
+                        None => {
+                            self.ui_ctrl.director.status_banner =
+                                "Aim at ground to place the scene".into();
+                        }
+                    }
                 }
                 true
             }
             0x52 if is_fresh_press && self.ui_ctrl.director.tab == DirectorTab::Scene => {
-                // R: reset 3D scene preview position & yaw back to default
+                // R: hand the scene back to where it stages by itself.
+                self.director_state.gizmo_drag = None;
                 self.ui_ctrl.director.reset_preview_placement();
-                self.ui_ctrl.director.status_banner = "Preview reset to default".into();
+                self.ui_ctrl.director.status_banner = "Placement reset".into();
                 true
             }
             0xDB if is_fresh_press && self.ui_ctrl.director.tab == DirectorTab::Scene => {
-                // '[': rotate 3D scene preview counter-clockwise
-                self.ui_ctrl
-                    .director
-                    .rotate_preview_yaw(-PREVIEW_YAW_STEP_DEG);
-                self.ui_ctrl.director.status_banner = format!(
-                    "Preview yaw {:+.0} deg (G/Drag place, R reset)",
-                    self.ui_ctrl.director.preview_yaw_offset_deg
-                );
+                // '[': turn the scene counter-clockwise
+                self.director_turn_preview(camera, -PREVIEW_YAW_STEP_DEG);
                 true
             }
             0xDD if is_fresh_press && self.ui_ctrl.director.tab == DirectorTab::Scene => {
-                // ']': rotate 3D scene preview clockwise
-                self.ui_ctrl
-                    .director
-                    .rotate_preview_yaw(PREVIEW_YAW_STEP_DEG);
-                self.ui_ctrl.director.status_banner = format!(
-                    "Preview yaw {:+.0} deg (G/Drag place, R reset)",
-                    self.ui_ctrl.director.preview_yaw_offset_deg
-                );
+                // ']': turn the scene clockwise
+                self.director_turn_preview(camera, PREVIEW_YAW_STEP_DEG);
                 true
             }
             0xBF if is_fresh_press && self.ui_ctrl.director.tab == DirectorTab::Scene => {
@@ -1307,14 +1717,21 @@ impl<B: GameBridge> RuntimeHost<B> {
                             }
                             let text_x = lay.list_area.x + 20.0;
                             let text_y = ry + ((lay.row_h - 8.0 * lay.small_text_scale) * 0.5).max(2.0);
-                            let line = format!(
-                                "{}  {:.1}m  {}cm  ({} scenes){}",
-                                actor.label,
-                                actor.distance_m,
-                                actor.height_cm,
-                                actor.compatible_scene_count,
-                                if actor.available { "" } else { " [BUSY]" }
-                            );
+                            // An unavailable actor shows why instead of a scene count it cannot use.
+                            let line = if actor.status_hint.is_empty() {
+                                format!(
+                                    "{}  {:.1}m  {}cm  ({} scenes)",
+                                    actor.label,
+                                    actor.distance_m,
+                                    actor.height_cm,
+                                    actor.compatible_scene_count
+                                )
+                            } else {
+                                format!(
+                                    "{}  {:.1}m  {}cm  [{}]",
+                                    actor.label, actor.distance_m, actor.height_cm, actor.status_hint
+                                )
+                            };
                             let col = if let Some(slot) = role_slot {
                                 role_overlay_color(slot)
                             } else if !actor.available {
@@ -1522,7 +1939,7 @@ impl<B: GameBridge> RuntimeHost<B> {
         let footer_text = if !dir.status_banner.is_empty() {
             truncate_chars(&dir.status_banner, 48)
         } else if dir.tab == DirectorTab::Scene {
-            "Enter: Play | G/Drag: Move | Wheel/[/]: Turn | R: Reset".into()
+            "Enter: Play | G/Drag: Move | Ring/Wheel: Turn | R: Reset".into()
         } else {
             "LMB World: Pick | RMB World: Unpick / Hold Orbit".into()
         };
@@ -1667,13 +2084,21 @@ impl<B: GameBridge> RuntimeHost<B> {
         let cursor_pos = dir
             .pointer_pos
             .unwrap_or([(viewport_w as f32) * 0.5, (viewport_h as f32) * 0.5]);
-        draw_director_cursor(
-            dl,
-            cursor_pos[0],
-            cursor_pos[1],
-            lay.ui_scale,
-            dir.hovered_world_actor.is_some(),
-        );
+        let cursor_mode = if dir.preview_rotating {
+            DirectorCursorMode::Rotate
+        } else if dir.preview_dragging {
+            DirectorCursorMode::Move
+        } else {
+            match dir.preview_gizmo_hover {
+                PreviewGizmoHandle::Rotate => DirectorCursorMode::Rotate,
+                PreviewGizmoHandle::Move => DirectorCursorMode::Move,
+                PreviewGizmoHandle::None if dir.hovered_world_actor.is_some() => {
+                    DirectorCursorMode::Pick
+                }
+                PreviewGizmoHandle::None => DirectorCursorMode::Arrow,
+            }
+        };
+        draw_director_cursor(dl, cursor_pos[0], cursor_pos[1], lay.ui_scale, cursor_mode);
     }
 
     fn draw_director_world_markers(
@@ -1722,7 +2147,13 @@ impl<B: GameBridge> RuntimeHost<B> {
                 );
                 let line2 = info.map_or_else(
                     || "LMB Pick | RMB Unpick".into(),
-                    |v| format!("{}cm | {} scenes", v.height_cm, v.compatible_scene_count),
+                    |v| {
+                        if v.status_hint.is_empty() {
+                            format!("{}cm | {} scenes", v.height_cm, v.compatible_scene_count)
+                        } else {
+                            format!("{}cm | [{}]", v.height_cm, v.status_hint)
+                        }
+                    },
                 );
                 dl.push_text(cx + 6.0, cy + 6.0, 0.85 * ui_scale, OverlayColor::WHITE, line1);
                 dl.push_text(cx + 6.0, cy + 22.0, 0.80 * ui_scale, OverlayColor::CYAN, line2);
@@ -1730,215 +2161,300 @@ impl<B: GameBridge> RuntimeHost<B> {
         }
     }
 
-    /// Resolve the Stage Director preview center & initiator yaw (`z_up_rh`, `-Y` forward).
-    /// Shared by both the 3D hologram preview and `director_start_scene` so placed scenes play
-    /// at the exact position and facing shown in the preview.
-    pub(crate) fn director_preview_base_pose(&self) -> ([f32; 3], f32) {
+    /// Center and yaw of a browse preview (cast incomplete, nothing will play there). With a
+    /// camera it rests on the ground right of screen center, clear of the left dock, turned
+    /// side-on so both figures read; without one it falls back to a spot ahead of the player.
+    fn director_browse_pose(&self, camera: Option<&CameraProjection>) -> ([f32; 3], f32) {
         let player = self
             .main_snapshot
             .actors
             .iter()
             .find(|a| a.handle == self.main_snapshot.player_handle);
-        let (default_pos, default_yaw) = match player {
-            Some(p) => {
-                let pos = p.root.position;
-                let [qx, qy, qz, qw] = p.root.rotation;
-                // Forward -Y rotated by player root quaternion in z_up_rh:
-                // Quat::from_rotation_z(yaw) * (0, -1, 0) = (+sin(yaw), -cos(yaw), 0).
-                let fx = -2.0 * (qx * qy - qw * qz);
-                let fy = -(1.0 - 2.0 * (qx * qx + qz * qz));
-                let len = fx.hypot(fy);
-                let (dx, dy) = if len > 0.01 {
-                    (fx / len, fy / len)
-                } else {
-                    (0.0, -1.0)
-                };
-                let yaw = dx.atan2(-dy);
-                ([pos[0] + dx * 2.2, pos[1] + dy * 2.2, pos[2]], yaw)
+        let (pos, yaw) = player.map_or(([0.0f32; 3], 0.0), |p| {
+            (p.root.position, root_yaw_rad(p.root.rotation))
+        });
+        if let Some(cam) = camera {
+            let sx = cam.viewport_w * 0.64;
+            let ground = |sy: f32| unproject_screen_to_plane_z(cam, sx, cam.viewport_h * sy, pos[2]);
+            if let (Some(spot), Some(near), Some(far)) = (ground(0.66), ground(0.92), ground(0.60)) {
+                let (vx, vy) = (far[0] - near[0], far[1] - near[1]);
+                let view_len = vx.hypot(vy);
+                let (dx, dy) = (spot[0] - pos[0], spot[1] - pos[1]);
+                let dist = dx.hypot(dy);
+                if view_len.is_finite() && view_len > 0.05 && dist.is_finite() && dist > 1e-3 {
+                    // Never on top of the player, never out toward the horizon.
+                    let kept = dist.clamp(1.5, 6.0) / dist;
+                    let center = [pos[0] + dx * kept, pos[1] + dy * kept, pos[2]];
+                    // Screen-right on the ground is the view direction turned clockwise.
+                    return (center, (vy / view_len).atan2(vx / view_len));
+                }
             }
-            None => ([0.0, -2.2, 0.0], 0.0),
-        };
-        let base_pos = self.ui_ctrl.director.preview_anchor.unwrap_or(default_pos);
-        let base_yaw = default_yaw + self.ui_ctrl.director.preview_yaw_offset_deg.to_radians();
-        (base_pos, base_yaw)
+        }
+        let (s, c) = yaw.sin_cos();
+        (
+            [
+                pos[0] + s * BROWSE_PREVIEW_AHEAD_M,
+                pos[1] - c * BROWSE_PREVIEW_AHEAD_M,
+                pos[2],
+            ],
+            yaw,
+        )
     }
 
-    /// Render a zero-entity-churn 3D animated volumetric point-cloud hologram preview of the
-    /// hovered/selected scene, retargeted to each picked actor's real `SkeletonMetrics`.
-    /// Hidden automatically while any scene is actively playing.
-    fn draw_director_scene_preview_3d(&self, dl: &mut OverlayDrawList, proj: &CameraProjection) {
+    /// Where the previewed scene is drawn and what that position means. `None` while a scene is
+    /// playing or no scene is hovered/selected on the `SCENE` tab.
+    ///
+    /// An unplaced scene with a live cast is shown where `SceneRunner` will stage it: the partner
+    /// stays put and the initiator walks over. Drawing it ahead of the player instead (as the
+    /// first version did) previews a spot the scene never plays at unless it is placed there.
+    fn director_preview_layout(
+        &self,
+        camera: Option<&CameraProjection>,
+    ) -> Option<DirectorPreviewLayout> {
         if self.director_state.has_active_scene() || self.runner.active_count() > 0 {
-            return;
+            return None;
         }
-        let Some(scene_view) = self.ui_ctrl.director.preview_target_scene() else {
-            return;
-        };
+        let dir = &self.ui_ctrl.director;
+        let scene_view = dir.preview_target_scene()?;
         let snap = self.manifests.current();
-        let Some(spec) = snap.scenes.get(&scene_view.scene_hash) else {
-            return;
-        };
-        let Some(node) = spec
-            .nodes
-            .iter()
-            .find(|n| n.id == spec.entry_node)
-            .or_else(|| spec.nodes.first())
-        else {
-            return;
-        };
-
-        let (base_pos, base_yaw) = self.director_preview_base_pose();
-        let cast = self.ui_ctrl.director.effective_cast();
+        let spec = snap.scenes.get(&scene_view.scene_hash)?;
         let role_count = spec.roles.len().clamp(1, 4);
-        let resolve_role_skel = |idx: usize| -> SkeletonMetrics {
-            cast.get(idx)
-                .and_then(|id| {
-                    self.main_snapshot
-                        .actors
-                        .iter()
-                        .find(|a| identity_from_actor(a) == *id)
-                })
-                .map_or_else(SkeletonMetrics::preset_average, |a| a.skeleton)
+        let cast = dir.effective_cast();
+        let live = |idx: usize| {
+            cast.get(idx).and_then(|id| {
+                self.main_snapshot
+                    .actors
+                    .iter()
+                    .find(|a| identity_from_actor(a) == *id)
+            })
         };
-        let init_skel = resolve_role_skel(0);
-        let targ_skel = resolve_role_skel(1);
-        let sep = preview_pair_separation_m(spec, &snap, &scene_view.pack_id, init_skel, targ_skel);
-        let preview_t = self.ui_ctrl.director.preview_time_sec;
-        // Canonical `-Y` forward direction in `z_up_rh`: `R_z(yaw) * (0, -1, 0) = (+sin, -cos, 0)`.
-        let (base_sin, base_cos) = base_yaw.sin_cos();
-        let fwd_x = base_sin;
-        let fwd_y = -base_cos;
-        let ui_scale = (proj.viewport_h / 1080.0).clamp(0.85, 2.0);
-        let dot_size = (2.8 * ui_scale).clamp(2.2, 4.6);
+        let skel = |idx: usize| live(idx).map_or_else(SkeletonMetrics::preset_average, |a| a.skeleton);
+        let shared = self.director_shared_preview(scene_view.scene_hash);
+        let locked = !scene_honors_stage_placement(spec);
+        let sep = shared.map_or_else(
+            || preview_pair_separation_m(spec, &snap, &scene_view.pack_id, skel(0), skel(1)),
+            SharedOriginPreview::separation_m,
+        );
+        let centered = |center: [f32; 3], yaw_rad: f32| match shared {
+            Some(pair) if role_count >= 2 => pair.roots_centered(center, yaw_rad),
+            _ if role_count >= 2 => {
+                preview_placed_pair_roots(StagePlacementOverride { center, yaw_rad }, sep)
+            }
+            _ => [yaw_root(center, yaw_rad); 2],
+        };
 
-        // Draw ground placement gizmo (3D RGB axes + outer cyan placement ring when custom-placed).
-        let is_custom_placed = self.ui_ctrl.director.preview_anchor.is_some()
-            || self.ui_ctrl.director.preview_yaw_offset_deg.abs() > 0.1;
-        let _ = push_world_axes_3d(dl, proj, [base_pos[0], base_pos[1], base_pos[2] + 0.03], 0.38, 2.0);
-        if is_custom_placed {
-            let ring_col = if self.ui_ctrl.director.preview_dragging {
-                OverlayColor::AMBER
-            } else {
-                OverlayColor::CYAN
-            };
-            emit_ground_halo(dl, proj, base_pos, (sep * 0.5 + 0.45).clamp(0.75, 1.4), ring_col);
+        // Where the scene stages by itself.
+        let (mut roots, mut placement) = match (live(0), live(1)) {
+            (Some(a), Some(b)) if role_count >= 2 => (
+                match shared {
+                    Some(pair) => pair.roots_at_partner(a.root, b.root),
+                    None => preview_unplaced_pair_roots(spec, a.root, b.root, sep),
+                },
+                PreviewPlacement::Predicted,
+            ),
+            (Some(a), _) if role_count == 1 => ([a.root; 2], PreviewPlacement::Predicted),
+            _ => {
+                let (center, yaw_rad) = self.director_browse_pose(camera);
+                (centered(center, yaw_rad), PreviewPlacement::Browse)
+            }
+        };
+        let (mut center, mut yaw_rad) = if role_count >= 2 {
+            let (a, b) = (roots[0].position, roots[1].position);
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            (
+                [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 0.5 * (a[2] + b[2])],
+                if dx.hypot(dy) > 1e-3 {
+                    dx.atan2(-dy)
+                } else {
+                    root_yaw_rad(roots[0].rotation)
+                },
+            )
+        } else {
+            (roots[0].position, root_yaw_rad(roots[0].rotation))
+        };
+
+        if locked {
+            placement = PreviewPlacement::Locked;
+        } else if dir.has_preview_placement() {
+            center = dir.preview_anchor.unwrap_or(center);
+            yaw_rad = dir.preview_yaw_deg.map_or(yaw_rad, f32::to_radians);
+            roots = centered(center, yaw_rad);
+            placement = PreviewPlacement::Placed;
         }
-        if let Some([gx, gy]) = project_world_to_screen(proj, [base_pos[0], base_pos[1], base_pos[2] + 0.05]) {
-            let hint = if is_custom_placed {
-                format!(
-                    "PLACED ({:+.0} deg) | Drag/G Move | Wheel/[/] Turn | R Reset",
-                    self.ui_ctrl.director.preview_yaw_offset_deg
-                )
-            } else {
-                "PREVIEW | G or LMB Drag: Move | Wheel/[/]: Turn | R: Reset".into()
+
+        let (fwd_x, fwd_y) = (yaw_rad.sin(), -yaw_rad.cos());
+        let roles = (0..role_count)
+            .map(|idx| PreviewRole {
+                root: if idx < 2 {
+                    roots[idx]
+                } else {
+                    // Extra roles line up beyond the partner, alternating facing.
+                    let along = 0.5 * sep + (idx as f32 - 1.0) * 0.65;
+                    yaw_root(
+                        [center[0] + along * fwd_x, center[1] + along * fwd_y, center[2]],
+                        yaw_rad + if idx % 2 == 0 { 0.0 } else { std::f32::consts::PI },
+                    )
+                },
+                skel: skel(idx),
+            })
+            .collect();
+        Some(DirectorPreviewLayout {
+            scene_hash: scene_view.scene_hash,
+            placement,
+            center,
+            yaw_rad,
+            ring_radius_m: (sep * 0.5 + 0.45).clamp(0.75, 1.4),
+            roles,
+        })
+    }
+
+    /// Ground gizmo under the previewed scene: a yaw ring with a knob where the initiator faces,
+    /// an arrow along that facing, and a move handle at the center. It turns with the scene, so
+    /// the facing reads without comparing against world axes.
+    fn draw_director_placement_gizmo(
+        &self,
+        dl: &mut OverlayDrawList,
+        proj: &CameraProjection,
+        layout: &DirectorPreviewLayout,
+        ui_scale: f32,
+    ) {
+        let dir = &self.ui_ctrl.director;
+        let locked = layout.placement == PreviewPlacement::Locked;
+        let rotate_hot = !locked
+            && (dir.preview_rotating || dir.preview_gizmo_hover == PreviewGizmoHandle::Rotate);
+        let move_hot =
+            !locked && (dir.preview_dragging || dir.preview_gizmo_hover == PreviewGizmoHandle::Move);
+        let idle = match layout.placement {
+            PreviewPlacement::Placed => OverlayColor::CYAN,
+            PreviewPlacement::Predicted => OverlayColor::GREEN,
+            PreviewPlacement::Browse => OverlayColor::rgba(210, 225, 240, 190),
+            PreviewPlacement::Locked => OverlayColor::rgba(150, 152, 168, 180),
+        };
+        let ring_col = if rotate_hot { OverlayColor::AMBER } else { idle };
+        let center = layout.center;
+        let ground = [center[0], center[1], center[2] + 0.03];
+        let (fwd_x, fwd_y) = (layout.yaw_rad.sin(), -layout.yaw_rad.cos());
+        let (right_x, right_y) = (-fwd_y, fwd_x);
+        let r = layout.ring_radius_m;
+        let at = |along: f32, across: f32| {
+            [
+                ground[0] + fwd_x * along + right_x * across,
+                ground[1] + fwd_y * along + right_y * across,
+                ground[2],
+            ]
+        };
+
+        emit_ground_halo(dl, proj, center, r, ring_col, GIZMO_RING_SEGMENTS);
+        // Facing arrow from the center out to the ring.
+        let tip = at(r - 0.06, 0.0);
+        let _ = push_world_line_3d(dl, proj, at(0.16, 0.0), tip, 2.2, ring_col);
+        let _ = push_world_line_3d(dl, proj, tip, at(r - 0.24, 0.10), 2.2, ring_col);
+        let _ = push_world_line_3d(dl, proj, tip, at(r - 0.24, -0.10), 2.2, ring_col);
+        if !locked {
+            // Turn knob on the ring where the initiator faces.
+            if let Some([kx, ky]) = project_world_to_screen(proj, at(r, 0.0)) {
+                draw_diamond_2d(dl, kx, ky, (5.5 * ui_scale).round(), 2.0, ring_col);
+            }
+            // Move handle: a ground cross at the center.
+            let move_col = if move_hot { OverlayColor::AMBER } else { idle };
+            let _ = push_world_line_3d(dl, proj, at(-0.12, 0.0), at(0.12, 0.0), 2.0, move_col);
+            let _ = push_world_line_3d(dl, proj, at(0.0, -0.12), at(0.0, 0.12), 2.0, move_col);
+        }
+
+        if let Some([gx, gy]) = project_world_to_screen(proj, ground) {
+            let hint = match layout.placement {
+                PreviewPlacement::Placed => format!(
+                    "PLACED (yaw {:.0} deg) | Drag: Move | Ring/Wheel: Turn | R: Reset",
+                    dir.preview_yaw_deg
+                        .unwrap_or_else(|| layout.yaw_rad.to_degrees())
+                ),
+                PreviewPlacement::Predicted => {
+                    "PLAYS HERE | G or Drag: place elsewhere | Ring/Wheel: Turn".into()
+                }
+                PreviewPlacement::Browse => "PREVIEW | pick a partner to stage it".to_string(),
+                PreviewPlacement::Locked => {
+                    "IMPORTED PAIR | plays where your partner stands".to_string()
+                }
             };
             dl.push_text(
                 gx - 90.0 * ui_scale,
                 gy + 12.0 * ui_scale,
                 0.80 * ui_scale,
-                if is_custom_placed { OverlayColor::CYAN } else { OverlayColor::rgba(210, 225, 240, 200) },
+                ring_col,
                 hint,
             );
         }
+    }
 
-        for (role_idx, role_spec) in spec.roles.iter().enumerate().take(role_count) {
-            let skel = resolve_role_skel(role_idx);
+    /// Render a zero-entity-churn 3D animated volumetric point-cloud hologram preview of the
+    /// hovered/selected scene, posed by the offline pose stack for each picked actor's real
+    /// `SkeletonMetrics`. Hidden automatically while any scene is actively playing.
+    fn draw_director_scene_preview_3d(&self, dl: &mut OverlayDrawList, proj: &CameraProjection) {
+        let Some(layout) = self.director_preview_layout(Some(proj)) else {
+            return;
+        };
+        let ui_scale = (proj.viewport_h / 1080.0).clamp(0.85, 2.0);
+        let dot_size = (2.8 * ui_scale).clamp(2.2, 4.6);
+        let preview_t = self.ui_ctrl.director.preview_time_sec;
+        self.with_director_scene_preview(&layout, |preview| {
+            self.draw_director_placement_gizmo(dl, proj, &layout, ui_scale);
+            for (role_idx, role) in layout.roles.iter().enumerate() {
+                let bones = preview.role_bones(&layout.roles, role_idx, preview_t);
+                let rc = DirectorRoleColor::for_slot(role_idx);
+                let bright = OverlayColor::rgba(rc.r, rc.g, rc.b, 235);
+                let soft = OverlayColor::rgba(
+                    ((u16::from(rc.r) * 3) / 4) as u8,
+                    ((u16::from(rc.g) * 3) / 4) as u8,
+                    ((u16::from(rc.b) * 3) / 4) as u8,
+                    165,
+                );
+                let halo = OverlayColor::rgba(rc.r, rc.g, rc.b, 145);
 
-            // Place Role 0 at `center - 0.5*sep * fwd` facing `+fwd` and Role 1 at
-            // `center + 0.5*sep * fwd` facing `-fwd`, matching `SceneRunner::plan_pair_align`.
-            let offset_along = if role_count == 1 {
-                0.0
-            } else if role_idx == 0 {
-                -sep * 0.5
-            } else if role_idx == 1 {
-                sep * 0.5
-            } else {
-                (role_idx as f32 - 1.0) * 0.65
-            };
-            let role_yaw = if role_idx % 2 == 0 {
-                base_yaw
-            } else {
-                base_yaw + std::f32::consts::PI
-            };
-            let role_pos = [
-                base_pos[0] + offset_along * fwd_x,
-                base_pos[1] + offset_along * fwd_y,
-                base_pos[2],
-            ];
-            let (half_s, half_c) = (role_yaw * 0.5).sin_cos();
-            let root_tf = TransformPod {
-                position: role_pos,
-                rotation: [0.0, 0.0, half_s, half_c],
-            };
-
-            // Resolve matching entry-node `.bclip` via `bclip_path` first (same as SceneRunner),
-            // falling back to `anim_clip`, then scale pelvis height and retarget T-pose arms.
-            let clip_spec = node.clips.iter().find(|c| c.role == role_spec.slot);
-            let clip_rate = clip_spec.map_or(1.0, |c| {
-                if c.rate.is_finite() && c.rate > 0.05 {
-                    c.rate
-                } else {
-                    1.0
-                }
-            });
-            let bclip = clip_spec.and_then(|c| {
-                c.bclip_path
-                    .as_deref()
-                    .and_then(|path| {
-                        self.bclip_library
-                            .get_for_pack(Some(&scene_view.pack_id), path)
-                            .or_else(|| self.bclip_library.resolve(path).map(|(_, clip)| clip))
-                    })
-                    .or_else(|| {
-                        self.bclip_library
-                            .get_for_pack(Some(&scene_view.pack_id), &c.anim_clip)
-                    })
-                    .or_else(|| {
-                        self.bclip_library
-                            .resolve(&c.anim_clip)
-                            .map(|(_, clip)| clip)
-                    })
-            });
-            let overrides = if let Some(clip) = bclip {
-                let mut poses = clip
-                    .sample_with_looping(preview_t * clip_rate, true)
-                    .bone_poses;
-                if let Some(src_mm) = clip.header.source_pelvis_height_mm() {
-                    for ov in &mut poses {
-                        if ov.bone_id == SKEL_PELVIS {
-                            if let Some(t) = ov.local_translation.as_mut() {
-                                *t = scale_pelvis_translation_for_metrics(
-                                    *t,
-                                    Some(src_mm),
-                                    skel.pelvis_height_mm,
-                                );
-                            }
-                        }
+                // Subtle ground halo beneath each hologram's root.
+                emit_ground_halo(dl, proj, role.root.position, 0.36, halo, 16);
+                emit_volumetric_hologram_actor(dl, proj, &bones, role.skel, dot_size, bright, soft);
+                if let Some((bone_id, offset)) = preview.held_prop(role_idx, preview_t) {
+                    if let Some((_, tf)) = bones.iter().find(|(id, _)| *id == bone_id) {
+                        emit_held_prop_marker(dl, proj, *tf, offset);
                     }
                 }
-                if clip.header.flags.contains(BclipFlags::TPOSE_REFERENCE) {
-                    retarget_tpose_overrides_to_default_biped(skel, &mut poses);
-                }
-                poses
-            } else {
-                Vec::new()
-            };
-
-            let bones = solve_fk_world_bones(root_tf, skel, &overrides);
-            let rc = DirectorRoleColor::for_slot(role_idx);
-            let bright = OverlayColor::rgba(rc.r, rc.g, rc.b, 235);
-            let soft = OverlayColor::rgba(
-                ((u16::from(rc.r) * 3) / 4) as u8,
-                ((u16::from(rc.g) * 3) / 4) as u8,
-                ((u16::from(rc.b) * 3) / 4) as u8,
-                165,
-            );
-            let halo = OverlayColor::rgba(rc.r, rc.g, rc.b, 145);
-
-            // Subtle ground halo beneath each hologram's placement origin.
-            emit_ground_halo(dl, proj, role_pos, 0.36, halo);
-            emit_volumetric_hologram_actor(dl, proj, &bones, skel, dot_size, bright, soft);
-        }
+            }
+        });
     }
+
+    /// Run `f` with the headless sampler for the scene `layout` previews. `None` when the scene
+    /// left the manifest snapshot since the layout was built.
+    fn with_director_scene_preview<R>(
+        &self,
+        layout: &DirectorPreviewLayout,
+        f: impl FnOnce(&ScenePreview<'_>) -> R,
+    ) -> Option<R> {
+        let snap = self.manifests.current();
+        let spec = snap.scenes.get(&layout.scene_hash)?;
+        let pack_id = snap
+            .scene_packs
+            .get(&layout.scene_hash)
+            .map_or("pack", String::as_str);
+        Some(f(&ScenePreview {
+            snapshot: &snap,
+            pack_id,
+            lib: &self.bclip_library,
+            spec,
+            shared: self.director_shared_preview(layout.scene_hash),
+        }))
+    }
+}
+
+/// What a click would do where the software cursor points.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirectorCursorMode {
+    Arrow,
+    /// Over a pickable actor in the world.
+    Pick,
+    /// Inside the placement ring: drag slides the scene.
+    Move,
+    /// On the placement ring: drag turns the scene.
+    Rotate,
 }
 
 fn draw_director_cursor(
@@ -1946,19 +2462,55 @@ fn draw_director_cursor(
     x: f32,
     y: f32,
     ui_scale: f32,
-    hovering_world_actor: bool,
+    mode: DirectorCursorMode,
 ) {
     let s = ui_scale.clamp(0.85, 2.0);
     let outline = OverlayColor::rgba(10, 12, 18, 245);
-    let fill = if hovering_world_actor {
-        OverlayColor::CYAN
-    } else {
-        OverlayColor::WHITE
+    let fill = match mode {
+        DirectorCursorMode::Arrow => OverlayColor::WHITE,
+        DirectorCursorMode::Pick => OverlayColor::CYAN,
+        DirectorCursorMode::Move | DirectorCursorMode::Rotate => OverlayColor::AMBER,
     };
 
-    // Optional target reticle ring when pointing at a pickable 3D actor.
-    if hovering_world_actor {
-        draw_diamond_2d(dl, x, y, (10.0 * s).round(), 1.6, OverlayColor::CYAN);
+    // Mode badge beside the arrow: pick diamond, four-way move cross, or turn arc.
+    let (bx, by) = (x + 22.0 * s, y + 24.0 * s);
+    match mode {
+        DirectorCursorMode::Arrow => {}
+        DirectorCursorMode::Pick => {
+            draw_diamond_2d(dl, x, y, (10.0 * s).round(), 1.6, OverlayColor::CYAN);
+        }
+        DirectorCursorMode::Move => {
+            let arm = 8.0 * s;
+            let head = 3.0 * s;
+            for (dx, dy) in [(1.0f32, 0.0f32), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+                let (tx, ty) = (bx + dx * arm, by + dy * arm);
+                for (th, col) in [(3.2 * s, outline), (1.5 * s, fill)] {
+                    dl.push_line_2d(bx, by, tx, ty, th, col);
+                    dl.push_line_2d(tx, ty, tx - dx * head + dy * head, ty - dy * head + dx * head, th, col);
+                    dl.push_line_2d(tx, ty, tx - dx * head - dy * head, ty - dy * head - dx * head, th, col);
+                }
+            }
+        }
+        DirectorCursorMode::Rotate => {
+            const STEPS: usize = 8;
+            let radius = 8.0 * s;
+            let point = |i: usize| {
+                // Three quarters of a circle, opening toward the lower left.
+                let angle = -0.25 * std::f32::consts::PI
+                    + (i as f32 / STEPS as f32) * 1.5 * std::f32::consts::PI;
+                (bx + radius * angle.cos(), by - radius * angle.sin())
+            };
+            for (th, col) in [(3.2 * s, outline), (1.5 * s, fill)] {
+                for i in 0..STEPS {
+                    let (ax, ay) = point(i);
+                    let (cx, cy) = point(i + 1);
+                    dl.push_line_2d(ax, ay, cx, cy, th, col);
+                }
+                let (ex, ey) = point(STEPS);
+                dl.push_line_2d(ex, ey, ex + 4.0 * s, ey - 1.0 * s, th, col);
+                dl.push_line_2d(ex, ey, ex - 1.0 * s, ey - 4.5 * s, th, col);
+            }
+        }
     }
 
     // Crisp classic pointer arrow built from lines + tip pip so it stays razor sharp at any HiDPI.
@@ -2011,6 +2563,44 @@ fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     ]
 }
 
+/// Distance from screen point `p` to the segment `a..b`.
+fn point_segment_distance(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
+    let (abx, aby) = (b[0] - a[0], b[1] - a[1]);
+    let len_sq = abx * abx + aby * aby;
+    let t = if len_sq > 1e-6 {
+        (((p[0] - a[0]) * abx + (p[1] - a[1]) * aby) / len_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (p[0] - (a[0] + abx * t)).hypot(p[1] - (a[1] + aby * t))
+}
+
+/// Stand-in for a prop a role holds: a small amber wire prism at the attach bone, since a
+/// preview streams no model and so knows neither its mesh nor its true size.
+fn emit_held_prop_marker(
+    dl: &mut OverlayDrawList,
+    proj: &CameraProjection,
+    bone: TransformPod,
+    offset: [f32; 3],
+) {
+    const HALF: [f32; 3] = [0.03, 0.03, 0.08];
+    let center = add3(bone.position, quat_rotate(bone.rotation, offset));
+    let corner = |sx: f32, sy: f32, sz: f32| {
+        add3(
+            center,
+            quat_rotate(bone.rotation, [HALF[0] * sx, HALF[1] * sy, HALF[2] * sz]),
+        )
+    };
+    let signs = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+    for (i, &(sx, sy)) in signs.iter().enumerate() {
+        let (nx, ny) = signs[(i + 1) % 4];
+        for sz in [-1.0, 1.0] {
+            let _ = push_world_line_3d(dl, proj, corner(sx, sy, sz), corner(nx, ny, sz), 1.6, OverlayColor::AMBER);
+        }
+        let _ = push_world_line_3d(dl, proj, corner(sx, sy, -1.0), corner(sx, sy, 1.0), 1.6, OverlayColor::AMBER);
+    }
+}
+
 fn emit_hologram_dot(
     dl: &mut OverlayDrawList,
     proj: &CameraProjection,
@@ -2030,13 +2620,14 @@ fn emit_ground_halo(
     origin: [f32; 3],
     radius: f32,
     color: OverlayColor,
+    segments: usize,
 ) {
-    const SEGMENTS: usize = 16;
+    let segments = segments.max(3);
     let z = origin[2] + 0.02;
     let mut prev: Option<[f32; 3]> = None;
     let mut first: Option<[f32; 3]> = None;
-    for i in 0..SEGMENTS {
-        let angle = (i as f32 / SEGMENTS as f32) * std::f32::consts::TAU;
+    for i in 0..segments {
+        let angle = (i as f32 / segments as f32) * std::f32::consts::TAU;
         let (s, c) = angle.sin_cos();
         let pt = [origin[0] + radius * c, origin[1] + radius * s, z];
         if let Some(p) = prev {
@@ -2414,8 +3005,7 @@ bone_mask = "full_body"
             OverlayPointerEvent::new(OverlayPointerKind::LeftDown, screen[0] as i16, screen[1] as i16, 0),
             1920,
             1080,
-            Some(&cam),
-            2
+            Some(&cam)
         ));
         assert_eq!(host.ui_ctrl.director.picked_partners.len(), 1);
         assert_eq!(host.ui_ctrl.director.picked_partners[0].handle_raw, npc.raw);
@@ -2436,8 +3026,7 @@ bone_mask = "full_body"
             OverlayPointerEvent::new(OverlayPointerKind::RightDown, screen[0] as i16, screen[1] as i16, 0),
             1920,
             1080,
-            Some(&cam),
-            3
+            Some(&cam)
         ));
         assert!(host.ui_ctrl.director.picked_partners.is_empty());
         assert!(!host.ui_ctrl.director.rmb_camera_held);
@@ -2447,8 +3036,7 @@ bone_mask = "full_body"
             OverlayPointerEvent::new(OverlayPointerKind::RightDown, 1600, 500, 0),
             1920,
             1080,
-            Some(&cam),
-            4
+            Some(&cam)
         ));
         assert!(host.ui_ctrl.director.rmb_camera_held);
         assert!(host.ui_ctrl.director.visible);
@@ -2456,8 +3044,7 @@ bone_mask = "full_body"
             OverlayPointerEvent::new(OverlayPointerKind::RightUp, 1600, 500, 0),
             1920,
             1080,
-            Some(&cam),
-            5
+            Some(&cam)
         ));
         assert!(!host.ui_ctrl.director.rmb_camera_held);
     }
@@ -2578,8 +3165,7 @@ bone_mask = "full_body"
             OverlayPointerEvent::new(OverlayPointerKind::Move, 900, 420, 0),
             1920,
             1080,
-            Some(&cam),
-            2
+            Some(&cam)
         ));
         assert_eq!(host.ui_ctrl.director.pointer_pos, Some([900.0, 420.0]));
         let dl = host.build_overlay_draw_list(2, Some(&cam), 1920, 1080);
@@ -2636,6 +3222,17 @@ bone_mask = "full_body"
         );
     }
 
+    fn pointer(host: &mut RuntimeHost<MockBridge>, cam: &CameraProjection, kind: OverlayPointerKind, world: [f32; 3]) {
+        let p = project_world_to_screen(cam, world).expect("world point visible");
+        assert!(p[0] > 700.0, "test point must project right of the dock, got {p:?}");
+        assert!(host.handle_director_pointer(
+            OverlayPointerEvent::new(kind, p[0] as i16, p[1] as i16, 0),
+            1920,
+            1080,
+            Some(cam)
+        ));
+    }
+
     #[test]
     fn director_scene_preview_can_be_placed_dragged_rotated_and_reset() {
         let (mut host, _player, _npc, cam) = setup_host_with_actors();
@@ -2646,80 +3243,169 @@ bone_mask = "full_body"
         assert!(host.handle_director_key(0x0D, true, 1920, 1080, Some(&cam)));
         assert!(host.handle_director_key(0x45, true, 1920, 1080, Some(&cam)));
         assert!(host.guarded_tick(3));
+        let unplaced = host.director_preview_layout(Some(&cam)).expect("preview layout");
+        assert_eq!(unplaced.placement, PreviewPlacement::Predicted);
 
-        // Move pointer over ground target (2.0, 4.5, 0.0) and press 'G' (0x47) to place preview.
-        let p1 = project_world_to_screen(&cam, [2.0, 4.5, 0.0]).expect("target 1 visible");
-        assert!(host.handle_director_pointer(
-            OverlayPointerEvent::new(OverlayPointerKind::Move, p1[0] as i16, p1[1] as i16, 0),
-            1920,
-            1080,
-            Some(&cam),
-            3
-        ));
+        // A plain click on the gizmo of an unplaced scene places nothing: the scene keeps
+        // following the partner until it is actually dragged.
+        let inside = [unplaced.center[0] - 0.2, unplaced.center[1] - 0.3, 0.0];
+        pointer(&mut host, &cam, OverlayPointerKind::Move, inside);
+        assert_eq!(host.ui_ctrl.director.preview_gizmo_hover, PreviewGizmoHandle::Move);
+        pointer(&mut host, &cam, OverlayPointerKind::LeftDown, inside);
+        assert!(host.ui_ctrl.director.preview_dragging);
+        pointer(&mut host, &cam, OverlayPointerKind::LeftUp, inside);
+        assert!(!host.ui_ctrl.director.preview_dragging);
+        assert!(!host.ui_ctrl.director.has_preview_placement());
+
+        // Dragging it slides it from where it was shown, by the cursor's ground delta.
+        pointer(&mut host, &cam, OverlayPointerKind::LeftDown, inside);
+        pointer(&mut host, &cam, OverlayPointerKind::Move, [inside[0] + 0.6, inside[1] + 0.4, 0.0]);
+        pointer(&mut host, &cam, OverlayPointerKind::LeftUp, [inside[0] + 0.6, inside[1] + 0.4, 0.0]);
+        let slid = host.ui_ctrl.director.preview_anchor.expect("drag pinned the scene");
+        assert!(
+            (slid[0] - unplaced.center[0] - 0.6).abs() < 0.06
+                && (slid[1] - unplaced.center[1] - 0.4).abs() < 0.06,
+            "expected the shown center {:?} moved by (0.6, 0.4), got {slid:?}",
+            unplaced.center
+        );
+        assert!(
+            (host.ui_ctrl.director.preview_yaw_deg.unwrap() - unplaced.yaw_rad.to_degrees()).abs() < 1e-3
+        );
+        assert!(host.handle_director_key(0x52, true, 1920, 1080, Some(&cam)));
+
+        // Move pointer over ground target (2.0, 4.5, 0.0) and press 'G' (0x47): the scene moves
+        // there and keeps the facing it was previewed with.
+        pointer(&mut host, &cam, OverlayPointerKind::Move, [2.0, 4.5, 0.0]);
         assert!(host.handle_director_key(0x47, true, 1920, 1080, Some(&cam)));
         let placed = host.ui_ctrl.director.preview_anchor.expect("preview placed");
         assert!(
             (placed[0] - 2.0).abs() < 0.05 && (placed[1] - 4.5).abs() < 0.05,
             "expected near (2.0, 4.5), got {placed:?}"
         );
+        let yaw0 = host.ui_ctrl.director.preview_yaw_deg.expect("yaw pinned with the anchor");
+        assert!((yaw0 - unplaced.yaw_rad.to_degrees()).abs() < 1e-3);
+        assert_eq!(
+            host.director_preview_layout(Some(&cam)).unwrap().placement,
+            PreviewPlacement::Placed
+        );
 
-        // Drag preview via LMB down -> move -> up to (-0.5, 5.0, 0.0).
-        let p2 = project_world_to_screen(&cam, [1.5, 4.0, 0.0]).expect("drag start visible");
-        let p3 = project_world_to_screen(&cam, [2.8, 5.2, 0.0]).expect("drag end visible");
-        assert!(host.handle_director_pointer(
-            OverlayPointerEvent::new(OverlayPointerKind::LeftDown, p2[0] as i16, p2[1] as i16, 0),
-            1920,
-            1080,
-            Some(&cam),
-            4
-        ));
+        // A stray click on open ground outside the ring never moves a placed scene.
+        pointer(&mut host, &cam, OverlayPointerKind::LeftDown, [4.6, 7.4, 0.0]);
+        assert!(!host.ui_ctrl.director.preview_dragging && !host.ui_ctrl.director.preview_rotating);
+        pointer(&mut host, &cam, OverlayPointerKind::Move, [5.0, 8.0, 0.0]);
+        pointer(&mut host, &cam, OverlayPointerKind::LeftUp, [5.0, 8.0, 0.0]);
+        assert_eq!(host.ui_ctrl.director.preview_anchor, Some(placed));
+
+        // Dragging from inside the ring slides the scene by the cursor's ground delta: grabbed
+        // 0.36 m off center, it does not jump to the cursor.
+        pointer(&mut host, &cam, OverlayPointerKind::Move, [2.3, 4.7, 0.0]);
+        assert_eq!(host.ui_ctrl.director.preview_gizmo_hover, PreviewGizmoHandle::Move);
+        pointer(&mut host, &cam, OverlayPointerKind::LeftDown, [2.3, 4.7, 0.0]);
         assert!(host.ui_ctrl.director.preview_dragging);
-        assert!(host.handle_director_pointer(
-            OverlayPointerEvent::new(OverlayPointerKind::Move, p3[0] as i16, p3[1] as i16, 0),
-            1920,
-            1080,
-            Some(&cam),
-            5
-        ));
-        assert!(host.handle_director_pointer(
-            OverlayPointerEvent::new(OverlayPointerKind::LeftUp, p3[0] as i16, p3[1] as i16, 0),
-            1920,
-            1080,
-            Some(&cam),
-            6
-        ));
+        pointer(&mut host, &cam, OverlayPointerKind::Move, [3.1, 5.4, 0.0]);
+        pointer(&mut host, &cam, OverlayPointerKind::LeftUp, [3.1, 5.4, 0.0]);
         assert!(!host.ui_ctrl.director.preview_dragging);
         let dragged = host.ui_ctrl.director.preview_anchor.expect("preview dragged");
         assert!(
-            (dragged[0] - 2.8).abs() < 0.05 && (dragged[1] - 5.2).abs() < 0.05,
+            (dragged[0] - 2.8).abs() < 0.06 && (dragged[1] - 5.2).abs() < 0.06,
             "expected near (2.8, 5.2), got {dragged:?}"
         );
+        assert!((host.ui_ctrl.director.preview_yaw_deg.unwrap() - yaw0).abs() < 1e-3);
 
-        // Rotate via mouse wheel (+15 deg) and ']' (+15 deg -> +30 deg total).
+        // Turn via mouse wheel (+15 deg) and ']' (+15 deg -> +30 deg total).
         assert!(host.handle_director_pointer(
-            OverlayPointerEvent::new(OverlayPointerKind::Wheel, p3[0] as i16, p3[1] as i16, 120),
+            OverlayPointerEvent::new(OverlayPointerKind::Wheel, 1500, 300, 120),
             1920,
             1080,
-            Some(&cam),
-            7
+            Some(&cam)
         ));
         assert!(host.handle_director_key(0xDD, true, 1920, 1080, Some(&cam)));
-        assert!((host.ui_ctrl.director.preview_yaw_offset_deg - 30.0).abs() < 1e-4);
+        let turned = host.ui_ctrl.director.preview_yaw_deg.unwrap();
+        let wrapped = |d: f32| (d + 180.0).rem_euclid(360.0) - 180.0;
+        assert!(wrapped(turned - yaw0 - 30.0).abs() < 1e-3, "yaw0={yaw0}, turned={turned}");
 
-        // Draw list includes cyan placement ring/label when custom placed.
+        // Grab the knob on the ring (where the initiator faces) and drag it a quarter turn
+        // around the center: the scene turns with it and stays where it is.
+        let layout = host.director_preview_layout(Some(&cam)).unwrap();
+        let (c, r, yaw) = (layout.center, layout.ring_radius_m, layout.yaw_rad);
+        let knob = [c[0] + r * yaw.sin(), c[1] - r * yaw.cos(), c[2]];
+        let quarter = [c[0] + r * yaw.cos(), c[1] + r * yaw.sin(), c[2]];
+        pointer(&mut host, &cam, OverlayPointerKind::Move, knob);
+        assert_eq!(host.ui_ctrl.director.preview_gizmo_hover, PreviewGizmoHandle::Rotate);
+        pointer(&mut host, &cam, OverlayPointerKind::LeftDown, knob);
+        assert!(host.ui_ctrl.director.preview_rotating);
+        pointer(&mut host, &cam, OverlayPointerKind::Move, quarter);
+        pointer(&mut host, &cam, OverlayPointerKind::LeftUp, quarter);
+        assert!(!host.ui_ctrl.director.preview_rotating);
+        let ring_turned = host.ui_ctrl.director.preview_yaw_deg.unwrap();
+        assert!(
+            wrapped(ring_turned - turned - 90.0).abs() < 3.0,
+            "expected a quarter turn from {turned}, got {ring_turned}"
+        );
+        assert_eq!(host.ui_ctrl.director.preview_anchor, Some(dragged));
+
+        // Draw list includes the placed gizmo label.
         let dl = host.build_overlay_draw_list(7, Some(&cam), 1920, 1080);
         assert!(
             dl.commands.iter().any(|cmd| matches!(
                 cmd,
-                OverlayCommand::Text { text, .. } if text.contains("PLACED (+30 deg)")
+                OverlayCommand::Text { text, .. } if text.contains("PLACED (yaw")
             )),
             "expected placed preview gizmo label in overlay draw list"
         );
 
-        // Press 'R' (0x52) to reset position & yaw back to default.
+        // Press 'R' (0x52) to hand the scene back to where it stages by itself.
         assert!(host.handle_director_key(0x52, true, 1920, 1080, Some(&cam)));
-        assert_eq!(host.ui_ctrl.director.preview_anchor, None);
-        assert!((host.ui_ctrl.director.preview_yaw_offset_deg).abs() < 1e-6);
+        assert!(!host.ui_ctrl.director.has_preview_placement());
+        assert_eq!(
+            host.director_preview_layout(Some(&cam)).unwrap().placement,
+            PreviewPlacement::Predicted
+        );
+    }
+
+    #[test]
+    fn director_actor_inside_the_move_disc_is_still_pickable() {
+        let (mut host, _player, npc, _) = setup_host_with_actors();
+        // Looking down at the pair from behind the player, as a raised third-person camera does.
+        let cam = CameraProjection::from_pose(
+            [1.2, -0.5, 3.2],
+            [0.05, 0.80, -0.60],
+            [0.0, 0.0, 1.0],
+            60.0,
+            1920,
+            1080,
+        );
+        // A bystander standing right where the pair will be staged.
+        let bystander = host.bridge.spawn_actor(
+            300,
+            TransformPod { position: [1.0, 3.9, 0.0], rotation: [0.0, 0.0, 0.0, 1.0] },
+            SkeletonMetrics::preset_average(),
+            false,
+        );
+        assert!(host.toggle_stage_director());
+        assert!(host.guarded_tick(2));
+        let id_of = |host: &RuntimeHost<MockBridge>, handle: EntityHandle| {
+            identity_from_actor(host.main_snapshot.actors.iter().find(|a| a.handle == handle).unwrap())
+        };
+        let (npc_id, bystander_id) = (id_of(&host, npc), id_of(&host, bystander));
+        assert!(host.ui_ctrl.director.pick_partner(npc_id));
+        assert!(host.handle_director_key(0x45, true, 1920, 1080, Some(&cam)));
+        assert!(host.guarded_tick(3));
+        let layout = host.director_preview_layout(Some(&cam)).expect("preview layout");
+        assert_eq!(layout.placement, PreviewPlacement::Predicted);
+
+        // The picked partner stands in the disc: at their feet the click belongs to the gizmo.
+        pointer(&mut host, &cam, OverlayPointerKind::Move, [1.5, 4.0, 0.05]);
+        assert_eq!(host.ui_ctrl.director.preview_gizmo_hover, PreviewGizmoHandle::Move);
+        assert_eq!(host.ui_ctrl.director.hovered_world_actor, None);
+
+        // The bystander is not in the cast yet, so the click picks them instead.
+        pointer(&mut host, &cam, OverlayPointerKind::Move, [1.0, 3.9, 0.05]);
+        assert_eq!(host.ui_ctrl.director.preview_gizmo_hover, PreviewGizmoHandle::None);
+        assert_eq!(host.ui_ctrl.director.hovered_world_actor, Some(bystander_id));
+        pointer(&mut host, &cam, OverlayPointerKind::LeftDown, [1.0, 3.9, 0.05]);
+        assert!(!host.ui_ctrl.director.preview_dragging);
+        assert!(host.ui_ctrl.director.picked_partners.contains(&bystander_id));
     }
 
     #[test]
@@ -2733,12 +3419,12 @@ bone_mask = "full_body"
         assert!(host.handle_director_key(0x45, true, 1920, 1080, Some(&cam)));
         assert!(host.guarded_tick(3));
 
-        // Verify canonical z_up_rh facing: player has identity rotation (facing -Y -> yaw = 0).
-        // With preview placed at (4.0, 6.0, 0.0) and yaw offset +90 deg (+PI/2 -> facing +X),
+        // Verify canonical z_up_rh facing: yaw 0 faces -Y.
+        // With the scene placed at (4.0, 6.0, 0.0) and yaw +90 deg (+PI/2 -> facing +X),
         // Role 0 stands at center - 0.5*sep * (+X) facing +X, and Role 1 at center + 0.5*sep * (+X) facing -X.
-        host.ui_ctrl.director.preview_anchor = Some([4.0, 6.0, 0.0]);
-        host.ui_ctrl.director.preview_yaw_offset_deg = 90.0;
-        let (base_pos, base_yaw) = host.director_preview_base_pose();
+        host.ui_ctrl.director.place_preview([4.0, 6.0, 0.0], 90.0);
+        let placement = host.director_stage_placement().expect("placement set");
+        let (base_pos, base_yaw) = (placement.center, placement.yaw_rad);
         assert!((base_pos[0] - 4.0).abs() < 1e-4 && (base_pos[1] - 6.0).abs() < 1e-4);
         assert!((base_yaw - std::f32::consts::FRAC_PI_2).abs() < 1e-4);
         let fwd = [base_yaw.sin(), -base_yaw.cos()];
@@ -2749,6 +3435,9 @@ bone_mask = "full_body"
             fwd[0] * to_r1[0] + fwd[1] * to_r1[1] > 0.79,
             "Role 0 must face toward Role 1, not away"
         );
+
+        let previewed = host.director_preview_layout(Some(&cam)).expect("placed layout");
+        assert_eq!(previewed.placement, PreviewPlacement::Placed);
 
         // Before starting, preview renders volumetric hologram dots.
         let r0 = DirectorRoleColor::for_slot(0);
@@ -2816,6 +3505,12 @@ bone_mask = "full_body"
             p_snap.root.position,
             n_snap.root.position
         );
+        // Each actor stands on the root its hologram was drawn at.
+        for (role, snap) in [(0, p_snap), (1, n_snap)] {
+            let want = previewed.roles[role].root.position;
+            let gap = (snap.root.position[0] - want[0]).hypot(snap.root.position[1] - want[1]);
+            assert!(gap < 0.02, "role {role} staged {gap} m off its previewed root {want:?}");
+        }
         // Verify canonical -Y forward vector rotated by player's root quaternion points along +X.
         let p_fwd = quat_rotate(p_snap.root.rotation, [0.0, -1.0, 0.0]);
         let n_fwd = quat_rotate(n_snap.root.rotation, [0.0, -1.0, 0.0]);
@@ -2834,5 +3529,314 @@ bone_mask = "full_body"
             .filter(|cmd| matches!(cmd, OverlayCommand::FilledRect { color, .. } if *color == pink_bright))
             .count();
         assert!(dots_after >= 150, "preview hologram should reappear after stop");
+    }
+    /// Showcase tonic pack loaded through the production pack path: real clips, real posture
+    /// keys, and its T-pose clips registered on the bridge exactly as a pack reload does.
+    /// `shared` turns it into an imported shared-origin pair the way the body tests do.
+    fn setup_host_with_showcase_pack(
+        shared: bool,
+    ) -> (RuntimeHost<MockBridge>, EntityHandle, EntityHandle, CameraProjection) {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../showcase/phase1-pocs/tonic-care/packs/backlot.poc.tonic-care");
+        let mut pack = backlot_stage::parse_manifest_toml(
+            &std::fs::read_to_string(base.join("manifest.toml")).unwrap(),
+        )
+        .unwrap();
+        if shared {
+            let mask = pack.bone_masks.remove("full_body_locomotion").unwrap();
+            pack.bone_masks.insert("shared_origin_full_body".into(), mask);
+            let scene = &mut pack.scenes[0];
+            scene.nodes[0].looping = false;
+            scene.tags.push("shared_origin".into());
+            scene.approach.pair_align_facing = false;
+            for clip in &mut scene.nodes[0].clips {
+                clip.anim_dict.clear();
+                clip.anim_clip.clear();
+                clip.bone_mask = "shared_origin_full_body".into();
+            }
+            pack.validate().unwrap();
+        }
+        let (mut host, player, npc, cam) = {
+            let mut bridge = MockBridge::default();
+            let mut spawn = |seed, position, is_player| {
+                bridge.spawn_actor(
+                    seed,
+                    TransformPod { position, rotation: [0.0, 0.0, 0.0, 1.0] },
+                    SkeletonMetrics::preset_average(),
+                    is_player,
+                )
+            };
+            let player = spawn(100, [0.0, 0.0, 0.0], true);
+            let npc = spawn(200, [1.5, 4.0, 0.0], false);
+            let cam = CameraProjection::from_pose(
+                [0.0, -3.5, 1.6],
+                [0.0, 1.0, -0.05],
+                [0.0, 0.0, 1.0],
+                60.0,
+                1920,
+                1080,
+            );
+            (RuntimeHost::new(bridge, std::slice::from_ref(&pack)), player, npc, cam)
+        };
+        let dirs: BTreeMap<String, std::path::PathBuf> =
+            [(pack.pack.id.clone(), base)].into_iter().collect();
+        host.apply_loaded_packs_with_dirs(std::slice::from_ref(&pack), &dirs, 0).unwrap();
+        if shared {
+            // One take instead of a loop, and a distinct origin for the target, so the two
+            // tracks form a valid shared take.
+            use backlot_stage::BclipFlags;
+            let lib = host.bclip_library_mut();
+            for binding in &pack.scenes[0].nodes[0].clips {
+                let path = binding.bclip_path.as_deref().unwrap();
+                let mut clip = (**lib.get(&format!("{}:{path}", pack.pack.id)).unwrap()).clone();
+                clip.header.flags =
+                    BclipFlags::from_bits_raw(clip.header.flags.bits() & !BclipFlags::LOOPING.bits());
+                if binding.role == "target" {
+                    let pelvis = clip.tracks.iter_mut().find(|t| t.bone_id == SKEL_PELVIS).unwrap();
+                    for t in pelvis.translations.as_mut().unwrap() {
+                        t[1] += 0.3;
+                    }
+                }
+                lib.insert_for_pack(&pack.pack.id, path, std::sync::Arc::new(clip));
+            }
+        }
+        assert!(host.guarded_tick(1));
+        // Open the dock, pick the NPC, and show the SCENE tab so the preview is live.
+        assert!(host.toggle_stage_director());
+        assert!(host.guarded_tick(2));
+        assert!(host.handle_director_key(0x0D, true, 1920, 1080, Some(&cam)));
+        assert!(host.handle_director_key(0x45, true, 1920, 1080, Some(&cam)));
+        assert!(host.guarded_tick(3));
+        (host, player, npc, cam)
+    }
+
+    fn bone_pos(bones: &[(u16, TransformPod)], id: u16) -> [f32; 3] {
+        bones.iter().find(|(b, _)| *b == id).expect("bone present").1.position
+    }
+
+    fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
+        (a[0] - b[0]).hypot(a[1] - b[1]).hypot(a[2] - b[2])
+    }
+
+    fn live_actor(host: &RuntimeHost<MockBridge>, handle: EntityHandle) -> (TransformPod, Vec<(u16, TransformPod)>) {
+        let actor = host.main_snapshot.actors.iter().find(|a| a.handle == handle).expect("actor live");
+        (actor.root, host.main_snapshot.bones_for(actor).to_vec())
+    }
+
+    /// Tick a director-started scene until its node has run for `after_sec`, then return the
+    /// node clock the live pose was sampled at.
+    fn tick_until_playing(
+        host: &mut RuntimeHost<MockBridge>,
+        id: SceneInstanceId,
+        after_sec: f32,
+    ) -> f32 {
+        for t in 4..=600 {
+            assert!(host.guarded_tick(t));
+            let active = host.runner.active_scene(id).expect("scene still playing");
+            if active.node_total_elapsed_sec >= after_sec {
+                return active.node_elapsed_sec;
+            }
+        }
+        panic!("scene never reached {after_sec} s of playback");
+    }
+
+    /// Largest distance between the previewed and the live bone over `ids`.
+    fn worst_bone_gap(preview: &[(u16, TransformPod)], live: &[(u16, TransformPod)], ids: &[u16]) -> f32 {
+        ids.iter()
+            .map(|&id| dist(bone_pos(preview, id), bone_pos(live, id)))
+            .fold(0.0, f32::max)
+    }
+
+    const BODY: [u16; 5] = [SKEL_PELVIS, SKEL_SPINE3, SKEL_HEAD, SKEL_L_HAND, SKEL_R_HAND];
+    const FEET: [u16; 2] = [SKEL_L_FOOT, SKEL_R_FOOT];
+
+    #[test]
+    fn director_preview_stands_and_poses_where_the_scene_really_plays() {
+        let (mut host, player, npc, cam) = setup_host_with_showcase_pack(false);
+        let layout = host.director_preview_layout(Some(&cam)).expect("preview layout");
+        assert_eq!(layout.placement, PreviewPlacement::Predicted);
+
+        // The clip's pelvis track is a displacement from rest, so the hologram stands on the
+        // ground. Read as an absolute height it would be buried to the hips.
+        for role in 0..2 {
+            let bones = host
+                .with_director_scene_preview(&layout, |p| p.role_bones(&layout.roles, role, 0.0))
+                .unwrap();
+            let ground = layout.roles[role].root.position[2];
+            assert!(bone_pos(&bones, SKEL_PELVIS)[2] - ground > 0.5, "role {role} pelvis is buried");
+            for foot in FEET {
+                let z = bone_pos(&bones, foot)[2] - ground;
+                assert!((-0.02..0.15).contains(&z), "role {role} foot {z} m off the ground");
+            }
+        }
+        // The bottle shows in the hand that holds it, and only there.
+        let props = host
+            .with_director_scene_preview(&layout, |p| [p.held_prop(0, 1.0), p.held_prop(1, 1.0)])
+            .unwrap();
+        assert_eq!(props[0].map(|(bone, _)| bone), Some(SKEL_R_HAND));
+        assert_eq!(props[1], None);
+
+        let id = host.director_start_scene(layout.scene_hash).expect("scene starts");
+        let clock = tick_until_playing(&mut host, id, 1.5);
+        for (role, handle) in [(0, player), (1, npc)] {
+            // Where: the pair ends up on the previewed roots, facing the previewed way.
+            let (root, live) = live_actor(&host, handle);
+            let want = layout.roles[role].root;
+            assert!(dist(root.position, want.position) < 0.01, "role {role} staged off its preview");
+            let yaw_gap = (root_yaw_rad(root.rotation) - root_yaw_rad(want.rotation)).to_degrees();
+            let yaw_gap = (yaw_gap + 180.0).rem_euclid(360.0) - 180.0;
+            assert!(yaw_gap.abs() < 1.0, "role {role} faces {yaw_gap} deg off its preview");
+
+            // How: same clip time, same pose. The initiator's right hand is the one limb the
+            // contact solver moves after the clip (it carries the bottle to the mouth), which
+            // the preview does not run, so it is only held to a loose bound.
+            let bones = host
+                .with_director_scene_preview(&layout, |p| p.role_bones(&layout.roles, role, clock))
+                .unwrap();
+            let body = if role == 0 { &BODY[..4] } else { &BODY[..] };
+            assert!(worst_bone_gap(&bones, &live, body) < 0.015, "role {role} body pose drifted");
+            assert!(worst_bone_gap(&bones, &live, &FEET) < 0.03, "role {role} feet drifted");
+            assert!(worst_bone_gap(&bones, &live, &[SKEL_R_HAND]) < 0.25);
+        }
+    }
+
+    #[test]
+    fn director_imported_pair_preview_is_locked_to_where_it_plays() {
+        let (mut host, player, npc, cam) = setup_host_with_showcase_pack(true);
+        let layout = host.director_preview_layout(Some(&cam)).expect("preview layout");
+        assert_eq!(layout.placement, PreviewPlacement::Locked);
+
+        // The runner never moves an imported pair, so the director does not offer to: G, a drag
+        // from inside the ring and the turn keys all leave it alone and say why.
+        pointer(&mut host, &cam, OverlayPointerKind::Move, [2.6, 5.0, 0.0]);
+        assert!(host.handle_director_key(0x47, true, 1920, 1080, Some(&cam)));
+        assert!(!host.ui_ctrl.director.has_preview_placement());
+        assert!(host.ui_ctrl.director.status_banner.contains("Imported pair"));
+        pointer(&mut host, &cam, OverlayPointerKind::LeftDown, layout.center);
+        assert!(!host.ui_ctrl.director.preview_dragging);
+        pointer(&mut host, &cam, OverlayPointerKind::LeftUp, layout.center);
+        assert!(host.handle_director_key(0xDD, true, 1920, 1080, Some(&cam)));
+        assert!(!host.ui_ctrl.director.has_preview_placement());
+        let dl = host.build_overlay_draw_list(3, Some(&cam), 1920, 1080);
+        assert!(dl.commands.iter().any(|cmd| matches!(
+            cmd,
+            OverlayCommand::Text { text, .. } if text.contains("IMPORTED PAIR")
+        )));
+
+        // A placement left over from another scene is not handed to the runner either.
+        host.ui_ctrl.director.place_preview([4.0, 6.0, 0.0], 90.0);
+        assert_eq!(
+            host.director_preview_layout(Some(&cam)).unwrap().roles[1].root,
+            layout.roles[1].root
+        );
+        let id = host.director_start_scene(layout.scene_hash).expect("scene starts");
+        let clock = tick_until_playing(&mut host, id, 1.5);
+        for (role, handle) in [(0, player), (1, npc)] {
+            let (root, live) = live_actor(&host, handle);
+            let want = layout.roles[role].root;
+            assert!(dist(root.position, want.position) < 0.01, "role {role} staged off its preview");
+            let bones = host
+                .with_director_scene_preview(&layout, |p| p.role_bones(&layout.roles, role, clock))
+                .unwrap();
+            assert!(worst_bone_gap(&bones, &live, &BODY) < 0.015, "role {role} body pose drifted");
+            assert!(worst_bone_gap(&bones, &live, &FEET) < 0.03, "role {role} feet drifted");
+        }
+    }
+
+    #[test]
+    fn director_placed_scene_follows_the_ground_under_it() {
+        let (mut host, _player, _npc, cam) = setup_host_with_actors();
+        assert!(host.toggle_stage_director());
+        assert!(host.guarded_tick(2));
+        assert!(host.handle_director_key(0x0D, true, 1920, 1080, Some(&cam)));
+        assert!(host.handle_director_key(0x45, true, 1920, 1080, Some(&cam)));
+        assert!(host.guarded_tick(3));
+
+        // Ground rising 10 deg toward +X: 2 m out it is 0.35 m above where the player stands.
+        host.bridge.set_terrain_slope_deg(10.0);
+        pointer(&mut host, &cam, OverlayPointerKind::Move, [2.0, 4.5, 0.0]);
+        assert!(host.handle_director_key(0x47, true, 1920, 1080, Some(&cam)));
+        let flat = host.ui_ctrl.director.preview_anchor.expect("placed");
+        assert!(flat[2].abs() < 1e-3, "the cursor plane is flat until the ground is probed");
+        assert!(host.guarded_tick(4));
+        let on_slope = host.ui_ctrl.director.preview_anchor.expect("placed");
+        let expected = host.bridge.terrain_height_at(on_slope[0], on_slope[1]);
+        assert!(expected > 0.3);
+        assert!((on_slope[2] - expected).abs() < 0.01, "anchor z {} vs ground {expected}", on_slope[2]);
+        assert_eq!(host.director_stage_placement().unwrap().center, on_slope);
+
+        // A scene that did not move is not probed again; one that did is.
+        host.bridge.set_terrain_slope_deg(0.0);
+        assert!(host.guarded_tick(5));
+        assert_eq!(host.ui_ctrl.director.preview_anchor, Some(on_slope));
+        host.ui_ctrl.director.preview_anchor = Some([on_slope[0] + 0.5, on_slope[1], on_slope[2]]);
+        assert!(host.guarded_tick(6));
+        assert!(host.ui_ctrl.director.preview_anchor.unwrap()[2].abs() < 0.01);
+
+        // Safe mode makes no bridge calls at all.
+        host.safe_mode_active = true;
+        host.bridge.set_terrain_slope_deg(10.0);
+        host.ui_ctrl.director.preview_anchor = Some([1.0, 3.0, 0.0]);
+        host.probe_director_placement_ground();
+        assert_eq!(host.ui_ctrl.director.preview_anchor, Some([1.0, 3.0, 0.0]));
+    }
+
+    #[test]
+    fn director_scene_row_double_click_is_timed_in_seconds_and_nearby_rows_say_why() {
+        let (mut host, _player, npc, cam) = setup_host_with_actors();
+        assert!(host.toggle_stage_director());
+        assert!(host.guarded_tick(2));
+
+        // A partner who cannot be staged says why on its row instead of a scene count.
+        let busy = ActorStateFlags::IN_COMBAT;
+        let flags = host.main_snapshot.actors.iter().find(|a| a.handle == npc).unwrap().flags;
+        assert!(host.bridge.set_actor_flags(npc, flags | busy));
+        assert!(host.guarded_tick(3));
+        let hint = |host: &RuntimeHost<MockBridge>| {
+            let views = &host.ui_ctrl.director.nearby_actors;
+            let view = views.iter().find(|v| v.identity.handle_raw == npc.raw).expect("npc listed");
+            view.status_hint.clone()
+        };
+        assert_eq!(hint(&host), "COMBAT");
+        let dl = host.build_overlay_draw_list(3, Some(&cam), 1920, 1080);
+        assert!(dl.commands.iter().any(|cmd| matches!(
+            cmd,
+            OverlayCommand::Text { text, .. } if text.contains("[COMBAT]")
+        )));
+        assert!(host.bridge.set_actor_flags(npc, flags));
+        assert!(host.guarded_tick(4));
+        assert_eq!(hint(&host), "");
+
+        // Pick the NPC and open the SCENE tab.
+        assert!(host.handle_director_key(0x0D, true, 1920, 1080, Some(&cam)));
+        assert!(host.handle_director_key(0x45, true, 1920, 1080, Some(&cam)));
+        assert!(host.guarded_tick(5));
+        let lay = StageDirectorLayout::compute(1920, 1080, 0);
+        let (x, y) = (lay.list_area.x + 24.0, lay.list_area.y + lay.row_h * 0.5);
+        let click = |host: &mut RuntimeHost<MockBridge>| {
+            assert!(host.handle_director_pointer(
+                OverlayPointerEvent::new(OverlayPointerKind::LeftDown, x as i16, y as i16, 0),
+                1920,
+                1080,
+                Some(&cam)
+            ));
+        };
+
+        // Two clicks 0.5 s apart are two selections, however many ticks that was.
+        click(&mut host);
+        for t in 6..36 {
+            assert!(host.guarded_tick(t));
+        }
+        click(&mut host);
+        assert!(host.guarded_tick(36));
+        assert_eq!(host.runner.active_count(), 0);
+
+        // The second of those and a third 0.1 s later are a double click: the scene starts.
+        for t in 37..42 {
+            assert!(host.guarded_tick(t));
+        }
+        click(&mut host);
+        assert!(host.guarded_tick(42));
+        assert_eq!(host.runner.active_count(), 1);
     }
 }
