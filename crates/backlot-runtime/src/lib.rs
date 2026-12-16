@@ -29,6 +29,8 @@ mod bodies;
 pub use bodies::native_assets::startup::{prepare_body_startup, stage_body_startup};
 #[cfg(feature = "menu")]
 mod contact_inspector;
+#[cfg(feature = "menu")]
+mod director;
 pub mod safe_mode;
 
 pub use diagnostics::{
@@ -1311,6 +1313,8 @@ pub struct RuntimeHost<B: GameBridge> {
     #[cfg(feature = "menu")]
     inspector: contact_inspector::Inspector,
     #[cfg(feature = "menu")]
+    director_state: director::DirectorRuntimeState,
+    #[cfg(feature = "menu")]
     pub ui_ctrl: BacklotUiController,
     #[cfg(feature = "menu")]
     native_mcm: NativeDatabindingMenuBackend,
@@ -1582,6 +1586,8 @@ impl<B: GameBridge> RuntimeHost<B> {
             bodies: bodies::Bodies::default(),
             #[cfg(feature = "menu")]
             inspector: contact_inspector::Inspector::default(),
+            #[cfg(feature = "menu")]
+            director_state: director::DirectorRuntimeState::default(),
             #[cfg(feature = "menu")]
             ui_ctrl: BacklotUiController::new(),
             #[cfg(feature = "menu")]
@@ -9219,7 +9225,9 @@ impl<B: GameBridge> RuntimeHost<B> {
                 self.menu_host
                     .get_slider(hash_canonical_str("poc.freecam.fov"))
             },
-            self.menu_host.is_open() || self.ui_ctrl.creator.visible,
+            self.menu_host.is_open()
+                || self.ui_ctrl.creator.visible
+                || (self.ui_ctrl.director.visible && !self.ui_ctrl.director.rmb_camera_held),
         );
         #[cfg(not(feature = "menu"))]
         let (speed_mps, menu_fov_override, ui_blocks_movement) = (6.0f32, None::<f32>, false);
@@ -10439,6 +10447,7 @@ impl<B: GameBridge> RuntimeHost<B> {
                 self.reconcile_bodies();
                 self.probe_next_startup_body(backlot_native::safety_gate::global_safety_gate());
                 self.poll_test_actor();
+                self.sync_stage_director(tick, self.main_snapshot.delta_sec);
             }
             timing.bridge_us = timing
                 .bridge_us
@@ -12268,6 +12277,10 @@ impl<B: GameBridge> RuntimeHost<B> {
                 }
             }
 
+            if self.ui_ctrl.director.visible {
+                self.draw_stage_director(&mut dl, camera, viewport_w, viewport_h);
+            }
+
             if self.menu_host.is_open() {
                 drawer_open = true;
                 dl.push_filled_rect(24.0, 24.0, 440.0, 344.0, OverlayColor::PANEL_BG);
@@ -12975,6 +12988,7 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             {
                 let wf = self.host.ui_ctrl.creator.wireframes;
                 self.host.ui_ctrl.creator.visible
+                    || self.host.ui_ctrl.director.visible
                     || self.host.ui_ctrl.creator.show_body_proxy
                     || self.host.ui_ctrl.creator.show_corridor_debug
                     || wf.show_corridors
@@ -13139,6 +13153,11 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
 
     fn halt_on_gate_trip(&mut self, reason: &str) {
         self.halted_by_safety_gate = true;
+        #[cfg(feature = "menu")]
+        {
+            self.host.close_stage_director();
+            self.host.ui_ctrl.director.queue_clear();
+        }
         let torn_down = self.host.halt_without_native_output(self.tick);
         if let Some(log) = &self.logger {
             let _ = log.log(
@@ -13249,6 +13268,11 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             backlot_native::global_overlay_queue().drain_pointers(128, &mut pointers);
             let (vw, vh) = backlot_native::global_overlay_queue().viewport_size();
             let creator_lay = CreatorOverlayLayout::compute(vw, vh, self.host.perf_hud_visible);
+            let director_cam = if self.host.ui_ctrl.director.visible {
+                self.derive_camera_projection(vw, vh)
+            } else {
+                None
+            };
             for ptr in pointers {
                 let px = ptr.x as f32;
                 let py = ptr.y as f32;
@@ -13284,14 +13308,24 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                                 }
                             }
                             backlot_native::OverlayPointerKind::Wheel
-                            | backlot_native::OverlayPointerKind::LeftUp => {}
+                            | backlot_native::OverlayPointerKind::LeftUp
+                            | backlot_native::OverlayPointerKind::RightDown
+                            | backlot_native::OverlayPointerKind::RightUp => {}
                         }
                     }
                 }
                 if ptr.kind == backlot_native::OverlayPointerKind::Move {
                     self.last_creator_pointer_pos = Some((ptr.x, ptr.y));
                 }
-                if !handled_by_creator && self.host.menu_host.is_open() {
+                if !handled_by_creator && self.host.ui_ctrl.director.visible {
+                    let _ = self.host.handle_director_pointer(
+                        ptr,
+                        vw,
+                        vh,
+                        director_cam.as_ref(),
+                        self.tick,
+                    );
+                } else if !handled_by_creator && self.host.menu_host.is_open() {
                     match ptr.kind {
                         backlot_native::OverlayPointerKind::Move => {
                             let _ = self.host.ui_ctrl.drawer.update_hover(
@@ -13323,7 +13357,9 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                                 self.host.ui_ctrl.drawer.scroll_by(&self.host.menu_host, delta);
                             }
                         }
-                        backlot_native::OverlayPointerKind::LeftUp => {}
+                        backlot_native::OverlayPointerKind::LeftUp
+                        | backlot_native::OverlayPointerKind::RightDown
+                        | backlot_native::OverlayPointerKind::RightUp => {}
                     }
                 } else if !handled_by_creator
                     && !self.host.menu_host.is_open()
@@ -13336,6 +13372,7 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
         }
         let mut keys = Vec::new();
         backlot_native::global_overlay_queue().drain_keys(128, &mut keys);
+        let (key_vw, key_vh) = backlot_native::global_overlay_queue().viewport_size();
         let _now_ms = (self.host.main_snapshot.sim_time_sec.max(0.0) * 1000.0) as u64;
         for ev in keys {
             if ev.focus_lost {
@@ -13344,6 +13381,7 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                 #[cfg(feature = "menu")]
                 {
                     self.host.ui_ctrl.arbiter.on_focus_lost();
+                    self.host.ui_ctrl.director.rmb_camera_held = false;
                     self.last_creator_pointer_pos = None;
                 }
                 continue;
@@ -13369,10 +13407,13 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
             #[cfg(feature = "menu")]
             let is_menu_dir_repeat = ev.is_down
                 && ev.was_down
-                && (self.host.ui_ctrl.creator.visible || self.host.menu_host.is_open())
+                && (self.host.ui_ctrl.creator.visible
+                    || self.host.ui_ctrl.director.visible
+                    || self.host.menu_host.is_open())
                 && matches!(
                     ev.vk,
-                    0x25 | 0x26
+                    0x08 | 0x25
+                        | 0x26
                         | 0x27
                         | 0x28
                         | backlot_native::VK_GAMEPAD_DPAD_UP
@@ -13391,8 +13432,10 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                 }
                 if is_fresh_press && self.host.is_live_camera_unlocked() {
                     #[cfg(feature = "menu")]
-                    let cam_ui_open =
-                        self.host.menu_host.is_open() || self.host.ui_ctrl.creator.visible;
+                    let cam_ui_open = self.host.menu_host.is_open()
+                        || self.host.ui_ctrl.creator.visible
+                        || (self.host.ui_ctrl.director.visible
+                            && !self.host.ui_ctrl.director.rmb_camera_held);
                     #[cfg(not(feature = "menu"))]
                     let cam_ui_open = false;
                     if !cam_ui_open {
@@ -13412,12 +13455,29 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                 {
                     if is_fresh_press && ev.vk == 0x73 {
                         // VK_F4: toggle interactive menu drawer
+                        if self.host.ui_ctrl.director.visible {
+                            self.host.close_stage_director();
+                        }
                         let next_open = !self.host.menu_host.is_open();
                         self.host.menu_host.set_open(next_open);
                         self.host.ui_ctrl.drawer.clamp_to_host(&self.host.menu_host);
                         if let Some(ext) = self.host.external_menu_asi {
                             ext.set_open(next_open);
                         }
+                        continue;
+                    }
+                    if is_fresh_press
+                        && (ev.vk == backlot_menu::STAGE_DIRECTOR_ALT_TOGGLE_VK
+                            || (ev.vk == self.host.stage_director_toggle_vk()
+                                && (self.host.ui_ctrl.director.visible
+                                    || self
+                                        .host
+                                        .hotkeys
+                                        .dispatch_key_press(KeyChord::new(ev.vk, 0))
+                                        .is_empty())))
+                    {
+                        // VK_F8 (or VK_F3 fallback): toggle Stage Director dock
+                        let _ = self.host.toggle_stage_director();
                         continue;
                     }
                     if is_fresh_press && ev.vk == 0x78 {
@@ -13507,6 +13567,13 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                         if consumed {
                             continue;
                         }
+                    }
+                    if self.host.ui_ctrl.director.visible
+                        && self
+                            .host
+                            .handle_director_key(mapped_vk, is_fresh_press, key_vw, key_vh)
+                    {
+                        continue;
                     }
                     if self.host.menu_host.is_open() {
                         if !self.host.menu_host.welcome_guide().dismissed {

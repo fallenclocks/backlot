@@ -634,6 +634,8 @@ pub enum OverlayPointerKind {
     LeftDown = 2,
     LeftUp = 3,
     Wheel = 4,
+    RightDown = 5,
+    RightUp = 6,
 }
 
 impl OverlayPointerKind {
@@ -643,6 +645,8 @@ impl OverlayPointerKind {
             2 => Some(Self::LeftDown),
             3 => Some(Self::LeftUp),
             4 => Some(Self::Wheel),
+            5 => Some(Self::RightDown),
+            6 => Some(Self::RightUp),
             _ => None,
         }
     }
@@ -1328,6 +1332,8 @@ pub mod win32_dx12 {
     const WM_MOUSEMOVE: u32 = 0x0200;
     const WM_LBUTTONDOWN: u32 = 0x0201;
     const WM_LBUTTONUP: u32 = 0x0202;
+    const WM_RBUTTONDOWN: u32 = 0x0204;
+    const WM_RBUTTONUP: u32 = 0x0205;
     const WM_MOUSEWHEEL: u32 = 0x020A;
 
     unsafe fn current_modifier_bits() -> u8 {
@@ -1704,6 +1710,30 @@ pub mod win32_dx12 {
             WM_LBUTTONUP => {
                 let (x, y) = pointer_viewport_coords(hwnd, lparam, false);
                 q.push_pointer(OverlayPointerEvent::new(OverlayPointerKind::LeftUp, x, y, 0));
+                if q.is_modal_input_swallow() {
+                    return true;
+                }
+            }
+            WM_RBUTTONDOWN => {
+                let (x, y) = pointer_viewport_coords(hwnd, lparam, false);
+                q.push_pointer(OverlayPointerEvent::new(
+                    OverlayPointerKind::RightDown,
+                    x,
+                    y,
+                    0,
+                ));
+                if q.is_modal_input_swallow() {
+                    return true;
+                }
+            }
+            WM_RBUTTONUP => {
+                let (x, y) = pointer_viewport_coords(hwnd, lparam, false);
+                q.push_pointer(OverlayPointerEvent::new(
+                    OverlayPointerKind::RightUp,
+                    x,
+                    y,
+                    0,
+                ));
                 if q.is_modal_input_swallow() {
                     return true;
                 }
@@ -2660,6 +2690,18 @@ mod tests {
             240,
             -120
         )));
+        assert!(ring.push(OverlayPointerEvent::new(
+            OverlayPointerKind::RightDown,
+            400,
+            300,
+            0
+        )));
+        assert!(ring.push(OverlayPointerEvent::new(
+            OverlayPointerKind::RightUp,
+            402,
+            301,
+            0
+        )));
         assert_eq!(
             ring.pop(),
             Some(OverlayPointerEvent::new(OverlayPointerKind::Move, 120, 240, 0))
@@ -2671,6 +2713,14 @@ mod tests {
         assert_eq!(
             ring.pop(),
             Some(OverlayPointerEvent::new(OverlayPointerKind::Wheel, 120, 240, -120))
+        );
+        assert_eq!(
+            ring.pop(),
+            Some(OverlayPointerEvent::new(OverlayPointerKind::RightDown, 400, 300, 0))
+        );
+        assert_eq!(
+            ring.pop(),
+            Some(OverlayPointerEvent::new(OverlayPointerKind::RightUp, 402, 301, 0))
         );
         assert_eq!(ring.pop(), None);
 
