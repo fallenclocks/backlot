@@ -162,3 +162,47 @@ Symptoms seen while authoring packs and verifying scenes in RDR2 Story Mode (`D1
 | `W0205` | Warning | Override entry has an empty payload (no `clip_replacements`, `audio_cues`, `facial_expression`, or `camera_hint`). |
 | `W0206` | Warning | Bare `bone_mask` name collision across multiple loaded packs; qualify with `<pack.id>:<mask_name>`. |
 | `W0208` | Warning | A held prop (`grasp_archetype` socket with `prop_dimensions_m`) feeding a `corridor_align` contact is too short: even gripped as far toward its base as the prop allows, the hand would reach the opening before the contact's max depth, so the engine caps the depth at the free tip length minus a 15 mm standoff. Use a longer prop or a lower `max_depth_m`. |
+
+## Offline contact signoff
+
+Run from the workspace root with Python 3.11 or later and two CLI builds that
+support `audit --contact-trace`.
+
+```powershell
+python tools/dev/contact_matrix.py old.exe new.exe --signoff --out-report target/contact.json --out-markdown target/contact.md
+```
+
+Signoff runs the full ordered build matrix at 30, 60 and 120 Hz in each of
+`default`, `stage1` and `preview`. A partial `--fps` list is invalid. Each
+direction is compared separately at each clock. Both reports must contain
+every manifest role in each pose and at each playback support tick. The
+ordered role tuple records the two varying build slots. The audit fixes any
+additional roles at `preset_average`, so this gives no evidence for other
+builds in those slots. Solo scenes vary only the first role.
+
+The checked-in `tools/dev/contact_signoff.toml` has two parts. Its
+`[surface_budgets]` table holds the **approved** body-surface budgets:
+at least 2 mm clearance outside contact, a 0–2 mm gap for intended contact,
+1–6 mm compression and at most 10 mm² residual overlap on custom bodies,
+1.4 ms CPU per scene at p95 and a six-case review sample. They are validated
+and reported, but evaluating them needs surface measurement, which the
+proxy metrics here do not provide yet. Its `[[band]]` entries are
+**proposed** exploratory proxy limits.
+Use `--bands path.toml` with `--signoff` to supply a reviewed set. Each
+`[[band]]` selects a pack, scene, node, role and region. The inclusive
+`start_sec` and `end_sec` window starts from the first playing sample.
+For a `pin` or `effector`, `bone` selects the source and `max_mm` bounds the
+absolute error between observed and requested gap. A reachable or unreachable
+solve must still supply a measurement. The `pelvis_offset` region bounds
+the length of the pelvis adjustment in millimetres. Foot pins and pelvis
+offsets describe support and cannot establish contact at other regions.
+
+JSON includes both builds' per-window peaks, worst ticks, counts and role
+tuples. Markdown summarizes the candidate and comparison by clock and
+variant. Exit 0 means no regression, coverage change or approved breach.
+Existing audit failures and proposed breaches remain visible and can coexist
+with a clean comparison. Exit 1 flags a regression, changed coverage or a
+candidate breach of an `approved` band. Exit 2 means evidence is invalid,
+including missing or duplicate observations, malformed transforms or
+incomplete coverage. Without `--signoff`, comparison defaults to 60 Hz
+and does not require traces. These checks are **offline-only**.

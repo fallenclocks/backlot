@@ -151,5 +151,127 @@ class MatrixTests(unittest.TestCase):
             self.assertEqual(self.rates, [])
 
 
+
+class SignoffTests(unittest.TestCase):
+    def setUp(self):
+        self.roles = ["first", "second", "third"]
+        self.band = dict(pack="backlot.poc.test", scene="scene", role="first", node="loop",
+                         region="hand", channel="effector", bone=42, start_sec=0, end_sec=1,
+                         max_mm=1, status="proposed")
+
+    def pair(self, fps=30):
+        tf = dict(position=[0, 0, 0], rotation=[0, 0, 0, 1])
+        poses = [dict(role=r, actor=dict(raw=i+1, gen=1), root=tf, bones=[[42, tf]])
+                 for i, r in enumerate(self.roles)]
+        supports, contacts = [], []
+        for tick in range(1, fps+2):
+            for r in self.roles:
+                supports.append(dict(tick=tick, role=r, node="loop", pelvis_offset_m=[0]*3,
+                                     composed_feet_m=[[0]*3, [0]*3]))
+            contacts.append(dict(tick=tick, role="first", node="loop", actor=poses[0]["actor"],
+                                 channel="effector", bone=42, target_world_m=[0]*3,
+                                 source_offset_local_m=[0]*3, weight=1,
+                                 measurement=dict(source="offline_fk", state="measured",
+                                                  observed_gap_mm=2, requested_gap_mm=0, error_mm=2)))
+        return dict(ticks_simulated=fps+1, initiator_build="a", target_build="b",
+                    keyframes=[dict(tick=1, time_sec=1/fps, node_id="loop", poses=poses)],
+                    contact_trace=dict(fps=fps, supports=supports, contacts=contacts))
+
+    def evaluate(self, pair):
+        return matrix.signoff.evaluate(pair, 30, (self.roles, [self.band]))
+
+    def test_complete_tuple_and_invalid_observations(self):
+        evidence = self.evaluate(self.pair())
+        self.assertEqual(evidence["role_tuple"], list(zip(self.roles, ["a", "b", "preset_average"])))
+        self.assertEqual(evidence["bands"][0]["samples"], 31)
+        for change in [
+            lambda p: p["keyframes"][0]["poses"].pop(),
+            lambda p: p["keyframes"][0]["poses"][2]["root"].update(rotation=[0]*4),
+            lambda p: p["keyframes"][0]["poses"][0]["bones"][0][1].update(position=[float("nan")]*3),
+            lambda p: p["contact_trace"]["supports"].pop(),
+            lambda p: p["contact_trace"]["contacts"].pop(5),
+            lambda p: p["contact_trace"]["contacts"].append(p["contact_trace"]["contacts"][0]),
+            lambda p: p["contact_trace"]["contacts"][1]["measurement"].update(state="missing"),
+            lambda p: p["contact_trace"].update(fps=60),
+        ]:
+            pair = self.pair()
+            change(pair)
+            with self.assertRaises(ValueError):
+                self.evaluate(pair)
+
+    def test_signoff_cli(self):
+        def execute(cmd, **kwargs):
+            self.assertIn("--contact-trace", cmd)
+            fps = int(cmd[cmd.index("--fps") + 1])
+            report = sample()
+            scene = report["scenes"][0]
+            scene.update(pack_id="backlot.poc.test")
+            for record in (report, scene):
+                record.update(stage1_ik_layer="--stage1-ik" in cmd,
+                              canonical_pelvis="--canonical-pelvis" in cmd,
+                              blend_clearance="--blend-clearance" in cmd)
+            for pair, builds in zip(scene["pairs"], [("a", "b"), ("b", "a")]):
+                pair.update(self.pair(fps))
+                pair["initiator_build"], pair["target_build"] = builds
+            Path(cmd[-1]).write_text(json.dumps(report), encoding="utf8")
+            return type("Run", (), {"returncode": 1})
+
+        with (tempfile.TemporaryDirectory() as temp,
+              patch.object(matrix, "PACKS", {"folder": ("test", 2)}),
+              patch.object(matrix, "expected_pairs", return_value={("scene", "a", "b"), ("scene", "b", "a")}),
+              patch.object(matrix.signoff, "load_bands", return_value={}),
+              patch.object(matrix.signoff, "plans", return_value={"scene": (self.roles, [self.band])}),
+              patch.object(matrix.subprocess, "run", side_effect=execute),
+              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
+            report, md = Path(temp)/"report.json", Path(temp)/"report.md"
+            args = ["old", "new", "--signoff", "--out-report", str(report), "--out-markdown", str(md)]
+            self.assertEqual(matrix.main(args + ["--fps", "30", "60"]), 2)
+            with patch.object(matrix, "VARIANTS", {"default": [], "stage1": matrix.STAGE}):
+                self.assertEqual(matrix.main(args), 2)
+            self.assertEqual(matrix.main(args), 0)
+            result = json.loads(report.read_bytes())
+            self.assertEqual(result["signoff"]["proposed"]["breaches"], 18)
+            self.assertIn("proposed bands exceeded in 18", md.read_text())
+            groups = result["groups"]
+            groups[0]["cases"].pop()
+            with self.assertRaises(ValueError):
+                matrix.signoff.summarize(groups, ["backlot.poc.test"])
+            self.band["status"] = "approved"
+            self.assertEqual(matrix.main(args), 1)
+            self.band["max_mm"] = 2
+            self.assertEqual(matrix.main(args), 0)
+
+    def test_checked_in_plan_covers_every_manifest_role(self):
+        bands = matrix.signoff.load_bands(Path(matrix.__file__).with_name("contact_signoff.toml"))
+        for folder, (pack, _) in matrix.PACKS.items():
+            path = matrix.ROOT / "showcase/phase1-pocs" / folder / "packs" / ("backlot.poc." + pack)
+            matrix.signoff.plans(path, bands)
+        self.assertFalse(bands)
+
+    def test_checked_in_surface_budgets_are_the_approved_ones(self):
+        b = matrix.signoff.load_surface_budgets(Path(matrix.__file__).with_name("contact_signoff.toml"))
+        self.assertEqual(b["status"], "approved")
+        self.assertEqual(b["non_contact_min_clearance_mm"], 2.0)
+        self.assertEqual(b["vanilla_contact_gap_mm"], [0.0, 2.0])
+        self.assertEqual(b["custom_compression_mm"], [1.0, 6.0])
+        self.assertEqual(b["custom_max_residual_area_mm2"], 10.0)
+        self.assertEqual(b["cpu_ms_per_scene_p95"], 1.4)
+        self.assertEqual(b["review_sample_cases"], 6)
+
+    def test_invalid_surface_budgets_are_rejected(self):
+        import tempfile
+        good = Path(matrix.__file__).with_name("contact_signoff.toml").read_text(encoding="utf-8")
+        for bad in ("custom_compression_mm = [6.0, 1.0]", "review_sample_cases = 0",
+                    'status = "maybe"', "cpu_ms_per_scene_p95 = -1.0"):
+            key = bad.split(" = ")[0]
+            lines = [bad if line.startswith(key + " = ") and i < 20 else line
+                     for i, line in enumerate(good.splitlines())]
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "policy.toml"
+                path.write_text("\n".join(lines), encoding="utf-8")
+                with self.assertRaises(ValueError, msg=bad):
+                    matrix.signoff.load_surface_budgets(path)
+
+
 if __name__ == "__main__":
     unittest.main()

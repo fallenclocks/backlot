@@ -8,6 +8,8 @@ import sys
 import tempfile
 import tomllib
 
+import contact_signoff as signoff
+
 ROOT = Path(__file__).resolve().parents[2]
 PACKS = {"tonic-care": ("tonic-care", 25), "corridor-qa": ("corridor-qa", 25),
          "custom-body-qa": ("custom-body-qa", 75), "floss-emote": ("floss", 5)}
@@ -85,7 +87,7 @@ def check_pair(pair, fps):
                                  "hand_clearance_depth_clamped", *METRICS)}
 
 
-def rows(report, expected, pack, mode, fps):
+def rows(report, expected, pack, mode, fps, plans=None):
     if report["mode"] != "full":
         raise ValueError("expected full matrix")
     check_settings(report, mode)
@@ -109,6 +111,8 @@ def rows(report, expected, pack, mode, fps):
                 raise ValueError(f"duplicate or unexpected pair {key}")
             try:
                 pairs[key] = check_pair(p, fps)
+                if plans is not None:
+                    pairs[key]["evidence"] = signoff.evaluate(p, fps, plans[sid])
             except (KeyError, ValueError) as error:
                 raise ValueError(f"{key} {error}") from error
             passed += p["passed"]
@@ -163,6 +167,10 @@ def compare_group(before, after, pack, mode, fps):
         key = (sid, initiator, target)
         old, new = a[key], b[key]
         coverage = []
+        if "evidence" in new:
+            for field in ("role_tuple", "first_tick", "last_tick"):
+                if old["evidence"][field] != new["evidence"][field]:
+                    coverage.append(f"{field} changed")
         if new["ticks_simulated"] != old["ticks_simulated"]:
             coverage.append("duration changed")
         if (old[CLEARANCE] is None) != (new[CLEARANCE] is None):
@@ -189,11 +197,12 @@ def unique_fields(fields):
     return result
 
 
-def audit(executable, path, mode, fps, expected):
+def audit(executable, path, mode, fps, expected, plans=None):
     # Release each large pose report before launching the next process.
     with tempfile.TemporaryDirectory() as cache:
         output = Path(cache) / "audit.json"
         run = subprocess.run([executable, "audit", path, "--matrix", "full", *VARIANTS[mode],
+                              *(["--contact-trace"] if plans is not None else []),
                               "--fps", str(fps), "--format", "json", "--out-report", output],
                              cwd=ROOT, stdout=subprocess.DEVNULL, check=False)
         if not output.is_file():
@@ -201,7 +210,7 @@ def audit(executable, path, mode, fps, expected):
         report = json.loads(output.read_bytes(), object_pairs_hook=unique_fields)
         if run.returncode != (0 if report["passed"] else 1):
             raise ValueError("exit code and verdict disagree")
-        return rows(report, expected, path.name, mode, fps)
+        return rows(report, expected, path.name, mode, fps, plans)
 
 
 def main(argv=None):
@@ -210,25 +219,39 @@ def main(argv=None):
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--fps", nargs="+", type=int, choices=(30, 60, 120), action="extend")
     parser.add_argument("--out-report", type=Path)
+    parser.add_argument("--signoff", action="store_true", help="require all clocks and evaluate contact bands")
+    parser.add_argument("--bands", type=Path, help="override the signoff TOML")
+    parser.add_argument("--out-markdown", type=Path)
     args = parser.parse_args(argv)
-    rates = sorted(args.fps or [60])
+    if args.bands and not args.signoff:
+        parser.error("--bands requires --signoff")
+    rates = sorted(args.fps or (signoff.RATES if args.signoff else [60]))
     if len(set(rates)) != len(rates):
         parser.error("duplicate simulation rate")
     groups = []
     report = dict(schema_version=1, fps=rates, matrix="full", groups=groups,
                   expected_cases=sum(c for _, c in PACKS.values()) * len(VARIANTS) * len(rates))
+    context = "signoff"
     try:
+        if args.signoff:
+            report["schema_version"] = 2
+            if tuple(rates) != signoff.RATES or set(VARIANTS) != set(signoff.MODES):
+                raise ValueError("signoff requires default, stage1 and preview at 30, 60 and 120 Hz")
+            policy = args.bands or Path(__file__).with_name("contact_signoff.toml")
+            bands = signoff.load_bands(policy)
+            report["surface_budgets"] = signoff.load_surface_budgets(policy)
         for folder, (pack, count) in PACKS.items():
             path = ROOT / "showcase/phase1-pocs" / folder / "packs" / ("backlot.poc." + pack)
             context = folder
             expected = expected_pairs(path, count)
+            plans = signoff.plans(path, bands) if args.signoff else None
             for fps in rates:
                 for mode in VARIANTS:
                     name = f"{folder}-{mode}-{fps}Hz"
                     context = name + " baseline"
-                    before = audit(args.baseline.resolve(), path, mode, fps, expected)
+                    before = audit(args.baseline.resolve(), path, mode, fps, expected, plans)
                     context = name + " candidate"
-                    after = audit(args.candidate.resolve(), path, mode, fps, expected)
+                    after = audit(args.candidate.resolve(), path, mode, fps, expected, plans)
                     group = compare_group(before, after, path.name, mode, fps)
                     if report.setdefault("budgets", before[2]) != before[2]:
                         raise ValueError("audit budgets changed across groups")
@@ -240,18 +263,34 @@ def main(argv=None):
                         for reason in case["regressions"] + case["coverage"]:
                             print(f"  {case['scene_id']} {case['initiator_build']} -> "
                                   f"{case['target_build']} {reason}")
-    except (OSError, KeyError, ValueError, TypeError, OverflowError) as error:
+        if args.signoff:
+            context = "signoff"
+            if bands:
+                raise ValueError(f"unused bands {sorted(bands)}")
+            report["signoff"] = signoff.summarize(groups, ["backlot.poc." + p for p, _ in PACKS.values()])
+    except (OSError, KeyError, IndexError, ValueError, TypeError, OverflowError) as error:
         reason = error.strerror if isinstance(error, OSError) else str(error)
         report["error"] = f"{context}: {reason}"
         print(f"Unverifiable comparison: {report['error']}", file=sys.stderr)
     stats = report["summary"] = summary([c for g in groups for c in g["cases"]])
     changed = stats["regression_cases"] or stats["coverage_changes"]
+    if "signoff" in report:
+        changed = changed or report["signoff"]["approved"]["breaches"]
+        for status, counts in report["signoff"].items():
+            print(f"{status} band breaches {counts['breaches']}/{counts['evaluated']}")
     invalid = "error" in report or stats["total"] != report["expected_cases"]
     report["status"] = "invalid" if invalid else "changed" if changed else "clean"
     print(f"{stats['total']}/{report['expected_cases']} cases compared, "
           f"{stats['candidate']['failing']} failing candidate cases, "
           f"{stats['regression_cases']} regressed cases, "
           f"{stats['coverage_changes']} cases with coverage changes")
+    if args.out_markdown:
+        try:
+            args.out_markdown.parent.mkdir(parents=True, exist_ok=True)
+            args.out_markdown.write_text(signoff.markdown(report), encoding="utf-8")
+        except OSError as error:
+            print(f"Cannot write Markdown: {error}", file=sys.stderr)
+            return 2
     if args.out_report:
         try:
             data = json.dumps(report, sort_keys=True, separators=(",", ":"), allow_nan=False)
