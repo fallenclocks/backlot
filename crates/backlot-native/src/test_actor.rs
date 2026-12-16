@@ -296,14 +296,20 @@ impl Win32Rage9Ops {
         let [x, y, z] = base.pos;
         let heading = base.heading_deg;
         let (sin, cos) = heading.to_radians().sin_cos();
+        let target_x = x - distance_m * sin;
+        let target_y = y + distance_m * cos;
+        let facing = (heading + 180.0).rem_euclid(360.0);
+
         let mut safe = ScrVector3::from_array([f32::NAN; 3]);
         let hit = self.test_native(
             n::GET_SAFE_COORD_FOR_PED,
             &[
-                arg_f32(x - distance_m * sin),
-                arg_f32(y + distance_m * cos),
+                arg_f32(target_x),
+                arg_f32(target_y),
                 arg_f32(z),
-                1,
+                // arg 3 is `onlyOnPavement` (GSC_FLAG_ONLY_PAVEMENT); passing 1 rejects dirt,
+                // grass, camp pads, and unpaved RDR2 towns.
+                arg_bool(false),
                 (&raw mut safe) as usize as u64,
                 0,
             ],
@@ -311,15 +317,48 @@ impl Win32Rage9Ops {
         let [a, b, c] = safe.to_array();
         let max_radial = distance_m + 1.0;
         let min_forward = (distance_m - 0.8).max(0.6);
-        if hit[0] as u32 != 1
-            || ![a, b, c].iter().all(|v| v.is_finite())
-            || (a - x).hypot(b - y) > max_radial
-            || (b - y) * cos - (a - x) * sin < min_forward
-            || (c - z).abs() > 1.6
+        if hit[0] as u32 == 1
+            && [a, b, c].iter().all(|v| v.is_finite())
+            && (a - x).hypot(b - y) <= max_radial
+            && (b - y) * cos - (a - x) * sin >= min_forward
+            && (c - z).abs() <= 2.0
         {
-            return Err("No safe ground ahead");
+            return Ok(([a, b, c], facing));
         }
-        Ok(([a, b, c], (heading + 180.0).rem_euclid(360.0)))
+
+        // Fallback when navmesh safe-coord is absent or snaps outside the forward envelope
+        // (e.g., camp pads, open terrain, wooden porches): probe terrain collision directly and
+        // require a finite, walkable surface within 2.0 m vertically of the player.
+        if self.native_resolvable(n::GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD) {
+            let mut height = arg_f32(f32::NAN);
+            let mut normal = ScrVector3::from_array([f32::NAN; 3]);
+            let ground = self.test_native(
+                n::GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD,
+                &[
+                    arg_f32(target_x),
+                    arg_f32(target_y),
+                    arg_f32(z + 0.5),
+                    (&raw mut height) as usize as u64,
+                    (&raw mut normal) as usize as u64,
+                ],
+            )?;
+            let ground_z = f32::from_bits(height as u32);
+            let [nx, ny, nz] = normal.to_array();
+            let norm_len = (nx * nx + ny * ny + nz * nz).sqrt();
+            if ground[0] as u32 == 1
+                && ground_z.is_finite()
+                && (ground_z - z).abs() <= 2.0
+                && nx.is_finite()
+                && ny.is_finite()
+                && nz.is_finite()
+                && norm_len > 1e-4
+                && (nz / norm_len) >= 0.7
+            {
+                return Ok(([target_x, target_y, ground_z], facing));
+            }
+        }
+
+        Err("No safe ground ahead")
     }
 
     fn create_test_actor(&mut self, req: PendingRequest) -> Result<Status, &'static str> {
@@ -493,6 +532,14 @@ mod tests {
     static PLAYER_HEADING: AtomicU32 = AtomicU32::new(0);
     static SET_COORDS_CALLS: AtomicU32 = AtomicU32::new(0);
     static SET_HEADING_CALLS: AtomicU32 = AtomicU32::new(0);
+    static SAFE_COORD_OK: AtomicBool = AtomicBool::new(true);
+    static SAFE_COORD_PAVEMENT_ARG: AtomicI32 = AtomicI32::new(-1);
+    static GROUND_PROBE_OK: AtomicBool = AtomicBool::new(false);
+    static GROUND_PROBE_Z: AtomicU32 = AtomicU32::new(0);
+    static GROUND_PROBE_NZ: AtomicU32 = AtomicU32::new(0);
+    static CREATED_X: AtomicU32 = AtomicU32::new(0);
+    static CREATED_Y: AtomicU32 = AtomicU32::new(0);
+    static CREATED_Z: AtomicU32 = AtomicU32::new(0);
 
     fn reset_fixture() {
         ALIVE.store(false, Relaxed);
@@ -511,6 +558,14 @@ mod tests {
         PLAYER_HEADING.store(0.0_f32.to_bits(), Relaxed);
         SET_COORDS_CALLS.store(0, Relaxed);
         SET_HEADING_CALLS.store(0, Relaxed);
+        SAFE_COORD_OK.store(true, Relaxed);
+        SAFE_COORD_PAVEMENT_ARG.store(-1, Relaxed);
+        GROUND_PROBE_OK.store(false, Relaxed);
+        GROUND_PROBE_Z.store(1.0_f32.to_bits(), Relaxed);
+        GROUND_PROBE_NZ.store(1.0_f32.to_bits(), Relaxed);
+        CREATED_X.store(0, Relaxed);
+        CREATED_Y.store(0, Relaxed);
+        CREATED_Z.store(0, Relaxed);
     }
 
     unsafe extern "C" fn yes(c: *mut Ctx) {
@@ -560,11 +615,31 @@ mod tests {
     }
     unsafe extern "C" fn ground(c: *mut Ctx) {
         NATIVE_CALLS.fetch_add(1, Relaxed);
+        SAFE_COORD_PAVEMENT_ARG.store((*c).arg_u64(3).unwrap_or(99) as i32, Relaxed);
+        if !SAFE_COORD_OK.load(Relaxed) {
+            (*c).set_result_bool(false);
+            return;
+        }
         let x = f32::from_bits((*c).arg_u64(0).unwrap() as u32);
         let y = f32::from_bits((*c).arg_u64(1).unwrap() as u32);
         let z = f32::from_bits((*c).arg_u64(2).unwrap() as u32);
         let ptr = (*c).arg_u64(4).unwrap() as *mut ScrVector3;
         *ptr = ScrVector3::from_array([x, y, z - 1.0]);
+        (*c).set_result_bool(true);
+    }
+    unsafe extern "C" fn ground_z_normal(c: *mut Ctx) {
+        NATIVE_CALLS.fetch_add(1, Relaxed);
+        if !GROUND_PROBE_OK.load(Relaxed) {
+            (*c).set_result_bool(false);
+            return;
+        }
+        let height_ptr = (*c).arg_u64(3).unwrap() as *mut u64;
+        let normal_ptr = (*c).arg_u64(4).unwrap() as *mut ScrVector3;
+        let gz = f32::from_bits(GROUND_PROBE_Z.load(Relaxed));
+        let nz = f32::from_bits(GROUND_PROBE_NZ.load(Relaxed));
+        let nx = (1.0 - nz * nz).max(0.0).sqrt();
+        *height_ptr = arg_f32(gz);
+        *normal_ptr = ScrVector3::from_array([nx, 0.0, nz]);
         (*c).set_result_bool(true);
     }
     unsafe extern "C" fn loaded(c: *mut Ctx) {
@@ -591,6 +666,9 @@ mod tests {
         NATIVE_CALLS.fetch_add(1, Relaxed);
         if (*c).arg_u64(5) == Some(0) && (*c).arg_count == 9 {
             MODEL.store((*c).arg_u64(0).unwrap() as u32, Relaxed);
+            CREATED_X.store((*c).arg_u64(1).unwrap() as u32, Relaxed);
+            CREATED_Y.store((*c).arg_u64(2).unwrap() as u32, Relaxed);
+            CREATED_Z.store((*c).arg_u64(3).unwrap() as u32, Relaxed);
             ALIVE.store(true, Relaxed);
             (*c).set_result_u64(88);
         }
@@ -605,7 +683,7 @@ mod tests {
         *ptr = 0; // Clearing the passed slot alone is not evidence of deletion.
     }
 
-    fn build_test_ops() -> Win32Rage9Ops {
+    fn build_test_ops_with_ground_probe(include_ground_probe: bool) -> Win32Rage9Ops {
         let mut table = LiveNativeHandlerTable::new();
         for &hash in REQUIRED.iter().chain(RESET_STAGE_REQUIRED.iter()) {
             let handler: unsafe extern "C" fn(*mut Ctx) = match hash {
@@ -628,9 +706,16 @@ mod tests {
             };
             table.register(hash, handler);
         }
+        if include_ground_probe {
+            table.register(n::GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD, ground_z_normal);
+        }
         let mut ops = Win32Rage9Ops::from_direct_natives(table, None, None, 0);
         ops.test_owner = Some((88, 0x10000));
         ops
+    }
+
+    fn build_test_ops() -> Win32Rage9Ops {
+        build_test_ops_with_ground_probe(true)
     }
 
     #[test]
@@ -858,6 +943,79 @@ mod tests {
         assert_eq!(
             ops.reset_bench_stage(None, Some(f32::INFINITY)),
             Err("Invalid stage anchor heading")
+        );
+    }
+
+    #[test]
+    fn safe_coord_disables_pavement_only_and_falls_back_to_ground_z_probe() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        reset_fixture();
+        LOADED.store(true, Relaxed);
+        DELETE_OK.store(true, Relaxed);
+        static GATE: SafetyGate = SafetyGate::new(1);
+        GATE.observe(SessionProbe::SinglePlayer, false);
+        let mut ops = build_test_ops();
+        ops.bind_safety_gate(&GATE);
+
+        // Primary path: GET_SAFE_COORD_FOR_PED must pass onlyOnPavement = false (0).
+        let actor = EntityHandle::new(88, 1);
+        assert_eq!(
+            ops.test_actor(Command::SpawnPreset(TestActorPreset::new("male_heavy"))),
+            Ok(Status::Loading)
+        );
+        assert_eq!(ops.test_actor(Command::Poll), Ok(Status::Ready(actor)));
+        assert_eq!(SAFE_COORD_PAVEMENT_ARG.load(Relaxed), 0);
+        assert_eq!(ops.test_actor(Command::Remove), Ok(Status::Empty));
+
+        // Fallback path: GET_SAFE_COORD_FOR_PED returns false (e.g. dirt road / camp pad),
+        // GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD returns walkable ground -> spawn succeeds.
+        SAFE_COORD_OK.store(false, Relaxed);
+        GROUND_PROBE_OK.store(true, Relaxed);
+        GROUND_PROBE_Z.store(1.15_f32.to_bits(), Relaxed);
+        GROUND_PROBE_NZ.store(0.95_f32.to_bits(), Relaxed);
+        assert_eq!(
+            ops.test_actor(Command::SpawnPreset(TestActorPreset {
+                preset_id: "male_heavy".into(),
+                outfit_preset: 0,
+                distance_m: 2.0,
+                lock_player_stage: false,
+            })),
+            Ok(Status::Loading)
+        );
+        assert_eq!(ops.test_actor(Command::Poll), Ok(Status::Ready(actor)));
+        assert!((f32::from_bits(CREATED_X.load(Relaxed)) - 10.0).abs() < 1e-4);
+        assert!((f32::from_bits(CREATED_Y.load(Relaxed)) - 12.0).abs() < 1e-4);
+        assert!((f32::from_bits(CREATED_Z.load(Relaxed)) - 1.15).abs() < 1e-4);
+        assert_eq!(ops.test_actor(Command::Remove), Ok(Status::Empty));
+
+        // Steep slope (normal.z < 0.7) is rejected cleanly.
+        GROUND_PROBE_NZ.store(0.5_f32.to_bits(), Relaxed);
+        assert_eq!(
+            ops.test_actor(Command::SpawnPreset(TestActorPreset::new("male_heavy"))),
+            Ok(Status::Loading)
+        );
+        assert_eq!(ops.test_actor(Command::Poll), Err("No safe ground ahead"));
+
+        // Out-of-range vertical drop (> 2.0 m from player Z) is rejected cleanly.
+        GROUND_PROBE_NZ.store(1.0_f32.to_bits(), Relaxed);
+        GROUND_PROBE_Z.store((-2.5_f32).to_bits(), Relaxed);
+        assert_eq!(
+            ops.test_actor(Command::SpawnPreset(TestActorPreset::new("male_heavy"))),
+            Ok(Status::Loading)
+        );
+        assert_eq!(ops.test_actor(Command::Poll), Err("No safe ground ahead"));
+
+        // Missing ground probe native still fails closed when safe coord returns false.
+        let mut ops_no_probe = build_test_ops_with_ground_probe(false);
+        ops_no_probe.bind_safety_gate(&GATE);
+        GROUND_PROBE_Z.store(1.0_f32.to_bits(), Relaxed);
+        assert_eq!(
+            ops_no_probe.test_actor(Command::SpawnPreset(TestActorPreset::new("male_heavy"))),
+            Ok(Status::Loading)
+        );
+        assert_eq!(
+            ops_no_probe.test_actor(Command::Poll),
+            Err("No safe ground ahead")
         );
     }
 }
