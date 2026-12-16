@@ -49,11 +49,74 @@ pub enum ExactComponentKind {
     Retained,
 }
 
-/// One temporary Story Mode townsperson. Spawning never replaces an existing actor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Default forward placement distance (meters) when spawning a temporary test actor.
+pub const TEST_ACTOR_DEFAULT_DISTANCE_M: f32 = 1.8;
+/// Minimum allowed forward placement distance (meters) for a temporary test actor.
+pub const TEST_ACTOR_MIN_DISTANCE_M: f32 = 1.0;
+/// Maximum allowed forward placement distance (meters) for a temporary test actor.
+pub const TEST_ACTOR_MAX_DISTANCE_M: f32 = 3.0;
+
+fn default_test_actor_distance_m() -> f32 {
+    TEST_ACTOR_DEFAULT_DISTANCE_M
+}
+
+/// Engine-agnostic specification for spawning a temporary bench/test actor.
+///
+/// Named `preset_id` values (for example `female_default`, `male_default`, `female_heavy`,
+/// `male_heavy`, `male_broad`, `female_slender`) are resolved to game-specific ped models
+/// strictly inside the active game backend.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TestActorPreset {
+    pub preset_id: String,
+    #[serde(default)]
+    pub outfit_preset: i32,
+    #[serde(default = "default_test_actor_distance_m")]
+    pub distance_m: f32,
+    #[serde(default)]
+    pub lock_player_stage: bool,
+}
+
+impl TestActorPreset {
+    pub fn new(preset_id: impl Into<String>) -> Self {
+        Self {
+            preset_id: preset_id.into(),
+            outfit_preset: 0,
+            distance_m: TEST_ACTOR_DEFAULT_DISTANCE_M,
+            lock_player_stage: false,
+        }
+    }
+
+    /// Return `distance_m` clamped to `[1.0, 3.0]`, falling back to `1.8` if non-finite.
+    pub fn clamped_distance_m(&self) -> f32 {
+        if self.distance_m.is_finite() {
+            self.distance_m
+                .clamp(TEST_ACTOR_MIN_DISTANCE_M, TEST_ACTOR_MAX_DISTANCE_M)
+        } else {
+            TEST_ACTOR_DEFAULT_DISTANCE_M
+        }
+    }
+}
+
+impl Default for TestActorPreset {
+    fn default() -> Self {
+        Self::new("female_default")
+    }
+}
+
+/// Deterministic player stage anchor `(position, heading_deg)` used across multi-pass
+/// live retargeting benchmarks so terrain, spacing, and camera framing remain identical.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BenchStageAnchor {
+    pub pos: [f32; 3],
+    pub heading_deg: f32,
+}
+
+/// One temporary single-player test actor. Spawning never replaces an existing actor.
+#[derive(Clone, Debug, PartialEq)]
 pub enum TestActorCommand {
     SpawnFemale,
     SpawnMale,
+    SpawnPreset(TestActorPreset),
     Poll,
     Remove,
 }
@@ -241,6 +304,20 @@ pub trait GameBridge: Send + 'static {
     }
 
     fn test_actor(&mut self, _command: TestActorCommand) -> Result<TestActorStatus, &'static str> {
+        Err("Unavailable")
+    }
+
+    /// Capture or restore a deterministic player stage anchor `(pos, heading_deg)` for
+    /// single-session multi-body retargeting benchmarks.
+    ///
+    /// - Passing `None` for both arguments captures the player's current pose once (and snaps
+    ///   back to that exact anchor on subsequent calls).
+    /// - Passing explicit coordinates and/or heading updates the anchor and snaps the player to it.
+    fn reset_bench_stage(
+        &mut self,
+        _anchor_pos: Option<[f32; 3]>,
+        _anchor_heading_deg: Option<f32>,
+    ) -> Result<BenchStageAnchor, &'static str> {
         Err("Unavailable")
     }
 

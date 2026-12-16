@@ -154,7 +154,13 @@ fn strip_flags(args: &[String]) -> Vec<&str> {
             | "--profile"
             | "--repo-root"
             | "--data-root"
-            | "--bone" => {
+            | "--bone"
+            | "--preset"
+            | "--outfit"
+            | "--distance"
+            | "--wait-sec"
+            | "--pos"
+            | "--heading" => {
                 i += 2;
             }
             "--no-color"
@@ -189,8 +195,8 @@ pub fn cmd_live(args: &[String], format: OutputFormat) -> ExitCode {
             severity: Severity::Error,
             path: None,
             field: None,
-            message: "usage: backlot-cli live <status|smoke|screenshot|cycle|trace|call-native|call-native-batch|reload|reload-core|key|skeleton|capture|capture-status|capture-stop|export-rig-calibration|custom-body|start-scene|stop-scene|direct-touch|tether|compose> [args...] [--port 7879] [--format human|json]".into(),
-            hint: Some("Examples: `backlot-cli live smoke`, `backlot-cli live reload-core --game-root <DIR>`, `backlot-cli live status`, `backlot-cli live start-scene oral_insertion_qa`.".into()),
+            message: "usage: backlot-cli live <status|smoke|screenshot|cycle|trace|call-native|call-native-batch|reload|reload-core|key|skeleton|capture|capture-status|capture-stop|export-rig-calibration|custom-body|start-scene|stop-scene|test-actor|reset-stage|direct-touch|tether|compose> [args...] [--port 7879] [--format human|json]".into(),
+            hint: Some("Examples: `backlot-cli live smoke`, `backlot-cli live reload-core --game-root <DIR>`, `backlot-cli live test-actor spawn --preset male_heavy --wait-sec 10`, `backlot-cli live reset-stage`.".into()),
         });
         println!("{}", report.render(format));
         return ExitCode::FAILURE;
@@ -221,6 +227,10 @@ pub fn cmd_live(args: &[String], format: OutputFormat) -> ExitCode {
             cmd_live_start_scene(port, args, &positional[1..], timeout, format)
         }
         "stop-scene" | "stop_scene" => cmd_live_stop_scene(port, args, timeout, format),
+        "test-actor" | "test_actor" => {
+            cmd_live_test_actor(port, args, &positional[1..], timeout, format)
+        }
+        "reset-stage" | "reset_stage" => cmd_live_reset_stage(port, args, timeout, format),
         "verify-scene" | "verify_scene" => {
             cmd_live_verify_scene(port, args, &positional[1..], timeout, format)
         }
@@ -238,7 +248,7 @@ pub fn cmd_live(args: &[String], format: OutputFormat) -> ExitCode {
                 path: None,
                 field: None,
                 message: format!("unknown `live` subcommand `{other}`"),
-                hint: Some("Valid subcommands: status, smoke, screenshot, cycle, trace, call-native, reload, reload-core, key, skeleton, capture, capture-status, capture-stop, export-rig-calibration, custom-body, start-scene, stop-scene, direct-touch, tether, compose.".into()),
+                hint: Some("Valid subcommands: status, smoke, screenshot, cycle, trace, call-native, reload, reload-core, key, skeleton, capture, capture-status, capture-stop, export-rig-calibration, custom-body, start-scene, stop-scene, test-actor, reset-stage, direct-touch, tether, compose.".into()),
             });
             println!("{}", report.render(format));
             ExitCode::FAILURE
@@ -2270,6 +2280,348 @@ fn cmd_live_stop_scene(
     send_ipc_action_ack(port, &req, timeout, format, "stop-scene")
 }
 
+fn emit_test_actor_json_or_human(
+    format: OutputFormat,
+    ok: bool,
+    state: &str,
+    handle_raw: Option<u32>,
+    handle_gen: Option<u32>,
+    preset: Option<&str>,
+    message: &str,
+) {
+    if matches!(format, OutputFormat::Json) {
+        let payload = serde_json::json!({
+            "ok": ok,
+            "state": state,
+            "handle_raw": handle_raw,
+            "handle_gen": handle_gen,
+            "preset": preset,
+            "message": message,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into())
+        );
+    } else if ok {
+        match handle_raw {
+            Some(raw) => println!(
+                "test-actor state={state} handle={raw} gen={} preset={} — {message}",
+                handle_gen.unwrap_or(1),
+                preset.unwrap_or("-")
+            ),
+            None => println!(
+                "test-actor state={state} preset={} — {message}",
+                preset.unwrap_or("-")
+            ),
+        }
+    } else {
+        eprintln!("test-actor failed ({state}): {message}");
+    }
+}
+
+fn cmd_live_test_actor(
+    port: u16,
+    args: &[String],
+    tail: &[&str],
+    timeout: Duration,
+    format: OutputFormat,
+) -> ExitCode {
+    let Some(&raw_action) = tail.first() else {
+        let msg = "usage: backlot-cli live test-actor <spawn|poll|remove|status> [--preset <id>] [--outfit <n>] [--distance <m>] [--wait-sec <n>] [--port 7879] [--format human|json]";
+        emit_test_actor_json_or_human(format, false, "error", None, None, None, msg);
+        return ExitCode::FAILURE;
+    };
+    let action = raw_action.trim().to_ascii_lowercase();
+    if !matches!(action.as_str(), "spawn" | "poll" | "remove" | "status") {
+        let msg = format!(
+            "invalid test-actor action `{raw_action}` (expected spawn, poll, remove, or status)"
+        );
+        emit_test_actor_json_or_human(format, false, "error", None, None, None, &msg);
+        return ExitCode::FAILURE;
+    }
+
+    let preset = parse_str_flag(args, "--preset");
+    let outfit_preset = match parse_str_flag(args, "--outfit") {
+        Some(raw) => match raw.trim().parse::<i32>() {
+            Ok(v) if v >= 0 => Some(v),
+            _ => {
+                let msg = format!("invalid `--outfit` value `{raw}` (expected non-negative integer)");
+                emit_test_actor_json_or_human(
+                    format,
+                    false,
+                    "error",
+                    None,
+                    None,
+                    preset.as_deref(),
+                    &msg,
+                );
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+    let distance_m = match parse_str_flag(args, "--distance") {
+        Some(raw) => match raw.trim().parse::<f32>() {
+            Ok(v) if v.is_finite() => Some(v),
+            _ => {
+                let msg = format!("invalid `--distance` value `{raw}` (expected finite meters)");
+                emit_test_actor_json_or_human(
+                    format,
+                    false,
+                    "error",
+                    None,
+                    None,
+                    preset.as_deref(),
+                    &msg,
+                );
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+    let wait_sec = match parse_str_flag(args, "--wait-sec") {
+        Some(raw) => match raw.trim().parse::<f64>() {
+            Ok(v) if v.is_finite() && v >= 0.0 => Some(v),
+            _ => {
+                let msg = format!("invalid `--wait-sec` value `{raw}` (expected non-negative seconds)");
+                emit_test_actor_json_or_human(
+                    format,
+                    false,
+                    "error",
+                    None,
+                    None,
+                    preset.as_deref(),
+                    &msg,
+                );
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+
+    let req = StudioIpcRequest::TestActor {
+        action: action.clone(),
+        preset: preset.clone(),
+        outfit_preset,
+        distance_m,
+    };
+    let mut resp = match send_ipc_request(port, &req, timeout) {
+        Ok(r) => r,
+        Err(err) => {
+            let msg = format!("failed to reach Backlot IPC on 127.0.0.1:{port}: {err}");
+            emit_test_actor_json_or_human(
+                format,
+                false,
+                "error",
+                None,
+                None,
+                preset.as_deref(),
+                &msg,
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if action == "spawn" {
+        if let Some(secs) = wait_sec.filter(|&s| s > 0.0) {
+            let deadline = std::time::Instant::now() + Duration::from_secs_f64(secs);
+            while let StudioIpcResponse::TestActorStatus {
+                ok: true,
+                ref state,
+                ..
+            } = resp
+            {
+                if state != "loading" {
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    let msg = format!(
+                        "timed out after {secs:.1}s waiting for test actor `{}` to finish loading",
+                        preset.as_deref().unwrap_or("female_default")
+                    );
+                    emit_test_actor_json_or_human(
+                        format,
+                        false,
+                        "timeout",
+                        None,
+                        None,
+                        preset.as_deref(),
+                        &msg,
+                    );
+                    return ExitCode::FAILURE;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+                let poll_req = StudioIpcRequest::TestActor {
+                    action: "poll".into(),
+                    preset: None,
+                    outfit_preset: None,
+                    distance_m: None,
+                };
+                resp = match send_ipc_request(port, &poll_req, timeout) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        let msg =
+                            format!("IPC poll failed while waiting for test actor: {err}");
+                        emit_test_actor_json_or_human(
+                            format,
+                            false,
+                            "error",
+                            None,
+                            None,
+                            preset.as_deref(),
+                            &msg,
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                };
+            }
+        }
+    }
+
+    match resp {
+        StudioIpcResponse::TestActorStatus {
+            ok,
+            state,
+            handle_raw,
+            handle_gen,
+            preset: resp_preset,
+            message,
+        } => {
+            let ready_missing_handle = action == "spawn"
+                && wait_sec.is_some_and(|s| s > 0.0)
+                && (state != "ready" || handle_raw.is_none());
+            let final_ok = ok && !ready_missing_handle;
+            emit_test_actor_json_or_human(
+                format,
+                final_ok,
+                &state,
+                handle_raw,
+                handle_gen,
+                resp_preset.as_deref().or(preset.as_deref()),
+                &message,
+            );
+            if final_ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        StudioIpcResponse::Error { message } => {
+            emit_test_actor_json_or_human(
+                format,
+                false,
+                "error",
+                None,
+                None,
+                preset.as_deref(),
+                &message,
+            );
+            ExitCode::FAILURE
+        }
+        other => {
+            let msg = format!("unexpected IPC response: {other:?}");
+            emit_test_actor_json_or_human(
+                format,
+                false,
+                "error",
+                None,
+                None,
+                preset.as_deref(),
+                &msg,
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn emit_reset_stage_json_or_human(
+    format: OutputFormat,
+    ok: bool,
+    anchor_pos: Option<[f32; 3]>,
+    anchor_heading_deg: Option<f32>,
+    message: &str,
+) {
+    if matches!(format, OutputFormat::Json) {
+        let payload = serde_json::json!({
+            "ok": ok,
+            "anchor_pos": anchor_pos,
+            "anchor_heading_deg": anchor_heading_deg,
+            "message": message,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into())
+        );
+    } else if ok {
+        println!("{message}");
+    } else {
+        eprintln!("reset-stage failed: {message}");
+    }
+}
+
+fn cmd_live_reset_stage(
+    port: u16,
+    args: &[String],
+    timeout: Duration,
+    format: OutputFormat,
+) -> ExitCode {
+    let anchor_pos = match parse_str_flag(args, "--pos") {
+        Some(raw) => match parse_vec3_csv(&raw) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                let msg = format!("invalid `--pos`: {e}");
+                emit_reset_stage_json_or_human(format, false, None, None, &msg);
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+    let anchor_heading_deg = match parse_str_flag(args, "--heading") {
+        Some(raw) => match raw.trim().parse::<f32>() {
+            Ok(v) if v.is_finite() => Some(v),
+            _ => {
+                let msg = format!("invalid `--heading` value `{raw}` (expected finite degrees)");
+                emit_reset_stage_json_or_human(format, false, None, None, &msg);
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+    let req = StudioIpcRequest::ResetBenchStage {
+        anchor_pos,
+        anchor_heading_deg,
+    };
+    match send_ipc_request(port, &req, timeout) {
+        Ok(StudioIpcResponse::BenchStageStatus {
+            ok,
+            anchor_pos,
+            anchor_heading_deg,
+            message,
+        }) => {
+            emit_reset_stage_json_or_human(format, ok, anchor_pos, anchor_heading_deg, &message);
+            if ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Ok(StudioIpcResponse::Error { message }) => {
+            emit_reset_stage_json_or_human(format, false, None, None, &message);
+            ExitCode::FAILURE
+        }
+        Ok(other) => {
+            let msg = format!("unexpected IPC response: {other:?}");
+            emit_reset_stage_json_or_human(format, false, None, None, &msg);
+            ExitCode::FAILURE
+        }
+        Err(err) => {
+            let msg = format!("failed to reach Backlot IPC on 127.0.0.1:{port}: {err}");
+            emit_reset_stage_json_or_human(format, false, None, None, &msg);
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// Structured trace verification report produced by `backlot-cli live verify-scene` (W6.1).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SceneTraceVerifyReport {
@@ -3771,5 +4123,176 @@ mod tests {
         assert!(data_root.join("tmp/reload_core.trigger").is_file());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_test_actor_and_reset_stage_cli_roundtrip_and_wait_polling() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::{AtomicBool, AtomicU32, Ordering},
+            Arc,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let poll_count = Arc::new(AtomicU32::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let polls_srv = Arc::clone(&poll_count);
+        let stop_srv = Arc::clone(&stop);
+
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_srv.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(stream) = stream else { break };
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let req: StudioIpcRequest = backlot_bridge::decode_ipc_line(&line).unwrap();
+                let resp = match req {
+                    StudioIpcRequest::TestActor {
+                        action,
+                        preset,
+                        outfit_preset,
+                        distance_m,
+                    } => match action.as_str() {
+                        "spawn" => {
+                            assert_eq!(preset.as_deref(), Some("male_heavy"));
+                            assert_eq!(outfit_preset, Some(2));
+                            assert_eq!(distance_m, Some(2.1));
+                            polls_srv.store(0, Ordering::SeqCst);
+                            StudioIpcResponse::TestActorStatus {
+                                ok: true,
+                                state: "loading".into(),
+                                handle_raw: None,
+                                handle_gen: None,
+                                preset,
+                                message: "loading".into(),
+                            }
+                        }
+                        "poll" => {
+                            let n = polls_srv.fetch_add(1, Ordering::SeqCst);
+                            if n < 2 {
+                                StudioIpcResponse::TestActorStatus {
+                                    ok: true,
+                                    state: "loading".into(),
+                                    handle_raw: None,
+                                    handle_gen: None,
+                                    preset: Some("male_heavy".into()),
+                                    message: "still loading".into(),
+                                }
+                            } else {
+                                StudioIpcResponse::TestActorStatus {
+                                    ok: true,
+                                    state: "ready".into(),
+                                    handle_raw: Some(88),
+                                    handle_gen: Some(1),
+                                    preset: Some("male_heavy".into()),
+                                    message: "ready".into(),
+                                }
+                            }
+                        }
+                        "status" => StudioIpcResponse::TestActorStatus {
+                            ok: true,
+                            state: "ready".into(),
+                            handle_raw: Some(88),
+                            handle_gen: Some(1),
+                            preset: Some("male_heavy".into()),
+                            message: "ready".into(),
+                        },
+                        "remove" => StudioIpcResponse::TestActorStatus {
+                            ok: true,
+                            state: "empty".into(),
+                            handle_raw: None,
+                            handle_gen: None,
+                            preset: None,
+                            message: "removed".into(),
+                        },
+                        other => StudioIpcResponse::Error {
+                            message: format!("unexpected action {other}"),
+                        },
+                    },
+                    StudioIpcRequest::ResetBenchStage {
+                        anchor_pos,
+                        anchor_heading_deg,
+                    } => StudioIpcResponse::BenchStageStatus {
+                        ok: true,
+                        anchor_pos: anchor_pos.or(Some([12.0, 24.0, 3.0])),
+                        anchor_heading_deg: anchor_heading_deg.or(Some(90.0)),
+                        message: "anchored".into(),
+                    },
+                    other => StudioIpcResponse::Error {
+                        message: format!("unexpected request: {other:?}"),
+                    },
+                };
+                let mut out = stream;
+                out.write_all(&backlot_bridge::encode_ipc_line(&resp).unwrap())
+                    .unwrap();
+            }
+        });
+
+        let to_args = |slice: &[&str]| -> Vec<String> {
+            slice.iter().map(|s| (*s).to_string()).collect()
+        };
+        let port_str = port.to_string();
+
+        // 1. reset-stage with explicit pos + heading
+        let rs_args = to_args(&[
+            "reset-stage",
+            "--pos",
+            "12.5,-4.0,3.2",
+            "--heading",
+            "135",
+            "--port",
+            &port_str,
+        ]);
+        assert_eq!(cmd_live(&rs_args, OutputFormat::Json), ExitCode::SUCCESS);
+
+        // 2. test-actor spawn with --wait-sec polls Loading -> Ready
+        let spawn_args = to_args(&[
+            "test-actor",
+            "spawn",
+            "--preset",
+            "male_heavy",
+            "--outfit",
+            "2",
+            "--distance",
+            "2.1",
+            "--wait-sec",
+            "3",
+            "--port",
+            &port_str,
+        ]);
+        assert_eq!(cmd_live(&spawn_args, OutputFormat::Json), ExitCode::SUCCESS);
+        assert!(poll_count.load(Ordering::SeqCst) >= 3);
+
+        // 3. test-actor status & remove
+        let status_args = to_args(&["test-actor", "status", "--port", &port_str]);
+        assert_eq!(
+            cmd_live(&status_args, OutputFormat::Json),
+            ExitCode::SUCCESS
+        );
+        let remove_args = to_args(&["test-actor", "remove", "--port", &port_str]);
+        assert_eq!(
+            cmd_live(&remove_args, OutputFormat::Json),
+            ExitCode::SUCCESS
+        );
+
+        // 4. invalid action & invalid --pos rejected cleanly before IPC
+        let bad_action = to_args(&["test-actor", "bogus", "--port", &port_str]);
+        assert_eq!(
+            cmd_live(&bad_action, OutputFormat::Json),
+            ExitCode::FAILURE
+        );
+        let bad_pos = to_args(&["reset-stage", "--pos", "1,2", "--port", &port_str]);
+        assert_eq!(cmd_live(&bad_pos, OutputFormat::Json), ExitCode::FAILURE);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+        server.join().unwrap();
     }
 }

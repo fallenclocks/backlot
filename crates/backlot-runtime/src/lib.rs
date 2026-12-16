@@ -1208,6 +1208,8 @@ struct DrainedIpcDevtools {
     xpbd_tethers: Vec<ipc_server::PendingXpbdTether>,
     pose_composers: Vec<ipc_server::PendingPoseComposer>,
     pre_expr_test_poses: Vec<ipc_server::PendingPreExprTestPose>,
+    test_actors: Vec<ipc_server::PendingTestActor>,
+    bench_stage_resets: Vec<ipc_server::PendingBenchStageReset>,
     injected_keys: Vec<u32>,
 }
 
@@ -1228,6 +1230,8 @@ impl DrainedIpcDevtools {
             xpbd_tethers: std::mem::take(&mut guard.pending_xpbd_tethers),
             pose_composers: std::mem::take(&mut guard.pending_pose_composers),
             pre_expr_test_poses: std::mem::take(&mut guard.pending_pre_expr_test_poses),
+            test_actors: std::mem::take(&mut guard.pending_test_actors),
+            bench_stage_resets: std::mem::take(&mut guard.pending_bench_stage_resets),
             injected_keys: std::mem::take(&mut guard.pending_injected_keys),
         }
     }
@@ -1247,6 +1251,8 @@ impl DrainedIpcDevtools {
             && self.xpbd_tethers.is_empty()
             && self.pose_composers.is_empty()
             && self.pre_expr_test_poses.is_empty()
+            && self.test_actors.is_empty()
+            && self.bench_stage_resets.is_empty()
             && self.injected_keys.is_empty()
     }
 }
@@ -1458,6 +1464,7 @@ pub struct RuntimeHost<B: GameBridge> {
     worker_handle: Option<JoinHandle<()>>,
     loaded_plugins: Vec<LoadedPluginSet>,
     active_custom_bodies: BTreeMap<EntityHandle, LiveCustomBodyEntry>,
+    ipc_test_actor_preset: Option<String>,
     last_custom_mesh_nonempty: bool,
     /// Renderer draw counter last seen, and the tick it last moved on. See
     /// [`Self::sync_vanilla_visibility`].
@@ -1737,6 +1744,7 @@ impl<B: GameBridge> RuntimeHost<B> {
             worker_handle: Some(worker_handle),
             loaded_plugins: Vec::new(),
             active_custom_bodies: BTreeMap::new(),
+            ipc_test_actor_preset: None,
             last_custom_mesh_nonempty: false,
             custom_mesh_draws_seen: backlot_native::global_custom_mesh_queue()
                 .custom_draws_completed(),
@@ -3977,6 +3985,21 @@ impl<B: GameBridge> RuntimeHost<B> {
         }
         for (actor_raw, bones, additive, clear, tx) in batch.pre_expr_test_poses {
             let resp = self.apply_pre_expr_test_pose_ipc(actor_raw, &bones, additive, clear);
+            let _ = tx.send(resp);
+            applied += 1;
+        }
+        for (action, preset, outfit_preset, distance_m, tx) in batch.test_actors {
+            let resp = self.apply_test_actor_ipc(
+                &action,
+                preset.as_deref(),
+                outfit_preset,
+                distance_m,
+            );
+            let _ = tx.send(resp);
+            applied += 1;
+        }
+        for (anchor_pos, anchor_heading_deg, tx) in batch.bench_stage_resets {
+            let resp = self.apply_reset_bench_stage_ipc(anchor_pos, anchor_heading_deg);
             let _ = tx.send(resp);
             applied += 1;
         }
@@ -7163,6 +7186,274 @@ impl<B: GameBridge> RuntimeHost<B> {
                     message: format!("stopped {count} active scene(s)"),
                 }
             }
+        }
+    }
+
+    /// Spawn, poll, query status, or remove the single bench/test actor on the live script fiber
+    /// without blocking the fiber.
+    pub fn apply_test_actor_ipc(
+        &mut self,
+        action: &str,
+        preset: Option<&str>,
+        outfit_preset: Option<i32>,
+        distance_m: Option<f32>,
+    ) -> StudioIpcResponse {
+        if self.safe_mode_active {
+            return StudioIpcResponse::TestActorStatus {
+                ok: false,
+                state: "error".into(),
+                handle_raw: None,
+                handle_gen: None,
+                preset: self.ipc_test_actor_preset.clone(),
+                message: "safe mode active".into(),
+            };
+        }
+        match action.trim().to_ascii_lowercase().as_str() {
+            "spawn" => {
+                if self.runner.active_count() != 0
+                    || self.runner.active_fading_release_count() != 0
+                {
+                    return StudioIpcResponse::TestActorStatus {
+                        ok: false,
+                        state: "error".into(),
+                        handle_raw: None,
+                        handle_gen: None,
+                        preset: self.ipc_test_actor_preset.clone(),
+                        message: "Stop scene first".into(),
+                    };
+                }
+                let preset_id = preset
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("female_default")
+                    .to_string();
+                let spec = backlot_bridge::TestActorPreset {
+                    preset_id: preset_id.clone(),
+                    outfit_preset: outfit_preset.unwrap_or(0),
+                    distance_m: distance_m
+                        .unwrap_or(backlot_bridge::TEST_ACTOR_DEFAULT_DISTANCE_M),
+                    lock_player_stage: false,
+                };
+                match self
+                    .bridge
+                    .test_actor(backlot_bridge::TestActorCommand::SpawnPreset(spec))
+                {
+                    Ok(backlot_bridge::TestActorStatus::Ready(handle)) => {
+                        self.ipc_test_actor_preset = Some(preset_id.clone());
+                        StudioIpcResponse::TestActorStatus {
+                            ok: true,
+                            state: "ready".into(),
+                            handle_raw: Some(handle.raw),
+                            handle_gen: Some(handle.gen),
+                            preset: Some(preset_id),
+                            message: format!("test actor #{} ready", handle.raw),
+                        }
+                    }
+                    Ok(backlot_bridge::TestActorStatus::Loading) => {
+                        self.ipc_test_actor_preset = Some(preset_id.clone());
+                        StudioIpcResponse::TestActorStatus {
+                            ok: true,
+                            state: "loading".into(),
+                            handle_raw: None,
+                            handle_gen: None,
+                            preset: Some(preset_id),
+                            message: "test actor model loading".into(),
+                        }
+                    }
+                    Ok(backlot_bridge::TestActorStatus::Empty) => {
+                        self.ipc_test_actor_preset = None;
+                        StudioIpcResponse::TestActorStatus {
+                            ok: false,
+                            state: "empty".into(),
+                            handle_raw: None,
+                            handle_gen: None,
+                            preset: None,
+                            message: "spawn returned empty".into(),
+                        }
+                    }
+                    Err(reason) => StudioIpcResponse::TestActorStatus {
+                        ok: false,
+                        state: "error".into(),
+                        handle_raw: None,
+                        handle_gen: None,
+                        preset: self.ipc_test_actor_preset.clone(),
+                        message: reason.into(),
+                    },
+                }
+            }
+            "poll" | "status" => match self.bridge.test_actor(backlot_bridge::TestActorCommand::Poll)
+            {
+                Ok(backlot_bridge::TestActorStatus::Ready(handle)) => {
+                    StudioIpcResponse::TestActorStatus {
+                        ok: true,
+                        state: "ready".into(),
+                        handle_raw: Some(handle.raw),
+                        handle_gen: Some(handle.gen),
+                        preset: self.ipc_test_actor_preset.clone(),
+                        message: format!("test actor #{} ready", handle.raw),
+                    }
+                }
+                Ok(backlot_bridge::TestActorStatus::Loading) => {
+                    StudioIpcResponse::TestActorStatus {
+                        ok: true,
+                        state: "loading".into(),
+                        handle_raw: None,
+                        handle_gen: None,
+                        preset: self.ipc_test_actor_preset.clone(),
+                        message: "test actor loading".into(),
+                    }
+                }
+                Ok(backlot_bridge::TestActorStatus::Empty) => {
+                    self.ipc_test_actor_preset = None;
+                    StudioIpcResponse::TestActorStatus {
+                        ok: true,
+                        state: "empty".into(),
+                        handle_raw: None,
+                        handle_gen: None,
+                        preset: None,
+                        message: "no active test actor".into(),
+                    }
+                }
+                Err(reason) => StudioIpcResponse::TestActorStatus {
+                    ok: false,
+                    state: "error".into(),
+                    handle_raw: None,
+                    handle_gen: None,
+                    preset: self.ipc_test_actor_preset.clone(),
+                    message: reason.into(),
+                },
+            },
+            "remove" => {
+                if self.runner.active_count() != 0
+                    || self.runner.active_fading_release_count() != 0
+                {
+                    return StudioIpcResponse::TestActorStatus {
+                        ok: false,
+                        state: "error".into(),
+                        handle_raw: None,
+                        handle_gen: None,
+                        preset: self.ipc_test_actor_preset.clone(),
+                        message: "Stop scene first".into(),
+                    };
+                }
+                #[cfg(feature = "menu")]
+                if self.has_test_actor() {
+                    return match self.remove_test_actor() {
+                        Ok(()) => {
+                            self.ipc_test_actor_preset = None;
+                            StudioIpcResponse::TestActorStatus {
+                                ok: true,
+                                state: "empty".into(),
+                                handle_raw: None,
+                                handle_gen: None,
+                                preset: None,
+                                message: "test actor removed".into(),
+                            }
+                        }
+                        Err(reason) => StudioIpcResponse::TestActorStatus {
+                            ok: false,
+                            state: "error".into(),
+                            handle_raw: None,
+                            handle_gen: None,
+                            preset: self.ipc_test_actor_preset.clone(),
+                            message: reason.into(),
+                        },
+                    };
+                }
+                match self
+                    .bridge
+                    .test_actor(backlot_bridge::TestActorCommand::Remove)
+                {
+                    Ok(backlot_bridge::TestActorStatus::Empty) => {
+                        self.ipc_test_actor_preset = None;
+                        StudioIpcResponse::TestActorStatus {
+                            ok: true,
+                            state: "empty".into(),
+                            handle_raw: None,
+                            handle_gen: None,
+                            preset: None,
+                            message: "test actor removed".into(),
+                        }
+                    }
+                    Ok(backlot_bridge::TestActorStatus::Loading) => {
+                        StudioIpcResponse::TestActorStatus {
+                            ok: false,
+                            state: "loading".into(),
+                            handle_raw: None,
+                            handle_gen: None,
+                            preset: self.ipc_test_actor_preset.clone(),
+                            message: "test actor removal pending".into(),
+                        }
+                    }
+                    Ok(backlot_bridge::TestActorStatus::Ready(handle)) => {
+                        StudioIpcResponse::TestActorStatus {
+                            ok: false,
+                            state: "ready".into(),
+                            handle_raw: Some(handle.raw),
+                            handle_gen: Some(handle.gen),
+                            preset: self.ipc_test_actor_preset.clone(),
+                            message: "test actor removal pending".into(),
+                        }
+                    }
+                    Err(reason) => StudioIpcResponse::TestActorStatus {
+                        ok: false,
+                        state: "error".into(),
+                        handle_raw: None,
+                        handle_gen: None,
+                        preset: self.ipc_test_actor_preset.clone(),
+                        message: reason.into(),
+                    },
+                }
+            }
+            other => StudioIpcResponse::Error {
+                message: format!(
+                    "unknown test_actor action `{other}` (expected spawn, poll, remove, or status)"
+                ),
+            },
+        }
+    }
+
+    /// Capture or restore a deterministic player stage anchor on the live script fiber.
+    pub fn apply_reset_bench_stage_ipc(
+        &mut self,
+        anchor_pos: Option<[f32; 3]>,
+        anchor_heading_deg: Option<f32>,
+    ) -> StudioIpcResponse {
+        if self.safe_mode_active {
+            return StudioIpcResponse::BenchStageStatus {
+                ok: false,
+                anchor_pos: None,
+                anchor_heading_deg: None,
+                message: "safe mode active".into(),
+            };
+        }
+        if self.runner.active_count() != 0 || self.runner.active_fading_release_count() != 0 {
+            return StudioIpcResponse::BenchStageStatus {
+                ok: false,
+                anchor_pos: None,
+                anchor_heading_deg: None,
+                message: "Stop scene first".into(),
+            };
+        }
+        match self
+            .bridge
+            .reset_bench_stage(anchor_pos, anchor_heading_deg)
+        {
+            Ok(anchor) => StudioIpcResponse::BenchStageStatus {
+                ok: true,
+                anchor_pos: Some(anchor.pos),
+                anchor_heading_deg: Some(anchor.heading_deg),
+                message: format!(
+                    "stage anchored at [{:.2}, {:.2}, {:.2}] heading {:.1} deg",
+                    anchor.pos[0], anchor.pos[1], anchor.pos[2], anchor.heading_deg
+                ),
+            },
+            Err(reason) => StudioIpcResponse::BenchStageStatus {
+                ok: false,
+                anchor_pos: None,
+                anchor_heading_deg: None,
+                message: reason.into(),
+            },
         }
     }
 

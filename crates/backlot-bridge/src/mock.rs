@@ -5,7 +5,10 @@ use crate::{
         bone_id_to_name, default_biped_bones, solve_fk_world_bones_layered, BIPED_V1_PARENTS,
         PH_L_HAND, PH_R_HAND, SKEL_L_CALF, SKEL_L_FOOT, SKEL_PELVIS, SKEL_R_CALF, SKEL_R_FOOT,
     },
-    bridge::{AnimDictStatus, BridgeCapabilities, ExactOutfit, GameBridge, TestActorCommand, TestActorStatus},
+    bridge::{
+        AnimDictStatus, BenchStageAnchor, BridgeCapabilities, ExactOutfit, GameBridge,
+        TestActorCommand, TestActorPreset, TestActorStatus,
+    },
     calibration::{
         CalibratedBone, CalibratedPropSocket, CalibratedSubSkeleton, PropGeometry, RigCalibration,
         SemanticLandmark, RIG_CALIBRATION_SCHEMA_VERSION,
@@ -218,6 +221,8 @@ pub struct MockBridge {
     anchors: BTreeMap<u64, AnchorSnapshot>,
     player_handle: EntityHandle,
     test_actor: Option<(EntityHandle, u64, u64)>,
+    test_actor_outfit: Option<i32>,
+    bench_stage_anchor: Option<BenchStageAnchor>,
     game_clock_sec: f64,
     lethal_intercept_actors: BTreeMap<EntityHandle, f32>,
     pacified_pairs: BTreeSet<(EntityHandle, EntityHandle)>,
@@ -326,6 +331,8 @@ impl MockBridge {
             anchors: BTreeMap::new(),
             player_handle: EntityHandle::INVALID,
             test_actor: None,
+            test_actor_outfit: None,
+            bench_stage_anchor: None,
             game_clock_sec: 10_000.0,
             lethal_intercept_actors: BTreeMap::new(),
             pacified_pairs: BTreeSet::new(),
@@ -2517,6 +2524,30 @@ fn solve_mock_fk_bones_filtered(
     solve_fk_world_bones_layered(root, skel, &refs)
 }
 
+fn resolve_mock_test_actor_preset(preset_id: &str) -> Result<(u64, SkeletonMetrics), &'static str> {
+    match preset_id.trim().to_ascii_lowercase().as_str() {
+        "female_default" => Ok((u64::from(joaat("mock_preset:female_default")), SkeletonMetrics::preset_average())),
+        "male_default" => Ok((u64::from(joaat("mock_preset:male_default")), SkeletonMetrics::preset_average())),
+        "female_heavy" => Ok((u64::from(joaat("mock_preset:female_heavy")), SkeletonMetrics::preset_heavy())),
+        "male_heavy" => Ok((u64::from(joaat("mock_preset:male_heavy")), SkeletonMetrics::preset_heavy())),
+        "male_broad" => Ok((u64::from(joaat("mock_preset:male_broad")), SkeletonMetrics::preset_muscular())),
+        "female_slender" => Ok((u64::from(joaat("mock_preset:female_slender")), SkeletonMetrics::preset_5ft0())),
+        _ => Err("Unknown actor preset"),
+    }
+}
+
+impl MockBridge {
+    /// Last outfit preset applied when spawning a temporary test actor via `MockBridge::test_actor`.
+    pub fn test_actor_outfit_preset(&self) -> Option<i32> {
+        self.test_actor_outfit
+    }
+
+    /// Stored deterministic bench stage anchor, if captured or set via `reset_bench_stage`.
+    pub fn bench_stage_anchor(&self) -> Option<BenchStageAnchor> {
+        self.bench_stage_anchor
+    }
+}
+
 impl GameBridge for MockBridge {
     fn has_pending_scene_releases(&self) -> bool {
         self.pending_scene_releases
@@ -2530,6 +2561,7 @@ impl GameBridge for MockBridge {
                 || self.actors[&handle.raw].snapshot.archetype_hash != model
             {
                 self.test_actor = None;
+                self.test_actor_outfit = None;
                 return Ok(TestActorStatus::Empty);
             }
             return match command {
@@ -2537,35 +2569,120 @@ impl GameBridge for MockBridge {
                 Remove => {
                     self.despawn_actor(handle);
                     self.native_bindings.remove(&handle.raw);
+                    self.ai_locked_actors.remove(&handle);
                     self.test_actor = None;
+                    self.test_actor_outfit = None;
                     Ok(TestActorStatus::Empty)
                 }
                 _ => Err("Remove current actor first"),
             };
         }
-        let model = match command {
-            SpawnFemale => joaat("A_F_M_ValTownfolk_01"),
-            SpawnMale => joaat("A_M_M_ValTownfolk_01"),
-            _ => return Ok(TestActorStatus::Empty),
-        } as u64;
-        let mut root = self.actors.get(&self.player_handle.raw).ok_or("No player")?.snapshot.root;
-        root.position[1] -= 1.8;
-        let handle = self.spawn_actor(model, root, SkeletonMetrics::preset_average(), false);
+        let preset = match command {
+            SpawnFemale => TestActorPreset::new("female_default"),
+            SpawnMale => TestActorPreset::new("male_default"),
+            SpawnPreset(p) => p,
+            Poll | Remove => return Ok(TestActorStatus::Empty),
+        };
+        if preset.outfit_preset < 0 {
+            return Err("Invalid outfit preset");
+        }
+        let (model, skel) = resolve_mock_test_actor_preset(&preset.preset_id)?;
+        let dist = preset.clamped_distance_m();
+        if preset.lock_player_stage {
+            self.reset_bench_stage(None, None)?;
+        }
+        let player_root = self
+            .actors
+            .get(&self.player_handle.raw)
+            .ok_or("No player")?
+            .snapshot
+            .root;
+        let player_yaw = glam::Quat::from_array(player_root.rotation)
+            .to_euler(glam::EulerRot::ZYX)
+            .0;
+        let (sin_yaw, cos_yaw) = player_yaw.sin_cos();
+        let mut root = player_root;
+        root.position[0] += dist * sin_yaw;
+        root.position[1] -= dist * cos_yaw;
+        root.rotation = glam::Quat::from_rotation_z(player_yaw + std::f32::consts::PI).to_array();
+        let handle = self.spawn_actor(model, root, skel, false);
         let owner = 0x10000 + u64::from(handle.raw);
         self.set_actor_native_binding(handle, owner, model);
+        self.ai_locked_actors.insert(handle);
         let a = self.actors.get_mut(&handle.raw).expect("just spawned");
         a.snapshot.archetype_hash = model;
         a.snapshot.flags.insert(ActorStateFlags::BONES_LIVE_WORLD_SPACE | ActorStateFlags::BONES_CANONICAL_ROTATIONS);
+        let outfit_offset = preset.outfit_preset as u32;
         let mut outfit = ExactOutfit { model, count: 2, ..Default::default() };
         for (i, entry) in outfit.components[..2].iter_mut().enumerate() {
-            entry.component_hash = 100 + i as u32;
+            entry.component_hash = 100 + outfit_offset * 10 + i as u32;
             entry.category_hash = 1 + i as u32;
             entry.wearable_state_hash = 17;
             entry.layer_order = i as u16;
         }
         a.exact_outfit = Some((owner, outfit));
         self.test_actor = Some((handle, owner, model));
+        self.test_actor_outfit = Some(preset.outfit_preset);
         Ok(TestActorStatus::Ready(handle))
+    }
+
+    fn reset_bench_stage(
+        &mut self,
+        anchor_pos: Option<[f32; 3]>,
+        anchor_heading_deg: Option<f32>,
+    ) -> Result<BenchStageAnchor, &'static str> {
+        if let Some(pos) = anchor_pos {
+            if !pos.iter().all(|v| v.is_finite()) {
+                return Err("Invalid stage anchor position");
+            }
+        }
+        if let Some(heading) = anchor_heading_deg {
+            if !heading.is_finite() {
+                return Err("Invalid stage anchor heading");
+            }
+        }
+        let player_root = self
+            .actors
+            .get(&self.player_handle.raw)
+            .ok_or("No player")?
+            .snapshot
+            .root;
+        let current_heading = glam::Quat::from_array(player_root.rotation)
+            .to_euler(glam::EulerRot::ZYX)
+            .0
+            .to_degrees()
+            .rem_euclid(360.0);
+        let anchor = match (anchor_pos, anchor_heading_deg) {
+            (Some(pos), Some(h)) => BenchStageAnchor {
+                pos,
+                heading_deg: h.rem_euclid(360.0),
+            },
+            (Some(pos), None) => BenchStageAnchor {
+                pos,
+                heading_deg: self
+                    .bench_stage_anchor
+                    .map_or(current_heading, |a| a.heading_deg),
+            },
+            (None, Some(h)) => BenchStageAnchor {
+                pos: self
+                    .bench_stage_anchor
+                    .map_or(player_root.position, |a| a.pos),
+                heading_deg: h.rem_euclid(360.0),
+            },
+            (None, None) => self.bench_stage_anchor.unwrap_or(BenchStageAnchor {
+                pos: player_root.position,
+                heading_deg: current_heading,
+            }),
+        };
+        self.bench_stage_anchor = Some(anchor);
+        if let Some(player) = self.actors.get_mut(&self.player_handle.raw) {
+            player.snapshot.root.position = anchor.pos;
+            player.snapshot.root.rotation =
+                glam::Quat::from_rotation_z(anchor.heading_deg.to_radians()).to_array();
+            player.bones = default_biped_bones(player.snapshot.root, player.snapshot.skeleton);
+            player.pre_ik_bones = player.bones.clone();
+        }
+        Ok(anchor)
     }
 
     fn capture_exact_outfit(&self, actor: EntityHandle) -> Option<(u64, ExactOutfit)> {
@@ -3713,6 +3830,96 @@ mod tests {
         assert_eq!(bridge.test_actor(Remove), Ok(TestActorStatus::Empty));
         assert!(!bridge.is_valid_actor(other));
         assert!(bridge.is_valid_actor(player));
+    }
+
+    #[test]
+    fn test_actor_preset_spawns_with_clamped_distance_outfit_and_stage_lock() {
+        use TestActorCommand::*;
+        let mut bridge = MockBridge::default();
+        let initial_root = TransformPod {
+            position: [12.0, 24.0, 3.0],
+            rotation: glam::Quat::from_rotation_z(90.0_f32.to_radians()).to_array(),
+        };
+        let player = bridge.spawn_actor(1, initial_root, SkeletonMetrics::preset_average(), true);
+
+        // Unknown / empty presets and negative outfits are rejected cleanly.
+        assert_eq!(
+            bridge.test_actor(SpawnPreset(TestActorPreset::new(""))),
+            Err("Unknown actor preset")
+        );
+        assert_eq!(
+            bridge.test_actor(SpawnPreset(TestActorPreset::new("nonexistent_preset"))),
+            Err("Unknown actor preset")
+        );
+        assert_eq!(
+            bridge.test_actor(SpawnPreset(TestActorPreset {
+                preset_id: "male_heavy".into(),
+                outfit_preset: -1,
+                distance_m: 1.8,
+                lock_player_stage: false,
+            })),
+            Err("Invalid outfit preset")
+        );
+
+        // Capture stage anchor, drift player away, then spawn with lock_player_stage = true.
+        let captured = bridge.reset_bench_stage(None, None).unwrap();
+        assert_eq!(captured.pos, [12.0, 24.0, 3.0]);
+        assert!((captured.heading_deg - 90.0).abs() < 1e-3);
+
+        let moved = bridge
+            .reset_bench_stage(Some([50.0, 60.0, 5.0]), Some(180.0))
+            .unwrap();
+        assert_eq!(moved.pos, [50.0, 60.0, 5.0]);
+        assert!((moved.heading_deg - 180.0).abs() < 1e-3);
+
+        // Snap back to initial coordinates via explicit anchor, then drift internal actor state.
+        let anchor = bridge
+            .reset_bench_stage(Some([12.0, 24.0, 3.0]), Some(0.0))
+            .unwrap();
+        assert_eq!(anchor.pos, [12.0, 24.0, 3.0]);
+        assert!((anchor.heading_deg - 0.0).abs() < 1e-3);
+        bridge.actors.get_mut(&player.raw).unwrap().snapshot.root.position = [99.0, 99.0, 9.0];
+
+        // Distance > 3.0 clamps to 3.0; lock_player_stage snaps player back to stored anchor.
+        let preset = TestActorPreset {
+            preset_id: "male_heavy".into(),
+            outfit_preset: 2,
+            distance_m: 9.5,
+            lock_player_stage: true,
+        };
+        let Ok(TestActorStatus::Ready(heavy)) = bridge.test_actor(SpawnPreset(preset)) else {
+            panic!("expected male_heavy ready");
+        };
+        assert_eq!(bridge.test_actor_outfit_preset(), Some(2));
+        let mut snap = WorldSnapshot::default();
+        bridge.capture_snapshot(1, &mut snap);
+        let p_snap = snap.actors.iter().find(|a| a.handle == player).unwrap();
+        let h_snap = snap.actors.iter().find(|a| a.handle == heavy).unwrap();
+        assert_eq!(p_snap.root.position, [12.0, 24.0, 3.0]);
+        assert!((h_snap.root.position[0] - 12.0).abs() < 1e-4);
+        assert!((h_snap.root.position[1] - (24.0 - 3.0)).abs() < 1e-4);
+        assert_eq!(h_snap.skeleton, SkeletonMetrics::preset_heavy());
+        assert!(bridge.ai_locked_actors.contains(&heavy));
+
+        assert_eq!(bridge.test_actor(Remove), Ok(TestActorStatus::Empty));
+        assert_eq!(bridge.test_actor_outfit_preset(), None);
+
+        // Distance < 1.0 clamps to 1.0 and slender preset yields contrasting stature.
+        let slender_preset = TestActorPreset {
+            preset_id: "female_slender".into(),
+            outfit_preset: 1,
+            distance_m: 0.2,
+            lock_player_stage: false,
+        };
+        let Ok(TestActorStatus::Ready(slender)) = bridge.test_actor(SpawnPreset(slender_preset))
+        else {
+            panic!("expected female_slender ready");
+        };
+        bridge.capture_snapshot(2, &mut snap);
+        let s_snap = snap.actors.iter().find(|a| a.handle == slender).unwrap();
+        assert!((s_snap.root.position[1] - (24.0 - 1.0)).abs() < 1e-4);
+        assert_eq!(s_snap.skeleton, SkeletonMetrics::preset_5ft0());
+        assert_eq!(bridge.test_actor(Remove), Ok(TestActorStatus::Empty));
     }
 
     #[test]
