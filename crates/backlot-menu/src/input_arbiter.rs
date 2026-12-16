@@ -586,6 +586,7 @@ pub struct BacklotUiController {
     pub drawer: DrawerCursorState,
     pub radial: RadialWheelState,
     pub creator: CreatorOverlayState,
+    pub director: crate::StageDirectorState,
     pub text_modal_open: bool,
 }
 
@@ -601,7 +602,10 @@ impl BacklotUiController {
             InputFocusLevel::NativePauseMenu
         } else if self.creator.visible {
             InputFocusLevel::CreatorOverlay
-        } else if menu_open || self.radial.open {
+        } else if (self.director.visible && !self.director.rmb_camera_held)
+            || menu_open
+            || self.radial.open
+        {
             InputFocusLevel::MenuDrawer
         } else {
             InputFocusLevel::Gameplay

@@ -5,6 +5,7 @@ pub mod creator_overlay;
 pub mod hotkeys;
 pub mod input_arbiter;
 pub mod native_mcm;
+pub mod stage_director;
 pub mod toast;
 pub mod ui_surface;
 
@@ -29,6 +30,13 @@ pub use input_arbiter::{
 };
 pub use native_mcm::{
     DatabindingOp, NativeDatabindingMenuBackend, NativeUiEvent, NativeUiEventKind,
+};
+pub use stage_director::{
+    DirectorActorIdentity, DirectorActorView, DirectorHitTarget, DirectorRect, DirectorRoleColor,
+    DirectorSceneView, DirectorTab, NearbyFilter, PartnersSubTab, QueuedSceneEntry,
+    SceneScopeFilter, StageDirectorAction, StageDirectorLayout, StageDirectorState,
+    STAGE_DIRECTOR_ALT_TOGGLE_VK, STAGE_DIRECTOR_DEFAULT_TOGGLE_VK, STAGE_DIRECTOR_MAX_CAST,
+    STAGE_DIRECTOR_MAX_QUEUE, STAGE_DIRECTOR_MAX_SEARCH_LEN, STAGE_DIRECTOR_SUMMON_PRESETS,
 };
 pub use toast::{
     ToastMessage, ToastQueue, ToastSeverity, DEFAULT_TOAST_TTL_SEC, MAX_TOAST_QUEUE,

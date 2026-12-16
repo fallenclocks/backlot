@@ -360,6 +360,59 @@ pub fn project_world_to_screen(proj: &CameraProjection, world_pos: [f32; 3]) -> 
     Some([sx, sy])
 }
 
+/// Unproject a 2D viewport pixel `(sx, sy)` onto the horizontal world plane `z = plane_z`.
+///
+/// Returns `None` if the projection matrix is singular, the camera ray is nearly parallel to the
+/// plane, or the intersection lies behind the camera near plane.
+pub fn unproject_screen_to_plane_z(
+    proj: &CameraProjection,
+    sx: f32,
+    sy: f32,
+    plane_z: f32,
+) -> Option<[f32; 3]> {
+    if !sx.is_finite()
+        || !sy.is_finite()
+        || !plane_z.is_finite()
+        || proj.viewport_w <= 0.0
+        || proj.viewport_h <= 0.0
+    {
+        return None;
+    }
+    let det = proj.view_proj.determinant();
+    if !det.is_finite() || det.abs() <= 1e-10 {
+        return None;
+    }
+    let inv = proj.view_proj.inverse();
+    let ndc_x = (sx / proj.viewport_w) * 2.0 - 1.0;
+    let ndc_y = 1.0 - (sy / proj.viewport_h) * 2.0;
+
+    let near_h = inv * Vec4::new(ndc_x, ndc_y, 0.0, 1.0);
+    let mid_h = inv * Vec4::new(ndc_x, ndc_y, 0.95, 1.0);
+    if !near_h.is_finite()
+        || !mid_h.is_finite()
+        || near_h.w.abs() <= 1e-6
+        || mid_h.w.abs() <= 1e-6
+    {
+        return None;
+    }
+    let origin = near_h.truncate() / near_h.w;
+    let mid_pt = mid_h.truncate() / mid_h.w;
+    let dir = mid_pt - origin;
+    if !dir.is_finite() || dir.z.abs() <= 1e-4 {
+        return None;
+    }
+    let t = (plane_z - origin.z) / dir.z;
+    if !t.is_finite() || t <= 0.0 {
+        return None;
+    }
+    let hit = origin + dir * t;
+    if hit.is_finite() {
+        Some([hit.x, hit.y, plane_z])
+    } else {
+        None
+    }
+}
+
 /// Project two 3D world points and push a `Line2D` command when both endpoints project forward.
 pub fn push_world_line_3d(
     draw: &mut OverlayDrawList,
@@ -634,6 +687,8 @@ pub enum OverlayPointerKind {
     LeftDown = 2,
     LeftUp = 3,
     Wheel = 4,
+    RightDown = 5,
+    RightUp = 6,
 }
 
 impl OverlayPointerKind {
@@ -643,6 +698,8 @@ impl OverlayPointerKind {
             2 => Some(Self::LeftDown),
             3 => Some(Self::LeftUp),
             4 => Some(Self::Wheel),
+            5 => Some(Self::RightDown),
+            6 => Some(Self::RightUp),
             _ => None,
         }
     }
@@ -1328,6 +1385,8 @@ pub mod win32_dx12 {
     const WM_MOUSEMOVE: u32 = 0x0200;
     const WM_LBUTTONDOWN: u32 = 0x0201;
     const WM_LBUTTONUP: u32 = 0x0202;
+    const WM_RBUTTONDOWN: u32 = 0x0204;
+    const WM_RBUTTONUP: u32 = 0x0205;
     const WM_MOUSEWHEEL: u32 = 0x020A;
 
     unsafe fn current_modifier_bits() -> u8 {
@@ -1704,6 +1763,30 @@ pub mod win32_dx12 {
             WM_LBUTTONUP => {
                 let (x, y) = pointer_viewport_coords(hwnd, lparam, false);
                 q.push_pointer(OverlayPointerEvent::new(OverlayPointerKind::LeftUp, x, y, 0));
+                if q.is_modal_input_swallow() {
+                    return true;
+                }
+            }
+            WM_RBUTTONDOWN => {
+                let (x, y) = pointer_viewport_coords(hwnd, lparam, false);
+                q.push_pointer(OverlayPointerEvent::new(
+                    OverlayPointerKind::RightDown,
+                    x,
+                    y,
+                    0,
+                ));
+                if q.is_modal_input_swallow() {
+                    return true;
+                }
+            }
+            WM_RBUTTONUP => {
+                let (x, y) = pointer_viewport_coords(hwnd, lparam, false);
+                q.push_pointer(OverlayPointerEvent::new(
+                    OverlayPointerKind::RightUp,
+                    x,
+                    y,
+                    0,
+                ));
                 if q.is_modal_input_swallow() {
                     return true;
                 }
@@ -2576,6 +2659,31 @@ mod tests {
     }
 
     #[test]
+    fn unproject_screen_to_plane_z_roundtrips_and_rejects_sky_rays() {
+        let proj = CameraProjection::from_pose(
+            [0.0, -4.0, 1.8],
+            [0.0, 1.0, -0.2],
+            [0.0, 0.0, 1.0],
+            60.0,
+            1920,
+            1080,
+        );
+        for target in [[0.0, 3.0, 0.0], [2.2, 5.5, 0.0], [-1.7, 2.4, 0.5]] {
+            let screen = project_world_to_screen(&proj, target).expect("target in front");
+            let hit = unproject_screen_to_plane_z(&proj, screen[0], screen[1], target[2])
+                .expect("ray intersects ground plane");
+            assert!(
+                (hit[0] - target[0]).abs() < 1e-3 && (hit[1] - target[1]).abs() < 1e-3,
+                "expected {target:?}, got {hit:?}"
+            );
+            assert!((hit[2] - target[2]).abs() < 1e-6);
+        }
+
+        // Ray pointing up into the sky (top of viewport) must not intersect z = 0 ahead.
+        assert!(unproject_screen_to_plane_z(&proj, 960.0, 20.0, 0.0).is_none());
+    }
+
+    #[test]
     fn overlay_frame_queue_publishes_consumes_and_rasterizes_box_gizmo() {
         let queue = OverlayFrameQueue::new();
         let proj = CameraProjection::from_pose(
@@ -2660,6 +2768,18 @@ mod tests {
             240,
             -120
         )));
+        assert!(ring.push(OverlayPointerEvent::new(
+            OverlayPointerKind::RightDown,
+            400,
+            300,
+            0
+        )));
+        assert!(ring.push(OverlayPointerEvent::new(
+            OverlayPointerKind::RightUp,
+            402,
+            301,
+            0
+        )));
         assert_eq!(
             ring.pop(),
             Some(OverlayPointerEvent::new(OverlayPointerKind::Move, 120, 240, 0))
@@ -2671,6 +2791,14 @@ mod tests {
         assert_eq!(
             ring.pop(),
             Some(OverlayPointerEvent::new(OverlayPointerKind::Wheel, 120, 240, -120))
+        );
+        assert_eq!(
+            ring.pop(),
+            Some(OverlayPointerEvent::new(OverlayPointerKind::RightDown, 400, 300, 0))
+        );
+        assert_eq!(
+            ring.pop(),
+            Some(OverlayPointerEvent::new(OverlayPointerKind::RightUp, 402, 301, 0))
         );
         assert_eq!(ring.pop(), None);
 

@@ -525,6 +525,36 @@ fn resolve_desired_pair_separation_m(
     }
 }
 
+/// Explicit world-space staging center and initiator yaw (`z_up_rh`, `-Y` forward) supplied by
+/// interactive placement tools (e.g. Stage Director) before a scene enters Stage 1 / Stage 2.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StagePlacementOverride {
+    pub center: [f32; 3],
+    pub yaw_rad: f32,
+}
+
+/// Compute the exact Stage-2 pair separation (meters) that `SceneRunner` will use for `spec`
+/// given the two participants' `SkeletonMetrics` (including torso-depth padding).
+pub fn preview_pair_separation_m(
+    spec: &SceneSpec,
+    snapshot: &ManifestSnapshot,
+    pack_id: &str,
+    init_skel: SkeletonMetrics,
+    targ_skel: SkeletonMetrics,
+) -> f32 {
+    let cap_r = compute_pair_capture_radius_m(spec, init_skel, targ_skel);
+    resolve_desired_pair_separation_m(
+        spec,
+        snapshot,
+        pack_id,
+        init_skel,
+        targ_skel,
+        cap_r,
+        0.05,
+        false,
+    )
+}
+
 /// Find the shortest node sequence bridging `from` posture to `to` posture using `posture_in`/`posture_out`.
 /// Returns `Some(vec![])` if already in the target posture, or `None` if no transition chain exists.
 pub fn find_posture_transition_path(
@@ -1399,6 +1429,8 @@ pub struct ActiveScene {
     staged_open_island_center: Option<[f32; 3]>,
     /// True when Stage 1 actively issued `NavigateToAnchor` to walk actors to `staged_open_island_center`.
     staged_open_island_relocate: bool,
+    /// Optional explicit world-space staging center and initiator yaw placed by Stage Director.
+    stage_placement: Option<StagePlacementOverride>,
     /// `(entry node index, blend duration s)` when the Stage-2 align blend was lengthened past
     /// the pack's `warp_duration_sec` so its glide stays at walking speed; the entry node's
     /// corridor ramp-in then starts after the longer blend.
@@ -3545,6 +3577,23 @@ impl SceneRunner {
         self.start_scene_internal(manager, scene_hash, role_bindings, anchor_id, false, out_cmds)
     }
 
+    /// Override the world-space staging center and initiator yaw (`z_up_rh`, `-Y` forward)
+    /// for a newly started scene before its first Stage-1 / Stage-2 tick.
+    pub fn set_stage_placement(
+        &mut self,
+        instance_id: SceneInstanceId,
+        placement: StagePlacementOverride,
+    ) -> bool {
+        if !placement.center.iter().all(|v| v.is_finite()) || !placement.yaw_rad.is_finite() {
+            return false;
+        }
+        let Some(scene) = self.active.get_mut(&instance_id) else {
+            return false;
+        };
+        scene.stage_placement = Some(placement);
+        true
+    }
+
     /// F4 previews never take ownership of an actor's outfit, even during startup.
     pub fn start_preview(
         &mut self,
@@ -3782,6 +3831,7 @@ impl SceneRunner {
                 extracted_scenario_actors: BTreeSet::new(),
                 staged_open_island_center: None,
                 staged_open_island_relocate: false,
+                stage_placement: None,
                 pair_align_extended: None,
                 stage_replans: 0,
                 island_cache: IslandTemporalCache::default(),
@@ -3973,8 +4023,10 @@ impl SceneRunner {
     }
 
     /// Task both actors of `pair` to walk to their slots either side of an open-island centre and
-    /// return the Stage-1 phase tracking that walk. Each actor keeps the side of the island it is
-    /// already on (slots lie along the current approach direction), so the two never cross.
+    /// return the Stage-1 phase tracking that walk. When `use_explicit_yaw` is `false`, each actor
+    /// keeps the side of the island it is already on so the two never cross; when `true`, the
+    /// slots follow the user-placed `island_yaw` axis directly.
+    #[allow(clippy::too_many_arguments)]
     fn begin_island_relocate(
         spec: &SceneSpec,
         pair: &ApproachPair,
@@ -3982,12 +4034,13 @@ impl SceneRunner {
         stage_sep_m: f32,
         island_c: [f32; 3],
         island_yaw: f32,
+        use_explicit_yaw: bool,
         out_cmds: &mut Vec<SceneCommand>,
     ) -> ScenePhase {
         let dx = pair.targ_pos[0] - pair.init_pos[0];
         let dy = pair.targ_pos[1] - pair.init_pos[1];
         let dist = dx.hypot(dy);
-        let (ux, uy) = if dist > 1e-4 {
+        let (ux, uy) = if !use_explicit_yaw && dist > 1e-4 {
             (dx / dist, dy / dist)
         } else {
             let fwd = Quat::from_rotation_z(island_yaw) * Vec3::NEG_Y;
@@ -4148,6 +4201,7 @@ impl SceneRunner {
             stage_sep_m,
             center,
             yaw_rad,
+            false,
             out_cmds,
         ))
     }
@@ -4421,6 +4475,37 @@ impl SceneRunner {
                             finished.push((id, true));
                             continue;
                         }
+                    } else if let Some(place) = scene.stage_placement {
+                        scene.staged_ignore_entity = None;
+                        let needs_walk = if let Some((pair, _, sep)) = &approach {
+                            let fwd = Quat::from_rotation_z(place.yaw_rad) * Vec3::NEG_Y;
+                            let half = 0.5 * *sep;
+                            let init_off = (pair.init_pos[0] - (place.center[0] - fwd.x * half))
+                                .hypot(pair.init_pos[1] - (place.center[1] - fwd.y * half));
+                            let targ_off = (pair.targ_pos[0] - (place.center[0] + fwd.x * half))
+                                .hypot(pair.targ_pos[1] - (place.center[1] + fwd.y * half));
+                            init_off.max(targ_off) > 0.35
+                        } else if let Some(&solo_h) = scene.role_bindings.values().next() {
+                            world
+                                .actors
+                                .iter()
+                                .find(|a| a.handle == solo_h)
+                                .is_some_and(|a| {
+                                    (a.root.position[0] - place.center[0])
+                                        .hypot(a.root.position[1] - place.center[1])
+                                        > 0.35
+                                })
+                        } else {
+                            false
+                        };
+                        if needs_walk {
+                            scene.staged_open_island_center = Some(place.center);
+                            scene.staged_open_island_relocate = true;
+                            island_relocate_target = Some((place.center, place.yaw_rad));
+                        } else {
+                            scene.staged_open_island_center = None;
+                            contextual_staging = true;
+                        }
                     } else if !world.actors.is_empty() {
                         let bound_actors: Vec<EntityHandle> =
                             scene.role_bindings.values().copied().collect();
@@ -4597,6 +4682,7 @@ impl SceneRunner {
                                     stage_sep_m,
                                     island_c,
                                     island_yaw,
+                                    scene.stage_placement.is_some(),
                                     out_cmds,
                                 );
                             } else {
@@ -13980,7 +14066,7 @@ impl SceneRunner {
         world: &WorldSnapshot,
     ) -> Option<PairAlignPlan> {
         let shared = spec.shared_origin();
-        if !shared && !spec.approach.pair_align_facing {
+        if !shared && !spec.approach.pair_align_facing && scene.stage_placement.is_none() {
             return None;
         }
         let pair = Self::resolve_approach_pair(spec, &scene.role_bindings, world)?;
@@ -14115,6 +14201,15 @@ impl SceneRunner {
             }
         }
         let matched_affordance = affordance.is_some();
+        let explicit_placement = (!matched_affordance)
+            .then_some(scene.stage_placement)
+            .flatten();
+        if let Some(place) = explicit_placement {
+            init_yaw = place.yaw_rad;
+            targ_yaw = init_yaw + std::f32::consts::PI;
+            init_rot = Quat::from_rotation_z(init_yaw).normalize();
+            targ_rot = Quat::from_rotation_z(targ_yaw).normalize();
+        }
         let ignore_entity = match affordance {
             Some((parent_entity, _)) => parent_entity,
             None => scene.staged_ignore_entity,
@@ -14128,9 +14223,9 @@ impl SceneRunner {
                 (ux, uy)
             }
         };
-        // Matched furniture places both actors relative to the affordance. On open ground the
-        // partner stays exactly where it stands (position and height) and the mover, the actor
-        // already in motion, closes whatever is left of the stage separation.
+        // Matched furniture places both actors relative to the affordance. Explicit Stage Director
+        // placement centers both actors symmetrically around `place.center` along `place.yaw_rad`.
+        // On open ground the partner stays where it stands and the mover closes the separation.
         let (mut init_dest, mut targ_dest) = if matched_affordance {
             (
                 stage_origin_init,
@@ -14138,6 +14233,20 @@ impl SceneRunner {
                     stage_origin_init.x + eff_ux * desired_sep,
                     stage_origin_init.y + eff_uy * desired_sep,
                     stage_origin_init.z,
+                ),
+            )
+        } else if let Some(place) = explicit_placement {
+            let half = 0.5 * desired_sep;
+            (
+                Vec3::new(
+                    place.center[0] - eff_ux * half,
+                    place.center[1] - eff_uy * half,
+                    place.center[2],
+                ),
+                Vec3::new(
+                    place.center[0] + eff_ux * half,
+                    place.center[1] + eff_uy * half,
+                    place.center[2],
                 ),
             )
         } else {
@@ -14150,12 +14259,9 @@ impl SceneRunner {
                 targ_start_pos,
             )
         };
-        // Open ground: no matched furniture and no caller-bound anchor. The partner's XY never
-        // changes here, whatever perception reports (it may only turn in place to face the
-        // mover), and the mover stands the stage separation from it along the axis the pair
-        // actually stands on. Perception only adjusts heights and judges whether THAT placement
-        // is clear; it is never a source of positions.
-        let open_ground = !matched_affordance && scene.anchor_id.is_none();
+        // Open ground: no matched furniture, no explicit user placement, and no caller-bound anchor.
+        let open_ground =
+            !matched_affordance && explicit_placement.is_none() && scene.anchor_id.is_none();
         let mut obstructed = false;
         if !world.world_perception.obstacles.is_empty()
             || !world.world_perception.actor_terrain.is_empty()
@@ -14194,9 +14300,8 @@ impl SceneRunner {
             } else {
                 Vec3::Z
             };
-            let (pos_a, pos_b) = if open_ground {
-                // Fixed placement: partner where it stands, mover on the pair axis. Slope contour
-                // alignment happens in Stage 1 (the walk ends on the partner's contour line).
+            let (pos_a, pos_b) = if open_ground || explicit_placement.is_some() {
+                // Fixed placement: preserve exact XY & yaw (only terrain Z adapts below).
                 (init_dest.to_array(), targ_dest.to_array())
             } else {
                 let pair_midpoint = if matched_affordance {
@@ -14545,6 +14650,20 @@ impl SceneRunner {
         scene.staged_open_island_relocate = false;
         if !aligned {
             Self::init_stage2_warp(scene, spec, world);
+            if scene.role_bindings.len() == 1 {
+                if let (Some(place), Some(&solo_h)) =
+                    (scene.stage_placement, scene.role_bindings.values().next())
+                {
+                    out_cmds.push(SceneCommand::SetActorRootTransform {
+                        actor: solo_h,
+                        position: place.center,
+                        rotation: Quat::from_rotation_z(place.yaw_rad)
+                            .normalize()
+                            .to_array(),
+                        no_offset: true,
+                    });
+                }
+            }
         } else {
             scene.warp_elapsed_sec = 0.0;
             scene.warp_duration_sec = 0.0;
