@@ -126,28 +126,41 @@ def build(template_bytes, name, diffuse, lods):
     return result
 
 
-def sleeve(segments, rings):
-    """Original cylindrical cuff in a diagonal forearm frame, with an explicit UV seam."""
+def convert_bmesh(data, anchor, target, basis, bone_map):
+    """Rigidly place a static skinned mesh and derive tangents from its UVs."""
+    # The body exporter also uses the pair writer, which imports this module.
+    import rsc8_body
+
+    points, skins, faces = rsc8_body.parse(data, bone_map)
+
+    def rotate(vector):
+        return tuple(sum(a*b for a, b in zip(vector, row)) for row in zip(*basis))
+
+    for i, (pos, normal, uv, tag) in points.items():
+        offset = rotate(tuple(x-y for x, y in zip(pos, anchor)))
+        points[i] = tuple(x+y for x, y in zip(target, offset)), rotate(normal), uv, tag
+    # Preserve full resolution here. Only build() knows the template capacities.
+    return rsc8_body.pack(points, skins, faces, (len(points), len(faces)*3, len(bone_map)))
+
+
+def sleeve():
+    """Place the control wrist at the distal end of the diagonal forearm frame."""
+    import sleeve_control
+
     axis = (1/math.sqrt(3), -1/math.sqrt(3), -1/math.sqrt(3))
     across = (1/math.sqrt(2), 1/math.sqrt(2), 0)
     up = (1/math.sqrt(6), -1/math.sqrt(6), 2/math.sqrt(6))
-    vertices, indices = [], []
-    for row in range(rings):
-        t = row/(rings-1)
-        center = [x + .118*t*a for x,a in zip((.366, -.005, .188), axis)]
-        blend = round(255*t)
-        for col in range(segments+1):
-            u = col/segments
-            c, s = math.cos(math.tau*u), math.sin(math.tau*u)
-            normal = [c*x+s*y for x,y in zip(across,up)]
-            tangent = [-s*x+c*y for x,y in zip(across,up)] + [1]
-            pos = [x+.053*y for x,y in zip(center,normal)]
-            vertices.append((pos, normal, tangent, (u,t), (255-blend,blend), (0,1)))
-            if row and col:
-                b = len(vertices)-1
-                a = b-segments-2
-                indices.extend([a,a+1,b, a,b,b-1])
-    return vertices, indices, [0xC452, 0x2B6E]
+    wrist = next(head for name, _, head, _, _ in sleeve_control.kit.RAGE9_BIPED_V1_SPEC
+                 if name == "SKEL_L_Hand")
+    target = tuple(x + .118*a for x, a in zip((.366, -.005, .188), axis))
+    bone_map = {45509: 37873, 61163: 53675}  # Left upper arm and forearm
+    return convert_bmesh(sleeve_control.sleeve(), wrist, target, (axis, across, up), bone_map)
+
+
+def supports_sleeve(report, lods):
+    return len(report["lods"]) == len(lods) == 3 and all(
+        set(tags).issubset(record["palette"])
+        for record, (_, _, tags) in zip(report["lods"], lods))
 
 
 def main():
@@ -155,7 +168,8 @@ def main():
     parser.add_argument("source", type=Path)
     args = parser.parse_args()
     reports = inspect_file(args.source)
-    selected = [x for x in reports if all({0xc452,0x2b6e} <= set(l["palette"]) for l in x["lods"])]
+    lods = [sleeve()] * 3
+    selected = [x for x in reports if supports_sleeve(x, lods)]
     check(len(selected) == 1, "expected exactly one arm template")
     if "entry" in selected[0]:
         with zipfile.ZipFile(args.source) as archive, archive.open(selected[0]["entry"]) as stream:
@@ -163,7 +177,6 @@ def main():
     else:
         with args.source.open("rb") as stream:
             source = stream.read(LIMIT+1)
-    lods = [sleeve(*args) for args in [(32,12), (20,8), (12,5)]]
     result = build(source, "bl_sleeve", "bl_checker", lods)
     folder = Path(".cache/rsc8-sleeve")
     folder.mkdir(parents=True, exist_ok=True)

@@ -71,7 +71,9 @@ def build(template, out_dir, name, foot_set=None):
     require(not folder.exists(), "Output already exists")
     source, lower, archive_hash = select_drawable(template, foot_set is not None)
     if foot_set is None:
-        lods = [rsc8_sleeve.sleeve(*s) for s in ((32, 12), (20, 8), (12, 5))]
+        lods = [rsc8_sleeve.sleeve()] * 3
+        require(rsc8_sleeve.supports_sleeve(drawable.inspect_ydd(source), lods),
+                "Expected sleeve bone tags in every template LOD palette")
         dds = None
     else:
         lods = rsc8_foot.foot_lods(foot_set / "feet.bmesh")

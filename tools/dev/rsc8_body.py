@@ -35,7 +35,7 @@ def skin(tags, ids, weights):
     return tuple(sorted((k, w) for k, w in result.items() if w))
 
 
-def parse(data):
+def parse(data, bone_map=BONES):
     require(32 <= len(data) <= 8 << 20, "file size")
     magic, ver, flags, nv, ni, nb, nm, mats, reserved = struct.unpack_from("<4sHHII4H", data)
     require((magic, ver, flags, nm, reserved) == (b"BMES", 1, 0, 0, 0), "static v1 required")
@@ -46,8 +46,10 @@ def parse(data):
     offset = 24
     for _ in range(nb):
         tag, *matrix = struct.unpack_from("<H2x16f", data, offset)
-        require(tag in BONES and BONES[tag] not in tags and all(map(math.isfinite, matrix)), "palette")
-        tags.append(BONES[tag])
+        target = bone_map.get(tag)
+        require(type(target) is int and 0 <= target <= 0xffff and target not in tags
+                and all(map(math.isfinite, matrix)), "palette")
+        tags.append(target)
         offset += 68
     points, skins = {}, {}
     for i in range(nv):
