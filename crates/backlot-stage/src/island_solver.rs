@@ -18,10 +18,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use backlot_bridge::{
     bones::{
-        PH_L_HAND, PH_R_HAND, SKEL_HEAD, SKEL_L_CALF, SKEL_L_CLAVICLE, SKEL_L_FOOT,
-        SKEL_L_FOREARM, SKEL_L_HAND, SKEL_L_THIGH, SKEL_L_UPPER_ARM, SKEL_NECK_1, SKEL_PELVIS,
-        SKEL_R_CALF, SKEL_R_CLAVICLE, SKEL_R_FOOT, SKEL_R_FOREARM, SKEL_R_HAND, SKEL_R_THIGH,
-        SKEL_R_UPPER_ARM, SKEL_SPINE0, SKEL_SPINE1, SKEL_SPINE2, SKEL_SPINE3,
+        PH_L_HAND, PH_R_HAND, SKEL_HEAD, SKEL_L_CALF, SKEL_L_FOOT, SKEL_L_THIGH, SKEL_NECK_1,
+        SKEL_R_CALF, SKEL_R_FOOT, SKEL_R_THIGH,
     },
     ActorSnapshot, BonePoseOverride, EntityHandle, SkeletonMetrics, TransformPod, WorldObstacle,
 };
@@ -248,22 +246,23 @@ impl RigBone {
     ];
 
     const fn canonical_id(self) -> u16 {
+        use crate::rig_binding::{ARMS, SPINE};
         match self {
-            Self::Pelvis => SKEL_PELVIS,
-            Self::Spine0 => SKEL_SPINE0,
-            Self::Spine1 => SKEL_SPINE1,
-            Self::Spine2 => SKEL_SPINE2,
-            Self::Spine3 => SKEL_SPINE3,
+            Self::Pelvis => SPINE[0],
+            Self::Spine0 => SPINE[1],
+            Self::Spine1 => SPINE[2],
+            Self::Spine2 => SPINE[3],
+            Self::Spine3 => SPINE[4],
             Self::Neck => SKEL_NECK_1,
             Self::Head => SKEL_HEAD,
-            Self::LClavicle => SKEL_L_CLAVICLE,
-            Self::LUpperArm => SKEL_L_UPPER_ARM,
-            Self::LForearm => SKEL_L_FOREARM,
-            Self::LHand => SKEL_L_HAND,
-            Self::RClavicle => SKEL_R_CLAVICLE,
-            Self::RUpperArm => SKEL_R_UPPER_ARM,
-            Self::RForearm => SKEL_R_FOREARM,
-            Self::RHand => SKEL_R_HAND,
+            Self::LClavicle => ARMS[0][0],
+            Self::LUpperArm => ARMS[0][1],
+            Self::LForearm => ARMS[0][2],
+            Self::LHand => ARMS[0][3],
+            Self::RClavicle => ARMS[1][0],
+            Self::RUpperArm => ARMS[1][1],
+            Self::RForearm => ARMS[1][2],
+            Self::RHand => ARMS[1][3],
             Self::LThigh => SKEL_L_THIGH,
             Self::LCalf => SKEL_L_CALF,
             Self::LFoot => SKEL_L_FOOT,
@@ -273,28 +272,27 @@ impl RigBone {
         }
     }
 
-    const fn parent(self) -> Option<Self> {
-        match self {
-            Self::Pelvis => None,
-            Self::Spine0 => Some(Self::Pelvis),
-            Self::Spine1 => Some(Self::Spine0),
-            Self::Spine2 => Some(Self::Spine1),
-            Self::Spine3 => Some(Self::Spine2),
-            Self::Neck => Some(Self::Spine3),
-            Self::Head => Some(Self::Neck),
-            Self::LClavicle | Self::RClavicle => Some(Self::Spine3),
-            Self::LUpperArm => Some(Self::LClavicle),
-            Self::LForearm => Some(Self::LUpperArm),
-            Self::LHand => Some(Self::LForearm),
-            Self::RUpperArm => Some(Self::RClavicle),
-            Self::RForearm => Some(Self::RUpperArm),
-            Self::RHand => Some(Self::RForearm),
-            Self::LThigh | Self::RThigh => Some(Self::Pelvis),
-            Self::LCalf => Some(Self::LThigh),
-            Self::LFoot => Some(Self::LCalf),
-            Self::RCalf => Some(Self::RThigh),
-            Self::RFoot => Some(Self::RCalf),
+    // Resolve storage indices to the island's compact FK order at compile time.
+    const PARENTS: [Option<Self>; RIG_BONE_COUNT] = {
+        use crate::rig_binding::LEGACY;
+        let mut inverse = [None; 22];
+        let mut parents = [None; RIG_BONE_COUNT];
+        let mut i = 0;
+        while i < RIG_BONE_COUNT {
+            let bone = Self::ALL[i];
+            let idx = LEGACY.index(bone.canonical_id()).unwrap();
+            if idx != LEGACY.spine[0] {
+                let parent = LEGACY.parents[idx].unwrap();
+                parents[bone as usize] = Some(inverse[parent].expect("island must visit parents first"));
+            }
+            inverse[idx] = Some(bone);
+            i += 1;
         }
+        parents
+    };
+
+    const fn parent(self) -> Option<Self> {
+        Self::PARENTS[self as usize]
     }
 }
 
@@ -511,14 +509,14 @@ impl SolvedRig {
             } else {
                 // Pelvis
                 let live_pelvis_local =
-                    lookup_live(SKEL_PELVIS).map(|(_, q)| (root_rot.conjugate() * q).normalize());
-                base_local[bi] = lookup_base_ov(SKEL_PELVIS, live_pelvis_local)
+                    lookup_live(RigBone::Pelvis.canonical_id()).map(|(_, q)| (root_rot.conjugate() * q).normalize());
+                base_local[bi] = lookup_base_ov(RigBone::Pelvis.canonical_id(), live_pelvis_local)
                     .unwrap_or_else(|| live_pelvis_local.unwrap_or(Quat::IDENTITY));
             }
         }
 
         let pelvis_h = (f32::from(skel.pelvis_height_mm) / 1000.0).clamp(0.55, 1.25);
-        let pelvis_pos = lookup_live(SKEL_PELVIS)
+        let pelvis_pos = lookup_live(RigBone::Pelvis.canonical_id())
             .map(|(p, _)| p)
             .unwrap_or_else(|| root_pos + root_rot * Vec3::new(0.0, 0.0, pelvis_h))
             + pelvis_offset;
@@ -574,11 +572,11 @@ impl SolvedRig {
         // `SKEL_Spine3` and `SKEL_*_Clavicle`) to `< 0.5 mm` and `0.00°`, eliminating shoulder
         // frame mismatch on every engine skeleton!
         let upstream_spine_solved = cache.is_some_and(|c| {
-            c.was_bone_solved(input.actor.handle, SKEL_SPINE2)
-                || c.was_bone_solved(input.actor.handle, SKEL_SPINE3)
+            c.was_bone_solved(input.actor.handle, RigBone::Spine2.canonical_id())
+                || c.was_bone_solved(input.actor.handle, RigBone::Spine3.canonical_id())
         });
         let mut spine_cache_keep: Option<(Quat, Quat, Vec3, Vec3)> = None;
-        if let Some((sp1_p, sp1_q)) = lookup_live(SKEL_SPINE1) {
+        if let Some((sp1_p, sp1_q)) = lookup_live(RigBone::Spine1.canonical_id()) {
             let sp1_i = RigBone::Spine1 as usize;
             let sp2_i = RigBone::Spine2 as usize;
             let sp3_i = RigBone::Spine3 as usize;
@@ -588,7 +586,7 @@ impl SolvedRig {
             rig.rot[sp1_i] = sp1_q;
 
             if !upstream_spine_solved {
-                if let Some((sp2_p, sp2_q)) = lookup_live(SKEL_SPINE2) {
+                if let Some((sp2_p, sp2_q)) = lookup_live(RigBone::Spine2.canonical_id()) {
                     let off2 = sp1_q.conjugate() * (sp2_p - sp1_p);
                     if off2.is_finite() && (0.01..=0.50).contains(&off2.length()) {
                         rig.parent_local_offset[sp2_i] = off2;
@@ -604,7 +602,7 @@ impl SolvedRig {
                     rig.rot[sp2_i] = (rig.rot[sp1_i] * rig.base_local_rot[sp2_i]).normalize();
                 }
 
-                if let Some((sp3_p, sp3_q)) = lookup_live(SKEL_SPINE3) {
+                if let Some((sp3_p, sp3_q)) = lookup_live(RigBone::Spine3.canonical_id()) {
                     let sp2_unshifted = rig.pos[sp2_i] - pelvis_offset;
                     let off3 = rig.rot[sp2_i].conjugate() * (sp3_p - sp2_unshifted);
                     if off3.is_finite() && (0.01..=0.50).contains(&off3.length()) {
@@ -630,8 +628,9 @@ impl SolvedRig {
                 if let Some(&entry) = cache.and_then(|c| c.prev_spine_locals.get(&input.actor.handle))
                 {
                     let (loc2, loc3, off2, off3) = entry;
-                    rig.base_local_rot[sp2_i] = lookup_base_ov(SKEL_SPINE2, Some(loc2)).unwrap_or(loc2);
-                    rig.base_local_rot[sp3_i] = lookup_base_ov(SKEL_SPINE3, Some(loc3)).unwrap_or(loc3);                    rig.parent_local_offset[sp2_i] = off2;
+                    rig.base_local_rot[sp2_i] = lookup_base_ov(RigBone::Spine2.canonical_id(), Some(loc2)).unwrap_or(loc2);
+                    rig.base_local_rot[sp3_i] = lookup_base_ov(RigBone::Spine3.canonical_id(), Some(loc3)).unwrap_or(loc3);
+                    rig.parent_local_offset[sp2_i] = off2;
                     rig.parent_local_offset[sp3_i] = off3;
                     spine_cache_keep = Some(entry);
                 }
@@ -713,7 +712,7 @@ impl SolvedRig {
                 // missing live bones.
                 let mut measured = false;
                 if let (Some((sp3_p, sp3_q)), Some((cl_p, cl_q))) =
-                    (lookup_live(SKEL_SPINE3), lookup_live(clav.canonical_id()))
+                    (lookup_live(RigBone::Spine3.canonical_id()), lookup_live(clav.canonical_id()))
                 {
                     let off_in_sp3 = sp3_q.conjugate() * (cl_p - sp3_p);
                     let bridge = (sp3_q.conjugate() * cl_q * base_local[ci].conjugate()).normalize();
@@ -2381,6 +2380,9 @@ pub fn eval_open_loop_bone_world_cached(
 
 #[cfg(test)]
 mod tests {
+    use backlot_bridge::bones::{SKEL_L_CLAVICLE, SKEL_L_FOREARM, SKEL_L_HAND, SKEL_L_UPPER_ARM,
+        SKEL_PELVIS, SKEL_R_CLAVICLE, SKEL_R_FOREARM, SKEL_R_HAND, SKEL_R_UPPER_ARM,
+        SKEL_SPINE1, SKEL_SPINE2, SKEL_SPINE3};
     use super::*;
     use backlot_bridge::{ActorStateFlags, AnatomyIdentityKey, WearableFlags};
 

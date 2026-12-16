@@ -7,13 +7,7 @@ use crate::{
     manifest::{NodeSpec, PostureState},
     pose_eval::{ActorRigPose, PoseLayerStackInput, PoseOverrideLayer},
 };
-use backlot_bridge::{
-    bones::{
-        bone_parent_id, SKEL_L_FOREARM, SKEL_L_HAND, SKEL_L_UPPER_ARM, SKEL_R_FOREARM, SKEL_R_HAND,
-        SKEL_R_UPPER_ARM,
-    },
-    BonePoseOverride,
-};
+use backlot_bridge::BonePoseOverride;
 use glam::Quat;
 use std::collections::BTreeMap;
 
@@ -98,11 +92,8 @@ impl Releases {
         if left > fade {
             return None;
         }
-        let ids = match hand {
-            SKEL_R_HAND => [SKEL_R_UPPER_ARM, SKEL_R_FOREARM, hand],
-            SKEL_L_HAND => [SKEL_L_UPPER_ARM, SKEL_L_FOREARM, hand],
-            _ => return None,
-        };
+        let [_, upper, mid, _] = crate::rig_binding::ARMS.into_iter().find(|arm| arm[3] == hand)?;
+        let ids = [upper, mid, hand];
         let mut hands = input.effectors.iter().filter(|e| e.source_bone_id == hand);
         let effector = hands.next()?;
         if hands.next().is_some()
@@ -202,7 +193,7 @@ impl Releases {
         ];
         // Apply local deltas to the ordinary stack, then run FK and the
         // existing audit on the result. Never modify the underlying weights.
-        let mut parent = rotation(bone_parent_id(ids[0])?)?;
+        let mut parent = rotation(crate::rig_binding::LEGACY.parent(ids[0])?)?;
         let mut desired_parent = parent;
         let mut overrides = Vec::with_capacity(3);
         for i in 0..3 {

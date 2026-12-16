@@ -1129,7 +1129,7 @@ pub fn split_delta_by_yield(delta: Vec3, yield_a: f32, yield_b: f32) -> (Vec3, V
 }
 
 fn biped_index(bone_id: u16) -> Option<usize> {
-    BIPED_V1_PARENTS.iter().position(|&(id, _)| id == bone_id)
+    crate::rig_binding::LEGACY.index(bone_id)
 }
 
 struct ExtraBoneAttachment {
@@ -1182,7 +1182,7 @@ impl BipedFkState {
         let mut local_pos = [Vec3::ZERO; 22];
         let mut local_rot = [Quat::IDENTITY; 22];
         for i in 0..22 {
-            let (p_pos, p_rot) = match BIPED_V1_PARENTS[i].1.and_then(biped_index) {
+            let (p_pos, p_rot) = match crate::rig_binding::LEGACY.parents[i] {
                 Some(pi) => (world_pos[pi], world_rot[pi]),
                 None => (root_pos, root_rot),
             };
@@ -1250,7 +1250,7 @@ impl BipedFkState {
 
     fn propagate(&mut self) {
         for i in 0..22 {
-            let (p_pos, p_rot) = match BIPED_V1_PARENTS[i].1.and_then(biped_index) {
+            let (p_pos, p_rot) = match crate::rig_binding::LEGACY.parents[i] {
                 Some(pi) => (self.world_pos[pi], self.world_rot[pi]),
                 None => (self.root_pos, self.root_rot),
             };
@@ -1260,7 +1260,7 @@ impl BipedFkState {
     }
 
     fn parent_world_rot(&self, idx: usize) -> Quat {
-        match BIPED_V1_PARENTS[idx].1.and_then(biped_index) {
+        match crate::rig_binding::LEGACY.parents[idx] {
             Some(pi) => self.world_rot[pi],
             None => self.root_rot,
         }
@@ -1601,7 +1601,7 @@ pub fn solve_multi_chain_ik(
         }));
     }
 
-    let pelvis_idx = biped_index(SKEL_PELVIS).unwrap_or(1);
+    let pelvis_idx = crate::rig_binding::LEGACY.spine[0];
     let initial_pelvis_local_pos = state.local_pos[pelvis_idx];
     let has_pelvis_pin = resolved_effectors.iter().flatten().any(|re| {
         re.anchor_bone_id == SKEL_PELVIS && re.weighted_target_pos.is_some()
@@ -1619,23 +1619,11 @@ pub fn solve_multi_chain_ik(
             let Some(target_pos) = re.weighted_target_pos else {
                 continue;
             };
-            let (is_left, is_arm) = match re.anchor_bone_id {
-                SKEL_L_HAND | SKEL_L_FOREARM | SKEL_L_UPPER_ARM => (true, true),
-                SKEL_R_HAND | SKEL_R_FOREARM | SKEL_R_UPPER_ARM => (false, true),
-                _ => (false, false),
-            };
-            if !is_arm {
+            let Some(side) = crate::rig_binding::ARMS.iter()
+                .position(|arm| arm[1..].contains(&re.anchor_bone_id)) else {
                 continue;
-            }
-
-            let (upper_id, mid_id, end_id, clav_id) = if is_left {
-                (SKEL_L_UPPER_ARM, SKEL_L_FOREARM, SKEL_L_HAND, SKEL_L_CLAVICLE)
-            } else {
-                (SKEL_R_UPPER_ARM, SKEL_R_FOREARM, SKEL_R_HAND, SKEL_R_CLAVICLE)
             };
-            let upper_idx = biped_index(upper_id).unwrap_or(9);
-            let mid_idx = biped_index(mid_id).unwrap_or(10);
-            let end_idx = biped_index(end_id).unwrap_or(11);
+            let [clav, upper_idx, mid_idx, end_idx] = crate::rig_binding::LEGACY.arms[side];
             let arm_reach = ((state.world_pos[mid_idx] - state.world_pos[upper_idx]).length()
                 + (state.world_pos[end_idx] - state.world_pos[mid_idx]).length())
             .max(0.10);
@@ -1649,18 +1637,16 @@ pub fn solve_multi_chain_ik(
                 let reach_blend = t * t * (3.0 - 2.0 * t);
                 let (cur_pos, _) = state.effector_world_pose(re.anchor);
                 let blend_target = cur_pos.lerp(target_pos, spine_share * reach_blend);
-                let chain = [clav_id, SKEL_SPINE3, SKEL_SPINE2, SKEL_SPINE1, SKEL_SPINE0];
-                for &bone_id in &chain {
-                    if let Some(j_idx) = biped_index(bone_id) {
-                        ccd_position_step(
-                            &mut state,
-                            j_idx,
-                            re.anchor,
-                            blend_target,
-                            0.55 * reach_blend,
-                            damping_rad,
-                        );
-                    }
+                let [_, lower, mid, upper, chest] = crate::rig_binding::LEGACY.spine;
+                for j_idx in [clav, chest, upper, mid, lower] {
+                    ccd_position_step(
+                        &mut state,
+                        j_idx,
+                        re.anchor,
+                        blend_target,
+                        0.55 * reach_blend,
+                        damping_rad,
+                    );
                 }
             }
         }
@@ -1674,7 +1660,8 @@ pub fn solve_multi_chain_ik(
             }
 
             if let Some(target_pos) = re.weighted_target_pos {
-                let pos_chain = [SKEL_HEAD, SKEL_NECK_1, SKEL_SPINE3, SKEL_SPINE2, SKEL_SPINE1];
+                let [_, _, mid, upper, chest] = crate::rig_binding::SPINE;
+                let pos_chain = [SKEL_HEAD, SKEL_NECK_1, chest, upper, mid];
                 for &bone_id in &pos_chain {
                     if bone_id == SKEL_HEAD && re.anchor.offset_local.length_squared() <= 1e-6 {
                         continue;
@@ -1693,7 +1680,7 @@ pub fn solve_multi_chain_ik(
             }
 
             if let Some(t_rot) = re.weighted_target_rot {
-                let ori_chain = [SKEL_HEAD, SKEL_NECK_1, SKEL_SPINE3];
+                let ori_chain = [SKEL_HEAD, SKEL_NECK_1, crate::rig_binding::SPINE[4]];
                 for &bone_id in &ori_chain {
                     if let Some(j_idx) = biped_index(bone_id) {
                         ccd_orientation_step(
@@ -1714,12 +1701,10 @@ pub fn solve_multi_chain_ik(
         // Pass 3: Pelvis / Arbitrary Bone Chain Pass
         // ----------------------------------------------------------------
         for re in resolved_effectors.iter().flatten() {
-            if !matches!(
-                re.anchor_bone_id,
-                SKEL_PELVIS | SKEL_SPINE0 | SKEL_SPINE1 | SKEL_SPINE2 | SKEL_SPINE3
-            ) {
+            let spine = &crate::rig_binding::LEGACY.spine;
+            let Some(level) = spine.iter().position(|&i| i == re.anchor.bone_idx) else {
                 continue;
-            }
+            };
             if re.anchor_bone_id == SKEL_PELVIS {
                 if let Some(target_pos) = re.weighted_target_pos {
                     let (cur_pos, _) = state.effector_world_pose(re.anchor);
@@ -1751,20 +1736,15 @@ pub fn solve_multi_chain_ik(
             } else {
                 // Spine0..3 effector
                 if let Some(target_pos) = re.weighted_target_pos {
-                    let spine_ids = [SKEL_SPINE3, SKEL_SPINE2, SKEL_SPINE1, SKEL_SPINE0, SKEL_PELVIS];
-                    for &bone_id in &spine_ids {
-                        if let Some(j_idx) = biped_index(bone_id) {
-                            if j_idx <= re.anchor.bone_idx {
-                                ccd_position_step(
-                                    &mut state,
-                                    j_idx,
-                                    re.anchor,
-                                    target_pos,
-                                    0.65,
-                                    damping_rad,
-                                );
-                            }
-                        }
+                    for &j_idx in spine[..=level].iter().rev() {
+                        ccd_position_step(
+                            &mut state,
+                            j_idx,
+                            re.anchor,
+                            target_pos,
+                            0.65,
+                            damping_rad,
+                        );
                     }
                 }
                 if let Some(t_rot) = re.weighted_target_rot {
@@ -1853,11 +1833,11 @@ pub fn solve_multi_chain_ik(
 
                 let (ref_rot, local_pole) = match limb {
                     LimbSlot::LeftHand => (
-                        state.world_rot[biped_index(SKEL_SPINE3).unwrap_or(5)],
+                        state.world_rot[crate::rig_binding::LEGACY.spine[4]],
                         Vec3::new(0.15, 0.25, -0.25),
                     ),
                     LimbSlot::RightHand => (
-                        state.world_rot[biped_index(SKEL_SPINE3).unwrap_or(5)],
+                        state.world_rot[crate::rig_binding::LEGACY.spine[4]],
                         Vec3::new(-0.15, 0.25, -0.25),
                     ),
                     LimbSlot::LeftFoot => (
@@ -2280,21 +2260,13 @@ fn tip_world_pose(
 /// summing to `1.0`) from an active 22-bone [`BipedFkState`].
 fn estimate_state_com_world(state: &BipedFkState) -> Vec3 {
     let idx = |id: u16, fallback: usize| biped_index(id).unwrap_or(fallback);
-    let p_pelvis = state.world_pos[idx(SKEL_PELVIS, 1)];
-    let p_s0 = state.world_pos[idx(SKEL_SPINE0, 2)];
-    let p_s1 = state.world_pos[idx(SKEL_SPINE1, 3)];
-    let p_s2 = state.world_pos[idx(SKEL_SPINE2, 4)];
-    let p_s3 = state.world_pos[idx(SKEL_SPINE3, 5)];
+    let [p_pelvis, p_s0, p_s1, p_s2, p_s3] =
+        crate::rig_binding::LEGACY.spine.map(|i| state.world_pos[i]);
     let p_neck = state.world_pos[idx(SKEL_NECK_1, 6)];
     let p_head = state.world_pos[idx(SKEL_HEAD, 7)];
 
-    let p_lu = state.world_pos[idx(SKEL_L_UPPER_ARM, 9)];
-    let p_lf = state.world_pos[idx(SKEL_L_FOREARM, 10)];
-    let p_lh = state.world_pos[idx(SKEL_L_HAND, 11)];
-    let p_ru = state.world_pos[idx(SKEL_R_UPPER_ARM, 13)];
-    let p_rf = state.world_pos[idx(SKEL_R_FOREARM, 14)];
-    let p_rh = state.world_pos[idx(SKEL_R_HAND, 15)];
-
+    let [[_, p_lu, p_lf, p_lh], [_, p_ru, p_rf, p_rh]] =
+        crate::rig_binding::LEGACY.arms.map(|arm| arm.map(|i| state.world_pos[i]));
     let p_lt = state.world_pos[idx(SKEL_L_THIGH, 16)];
     let p_lc = state.world_pos[idx(SKEL_L_CALF, 17)];
     let l_foot_i = idx(SKEL_L_FOOT, 18);
@@ -2425,9 +2397,9 @@ fn build_state_support_hull_xy(
     locked_r_knee: Vec3,
     margin_m: f32,
 ) -> Vec<[f32; 2]> {
-    let pelvis_idx = biped_index(SKEL_PELVIS).unwrap_or(1);
-    let spine2_idx = biped_index(SKEL_SPINE2).unwrap_or(4);
-    let spine3_idx = biped_index(SKEL_SPINE3).unwrap_or(5);
+    let pelvis_idx = crate::rig_binding::LEGACY.spine[0];
+    let spine2_idx = crate::rig_binding::LEGACY.spine[3];
+    let spine3_idx = crate::rig_binding::LEGACY.spine[4];
     let l_foot_idx = biped_index(SKEL_L_FOOT).unwrap_or(18);
     let r_foot_idx = biped_index(SKEL_R_FOOT).unwrap_or(21);
 
@@ -3292,7 +3264,7 @@ fn pin_leg_to_foot_target(
     else {
         return;
     };
-    let pelvis_idx = biped_index(SKEL_PELVIS).unwrap_or(1);
+    let pelvis_idx = crate::rig_binding::LEGACY.spine[0];
     let side_x = match limb {
         LimbSlot::LeftFoot => 0.05,
         _ => -0.05,
@@ -3528,35 +3500,12 @@ pub fn solve_prioritized_whole_body_ik_with_balance(
     );
 
     let is_left = matches!(config.reach_limb, LimbSlot::LeftHand | LimbSlot::LeftFoot);
-    let chain_bone_ids: [u16; 6] = if is_left {
-        [
-            SKEL_SPINE2,
-            SKEL_SPINE3,
-            SKEL_L_CLAVICLE,
-            SKEL_L_UPPER_ARM,
-            SKEL_L_FOREARM,
-            SKEL_L_HAND,
-        ]
-    } else {
-        [
-            SKEL_SPINE2,
-            SKEL_SPINE3,
-            SKEL_R_CLAVICLE,
-            SKEL_R_UPPER_ARM,
-            SKEL_R_FOREARM,
-            SKEL_R_HAND,
-        ]
-    };
-    let chain_indices: [usize; 6] = [
-        biped_index(chain_bone_ids[0]).unwrap_or(4),
-        biped_index(chain_bone_ids[1]).unwrap_or(5),
-        biped_index(chain_bone_ids[2]).unwrap_or(if is_left { 8 } else { 12 }),
-        biped_index(chain_bone_ids[3]).unwrap_or(if is_left { 9 } else { 13 }),
-        biped_index(chain_bone_ids[4]).unwrap_or(if is_left { 10 } else { 14 }),
-        biped_index(chain_bone_ids[5]).unwrap_or(if is_left { 11 } else { 15 }),
-    ];
+    let rig = &crate::rig_binding::LEGACY;
+    let [clavicle, upper, forearm, hand] = rig.arms[usize::from(!is_left)];
+    let chain_indices = [rig.spine[3], rig.spine[4], clavicle, upper, forearm, hand];
+    let chain_bone_ids = rig.ids(chain_indices);
     let hand_idx = chain_indices[5];
-    let pelvis_idx = biped_index(SKEL_PELVIS).unwrap_or(1);
+    let pelvis_idx = crate::rig_binding::LEGACY.spine[0];
     let l_thigh_idx = biped_index(SKEL_L_THIGH).unwrap_or(16);
     let l_calf_idx = biped_index(SKEL_L_CALF).unwrap_or(17);
     let l_foot_idx = biped_index(SKEL_L_FOOT).unwrap_or(18);

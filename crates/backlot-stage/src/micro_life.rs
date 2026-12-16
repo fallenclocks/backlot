@@ -9,7 +9,7 @@ use std::f32::consts::{PI, TAU};
 
 use backlot_bridge::{
     bones::{
-        resolve_bone_id, SKEL_L_CLAVICLE, SKEL_NECK_1, SKEL_PELVIS, SKEL_R_CLAVICLE, SKEL_SPINE1,
+        resolve_bone_id, SKEL_NECK_1, SKEL_PELVIS, SKEL_SPINE1,
         SKEL_SPINE2, SKEL_SPINE3,
     },
     BonePoseOverride, EntityHandle, TransformPod,
@@ -795,13 +795,13 @@ impl FullChainBreathingState {
             1.0,
         ));
         out_overrides.push(BonePoseOverride::new(
-            SKEL_L_CLAVICLE,
+            crate::rig_binding::ARMS[0][0],
             Some([0.0, 0.0, 0.0032 * clav_scale * chest_cycle]),
             Some(l_clav_rot),
             1.0,
         ));
         out_overrides.push(BonePoseOverride::new(
-            SKEL_R_CLAVICLE,
+            crate::rig_binding::ARMS[1][0],
             Some([0.0, 0.0, 0.0032 * clav_scale * chest_cycle]),
             Some(r_clav_rot),
             1.0,
@@ -1044,6 +1044,7 @@ impl AntiLoopLifeModulator {
 
 #[cfg(test)]
 mod tests {
+    use backlot_bridge::bones::{SKEL_L_CLAVICLE, SKEL_R_CLAVICLE};
     use super::*;
     use crate::lease::EmergencyReleaseMask;
 

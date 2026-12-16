@@ -10,9 +10,8 @@ use std::{
 
 use backlot_bridge::{
     bones::{
-        PH_L_HAND, PH_R_HAND, SKEL_L_CALF, SKEL_L_FOOT, SKEL_L_FOREARM, SKEL_L_HAND,
-        SKEL_L_THIGH, SKEL_L_UPPER_ARM, SKEL_PELVIS, SKEL_R_CALF, SKEL_R_FOOT, SKEL_R_FOREARM,
-        SKEL_R_HAND, SKEL_R_THIGH, SKEL_R_UPPER_ARM, SKEL_SPINE3,
+        PH_L_HAND, PH_R_HAND, SKEL_L_CALF, SKEL_L_FOOT, SKEL_L_HAND,
+        SKEL_L_THIGH, SKEL_PELVIS, SKEL_R_CALF, SKEL_R_FOOT, SKEL_R_HAND, SKEL_R_THIGH,
     },
     resolve_bone_id, BodyBuild, EntityHandle, GameBridge, LimbSlot, MockBridge, SceneCommand,
     SkeletonMetrics, StampedCommand, TickId, TransformPod, WorldSnapshot,
@@ -927,30 +926,21 @@ fn evaluate_pose_rom(
         }
     };
 
-    // Elbows [0, 155]
-    if let (Some(u), Some(m), Some(e)) = (
-        bone_pos(&pose.bones, SKEL_L_UPPER_ARM),
-        bone_pos(&pose.bones, SKEL_L_FOREARM),
-        bone_pos(&pose.bones, SKEL_L_HAND),
-    ) {
-        let deg = (m - u)
-            .normalize_or(Vec3::NEG_Z)
-            .angle_between((e - m).normalize_or(Vec3::NEG_Z))
-            .to_degrees();
-        record("left_elbow", deg, budgets.min_elbow_flex_deg, budgets.max_elbow_flex_deg);
+    for ([_, upper, mid, hand], label) in crate::rig_binding::ARMS.into_iter()
+        .zip(["left_elbow", "right_elbow"])
+    {
+        if let (Some(u), Some(m), Some(e)) = (
+            bone_pos(&pose.bones, upper),
+            bone_pos(&pose.bones, mid),
+            bone_pos(&pose.bones, hand),
+        ) {
+            let deg = (m - u)
+                .normalize_or(Vec3::NEG_Z)
+                .angle_between((e - m).normalize_or(Vec3::NEG_Z))
+                .to_degrees();
+            record(label, deg, budgets.min_elbow_flex_deg, budgets.max_elbow_flex_deg);
+        }
     }
-    if let (Some(u), Some(m), Some(e)) = (
-        bone_pos(&pose.bones, SKEL_R_UPPER_ARM),
-        bone_pos(&pose.bones, SKEL_R_FOREARM),
-        bone_pos(&pose.bones, SKEL_R_HAND),
-    ) {
-        let deg = (m - u)
-            .normalize_or(Vec3::NEG_Z)
-            .angle_between((e - m).normalize_or(Vec3::NEG_Z))
-            .to_degrees();
-        record("right_elbow", deg, budgets.min_elbow_flex_deg, budgets.max_elbow_flex_deg);
-    }
-
     // Knees [0, min(145, max_knee_flex + 1)] for standing/wall/elevated; full cap for kneeling/seated/lying/all-fours.
     let knee_max = if matches!(
         pose.posture,
@@ -993,31 +983,22 @@ fn evaluate_pose_rom(
     // Shoulders & Spine.
     if let (Some(r_pelvis), Some(r_spine3)) = (
         bone_rot(&pose.bones, SKEL_PELVIS),
-        bone_rot(&pose.bones, SKEL_SPINE3),
+        bone_rot(&pose.bones, crate::rig_binding::SPINE[4]),
     ) {
         let spine_deg = r_pelvis.angle_between(r_spine3).to_degrees();
         record("spine", spine_deg, 0.0, budgets.max_spine_bend_deg);
 
         let down = r_spine3 * Vec3::NEG_Z;
-        if let (Some(u), Some(m)) = (
-            bone_pos(&pose.bones, SKEL_L_UPPER_ARM),
-            bone_pos(&pose.bones, SKEL_L_FOREARM),
-        ) {
-            let deg = down
-                .normalize_or(Vec3::NEG_Z)
-                .angle_between((m - u).normalize_or(Vec3::NEG_Z))
-                .to_degrees();
-            record("left_shoulder", deg, 0.0, budgets.max_shoulder_angle_deg);
-        }
-        if let (Some(u), Some(m)) = (
-            bone_pos(&pose.bones, SKEL_R_UPPER_ARM),
-            bone_pos(&pose.bones, SKEL_R_FOREARM),
-        ) {
-            let deg = down
-                .normalize_or(Vec3::NEG_Z)
-                .angle_between((m - u).normalize_or(Vec3::NEG_Z))
-                .to_degrees();
-            record("right_shoulder", deg, 0.0, budgets.max_shoulder_angle_deg);
+        for ([_, upper, mid, _], label) in crate::rig_binding::ARMS.into_iter()
+            .zip(["left_shoulder", "right_shoulder"])
+        {
+            if let (Some(u), Some(m)) = (bone_pos(&pose.bones, upper), bone_pos(&pose.bones, mid)) {
+                let deg = down
+                    .normalize_or(Vec3::NEG_Z)
+                    .angle_between((m - u).normalize_or(Vec3::NEG_Z))
+                    .to_degrees();
+                record(label, deg, 0.0, budgets.max_shoulder_angle_deg);
+            }
         }
     }
 }
@@ -2248,14 +2229,11 @@ fn audit_single_pair(
         issues.push(format!("shared_origin missing fresh paired poses or clock gap at tick {tick}"));
     }
     if scene.shared_origin() && !shared_playback.completed {
-        if let Some(reason) = clips.and_then(|lib| crate::runner::check_shared_clips(lib, pack_id, scene).err()) {
-            issues.push(reason.to_owned());
-            if let (Some(lib), Some(take), Some(hands)) = (clips, shared_take, hands) {
-                for binding in &take.clips {
-                    let Some(path) = binding.bclip_path.as_deref() else { continue };
-                    let Some((_, clip)) = lib.pin_scoped(pack_id, path) else { continue };
-                    let Some((side, _)) = hands.marker(&binding.role) else { continue };
-                    if let Some(id) = crate::shared_fit::invalid_track(&clip, side) {
+        if let Some(error) = clips.and_then(|lib| crate::runner::check_shared_clips(lib, pack_id, scene).err()) {
+            issues.push(error.reason.to_owned());
+            if let Some(take) = shared_take {
+                for (binding, invalid) in take.clips.iter().zip(error.tracks) {
+                    if let (Some(path), Some(id)) = (binding.bclip_path.as_deref(), invalid) {
                         let name = backlot_bridge::bones::bone_id_to_name(id).unwrap_or("unknown bone");
                         issues.push(format!("{} ({path}) missing or invalid rotation track for {name}", binding.role));
                     }
@@ -3334,7 +3312,7 @@ contact_rules = [
                 clip_id_hash: fnv1a_64(b"arm_clip"),
             },
             tracks: vec![BclipTrack {
-                bone_id: SKEL_R_UPPER_ARM,
+                bone_id: backlot_bridge::bones::SKEL_R_UPPER_ARM,
                 translations: None,
                 rotations: Some(vec![clip_rot, clip_rot]),
             }],

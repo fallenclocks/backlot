@@ -377,12 +377,13 @@ impl ActorScratch {
         let (spine0_pos0, spine0_rot0) = lookup(SKEL_SPINE0);
         let (spine1_pos0, spine1_rot0) = lookup(SKEL_SPINE1);
         let (_, spine3_rot0) = lookup(SKEL_SPINE3);
-        let (l_shoulder_pos0, _) = lookup(SKEL_L_UPPER_ARM);
-        let (l_forearm_pos0, _) = lookup(SKEL_L_FOREARM);
-        let (l_hand_pos0, l_hand_rot0) = lookup(SKEL_L_HAND);
-        let (r_shoulder_pos0, _) = lookup(SKEL_R_UPPER_ARM);
-        let (r_forearm_pos0, _) = lookup(SKEL_R_FOREARM);
-        let (r_hand_pos0, r_hand_rot0) = lookup(SKEL_R_HAND);
+        let [[_, lu, lf, lh], [_, ru, rf, rh]] = crate::rig_binding::ARMS;
+        let (l_shoulder_pos0, _) = lookup(lu);
+        let (l_forearm_pos0, _) = lookup(lf);
+        let (l_hand_pos0, l_hand_rot0) = lookup(lh);
+        let (r_shoulder_pos0, _) = lookup(ru);
+        let (r_forearm_pos0, _) = lookup(rf);
+        let (r_hand_pos0, r_hand_rot0) = lookup(rh);
 
         let standing_or_wall = matches!(input.posture, PostureState::Standing | PostureState::Wall);
         let crouch_allowed = input.allow_pelvis_compensation && standing_or_wall;
@@ -883,16 +884,7 @@ fn solve_elbow_pole_for_arm(
     } else {
         (sc.r_shoulder_pos0, sc.r_forearm_pos0, -1.0_f32)
     };
-    let upper_bone = if is_left {
-        SKEL_L_UPPER_ARM
-    } else {
-        SKEL_R_UPPER_ARM
-    };
-    let mid_bone = if is_left {
-        SKEL_L_FOREARM
-    } else {
-        SKEL_R_FOREARM
-    };
+    let [_, upper_bone, mid_bone, _] = crate::rig_binding::ARMS[usize::from(!is_left)];
     let p_upper = sc.predict_point_world(upper_bone, p_upper0);
     let p_mid = sc.predict_point_world(mid_bone, p_mid0);
     let upper_len = (p_mid - p_upper).length().clamp(0.12, 0.55);
