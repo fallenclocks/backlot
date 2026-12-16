@@ -583,6 +583,12 @@ pub struct StageDirectorState {
     pub queue_running: bool,
     pub status_banner: String,
     pub preview_time_sec: f32,
+    /// Optional user-placed ground world position `[x, y, z]` for the 3D scene preview hologram.
+    pub preview_anchor: Option<[f32; 3]>,
+    /// User yaw rotation offset (degrees, wrapped to `(-180, 180]`) applied to the 3D scene preview.
+    pub preview_yaw_offset_deg: f32,
+    /// True while dragging the 3D scene preview across the ground plane with LMB.
+    pub preview_dragging: bool,
     pending_actions: Vec<StageDirectorAction>,
 }
 
@@ -621,6 +627,9 @@ impl StageDirectorState {
             queue_running: false,
             status_banner: String::new(),
             preview_time_sec: 0.0,
+            preview_anchor: None,
+            preview_yaw_offset_deg: 0.0,
+            preview_dragging: false,
             pending_actions: Vec::new(),
         }
     }
@@ -629,15 +638,38 @@ impl StageDirectorState {
         self.visible = true;
         self.search_active = false;
         self.rmb_camera_held = false;
+        self.preview_dragging = false;
     }
 
     pub fn close(&mut self) {
         self.visible = false;
         self.search_active = false;
         self.rmb_camera_held = false;
+        self.preview_dragging = false;
         self.hovered_list_row = None;
         self.hovered_world_actor = None;
         self.pointer_pos = None;
+    }
+
+    /// Reset the 3D scene preview back to its default position/facing ahead of the player.
+    pub fn reset_preview_placement(&mut self) {
+        self.preview_anchor = None;
+        self.preview_yaw_offset_deg = 0.0;
+        self.preview_dragging = false;
+    }
+
+    /// Rotate the 3D scene preview yaw offset by `delta_deg`, wrapped to `(-180, 180]`.
+    pub fn rotate_preview_yaw(&mut self, delta_deg: f32) {
+        if !delta_deg.is_finite() {
+            return;
+        }
+        let mut next = (self.preview_yaw_offset_deg + delta_deg) % 360.0;
+        if next > 180.0 {
+            next -= 360.0;
+        } else if next <= -180.0 {
+            next += 360.0;
+        }
+        self.preview_yaw_offset_deg = next;
     }
 
     pub fn toggle(&mut self) -> bool {
@@ -656,6 +688,7 @@ impl StageDirectorState {
             self.scroll_offset = 0;
             self.hovered_list_row = None;
             self.search_active = false;
+            self.preview_dragging = false;
         }
     }
 
@@ -1267,5 +1300,27 @@ mod tests {
                 Some(DirectorHitTarget::ListRowQueueAdd(0))
             );
         }
+    }
+
+    #[test]
+    fn preview_placement_rotate_and_reset_wraps_cleanly() {
+        let mut dir = StageDirectorState::new();
+        dir.preview_anchor = Some([1.2, 3.4, 0.0]);
+        dir.preview_dragging = true;
+        dir.rotate_preview_yaw(195.0);
+        assert!((dir.preview_yaw_offset_deg - (-165.0)).abs() < 1e-4);
+        dir.rotate_preview_yaw(-30.0);
+        assert!((dir.preview_yaw_offset_deg - 165.0).abs() < 1e-4);
+        dir.rotate_preview_yaw(f32::NAN);
+        assert!((dir.preview_yaw_offset_deg - 165.0).abs() < 1e-4);
+
+        dir.close();
+        assert!(!dir.preview_dragging);
+        assert_eq!(dir.preview_anchor, Some([1.2, 3.4, 0.0]));
+
+        dir.reset_preview_placement();
+        assert_eq!(dir.preview_anchor, None);
+        assert!((dir.preview_yaw_offset_deg).abs() < 1e-6);
+        assert!(!dir.preview_dragging);
     }
 }

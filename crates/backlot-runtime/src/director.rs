@@ -25,7 +25,8 @@ use backlot_menu::{
     STAGE_DIRECTOR_SUMMON_PRESETS,
 };
 use backlot_native::{
-    project_world_to_screen, push_world_line_3d, CameraProjection, OverlayColor, OverlayDrawList,
+    project_world_to_screen, push_world_axes_3d, push_world_line_3d, unproject_screen_to_plane_z,
+    CameraProjection, OverlayColor, OverlayDrawList,
 };
 use backlot_stage::manifest::{ContentRating, SceneSpec};
 
@@ -38,6 +39,10 @@ const DOUBLE_CLICK_WINDOW_TICKS: u64 = 25;
 /// Maximum vertical separation (m) allowed between paired actors on an open-ground scene
 /// (guards against mounted horseback riders even if engine attachment flags lag).
 const MAX_OPEN_GROUND_Z_DELTA_M: f32 = 0.85;
+/// Maximum horizontal distance (m) from the player when placing/dragging the 3D scene preview.
+const MAX_PREVIEW_PLACE_RADIUS_M: f32 = 12.0;
+/// Yaw step (degrees) per wheel notch or `[` / `]` key press when rotating the 3D scene preview.
+const PREVIEW_YAW_STEP_DEG: f32 = 15.0;
 
 #[derive(Debug, Clone)]
 struct DirectorActiveScene {
@@ -774,6 +779,39 @@ impl<B: GameBridge> RuntimeHost<B> {
         best.map(|(_, id)| id)
     }
 
+    /// Unproject screen coordinates `(px, py)` onto the player's ground plane, clamped to
+    /// [`MAX_PREVIEW_PLACE_RADIUS_M`] horizontally so horizon rays never fling the preview away.
+    pub(crate) fn director_unproject_preview_ground(
+        &self,
+        camera: &CameraProjection,
+        px: f32,
+        py: f32,
+    ) -> Option<[f32; 3]> {
+        let player_pos = self
+            .main_snapshot
+            .actors
+            .iter()
+            .find(|a| a.handle == self.main_snapshot.player_handle)
+            .map_or([0.0f32; 3], |p| p.root.position);
+        let hit = unproject_screen_to_plane_z(camera, px, py, player_pos[2])?;
+        let dx = hit[0] - player_pos[0];
+        let dy = hit[1] - player_pos[1];
+        let dist = dx.hypot(dy);
+        if !dist.is_finite() {
+            return None;
+        }
+        if dist > MAX_PREVIEW_PLACE_RADIUS_M {
+            let scale = MAX_PREVIEW_PLACE_RADIUS_M / dist;
+            Some([
+                player_pos[0] + dx * scale,
+                player_pos[1] + dy * scale,
+                player_pos[2],
+            ])
+        } else {
+            Some(hit)
+        }
+    }
+
     /// Handle a pointer event while Stage Director is visible. Returns `true` if consumed.
     pub(crate) fn handle_director_pointer(
         &mut self,
@@ -796,6 +834,19 @@ impl<B: GameBridge> RuntimeHost<B> {
 
         match ptr.kind {
             backlot_native::OverlayPointerKind::Move => {
+                if self.ui_ctrl.director.preview_dragging {
+                    if self.ui_ctrl.director.tab == DirectorTab::Scene {
+                        if let Some(pt) =
+                            camera.and_then(|cam| self.director_unproject_preview_ground(cam, px, py))
+                        {
+                            self.ui_ctrl.director.preview_anchor = Some(pt);
+                        }
+                        self.ui_ctrl.director.hovered_list_row = None;
+                        self.ui_ctrl.director.hovered_world_actor = None;
+                        return true;
+                    }
+                    self.ui_ctrl.director.preview_dragging = false;
+                }
                 if over_ui {
                     self.ui_ctrl.director.hovered_world_actor = None;
                     if let Some(DirectorHitTarget::ListRow(r) | DirectorHitTarget::ListRowQueueAdd(r)) =
@@ -856,7 +907,24 @@ impl<B: GameBridge> RuntimeHost<B> {
                     }
                     return true;
                 }
-                // World click outside dock: pick hovered 3D actor directly.
+                // On SCENE tab, LMB in open 3D world places & drags the preview hologram across the ground.
+                if self.ui_ctrl.director.tab == DirectorTab::Scene
+                    && self.ui_ctrl.director.preview_target_scene().is_some()
+                {
+                    if let Some(pt) =
+                        camera.and_then(|cam| self.director_unproject_preview_ground(cam, px, py))
+                    {
+                        self.ui_ctrl.director.preview_anchor = Some(pt);
+                        self.ui_ctrl.director.preview_dragging = true;
+                        self.ui_ctrl.director.status_banner =
+                            "Preview placed (drag LMB, Wheel/[/] turn, R reset)".into();
+                    } else {
+                        self.ui_ctrl.director.status_banner =
+                            "Aim at ground to place preview".into();
+                    }
+                    return true;
+                }
+                // On PARTNERS tab (world click outside dock): pick hovered 3D actor directly.
                 if let Some(actor_id) =
                     camera.and_then(|cam| self.director_hit_test_world_actor(cam, px, py))
                 {
@@ -899,12 +967,33 @@ impl<B: GameBridge> RuntimeHost<B> {
                     if delta != 0 {
                         self.ui_ctrl.director.scroll_by(delta, lay.visible_rows);
                     }
+                } else if self.ui_ctrl.director.tab == DirectorTab::Scene
+                    && self.ui_ctrl.director.preview_target_scene().is_some()
+                    && !self.ui_ctrl.director.rmb_camera_held
+                {
+                    let step = if ptr.wheel_delta > 0 {
+                        PREVIEW_YAW_STEP_DEG
+                    } else if ptr.wheel_delta < 0 {
+                        -PREVIEW_YAW_STEP_DEG
+                    } else {
+                        0.0
+                    };
+                    if step != 0.0 {
+                        self.ui_ctrl.director.rotate_preview_yaw(step);
+                        self.ui_ctrl.director.status_banner = format!(
+                            "Preview yaw {:+.0} deg (G/Drag place, R reset)",
+                            self.ui_ctrl.director.preview_yaw_offset_deg
+                        );
+                    }
                 } else if self.is_live_camera_unlocked() {
                     self.push_live_camera_wheel_delta(i32::from(ptr.wheel_delta));
                 }
                 true
             }
-            backlot_native::OverlayPointerKind::LeftUp => true,
+            backlot_native::OverlayPointerKind::LeftUp => {
+                self.ui_ctrl.director.preview_dragging = false;
+                true
+            }
         }
     }
 
@@ -915,6 +1004,7 @@ impl<B: GameBridge> RuntimeHost<B> {
         is_fresh_press: bool,
         vw: u32,
         vh: u32,
+        camera: Option<&CameraProjection>,
     ) -> bool {
         if !self.ui_ctrl.director.visible {
             return false;
@@ -982,6 +1072,53 @@ impl<B: GameBridge> RuntimeHost<B> {
                 self.ui_ctrl
                     .director
                     .push_action(StageDirectorAction::StopActiveScene);
+                true
+            }
+            0x47 if is_fresh_press && self.ui_ctrl.director.tab == DirectorTab::Scene => {
+                // G: place 3D scene preview at cursor on ground plane
+                let cursor = self
+                    .ui_ctrl
+                    .director
+                    .pointer_pos
+                    .unwrap_or([(vw.max(1) as f32) * 0.5, (vh.max(1) as f32) * 0.5]);
+                if let Some(pt) = camera.and_then(|cam| {
+                    self.director_unproject_preview_ground(cam, cursor[0], cursor[1])
+                }) {
+                    self.ui_ctrl.director.preview_anchor = Some(pt);
+                    self.ui_ctrl.director.status_banner =
+                        "Preview placed (drag LMB, Wheel/[/] turn, R reset)".into();
+                } else {
+                    self.ui_ctrl.director.status_banner =
+                        "Aim at ground to place preview".into();
+                }
+                true
+            }
+            0x52 if is_fresh_press && self.ui_ctrl.director.tab == DirectorTab::Scene => {
+                // R: reset 3D scene preview position & yaw back to default
+                self.ui_ctrl.director.reset_preview_placement();
+                self.ui_ctrl.director.status_banner = "Preview reset to default".into();
+                true
+            }
+            0xDB if is_fresh_press && self.ui_ctrl.director.tab == DirectorTab::Scene => {
+                // '[': rotate 3D scene preview counter-clockwise
+                self.ui_ctrl
+                    .director
+                    .rotate_preview_yaw(-PREVIEW_YAW_STEP_DEG);
+                self.ui_ctrl.director.status_banner = format!(
+                    "Preview yaw {:+.0} deg (G/Drag place, R reset)",
+                    self.ui_ctrl.director.preview_yaw_offset_deg
+                );
+                true
+            }
+            0xDD if is_fresh_press && self.ui_ctrl.director.tab == DirectorTab::Scene => {
+                // ']': rotate 3D scene preview clockwise
+                self.ui_ctrl
+                    .director
+                    .rotate_preview_yaw(PREVIEW_YAW_STEP_DEG);
+                self.ui_ctrl.director.status_banner = format!(
+                    "Preview yaw {:+.0} deg (G/Drag place, R reset)",
+                    self.ui_ctrl.director.preview_yaw_offset_deg
+                );
                 true
             }
             0xBF if is_fresh_press && self.ui_ctrl.director.tab == DirectorTab::Scene => {
@@ -1371,7 +1508,7 @@ impl<B: GameBridge> RuntimeHost<B> {
         let footer_text = if !dir.status_banner.is_empty() {
             truncate_chars(&dir.status_banner, 48)
         } else if dir.tab == DirectorTab::Scene {
-            "Enter / Double-click: Play | +: Queue | X: Stop".into()
+            "Enter: Play | G/Drag: Move | Wheel/[/]: Turn | R: Reset".into()
         } else {
             "LMB World: Pick | RMB World: Unpick / Hold Orbit".into()
         };
@@ -1604,7 +1741,7 @@ impl<B: GameBridge> RuntimeHost<B> {
             .actors
             .iter()
             .find(|a| a.handle == self.main_snapshot.player_handle);
-        let (base_pos, base_yaw) = match player {
+        let (default_pos, default_yaw) = match player {
             Some(p) => {
                 let pos = p.root.position;
                 let [qx, qy, qz, qw] = p.root.rotation;
@@ -1622,6 +1759,8 @@ impl<B: GameBridge> RuntimeHost<B> {
             }
             None => ([0.0, 2.2, 0.0], 0.0),
         };
+        let base_pos = self.ui_ctrl.director.preview_anchor.unwrap_or(default_pos);
+        let base_yaw = default_yaw + self.ui_ctrl.director.preview_yaw_offset_deg.to_radians();
 
         let cast = self.ui_ctrl.director.effective_cast();
         let role_count = spec.roles.len().clamp(1, 4);
@@ -1630,6 +1769,36 @@ impl<B: GameBridge> RuntimeHost<B> {
         let (base_sin, base_cos) = base_yaw.sin_cos();
         let ui_scale = (proj.viewport_h / 1080.0).clamp(0.85, 2.0);
         let dot_size = (2.8 * ui_scale).clamp(2.2, 4.6);
+
+        // Draw ground placement gizmo (3D RGB axes + outer cyan placement ring when custom-placed).
+        let is_custom_placed = self.ui_ctrl.director.preview_anchor.is_some()
+            || self.ui_ctrl.director.preview_yaw_offset_deg.abs() > 0.1;
+        let _ = push_world_axes_3d(dl, proj, [base_pos[0], base_pos[1], base_pos[2] + 0.03], 0.38, 2.0);
+        if is_custom_placed {
+            let ring_col = if self.ui_ctrl.director.preview_dragging {
+                OverlayColor::AMBER
+            } else {
+                OverlayColor::CYAN
+            };
+            emit_ground_halo(dl, proj, base_pos, (sep * 0.5 + 0.45).clamp(0.75, 1.4), ring_col);
+        }
+        if let Some([gx, gy]) = project_world_to_screen(proj, [base_pos[0], base_pos[1], base_pos[2] + 0.05]) {
+            let hint = if is_custom_placed {
+                format!(
+                    "PLACED ({:+.0} deg) | Drag/G Move | Wheel/[/] Turn | R Reset",
+                    self.ui_ctrl.director.preview_yaw_offset_deg
+                )
+            } else {
+                "PREVIEW | G or LMB Drag: Move | Wheel/[/]: Turn | R: Reset".into()
+            };
+            dl.push_text(
+                gx - 90.0 * ui_scale,
+                gy + 12.0 * ui_scale,
+                0.80 * ui_scale,
+                if is_custom_placed { OverlayColor::CYAN } else { OverlayColor::rgba(210, 225, 240, 200) },
+                hint,
+            );
+        }
 
         for (role_idx, role_spec) in spec.roles.iter().enumerate().take(role_count) {
             let skel = cast
@@ -2225,12 +2394,12 @@ bone_mask = "full_body"
         assert!(host.guarded_tick(2));
 
         // Pick NPC from Nearby list via Enter key.
-        assert!(host.handle_director_key(0x0D, true, 1920, 1080));
+        assert!(host.handle_director_key(0x0D, true, 1920, 1080, Some(&cam)));
         assert_eq!(host.ui_ctrl.director.picked_partners.len(), 1);
         assert_eq!(host.ui_ctrl.director.picked_partners[0].handle_raw, npc.raw);
 
         // Switch to SCENE tab via 'E' (0x45).
-        assert!(host.handle_director_key(0x45, true, 1920, 1080));
+        assert!(host.handle_director_key(0x45, true, 1920, 1080, Some(&cam)));
         assert_eq!(host.ui_ctrl.director.tab, DirectorTab::Scene);
         assert!(host.guarded_tick(3));
 
@@ -2279,7 +2448,7 @@ bone_mask = "full_body"
         assert!(host.ui_ctrl.director.queue.is_empty());
 
         // Stop via 'X' key -> scene stops and leases are completely released.
-        assert!(host.handle_director_key(0x58, true, 1920, 1080));
+        assert!(host.handle_director_key(0x58, true, 1920, 1080, Some(&cam)));
         assert!(host.guarded_tick(6));
         assert_eq!(host.runner.active_count(), 0);
         assert_eq!(host.leases.active_count(), 0);
@@ -2390,5 +2559,91 @@ bone_mask = "full_body"
             )),
             "director_stop_scene must explicitly unlock ambient AI on target NPC"
         );
+    }
+
+    #[test]
+    fn director_scene_preview_can_be_placed_dragged_rotated_and_reset() {
+        let (mut host, _player, _npc, cam) = setup_host_with_actors();
+        assert!(host.toggle_stage_director());
+        assert!(host.guarded_tick(2));
+
+        // Pick NPC and switch to SCENE tab so preview is active.
+        assert!(host.handle_director_key(0x0D, true, 1920, 1080, Some(&cam)));
+        assert!(host.handle_director_key(0x45, true, 1920, 1080, Some(&cam)));
+        assert!(host.guarded_tick(3));
+
+        // Move pointer over ground target (2.0, 4.5, 0.0) and press 'G' (0x47) to place preview.
+        let p1 = project_world_to_screen(&cam, [2.0, 4.5, 0.0]).expect("target 1 visible");
+        assert!(host.handle_director_pointer(
+            OverlayPointerEvent::new(OverlayPointerKind::Move, p1[0] as i16, p1[1] as i16, 0),
+            1920,
+            1080,
+            Some(&cam),
+            3
+        ));
+        assert!(host.handle_director_key(0x47, true, 1920, 1080, Some(&cam)));
+        let placed = host.ui_ctrl.director.preview_anchor.expect("preview placed");
+        assert!(
+            (placed[0] - 2.0).abs() < 0.05 && (placed[1] - 4.5).abs() < 0.05,
+            "expected near (2.0, 4.5), got {placed:?}"
+        );
+
+        // Drag preview via LMB down -> move -> up to (-0.5, 5.0, 0.0).
+        let p2 = project_world_to_screen(&cam, [1.5, 4.0, 0.0]).expect("drag start visible");
+        let p3 = project_world_to_screen(&cam, [2.8, 5.2, 0.0]).expect("drag end visible");
+        assert!(host.handle_director_pointer(
+            OverlayPointerEvent::new(OverlayPointerKind::LeftDown, p2[0] as i16, p2[1] as i16, 0),
+            1920,
+            1080,
+            Some(&cam),
+            4
+        ));
+        assert!(host.ui_ctrl.director.preview_dragging);
+        assert!(host.handle_director_pointer(
+            OverlayPointerEvent::new(OverlayPointerKind::Move, p3[0] as i16, p3[1] as i16, 0),
+            1920,
+            1080,
+            Some(&cam),
+            5
+        ));
+        assert!(host.handle_director_pointer(
+            OverlayPointerEvent::new(OverlayPointerKind::LeftUp, p3[0] as i16, p3[1] as i16, 0),
+            1920,
+            1080,
+            Some(&cam),
+            6
+        ));
+        assert!(!host.ui_ctrl.director.preview_dragging);
+        let dragged = host.ui_ctrl.director.preview_anchor.expect("preview dragged");
+        assert!(
+            (dragged[0] - 2.8).abs() < 0.05 && (dragged[1] - 5.2).abs() < 0.05,
+            "expected near (2.8, 5.2), got {dragged:?}"
+        );
+
+        // Rotate via mouse wheel (+15 deg) and ']' (+15 deg -> +30 deg total).
+        assert!(host.handle_director_pointer(
+            OverlayPointerEvent::new(OverlayPointerKind::Wheel, p3[0] as i16, p3[1] as i16, 120),
+            1920,
+            1080,
+            Some(&cam),
+            7
+        ));
+        assert!(host.handle_director_key(0xDD, true, 1920, 1080, Some(&cam)));
+        assert!((host.ui_ctrl.director.preview_yaw_offset_deg - 30.0).abs() < 1e-4);
+
+        // Draw list includes cyan placement ring/label when custom placed.
+        let dl = host.build_overlay_draw_list(7, Some(&cam), 1920, 1080);
+        assert!(
+            dl.commands.iter().any(|cmd| matches!(
+                cmd,
+                OverlayCommand::Text { text, .. } if text.contains("PLACED (+30 deg)")
+            )),
+            "expected placed preview gizmo label in overlay draw list"
+        );
+
+        // Press 'R' (0x52) to reset position & yaw back to default.
+        assert!(host.handle_director_key(0x52, true, 1920, 1080, Some(&cam)));
+        assert_eq!(host.ui_ctrl.director.preview_anchor, None);
+        assert!((host.ui_ctrl.director.preview_yaw_offset_deg).abs() < 1e-6);
     }
 }

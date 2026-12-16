@@ -13382,6 +13382,7 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                 {
                     self.host.ui_ctrl.arbiter.on_focus_lost();
                     self.host.ui_ctrl.director.rmb_camera_held = false;
+                    self.host.ui_ctrl.director.preview_dragging = false;
                     self.host.ui_ctrl.director.pointer_pos = None;
                     self.last_creator_pointer_pos = None;
                 }
@@ -13582,12 +13583,17 @@ impl<B: GameBridge> LiveBootstrapSession<B> {
                             continue;
                         }
                     }
-                    if self.host.ui_ctrl.director.visible
-                        && self
-                            .host
-                            .handle_director_key(mapped_vk, is_fresh_press, key_vw, key_vh)
-                    {
-                        continue;
+                    if self.host.ui_ctrl.director.visible {
+                        let director_key_cam = self.derive_camera_projection(key_vw, key_vh);
+                        if self.host.handle_director_key(
+                            mapped_vk,
+                            is_fresh_press,
+                            key_vw,
+                            key_vh,
+                            director_key_cam.as_ref(),
+                        ) {
+                            continue;
+                        }
                     }
                     if self.host.menu_host.is_open() {
                         if !self.host.menu_host.welcome_guide().dismissed {

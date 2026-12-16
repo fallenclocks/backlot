@@ -113,10 +113,11 @@ pub use frame_capture::{
 pub use dx12_overlay::{
     global_overlay_queue, poll_xinput_gamepad_to_queue, project_world_to_screen,
     push_world_axes_3d, push_world_box_3d, push_world_line_3d, rasterize_draw_list_rgba,
-    CameraProjection, OverlayColor, OverlayCommand, OverlayDrawList, OverlayFrameQueue,
-    OverlayKeyEvent, OverlayPointerEvent, OverlayPointerKind, VK_GAMEPAD_A, VK_GAMEPAD_B,
-    VK_GAMEPAD_DPAD_DOWN, VK_GAMEPAD_DPAD_LEFT, VK_GAMEPAD_DPAD_RIGHT, VK_GAMEPAD_DPAD_UP,
-    VK_GAMEPAD_LEFT_SHOULDER, VK_GAMEPAD_RIGHT_SHOULDER, VK_GAMEPAD_X, VK_GAMEPAD_Y,
+    unproject_screen_to_plane_z, CameraProjection, OverlayColor, OverlayCommand, OverlayDrawList,
+    OverlayFrameQueue, OverlayKeyEvent, OverlayPointerEvent, OverlayPointerKind, VK_GAMEPAD_A,
+    VK_GAMEPAD_B, VK_GAMEPAD_DPAD_DOWN, VK_GAMEPAD_DPAD_LEFT, VK_GAMEPAD_DPAD_RIGHT,
+    VK_GAMEPAD_DPAD_UP, VK_GAMEPAD_LEFT_SHOULDER, VK_GAMEPAD_RIGHT_SHOULDER, VK_GAMEPAD_X,
+    VK_GAMEPAD_Y,
 };
 
 /// Ensure Windows Winsock (`ws2_32`) is initialized (`WSAStartup(2.2)`).
