@@ -763,21 +763,24 @@ impl PairedHandsSpec {
         } else {
             return None;
         };
-        match bone.as_str() {
-            "SKEL_L_Hand" => Some((0, offset)),
-            "SKEL_R_Hand" => Some((1, offset)),
-            _ => None,
-        }
+        let id = backlot_bridge::bones::bone_name_to_id(bone)?;
+        let side = crate::rig_binding::ARMS.iter().position(|arm| arm[3] == id)?;
+        Some((side, offset))
     }
 
-    fn valid(&self, node: &NodeSpec) -> bool {
-        let duration = node.duration_sec * node.clips[0].rate;
-        self.role != self.other_role
-            && duration.is_finite()
+    pub(crate) fn fits_duration(&self, duration: f32) -> bool {
+        duration.is_finite()
             && self.blend_sec > 0.0
             && self.from_sec >= self.blend_sec
             && self.from_sec < self.to_sec
             && self.to_sec + self.blend_sec <= duration
+    }
+
+    pub(crate) fn valid(&self, node: &NodeSpec) -> bool {
+        let [first, second] = node.clips.as_slice() else { return false };
+        self.role != self.other_role
+            && first.role != second.role
+            && self.fits_duration(node.duration_sec * first.rate)
             && self.max_correction_m > 0.0
             && self.max_correction_m <= 0.35
             && node.clips.iter().all(|clip| {

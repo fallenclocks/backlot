@@ -919,6 +919,24 @@ impl ActiveScene {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct PairError {
+    pub reason: &'static str,
+    /// Invalid rotation track per clip in manifest order, for offline diagnostics.
+    #[cfg(any(test, feature = "mock"))]
+    pub tracks: [Option<u16>; 2],
+}
+
+impl PairError {
+    fn new(reason: &'static str) -> Self {
+        Self {
+            reason,
+            #[cfg(any(test, feature = "mock"))]
+            tracks: [None; 2],
+        }
+    }
+}
+
 impl PairReference {
     fn read(clip: &crate::bclip::Bclip) -> Option<Self> {
         if clip.header.frame_count == 0
@@ -949,40 +967,74 @@ impl PairReference {
         spec: &SceneSpec,
         node: &NodeSpec,
     ) -> Option<SharedPair> {
-        let read = |role: &str| {
-            let clip = node.clips.iter().find(|c| c.role == role)?;
-            let path = clip.bclip_path.as_deref()?;
-            lib.pin_scoped(pack, path)
+        Self::checked_pair(lib, pack, spec, node).ok()
+    }
+
+    fn checked_pair(
+        lib: &BclipLibrary,
+        pack: &str,
+        spec: &SceneSpec,
+        node: &NodeSpec,
+    ) -> Result<SharedPair, PairError> {
+        let incompatible = || PairError::new("Incompatible paired tracks. Reimport both together");
+        let [first, second] = node.clips.as_slice() else { return Err(incompatible()) };
+        let [role_a, role_b] = spec.roles.as_slice() else { return Err(incompatible()) };
+        let reversed = first.role == role_b.slot && second.role == role_a.slot;
+        if !reversed && (first.role != role_a.slot || second.role != role_b.slot) {
+            return Err(incompatible());
+        }
+        let hands = node.paired_hands.as_ref();
+        if hands.is_some_and(|h| !h.valid(node)) {
+            return Err(incompatible());
+        }
+        // Inspect both clips once. Report the first failure in manifest order
+        // while retaining both invalid track IDs for audit, even on mixed errors.
+        let mut tracks = [None; 2];
+        let mut read = |index: usize, binding: &ClipSpec| {
+            let pin = binding.bclip_path.as_deref().and_then(|path| lib.pin_scoped(pack, path))
+                .ok_or("Missing paired clip. Reimport both tracks")?;
+            let clip = &pin.1;
+            if let Some((side, _)) = hands.and_then(|h| h.marker(&binding.role)) {
+                tracks[index] = crate::shared_fit::invalid_track(clip, side);
+            }
+            if !clip.header.flags.contains(BclipFlags::TPOSE_REFERENCE) {
+                return Err("Missing TPOSE_REFERENCE. Reimport both tracks with the current importer");
+            }
+            if tracks[index].is_some() {
+                return Err("Missing or invalid paired spine or arm rotation track. Reimport both tracks");
+            }
+            Ok(pin)
         };
-        let first = read(&spec.roles.first()?.slot)?;
-        let second = read(&spec.roles.get(1)?.slot)?;
-        let (a, b) = (&first.1.header, &second.1.header);
+        let results = [read(0, first), read(1, second)];
+        let clips = match results {
+            [Ok(a), Ok(b)] => [a, b],
+            [Err(reason), _] | [_, Err(reason)] => return Err(PairError {
+                reason,
+                #[cfg(any(test, feature = "mock"))]
+                tracks,
+            }),
+        };
+        let (a, b) = (&clips[0].1.header, &clips[1].1.header);
         if a.fps == 0 || a.duration_ms == 0 || a.fps != b.fps
             || a.frame_count != b.frame_count || a.duration_ms != b.duration_ms
             || a.flags.contains(BclipFlags::LOOPING) || b.flags.contains(BclipFlags::LOOPING)
             // Clip headers store integer milliseconds. Permit one millisecond of rounding.
-            || (node.duration_sec - a.duration_ms as f32 / 1000.0 / node.clips.first()?.rate).abs() > 0.001
+            || (node.duration_sec - a.duration_ms as f32 / 1000.0 / first.rate).abs() > 0.001
+            || hands.is_some_and(|h| !h.fits_duration(a.duration_ms as f32 * 0.001))
         {
-            return None;
+            return Err(incompatible());
         }
-        let refs = [Self::read(&first.1)?, Self::read(&second.1)?];
-        if let Some(hands) = &node.paired_hands {
-            for (role, clip) in spec.roles.iter().zip([&first.1, &second.1]) {
-                let (side, _) = hands.marker(&role.slot)?;
-                if crate::shared_fit::invalid_track(clip, side).is_some()
-                    || hands.to_sec + hands.blend_sec > a.duration_ms as f32 * 0.001
-                {
-                    return None;
-                }
-            }
+        let mut refs = [
+            Self::read(&clips[0].1).ok_or_else(incompatible)?,
+            Self::read(&clips[1].1).ok_or_else(incompatible)?,
+        ];
+        if reversed {
+            refs.swap(0, 1);
         }
         let distance = refs[0].xy.distance(refs[1].xy);
-        let clips = if node.clips.first()?.role == spec.roles[0].slot {
-            [first, second]
-        } else {
-            [second, first]
-        };
-        (0.05..=2.0).contains(&distance).then_some(SharedPair { clock_sec: 0.0, references: refs, clips })
+        (0.05..=2.0).contains(&distance)
+            .then_some(SharedPair { clock_sec: 0.0, references: refs, clips })
+            .ok_or_else(incompatible)
     }
 
     fn localize(self, poses: &mut [BonePoseOverride]) {
@@ -1050,24 +1102,9 @@ pub(crate) fn check_shared_clips(
     lib: &BclipLibrary,
     pack: &str,
     spec: &SceneSpec,
-) -> Result<SharedPair, &'static str> {
-    let node = spec.nodes.first().ok_or("Missing paired take")?;
-    if let Some(pair) = PairReference::pair(lib, pack, spec, node) {
-        return Ok(pair);
-    }
-    for binding in &node.clips {
-        let (_, clip) = binding.bclip_path.as_deref().and_then(|path| lib.pin_scoped(pack, path))
-            .ok_or("Missing paired clip. Reimport both tracks")?;
-        if !clip.header.flags.contains(BclipFlags::TPOSE_REFERENCE) {
-            return Err("Missing TPOSE_REFERENCE. Reimport both tracks with the current importer");
-        }
-        if let Some((side, _)) = node.paired_hands.as_ref().and_then(|h| h.marker(&binding.role)) {
-            if crate::shared_fit::invalid_track(&clip, side).is_some() {
-                return Err("Missing or invalid paired spine or arm rotation track. Reimport both tracks");
-            }
-        }
-    }
-    Err("Incompatible paired tracks. Reimport both together")
+) -> Result<SharedPair, PairError> {
+    let node = spec.nodes.first().ok_or_else(|| PairError::new("Missing paired take"))?;
+    PairReference::checked_pair(lib, pack, spec, node)
 }
 
 /// Carry both scoped clip identities across lease acquisition and the first tick.
@@ -1092,7 +1129,7 @@ impl SharedPreview {
         if !spec.shared_origin() || !spec.valid_shared_origin_pair() {
             return Err("Invalid shared scene");
         }
-        let pair = check_shared_clips(lib, pack, spec)?;
+        let pair = check_shared_clips(lib, pack, spec).map_err(|err| err.reason)?;
         if !shared_approach_clear(world, actors) {
             return Err("Move the pair closer on clear ground");
         }
@@ -7715,10 +7752,9 @@ impl SceneRunner {
             if layer.additive || layer.weight <= 1e-4 {
                 continue;
             }
-            let has_l = layer.overrides.iter().any(|ov| ov.bone_id == SKEL_L_HAND)
-                && layer.overrides.iter().any(|ov| ov.bone_id == SKEL_L_FOREARM);
-            let has_r = layer.overrides.iter().any(|ov| ov.bone_id == SKEL_R_HAND)
-                && layer.overrides.iter().any(|ov| ov.bone_id == SKEL_R_FOREARM);
+            let [has_l, has_r] = crate::rig_binding::ARMS.map(|arm| {
+                arm[2..].iter().all(|id| layer.overrides.iter().any(|ov| ov.bone_id == *id))
+            });
             if has_l || has_r {
                 let entry = actor_hands.entry(layer.actor).or_insert((0.0, 0.0));
                 if has_l {
@@ -12242,11 +12278,7 @@ impl SceneRunner {
             let target_entry_depth = (0.35 * corridor.max_depth_m).clamp(0.015, 0.030);
             let entry_reach_anchor = corridor_pos + pre_inward_world * target_entry_depth;
             let reach_gate = if source_bone_id == SKEL_L_HAND || source_bone_id == SKEL_R_HAND {
-                let upper_arm_name = if source_bone_id == SKEL_L_HAND {
-                    "SKEL_L_UpperArm"
-                } else {
-                    "SKEL_R_UpperArm"
-                };
+                let upper_arm_name = crate::rig_binding::upper_arm_name(source_bone_id == SKEL_L_HAND);
                 let shoulder_pos = lookup_actor_pre_ik_bone_world_pos(world, src_actor, upper_arm_name)
                     + src_pelvis_delta;
                 let arm_reach_m = ((src_actor
@@ -13314,11 +13346,7 @@ impl SceneRunner {
                 // `PRE_EXPR_IK` in `island_solver.rs`).
                 if source_bone_id == SKEL_L_HAND || source_bone_id == SKEL_R_HAND {
                     let is_left_arm = source_bone_id == SKEL_L_HAND;
-                    let upper_arm_name = if is_left_arm {
-                        "SKEL_L_UpperArm"
-                    } else {
-                        "SKEL_R_UpperArm"
-                    };
+                    let upper_arm_name = crate::rig_binding::upper_arm_name(is_left_arm);
                     let shoulder_pos = lookup_actor_pre_ik_bone_world_pos(
                         world,
                         src_actor,
@@ -20464,8 +20492,7 @@ offset_local=[0.0,0.02,0.0]", paired_hands_manifest());
         }
     }
 
-    #[test]
-    fn paired_hands_audit_uses_sampled_clock_and_counts_partial_layers() {
+    fn paired_hand_clips() -> BclipLibrary {
         use backlot_bridge::bones::{SKEL_L_CLAVICLE, SKEL_R_CLAVICLE, SKEL_SPINE3};
         let mut lib = BclipLibrary::new();
         for (name, y, yaw) in [("a.bclip", -0.5, std::f32::consts::PI), ("b.bclip", 0.5, 0.0)] {
@@ -20486,6 +20513,41 @@ offset_local=[0.0,0.02,0.0]", paired_hands_manifest());
             clip.header.bone_count = clip.tracks.len() as u16;
             lib.insert_for_pack("test.origin", name, Arc::new(clip));
         }
+        lib
+    }
+
+    #[test]
+    fn paired_hands_rejection_matches_clip_tracks_and_header_window() {
+        let source = paired_hands_manifest().replace("duration_sec = 0.10", "duration_sec = 0.60");
+        let pack = parse_manifest_toml(&source).unwrap();
+        let scene = &pack.scenes[0];
+        let lib = paired_hand_clips();
+        assert!(check_shared_clips(&lib, "test.origin", scene).is_ok());
+        let mut broken = BclipLibrary::new();
+        for (i, clip) in scene.nodes[0].clips.iter().enumerate() {
+            let path = clip.bclip_path.as_deref().unwrap();
+            let mut motion = (*lib.pin_scoped("test.origin", path).unwrap().1).clone();
+            let side = scene.nodes[0].paired_hands.as_ref().unwrap().marker(&clip.role).unwrap().0;
+            let missing = crate::rig_binding::ARMS[side][2];
+            motion.tracks.retain(|t| t.bone_id != missing);
+            assert_eq!(crate::shared_fit::invalid_track(&motion, side), Some(missing));
+            broken.insert_for_pack("test.origin", path, Arc::new(motion));
+            let error = check_shared_clips(&broken, "test.origin", scene).unwrap_err();
+            assert!(error.reason.contains("rotation track"));
+            assert_eq!(error.tracks[i], Some(missing));
+        }
+        let late = source.replace("duration_sec = 0.60", "duration_sec = 0.6005")
+            .replace("to_sec=0.07", "to_sec=0.5804");
+        let pack = parse_manifest_toml(&late).unwrap();
+        let scene = &pack.scenes[0];
+        assert!(PairReference::pair(&lib, "test.origin", scene, &scene.nodes[0]).is_none());
+        assert_eq!(check_shared_clips(&lib, "test.origin", scene).unwrap_err().reason,
+            "Incompatible paired tracks. Reimport both together");
+    }
+
+    #[test]
+    fn paired_hands_audit_uses_sampled_clock_and_counts_partial_layers() {
+        let lib = paired_hand_clips();
         for blend in [0.0, 0.3] {
             let manifest = paired_hands_manifest()
                 .replace("duration_sec = 0.10", "duration_sec = 0.30")
@@ -20772,7 +20834,7 @@ max_drift_mm = 10.0
         assert_eq!(clock.advance(elapsed, 1.0 / 60.0, 10.0), 10.0);
         let mut old = lib.clone();
         old.insert_for_pack("test.origin", "a.bclip", Arc::new(raw));
-        assert!(check_shared_clips(&old, "test.origin", &spec).unwrap_err().contains("TPOSE_REFERENCE"));
+        assert!(check_shared_clips(&old, "test.origin", &spec).unwrap_err().reason.contains("TPOSE_REFERENCE"));
         let mut take = spec.nodes[0].clone();
         let valid = |node: &NodeSpec| PairReference::pair(&lib, "test.origin", &spec, node).is_some();
         assert!(valid(&take));

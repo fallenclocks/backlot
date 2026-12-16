@@ -51,6 +51,7 @@ pub mod pose_composer;
 pub mod prop_tracks;
 pub mod pose_eval;
 pub mod pose_match;
+mod rig_binding;
 pub mod rig_profile;
 pub mod runner;
 mod shared_fit;

@@ -7,12 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use backlot_bridge::{
-    bones::{
-        SKEL_HEAD, SKEL_L_CALF, SKEL_L_CLAVICLE, SKEL_L_FOOT, SKEL_L_FOREARM, SKEL_L_HAND,
-        SKEL_L_THIGH, SKEL_L_UPPER_ARM, SKEL_NECK_1, SKEL_PELVIS, SKEL_R_CALF, SKEL_R_CLAVICLE,
-        SKEL_R_FOOT, SKEL_R_FOREARM, SKEL_R_HAND, SKEL_R_THIGH, SKEL_R_UPPER_ARM, SKEL_SPINE0,
-        SKEL_SPINE1, SKEL_SPINE2, SKEL_SPINE3,
-    },
+    bones::SKEL_PELVIS,
     hash_canonical_str, ActorSnapshot, WorldSnapshot,
 };
 use glam::{Quat, Vec3};
@@ -66,28 +61,8 @@ pub struct PoseComposerSession {
 }
 
 #[inline]
-const fn canonical_parent_bone(bone_id: u16) -> Option<u16> {
-    match bone_id {
-        SKEL_SPINE0 => Some(SKEL_PELVIS),
-        SKEL_SPINE1 => Some(SKEL_SPINE0),
-        SKEL_SPINE2 => Some(SKEL_SPINE1),
-        SKEL_SPINE3 => Some(SKEL_SPINE2),
-        SKEL_NECK_1 => Some(SKEL_SPINE3),
-        SKEL_HEAD => Some(SKEL_NECK_1),
-        SKEL_L_CLAVICLE | SKEL_R_CLAVICLE => Some(SKEL_SPINE3),
-        SKEL_L_UPPER_ARM => Some(SKEL_L_CLAVICLE),
-        SKEL_L_FOREARM => Some(SKEL_L_UPPER_ARM),
-        SKEL_L_HAND => Some(SKEL_L_FOREARM),
-        SKEL_R_UPPER_ARM => Some(SKEL_R_CLAVICLE),
-        SKEL_R_FOREARM => Some(SKEL_R_UPPER_ARM),
-        SKEL_R_HAND => Some(SKEL_R_FOREARM),
-        SKEL_L_THIGH | SKEL_R_THIGH => Some(SKEL_PELVIS),
-        SKEL_L_CALF => Some(SKEL_L_THIGH),
-        SKEL_L_FOOT => Some(SKEL_L_CALF),
-        SKEL_R_CALF => Some(SKEL_R_THIGH),
-        SKEL_R_FOOT => Some(SKEL_R_CALF),
-        _ => None,
-    }
+fn canonical_parent_bone(bone_id: u16) -> Option<u16> {
+    crate::rig_binding::LEGACY.parent(bone_id)
 }
 
 #[inline]
@@ -549,6 +524,7 @@ impl PoseComposerSession {
 
 #[cfg(test)]
 mod tests {
+    use backlot_bridge::bones::SKEL_R_UPPER_ARM;
     use super::*;
     use crate::{
         linter::{lint_manifest, LintSeverity},

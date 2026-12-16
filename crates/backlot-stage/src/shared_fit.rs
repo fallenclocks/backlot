@@ -5,6 +5,7 @@ use crate::{
     body_proxy::{build_actor_torso_ellipsoids, capsule_vs_capsule, capsule_vs_ellipsoid,
         effective_contact_rule_for_pair, OrientedCapsule, OrientedEllipsoid},
     ik::solve_two_bone_ik,
+    rig_binding::{Binding, ARMS, LEGACY, SPINE},
     pose_eval::normalize_pelvis_translation,
 };
 use backlot_bridge::{bones::*, BonePoseOverride, SkeletonMetrics, TransformPod};
@@ -17,28 +18,6 @@ pub(crate) struct Actor<'a> {
     pub origin: Vec3,
 }
 
-const SPINE: [u16; 5] = [
-    SKEL_PELVIS,
-    SKEL_SPINE0,
-    SKEL_SPINE1,
-    SKEL_SPINE2,
-    SKEL_SPINE3,
-];
-const ARMS: [[u16; 4]; 2] = [
-    [
-        SKEL_L_CLAVICLE,
-        SKEL_L_UPPER_ARM,
-        SKEL_L_FOREARM,
-        SKEL_L_HAND,
-    ],
-    [
-        SKEL_R_CLAVICLE,
-        SKEL_R_UPPER_ARM,
-        SKEL_R_FOREARM,
-        SKEL_R_HAND,
-    ],
-];
-
 #[derive(Clone, Copy)]
 struct Joint {
     source: Vec3,
@@ -46,10 +25,13 @@ struct Joint {
     rotation: Quat,
 }
 
-struct Rig {
-    rest: [(u16, Vec3); 22],
+type Rig = BoundRig<'static, 22, 5>;
+
+struct BoundRig<'a, const N: usize, const S: usize> {
+    binding: &'a Binding<N, S>,
+    rest: [(u16, Vec3); N],
     chest: Joint,
-    spine: [Joint; 4],
+    spine: [Joint; S],
     localized: bool,
 }
 
@@ -67,7 +49,21 @@ impl Rig {
         height: u16,
         poses: &[BonePoseOverride],
     ) -> Option<Self> {
-        let (t, rotation) = pose(poses, SKEL_PELVIS)?;
+        Self::bind(&LEGACY, default_biped_rest_positions(metrics), metrics, origin, height, poses)
+    }
+}
+
+impl<'a, const N: usize, const S: usize> BoundRig<'a, N, S> {
+    fn bind(
+        binding: &'a Binding<N, S>,
+        rest: [(u16, Vec3); N],
+        metrics: SkeletonMetrics,
+        origin: Vec3,
+        height: u16,
+        poses: &[BonePoseOverride],
+    ) -> Option<Self> {
+        let spine = binding.ids(binding.spine);
+        let (t, rotation) = pose(poses, spine[0])?;
         let z = metrics.pelvis_height_mm as f32 * 0.001;
         // Shared-origin motion is already in metres, including on unequal rigs.
         let native = origin
@@ -82,14 +78,15 @@ impl Rig {
             rotation,
         };
         let mut rig = Self {
-            rest: default_biped_rest_positions(metrics),
+            binding,
+            rest,
             localized: height == 0,
             chest: pelvis,
-            spine: [pelvis; 4],
+            spine: [pelvis; S],
         };
-        for (i, &id) in SPINE[1..].iter().enumerate() {
-            rig.spine[i] = rig.chest;
+        for (i, &id) in spine.iter().enumerate().skip(1) {
             rig.chest = rig.child(poses, rig.chest, id)?;
+            rig.spine[i] = rig.chest;
         }
         Some(rig)
     }
@@ -101,13 +98,25 @@ impl Rig {
         } else {
             pose(poses, id)?
         };
-        let rest = |bone| self.rest.iter().find(|p| p.0 == bone).map(|p| p.1);
-        let offset = rest(id)? - rest(bone_parent_id(id)?)?;
+        let idx = self.binding.index(id)?;
+        let parent_idx = self.binding.parents[idx]?;
+        let position = |index: usize| {
+            let [id] = self.binding.ids([index]);
+            let (actual, p) = self.rest[index];
+            if actual == id {
+                Some(p)
+            } else {
+                self.rest.iter().find(|p| p.0 == id).map(|p| p.1)
+            }
+        };
+        let offset = position(idx)? - position(parent_idx)?;
         // The bridge changes the hanging arm basis to the canonical +/- X axis.
-        let offset = match id {
-            SKEL_L_FOREARM | SKEL_L_HAND => Vec3::X * offset.length(),
-            SKEL_R_FOREARM | SKEL_R_HAND => Vec3::NEG_X * offset.length(),
-            _ => offset,
+        let offset = if self.binding.arms[0][2..].contains(&idx) {
+            Vec3::X * offset.length()
+        } else if self.binding.arms[1][2..].contains(&idx) {
+            Vec3::NEG_X * offset.length()
+        } else {
+            offset
         };
         Some(Joint {
             source: parent.source + parent.rotation * t,
@@ -271,20 +280,20 @@ fn assist_spine(poses: &mut [BonePoseOverride], rig: &Rig, arms: &[Option<Reach>
     if lean == [Vec3::ZERO; 2] {
         return Vec3::ZERO;
     }
-    let [pelvis, lower, mid, upper] = rig.spine;
+    let [pelvis, lower, mid, upper, _] = rig.spine;
     let a = Quat::from_scaled_axis(lean[0].clamp_length_max(0.14));
     let b = Quat::from_scaled_axis(lean[1].clamp_length_max(0.12)) * a;
     for (id, local) in [
         (
-            SKEL_SPINE0,
+            SPINE[1],
             pelvis.rotation.conjugate() * a * lower.rotation,
         ),
         (
-            SKEL_SPINE1,
+            SPINE[2],
             (a * lower.rotation).conjugate() * b * mid.rotation,
         ),
         (
-            SKEL_SPINE3,
+            SPINE[4],
             (b * upper.rotation).conjugate() * rig.chest.rotation,
         ),
     ] {
@@ -414,7 +423,7 @@ impl EntryGuard {
     ) -> Option<[OrientedEllipsoid; 3]> {
         let rig = Rig::new(metrics, Vec3::ZERO, 0, poses)?;
         let bones = std::array::from_fn::<_, 5, _>(|i| {
-            let joint = rig.spine.get(i).copied().unwrap_or(rig.chest);
+            let joint = rig.spine[i];
             let q = root.rotation_quat();
             (SPINE[i], TransformPod::from_glam(
                 root.position_vec3() + q * joint.native,
@@ -648,9 +657,19 @@ pub(crate) struct HandFrame {
 }
 
 impl HandFrame {
+    #[cfg(test)]
     fn chain(self, poses: &[BonePoseOverride]) -> Option<[Joint; 4]> {
-        let ids = ARMS[self.side];
-        for id in SPINE.into_iter().chain(ids) {
+        self.bound_chain(poses, &LEGACY, default_biped_rest_positions(self.metrics))
+    }
+
+    fn bound_chain<const N: usize, const S: usize>(
+        self,
+        poses: &[BonePoseOverride],
+        binding: &Binding<N, S>,
+        rest: [(u16, Vec3); N],
+    ) -> Option<[Joint; 4]> {
+        let ids = binding.ids(*binding.arms.get(self.side)?);
+        for id in binding.ids(binding.spine).into_iter().chain(ids) {
             let mut matches = poses.iter().filter(|p| p.bone_id == id);
             if !Quat::from_array(matches.next()?.local_rotation?).is_normalized()
                 || matches.next().is_some()
@@ -658,7 +677,7 @@ impl HandFrame {
                 return None;
             }
         }
-        let rig = Rig::new(self.metrics, Vec3::ZERO, 0, poses)?;
+        let rig = BoundRig::bind(binding, rest, self.metrics, Vec3::ZERO, 0, poses)?;
         let base = rig.child(poses, rig.chest, ids[0])?;
         let shoulder = rig.child(poses, base, ids[1])?;
         let elbow = rig.child(poses, shoulder, ids[2])?;
@@ -710,13 +729,27 @@ pub(crate) fn fit_hands(
     right: &mut [BonePoseOverride],
     status: &mut FitStatus,
 ) -> Option<f32> {
+    fit_bound_hands(
+        hands, time, [a, b], [left, right], status, &LEGACY, default_biped_rest_positions,
+    )
+}
+
+fn fit_bound_hands<const N: usize, const S: usize>(
+    hands: &crate::manifest::PairedHandsSpec,
+    time: f32,
+    [a, b]: [HandFrame; 2],
+    [left, right]: [&mut [BonePoseOverride]; 2],
+    status: &mut FitStatus,
+    binding: &Binding<N, S>,
+    rest: impl Fn(SkeletonMetrics) -> [(u16, Vec3); N],
+) -> Option<f32> {
     let weight = paired_weight(hands, time);
     if weight <= 0.0 {
         return None;
     }
     *status = FitStatus::InvalidPose;
-    let ca = a.chain(left)?;
-    let cb = b.chain(right)?;
+    let ca = a.bound_chain(left, binding, rest(a.metrics))?;
+    let cb = b.bound_chain(right, binding, rest(b.metrics))?;
     let delta = (b.marker(cb[3]) - a.marker(ca[3])) * 0.5;
     let distance = delta.length();
     if !distance.is_finite() {
@@ -744,7 +777,7 @@ pub(crate) fn fit_hands(
     };
     let step = delta * (travel / distance);
     let solve = |frame: HandFrame, chain: [Joint; 4], shift: Vec3, poses: &[BonePoseOverride]| {
-        let ids = ARMS[frame.side];
+        let ids = binding.ids(binding.arms[frame.side]);
         let mut indices = [0; 4];
         for (index, id) in indices.iter_mut().zip(ids) {
             *index = poses.iter().position(|p| p.bone_id == id)?;
@@ -913,6 +946,68 @@ mod tests {
             root_motion: None,
             markers: Vec::new(),
         }
+    }
+
+    #[test]
+    fn paired_solve_follows_shuffled_indices_and_rotated_extra_spine() {
+        // Neither pose order nor rest order matches the binding. The fifth spine
+        // segment rotates both shoulders, so skipping it changes the measured gap.
+        let joints = [
+            (104, Some(103)), (202, Some(201)), (303, Some(302)), (101, None),
+            (106, Some(105)), (204, Some(203)), (301, Some(106)), (102, Some(101)),
+            (203, Some(202)), (105, Some(104)), (304, Some(303)), (201, Some(106)),
+            (103, Some(102)), (302, Some(301)),
+        ];
+        let binding = Binding::<14, 6>::resolve(joints, 101, [204, 304]).unwrap();
+        let mut cyclic = joints;
+        cyclic[3].1 = Some(106);
+        assert!(Binding::<14, 6>::resolve(cyclic, 101, [204, 304]).is_none());
+        let mut rest = joints.map(|(id, _)| {
+            let position = if id < 200 {
+                Vec3::Z * ((id - 101) as f32 * 0.1)
+            } else {
+                let sign = if id < 300 { 1.0 } else { -1.0 };
+                Vec3::Z * 0.5 + Vec3::X * sign * [0.07, 0.2, 0.5, 0.8][(id % 100 - 1) as usize]
+            };
+            (id, position)
+        });
+        rest.reverse();
+        let mut p = joints.map(|(id, _)| {
+            let q = match id {
+                105 => Quat::from_rotation_z(0.4),
+                203 | 303 => Quat::from_rotation_z(1.0),
+                _ => Quat::IDENTITY,
+            };
+            BonePoseOverride::new(id, Some([0.0; 3]), Some(q.to_array()), 1.0)
+        });
+        p.rotate_left(3);
+        let mut q = p;
+        q.reverse();
+        let a = HandFrame {
+            metrics: SkeletonMetrics::preset_average(), origin: Vec3::ZERO,
+            heading: Quat::IDENTITY, side: 0, offset: Vec3::ZERO,
+        };
+        let mut b = HandFrame { side: 1, ..a };
+        let wrist = |frame: HandFrame, poses: &[BonePoseOverride]| {
+            frame.bound_chain(poses, &binding, rest).unwrap()[3]
+        };
+        let initial = wrist(a, &p);
+        let expected = Quat::from_rotation_z(0.4) * Vec3::X * 0.5
+            + Quat::from_rotation_z(1.4) * Vec3::X * 0.3;
+        assert!((initial.native - expected).truncate().length() < 1e-6);
+        b.origin = initial.native - wrist(b, &q).native + Vec3::Z * 0.06;
+        let hands = crate::manifest::PairedHandsSpec {
+            role: "a".into(), bone: "SKEL_L_Hand".into(), offset_m: [0.0; 3],
+            other_role: "b".into(), other_bone: "SKEL_R_Hand".into(), other_offset_m: [0.0; 3],
+            from_sec: 1.0, to_sec: 2.0, blend_sec: 0.5, max_correction_m: 0.08,
+        };
+        let mut status = FitStatus::LayerUnavailable;
+        assert_eq!(fit_bound_hands(&hands, 1.5, [a, b], [&mut p, &mut q], &mut status,
+            &binding, |_| rest), Some(1.0));
+        let after = wrist(a, &p);
+        assert!(a.marker(after).distance(b.marker(wrist(b, &q))) < 1e-5);
+        assert!((after.native.z - initial.native.z - 0.03).abs() < 1e-5);
+        assert!(after.rotation.dot(initial.rotation).abs() > 0.99999);
     }
 
     #[test]

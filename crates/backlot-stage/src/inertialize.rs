@@ -486,9 +486,10 @@ impl ActorInertializer {
         }
         let profile = RigProfile::biped_v1(skel);
         let mut prev = Self::world_pose(live, root, &profile, target);
+        let [[_, lu, lf, lh], [_, ru, rf, rh]] = crate::rig_binding::ARMS;
         for (upper, lower, end, axis) in [
-            (SKEL_L_UPPER_ARM, SKEL_L_FOREARM, SKEL_L_HAND, Vec3::X),
-            (SKEL_R_UPPER_ARM, SKEL_R_FOREARM, SKEL_R_HAND, Vec3::NEG_X),
+            (lu, lf, lh, Vec3::X),
+            (ru, rf, rh, Vec3::NEG_X),
             (SKEL_L_THIGH, SKEL_L_CALF, SKEL_L_FOOT, Vec3::NEG_Z),
             (SKEL_R_THIGH, SKEL_R_CALF, SKEL_R_FOOT, Vec3::NEG_Z),
         ] {

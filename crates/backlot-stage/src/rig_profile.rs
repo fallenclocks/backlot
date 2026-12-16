@@ -29,14 +29,10 @@ impl RigProfile {
         let mut bone_ids = Vec::with_capacity(BIPED_V1_PARENTS.len());
         let mut parent_indices = Vec::with_capacity(BIPED_V1_PARENTS.len());
 
-        for &(bone_id, parent_id) in BIPED_V1_PARENTS.iter() {
+        for ((bone_id, _), parent) in BIPED_V1_PARENTS.into_iter().zip(crate::rig_binding::LEGACY.parents) {
             bone_ids.push(bone_id);
-            let p_idx = parent_id
-                .and_then(|pid| BIPED_V1_PARENTS.iter().position(|&(id, _)| id == pid))
-                .map_or(-1, |idx| idx as i16);
-            parent_indices.push(p_idx);
+            parent_indices.push(parent.map_or(-1, |idx| idx as i16));
         }
-
         Self {
             id: "biped_v1".to_string(),
             root_bone_id: SKEL_PELVIS,
